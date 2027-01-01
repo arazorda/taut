@@ -1,23 +1,17 @@
-// Count evidence from the cold verification itself. A satisfied policy may
-// still include sampled properties and bodies with unresolved conditions.
-export type RuleEvidence = {
-  module: string; label: string; required: string; status: string;
-  admitted: number; states?: number; steps?: number; exhausted: boolean; cached: boolean;
-};
-export type BodyEvidence = { function: string; required: boolean; status: string; detail: string };
-type Verification = {
-  rules: RuleEvidence[];
-  safety: BodyEvidence[];
-  report: { modules: Array<{
-    module: string; functions: Array<{
-      fnName: string; status: string; vcs: Array<{ id: string; kind: string; passed: boolean }>;
-    }>;
-  }> };
-};
+interface Vc { id: string; kind: string; passed: boolean }
+interface Rule { module: string; label: string; required: string; status: string; admitted: number; states?: number; exhausted: boolean; cached: boolean }
+interface Body { function: string; required: boolean; status: string; detail: string }
 
-// These are release requirements. Removing a rule or changing its evidence
-// class must be visible even when a new lock file is generated with it.
-const protectedRules = [
+/** One `tautc verify --json` run. */
+export interface VerifyRun {
+  name: string;
+  rules: Rule[];
+  safety: Body[];
+  report: { modules: Array<{ module: string; functions: Array<{ fnName: string; status: string; vcs: Vc[] }> }> };
+}
+
+// Removing a rule or weakening its evidence must fail here even when the lock file is regenerated with it.
+const PROTECTED_RULES = [
   ["Checkout.Reply", "only a valid acceptance for this order settles payment", "Proved"],
   ["Checkout.Payment", "on ui", "Proved"],
   ["Checkout.Payment", "on server", "Proved"],
@@ -34,109 +28,58 @@ const protectedRules = [
   ["Std.Ui.Pending", "settling removes only that operation", "Proved"],
   ["Std.Ui.Pending", "an uncertain operation keeps its place", "Proved"],
   ["Std.Ui.Storage", "acknowledged entries leave the outbox", "Proved"],
+] as const;
+
+const PROVED_MODULES = ["Std.Schedule", "Std.CircuitBreaker", "Std.RateLimiter", "Std.Outbox", "Std.Durable"];
+
+const PROVED_SAFE = [
+  "Core.Map.is_empty", "Core.Map.size", "Core.Map.get", "Core.Map.contains", "Core.Map.min_entry", "Core.Map.max_entry",
+  "Std.HttpClient.effective_attempt_timeout", "Std.HttpClient.compute_wait_ms", "Std.HttpClient.settle",
+  "TautPg.Validator.collect_lower", "TautPg.Validator.collect_raw",
+  "Regex.Nfa.parse_uint_loop", "Regex.Nfa.flatten_states_loop", "Regex.Nfa.append_ranges_flat",
+  "Regex.Nfa.step_threads_loop", "Regex.Nfa.push_node",
+  "Workshop.RoomStore.build_live_options_loop", "Workshop.UiView.zip_options_loop", "Workshop.Wire.tally_unique_votes",
 ];
 
-export function evidence(target: string, v: Verification) {
-  const modules = v.report.modules.map(m => m.module);
-  const rules = v.rules.map(r => ({
-    module: r.module, label: r.label, required: r.required, status: r.status,
-    admitted: r.admitted, states: r.states, steps: r.steps, exhausted: r.exhausted, cached: r.cached,
-  }));
-  const unresolved = v.report.modules.flatMap(m => m.functions.flatMap(f => {
-    const conditions = f.vcs.filter(vc => !vc.passed).map(({ id, kind }) => ({ id, kind }));
-    return conditions.length ? [{ function: m.module + "." + f.fnName, rawStatus: f.status, conditions }] : [];
-  }));
-  const open = new Set(unresolved.map(f => f.function));
-  // Proof helpers have their own evidence class. Effects are outside pure
-  // safety even if VC generation happens to discover a condition there.
-  const bodies = v.safety.filter(f => f.status !== "Proved").map(f => ({
-    function: f.function, status: f.status, detail: f.detail, open: open.has(f.function),
-  }));
-  const conditions = v.report.modules.reduce((n, m) => n + m.functions.reduce((k, f) => k + f.vcs.length, 0), 0);
-  return {
-    target, modules, rules, unresolved, bodies, conditions,
-    mandatory: v.safety.filter(f => f.required).map(f => f.function),
-    unreplayed: v.safety.filter(f => f.detail.startsWith("Unreplayed solver candidate") || f.detail === "No executable safety replay").map(f => f.function),
-    unconfirmed: v.safety.filter(f => f.detail === "No concrete replay").map(f => f.function),
-    safety: v.safety.map(f => f.status),
-  };
-}
+const REPLAYED = [
+  "Workshop.RoomStore.verify_presenter_token_db", "TautPg.Outbox.sqlite_claim_rows_loop", "TautPg.Outbox.pg_claim_rows_loop",
+];
 
-export type Measurements = {
-  runtime: string;
-  mutations?: string[];
-  decoderChecks?: number;
-  latency?: Record<string, { medianMs: number }>;
-  faults?: Record<string, { proof: string }>;
-  schedules?: Record<string, { states: number; steps: number; ciMs: number }>;
-};
+/** Reports evidence that got weaker in runs that otherwise satisfied their own lock files. */
+export function verificationErrors(runs: VerifyRun[]): string[] {
+  const rules = runs.flatMap((run) => run.rules);
+  const bodies = runs.flatMap((run) => run.safety);
+  const functions = runs.flatMap((run) => run.report.modules.flatMap((m) =>
+    m.functions.map((f) => ({ ...f, run: run.name, module: m.module, name: `${m.module}.${f.fnName}`, open: f.vcs.filter((vc) => !vc.passed) }))));
+  const errors: string[] = [];
+  const need = (ok: boolean, message: string): void => { if (!ok) errors.push(message); };
 
-function count(items: string[]) {
-  const totals: Record<string, number> = {};
-  for (const item of items) totals[item] = (totals[item] ?? 0) + 1;
-  return totals;
-}
+  for (const run of runs) need(run.report.modules.length > 0, `${run.name} verified no modules`);
+  for (const r of rules) need(r.status === r.required, `${r.module} "${r.label}" is ${r.status}, required ${r.required}`);
+  for (const b of bodies) need(b.status !== "Refuted" && (!b.required || b.status === "ProvedSafe"), `${b.function} is ${b.status}`);
 
-export function coverage(projects: ReturnType<typeof evidence>[], measurements: Measurements[]) {
-  const rules = projects.flatMap(p => p.rules);
-  const safety = projects.flatMap(p => p.safety);
-  const ordinary = projects.flatMap(p => p.bodies.map(b => ({ ...b, target: p.target })));
-  const pure = ordinary.filter(b => b.status !== "Unchecked");
-  const limited = pure.filter(b => b.status === "RuntimeGuarded" || b.status === "Unknown");
-  const unresolved = projects.flatMap(p => p.unresolved.map(f => ({ target: p.target, ...f })));
-  const modules = projects.flatMap(p => p.modules.map(module => ({
-    target: p.target, module, rules: p.rules.filter(r => r.module === module).length,
-  })));
-  const properties = protectedRules.map(([module, label, required]) => {
-    const found = rules.filter(r => r.module === module && r.label === label);
-    const row = found[0];
-    const ok = found.length === 1 && row.required === required && row.status === required && !row.cached
-      && (required !== "ModelChecked" || (row.exhausted && !!row.states))
-      && (required !== "Tested" || row.admitted > 0);
-    return { module, label, required, observed: row?.status ?? "Missing", ok, states: row?.states, admitted: row?.admitted };
-  });
-  const engines = ["bun", "node"].map(runtime => {
-    const data = measurements.filter(m => m.runtime === runtime);
-    const benchmark = data.find(m => m.latency);
-    const probes = data.flatMap(m => m.mutations ?? []);
-    const tabs = Object.entries(benchmark?.faults ?? {}).filter(([, f]) => f.proof === "Refuted").map(([k]) => "Tabs/" + k);
-    return { runtime, detected: [...probes, ...tabs], decoderChecks: data.reduce((n, m) => n + (m.decoderChecks ?? 0), 0),
-      latency: benchmark?.latency, schedules: benchmark?.schedules };
-  });
-  return {
-    modules, withRules: modules.filter(m => m.rules).length, properties, engines,
-    required: count(rules.map(r => r.required)), observed: count(rules.map(r => r.status)),
-    bodies: {
-      ordinary: ordinary.length, effects: ordinary.length - pure.length,
-      pure: pure.length, pureStatus: count(pure.map(b => b.status)),
-      withOpenConditions: limited.filter(b => b.open), withoutOpenConditions: limited.filter(b => !b.open),
-    },
-    conditions: projects.reduce((n, p) => n + p.conditions, 0),
-    safety: count(safety), mandatory: projects.flatMap(p => p.mandatory),
-    unreplayed: projects.flatMap(p => p.unreplayed),
-    unconfirmed: projects.flatMap(p => p.unconfirmed), unresolved,
-    openByKind: count(unresolved.flatMap(f => f.conditions.map(vc => vc.kind))),
-    rules: projects.flatMap(p => p.rules.map(r => ({ target: p.target, ...r }))),
-  };
-}
-
-export function coverageMarkdown(c: ReturnType<typeof coverage>) {
-  const counts = (values: Record<string, number>) => Object.entries(values).map(([k, n]) => n + " " + k).join(", ") || "none";
-  const lines = [
-    "## Application verification coverage", "",
-    `Rules cover ${c.withRules} of ${c.modules.length} project modules. The observed verdicts include ${counts(c.observed)}.`,
-    `Of ${c.bodies.ordinary} ordinary bodies, ${c.bodies.effects} are effectful. The ${c.bodies.pure} pure bodies include ${counts(c.bodies.pureStatus)}. Mandatory safety applies to ${c.mandatory.length} functions.`,
-    `Among guarded or unknown pure bodies, ${c.bodies.withOpenConditions.length} have open conditions and ${c.bodies.withoutOpenConditions.length} have none. Unmodeled operations can prevent a proof even when all generated conditions pass.`,
-    `Across ${c.conditions} generated conditions, open conditions span ${c.unresolved.length} functions (${counts(c.openByKind)}).`, "",
-    `Replay found no concrete violation for ${c.unconfirmed.length} functions with solver candidates. Another ${c.unreplayed.length} functions had no executable replay. Neither result establishes safety.`, "",
-    "| Module | Protected property | Required | Observed |",
-    "|---|---|---|---|",
-    ...c.properties.map(p => `| ${p.module} | ${p.label} | ${p.required} | ${p.observed}${p.states ? " (" + p.states + " states)" : p.required === "Tested" ? " (" + p.admitted + " cases)" : ""} |`), "",
-    "### Mutation detection and verification latency", "",
-    "Each runtime replays the same defects. Times are median milliseconds for the Tabs benchmark.", "",
-    "| Runtime | Detected mutations | Row decoder checks | Cold | Unchanged | Unrelated edit | Rule edit | CI |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|",
-    ...c.engines.map(e => `| ${e.runtime} | ${e.detected.length} | ${e.decoderChecks} | ${["cold", "unchanged", "unrelated", "changed", "ci"].map(k => e.latency?.[k]?.medianMs ?? "missing").join(" | ")} |`), "",
-  ];
-  return lines;
+  for (const [module, label, status] of PROTECTED_RULES) {
+    const found = rules.filter((r) => r.module === module && r.label === label);
+    const r = found[0];
+    need(found.length === 1 && r?.status === status && !r.cached && (status === "Proved" || (r.exhausted && !!r.states)),
+      `${module} "${label}" must be ${status}`);
+  }
+  for (const module of PROVED_MODULES) {
+    const own = functions.filter((f) => f.module === module);
+    need(own.some((f) => f.vcs.length > 0) && own.every((f) => f.status === "Proved" && !f.open.length), `${module} must be proved`);
+  }
+  for (const name of PROVED_SAFE) {
+    const found = bodies.filter((b) => b.function === name);
+    need(found.length === 1 && found[0]!.status === "ProvedSafe" && !functions.some((f) => f.name === name && f.open.length), `${name} must be proved safe`);
+  }
+  for (const b of bodies) {
+    need(!REPLAYED.includes(b.function) || !b.detail.startsWith("Unreplayed solver candidate"), `${b.function} lost its replay`);
+  }
+  for (const f of functions.filter((f) => f.run !== "std")) {
+    if (f.status === "Refuted" || f.module === "Regex.Nfa") {
+      need(!f.open.some((vc) => vc.kind === "ArrayBounds" || vc.kind === "DivByZero"), `${f.name} has an open bounds or division condition`);
+    }
+    need(f.name !== "TautOs.Fs.sim_write_node_op" || !f.open.some((vc) => vc.kind === "IntOverflow"), `${f.name} lost the type of its filtered entries`);
+  }
+  return errors;
 }

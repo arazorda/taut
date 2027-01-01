@@ -9,95 +9,10 @@
  *   node compiler/tests/diff_phase6d_stream.ts --bin <path-to-tautc>
  */
 
-import { spawnSync } from "node:child_process";
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const STD_DIR = resolve(REPO_ROOT, "std");
-
-interface CmdResult {
-  status: number | null;
-  stdout: string;
-  stderr: string;
-}
-
-let passed = 0;
-let failed = 0;
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`  FAIL: ${msg}`);
-  }
-}
-
-function assert(cond: unknown, msg: string): asserts cond {
-  if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    }
-  }
-  if (!bin) {
-    const candidate = resolve(__dirname, "../tautc");
-    if (existsSync(candidate)) bin = candidate;
-  }
-  if (!bin || !existsSync(bin)) {
-    throw new Error("Missing --bin <path-to-tautc> (binary not found)");
-  }
-  return bin;
-}
-
-function runBin(bin: string, args: string[], input?: string, cwd?: string): CmdResult {
-  const r = spawnSync(bin, args, {
-    encoding: "utf8",
-    input,
-    cwd,
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const p = join(root, rel);
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, content, "utf8");
-}
-
-function createPinnedBaselineStd(baseTmp: string): string {
-  const pinStd = join(baseTmp, "pin_std");
-  mkdirSync(join(pinStd, "Core"), { recursive: true });
-  mkdirSync(join(pinStd, "runtime"), { recursive: true });
-  const manifest = JSON.parse(readFileSync(join(STD_DIR, "manifest.json"), "utf8")) as {
-    files: Array<{ path: string }>;
-  };
-  cpSync(join(STD_DIR, "manifest.json"), join(pinStd, "manifest.json"));
-  for (const entry of manifest.files) {
-    const dst = join(pinStd, entry.path);
-    mkdirSync(dirname(dst), { recursive: true });
-    cpSync(join(STD_DIR, entry.path), dst);
-  }
-  return pinStd;
-}
+import { assert, check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
+import { cpSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 function rewriteForSingleRoot(src: string): string {
   const renamed = src
@@ -128,62 +43,48 @@ function stageStreamStdlibInProject(projRoot: string): void {
   }
 }
 
-async function main(): Promise<void> {
-  const bin = parseBin();
-  const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
-  console.log(`=== Phase 6D Streaming Primitives Suite (${engine}, bin=${bin}) ===`);
+const bin = parseBin();
 
-  const tmpDirs: string[] = [];
-  const mkTmp = (prefix: string): string => {
-    const d = mkdtempSync(join(tmpdir(), prefix));
-    tmpDirs.push(d);
-    return d;
-  };
+const pinStd = STD_DIR;
 
-  const baseTmp = mkTmp("taut_p6d_base_");
-  const pinStd = createPinnedBaselineStd(baseTmp);
+// §1. Formatting, Parsing, Bounded-Only Surface & 0 B Overhead When Unused
+{
+  const stdModules: Array<[string, string]> = [
+    ["Std/Channel.tt", "Std.Channel"],
+    ["Std/Stream.tt", "Std.Stream"],
+    ["Std/PubSub.tt", "Std.PubSub"],
+    ["Std/KeyedFeed.tt", "Std.KeyedFeed"],
+  ];
+  for (const [rel, expectedMod] of stdModules) {
+    const abs = join(STD_DIR, rel);
+    check(existsSync(abs), `§1 missing stdlib file ${rel}`);
+    const fmt = run(bin, ["fmt", "--check", abs]);
+    check(fmt.status === 0, `§1 tautc fmt --check failed for ${rel}: ${fmt.stdout}\n${fmt.stderr}`);
+    const parsed = run(bin, ["--std-dir", pinStd, "__diff-parse", abs]);
+    check(parsed.status === 0, `§1 parse failed for ${rel}: ${parsed.stdout}\n${parsed.stderr}`);
+    const src = readFileSync(abs, "utf8");
+    check(src.includes(`module ${expectedMod}`), `§1 ${rel} must declare module ${expectedMod}`);
+    check(
+      !/\bpub\s+fn\s+unbounded\b/.test(src),
+      `§1 ${rel} must NEVER expose an unbounded channel/buffer constructor`,
+    );
+  }
 
-  try {
-    // -------------------------------------------------------------------------
-    // §1. Formatting, Parsing, Bounded-Only Surface & 0 B Overhead When Unused
-    // -------------------------------------------------------------------------
-    {
-      const stdModules: Array<[string, string]> = [
-        ["Std/Channel.tt", "Std.Channel"],
-        ["Std/Stream.tt", "Std.Stream"],
-        ["Std/PubSub.tt", "Std.PubSub"],
-        ["Std/KeyedFeed.tt", "Std.KeyedFeed"],
-      ];
-      for (const [rel, expectedMod] of stdModules) {
-        const abs = join(STD_DIR, rel);
-        check(existsSync(abs), `§1 missing stdlib file ${rel}`);
-        const fmt = runBin(bin, ["fmt", "--check", abs]);
-        check(fmt.status === 0, `§1 tautc fmt --check failed for ${rel}: ${fmt.stdout}\n${fmt.stderr}`);
-        const parsed = runBin(bin, ["--std-dir", pinStd, "__diff-parse", abs]);
-        check(parsed.status === 0, `§1 parse failed for ${rel}: ${parsed.stdout}\n${parsed.stderr}`);
-        const src = readFileSync(abs, "utf8");
-        check(src.includes(`module ${expectedMod}`), `§1 ${rel} must declare module ${expectedMod}`);
-        check(
-          !/\bpub\s+fn\s+unbounded\b/.test(src),
-          `§1 ${rel} must NEVER expose an unbounded channel/buffer constructor`,
-        );
-      }
+  const rtPath = join(STD_DIR, "runtime/_taut_stream.mjs");
+  check(existsSync(rtPath), "§1 missing std/runtime/_taut_stream.mjs");
+  const rtSrc = readFileSync(rtPath, "utf8");
+  check(
+    !/export\s+function\s+.*unbounded/i.test(rtSrc),
+    "§1 _taut_stream.mjs must NEVER export an unbounded constructor",
+  );
 
-      const rtPath = join(STD_DIR, "runtime/_taut_stream.mjs");
-      check(existsSync(rtPath), "§1 missing std/runtime/_taut_stream.mjs");
-      const rtSrc = readFileSync(rtPath, "utf8");
-      check(
-        !/export\s+function\s+.*unbounded/i.test(rtSrc),
-        "§1 _taut_stream.mjs must NEVER export an unbounded constructor",
-      );
-
-      // Non-stream project imports 0 B of `_taut_stream.mjs`
-      const pureProj = mkTmp("taut_p6d_pure_");
-      const pureOut = join(pureProj, "out");
-      writeProjFile(
-        pureProj,
-        "src/App/PureOnly.tt",
-        `module App.PureOnly
+  // Non-stream project imports 0 B of `_taut_stream.mjs`
+  const pureProj = mkTmp("taut_p6d_pure_");
+  const pureOut = join(pureProj, "out");
+  writeProjFile(
+    pureProj,
+    "src/App/PureOnly.tt",
+    `module App.PureOnly
 realm shared
 pub export fn mul2(x: Int) -> Int
   requires x >= -1000 && x <= 1000
@@ -193,44 +94,41 @@ summary rule "mul2" for mul2 {
   result == x * 2
 }
 `,
-      );
-      const bp = runBin(bin, ["--std-dir", pinStd, "build", "--js", "--no-cache", pureProj, "--out", pureOut]);
-      check(bp.status === 0, `§1 pure build failed: ${bp.stderr}`);
-      const pureJs = readFileSync(join(pureOut, "_internal/App.PureOnly.mjs"), "utf8");
-      check(!pureJs.includes("_taut_stream.mjs"), "§1 pure project must NOT import _taut_stream.mjs (0 B overhead)");
-      check(!existsSync(join(pureOut, "_taut_stream.mjs")), "§1 pure project must NOT emit _taut_stream.mjs");
+  );
+  const bp = run(bin, ["--std-dir", pinStd, "build", "--js", "--no-cache", pureProj, "--out", pureOut]);
+  check(bp.status === 0, `§1 pure build failed: ${bp.stderr}`);
+  const pureJs = readFileSync(join(pureOut, "_internal/App.PureOnly.mjs"), "utf8");
+  check(!pureJs.includes("_taut_stream.mjs"), "§1 pure project must NOT import _taut_stream.mjs (0 B overhead)");
+  check(!existsSync(join(pureOut, "_taut_stream.mjs")), "§1 pure project must NOT emit _taut_stream.mjs");
 
-      console.log(`  [§1] Format, parse, bounded-only surface & 0B pure overhead (${engine}): OK`);
+}
+
+// §2. Compile-Time Region Safety & Non-Wire Negative Tests
+{
+  const runNeg = (name: string, body: string, expectedCodes: string[]): void => {
+    const negProj = mkTmp(`taut_p6d_neg_${name}_`);
+    stageStreamStdlibInProject(negProj);
+    writeProjFile(negProj, "src/App/Neg.tt", body);
+    const r = run(bin, ["--std-dir", pinStd, "check", "--json", negProj]);
+    check(r.status !== 0, `§2 negative '${name}' must fail tautc check`);
+    let codes: string[] = [];
+    try {
+      const parsed = JSON.parse(r.stdout.trim()) as { diagnostics?: Array<{ code: string }> };
+      codes = (parsed.diagnostics ?? []).map((d) => d.code);
+    } catch {
+      codes = [];
     }
+    const matched = expectedCodes.some((c) => codes.includes(c));
+    check(
+      matched,
+      `§2 negative '${name}' expected one of [${expectedCodes.join(", ")}], got [${codes.join(", ")}]\n${r.stdout}`,
+    );
+  };
 
-    // -------------------------------------------------------------------------
-    // §2. Compile-Time Region Safety & Non-Wire Negative Tests
-    // -------------------------------------------------------------------------
-    {
-      const runNeg = (name: string, body: string, expectedCodes: string[]): void => {
-        const negProj = mkTmp(`taut_p6d_neg_${name}_`);
-        stageStreamStdlibInProject(negProj);
-        writeProjFile(negProj, "src/App/Neg.tt", body);
-        const r = runBin(bin, ["--std-dir", pinStd, "check", "--json", negProj]);
-        check(r.status !== 0, `§2 negative '${name}' must fail tautc check`);
-        let codes: string[] = [];
-        try {
-          const parsed = JSON.parse(r.stdout.trim()) as { diagnostics?: Array<{ code: string }> };
-          codes = (parsed.diagnostics ?? []).map((d) => d.code);
-        } catch {
-          codes = [];
-        }
-        const matched = expectedCodes.some((c) => codes.includes(c));
-        check(
-          matched,
-          `§2 negative '${name}' expected one of [${expectedCodes.join(", ")}], got [${codes.join(", ")}]\n${r.stdout}`,
-        );
-      };
-
-      // 2a. Channel cannot escape with_scope by return
-      runNeg(
-        "chan_return_escape",
-        `module App.Neg
+  // 2a. Channel cannot escape with_scope by return
+  runNeg(
+    "chan_return_escape",
+    `module App.Neg
 realm server
 import P6dStd.Channel
 
@@ -245,13 +143,13 @@ pub fn escape_chan() -> P6dStd.Channel.Channel(Int) fails P6dStd.Channel.Channel
   }).await?
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      // 2b. Stream derived from Channel cannot escape with_scope
-      runNeg(
-        "stream_return_escape",
-        `module App.Neg
+  // 2b. Stream derived from Channel cannot escape with_scope
+  runNeg(
+    "stream_return_escape",
+    `module App.Neg
 realm server
 import P6dStd.Channel
 import P6dStd.Stream
@@ -267,13 +165,13 @@ pub fn escape_stream() -> P6dStd.Stream.Stream(Int) fails P6dStd.Channel.Channel
   }).await?
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      // 2c. PubSub hub AND subscriber stream cannot escape their scopes
-      runNeg(
-        "pubsub_hub_escape",
-        `module App.Neg
+  // 2c. PubSub hub AND subscriber stream cannot escape their scopes
+  runNeg(
+    "pubsub_hub_escape",
+    `module App.Neg
 realm server
 import P6dStd.PubSub
 
@@ -284,12 +182,12 @@ pub fn escape_hub() -> P6dStd.PubSub.PubSub(Int) uses { Async } = {
   }).await
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      runNeg(
-        "pubsub_sub_escape",
-        `module App.Neg
+  runNeg(
+    "pubsub_sub_escape",
+    `module App.Neg
 realm server
 import P6dStd.Channel
 import P6dStd.Stream
@@ -307,12 +205,12 @@ pub fn escape_sub() -> P6dStd.Stream.Stream(Int) fails P6dStd.PubSub.PubSubError
   }).await
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      runNeg(
-        "keyed_feed_escape",
-        `module App.Neg
+  runNeg(
+    "keyed_feed_escape",
+    `module App.Neg
 realm server
 import P6dStd.Channel
 import P6dStd.KeyedFeed
@@ -330,13 +228,13 @@ pub fn escape_feed() -> P6dStd.KeyedFeed.KeyedFeed(StaticText, Int) fails P6dStd
   }).await
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      // 2d. Inner Channel cannot be captured by Scope.spawn(outer, ...)
-      runNeg(
-        "chan_spawn_escape",
-        `module App.Neg
+  // 2d. Inner Channel cannot be captured by Scope.spawn(outer, ...)
+  runNeg(
+    "chan_spawn_escape",
+    `module App.Neg
 realm server
 import P6dStd.Channel
 
@@ -354,13 +252,13 @@ pub fn spawn_escape() -> Int fails P6dStd.Channel.ChannelError uses { Async } = 
   }).await?
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      // 2e. Inner Stream cannot be stored into an outer Ref
-      runNeg(
-        "stream_ref_escape",
-        `module App.Neg
+  // 2e. Inner Stream cannot be stored into an outer Ref
+  runNeg(
+    "stream_ref_escape",
+    `module App.Neg
 realm server
 import P6dStd.Stream
 
@@ -376,13 +274,13 @@ pub fn ref_escape() -> Int uses { Async } = {
   }).await
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      // 2f. Scoped layer wrapping a Channel capability cannot escape with_scoped_layer (`RegionEscape`)
-      runNeg(
-        "scoped_layer_region_escape",
-        `module App.Neg
+  // 2f. Scoped layer wrapping a Channel capability cannot escape with_scoped_layer (`RegionEscape`)
+  runNeg(
+    "scoped_layer_region_escape",
+    `module App.Neg
 realm server
 import P6dStd.Channel
 
@@ -403,13 +301,13 @@ pub fn escape_cap() -> (fn(Int) -> Unit fails P6dStd.Channel.ChannelError uses {
   with_scoped_layer(LiveEventBus, fn() => fn(v: Int) => EventBus.push(v: v)?)?
 }
 `,
-        ["RegionEscape"],
-      );
+    ["RegionEscape"],
+  );
 
-      // 2g. Non-wire schema rejection for Stream / Channel / PubSub / KeyedFeed
-      runNeg(
-        "non_wire_schema",
-        `module App.Neg
+  // 2g. Non-wire schema rejection for Stream / Channel / PubSub / KeyedFeed
+  runNeg(
+    "non_wire_schema",
+    `module App.Neg
 realm server
 import P6dStd.Channel
 
@@ -419,23 +317,20 @@ pub struct BadWire {
 
 pub fn bad_schema() -> Schema(BadWire) = BadWire.schema
 `,
-        ["InvalidSchema", "NonWireType", "SchemaNotDerivable", "UnsupportedSchemaType"],
-      );
+    ["InvalidSchema", "NonWireType", "SchemaNotDerivable", "UnsupportedSchemaType"],
+  );
 
-      console.log(`  [§2] Region safety (return/spawn/Ref/scoped-layer RegionEscape) & non-wire negatives (${engine}): OK`);
-    }
+}
 
-    // -------------------------------------------------------------------------
-    // §3–§8. Full Integrated Runtime & DPOR Harness (Compiled by `tautc`)
-    // -------------------------------------------------------------------------
-    const proj = mkTmp("taut_p6d_full_");
-    const outDir = join(proj, "out");
-    stageStreamStdlibInProject(proj);
+// §3–§8. Full Integrated Runtime & DPOR Harness (Compiled by `tautc`)
+const proj = mkTmp("taut_p6d_full_");
+const outDir = join(proj, "out");
+stageStreamStdlibInProject(proj);
 
-    writeProjFile(
-      proj,
-      "src/App/StreamHarness.tt",
-      `module App.StreamHarness
+writeProjFile(
+  proj,
+  "src/App/StreamHarness.tt",
+  `module App.StreamHarness
 realm server
 
 import Core.Array
@@ -1251,346 +1146,318 @@ pub export fn sim_cancel_during_next() -> Bool fails P6dStd.Channel.ChannelError
   }).await
 }
 `,
+);
+
+const chk = run(bin, ["--std-dir", pinStd, "check", "--json", proj]);
+check(chk.status === 0, `§3 full stream harness check failed: ${chk.stdout}\n${chk.stderr}`);
+const bld = run(bin, ["--std-dir", pinStd, "build", "--js", "--no-cache", proj, "--out", outDir]);
+check(bld.status === 0, `§3 full stream harness build failed: ${bld.stdout}\n${bld.stderr}`);
+assert(bld.status === 0, "Cannot continue without successful JS build");
+
+cpSync(join(STD_DIR, "runtime/_taut_stream.mjs"), join(outDir, "_taut_stream.mjs"));
+
+const mod = await import(pathToFileURL(join(outDir, "App.StreamHarness.mjs")).href);
+const streamRt = await import(pathToFileURL(join(outDir, "_taut_stream.mjs")).href);
+const simRt = await import(pathToFileURL(join(STD_DIR, "runtime/_taut_sim.mjs")).href);
+const internalHarness = await import(pathToFileURL(join(outDir, "_internal/App.StreamHarness.mjs")).href);
+
+// §3. Channel: capacity <= 0, all 4 overflow policies, backpressure, close
+{
+  for (const badCap of [0, -1, -100]) {
+    const r = await mod.chan_bad_capacity(badCap);
+    check(
+      !r.ok && (r.error?.message === "InvalidCapacity" || String(r.error?.kind).endsWith(".InvalidCapacity")),
+      `§3 capacity=${badCap} must fail InvalidCapacity, got ${JSON.stringify(r)}`,
     );
-
-    const chk = runBin(bin, ["--std-dir", pinStd, "check", "--json", proj]);
-    check(chk.status === 0, `§3 full stream harness check failed: ${chk.stdout}\n${chk.stderr}`);
-    const bld = runBin(bin, ["--std-dir", pinStd, "build", "--js", "--no-cache", proj, "--out", outDir]);
-    check(bld.status === 0, `§3 full stream harness build failed: ${bld.stdout}\n${bld.stderr}`);
-    assert(bld.status === 0, "Cannot continue without successful JS build");
-
-    cpSync(join(STD_DIR, "runtime/_taut_stream.mjs"), join(outDir, "_taut_stream.mjs"));
-
-    const mod = await import(pathToFileURL(join(outDir, "App.StreamHarness.mjs")).href);
-    const streamRt = await import(pathToFileURL(join(outDir, "_taut_stream.mjs")).href);
-    const simRt = await import(pathToFileURL(join(STD_DIR, "runtime/_taut_sim.mjs")).href);
-    const internalHarness = await import(pathToFileURL(join(outDir, "_internal/App.StreamHarness.mjs")).href);
-
-    // -------------------------------------------------------------------------
-    // §3. Channel: capacity <= 0, all 4 overflow policies, backpressure, close
-    // -------------------------------------------------------------------------
-    {
-      for (const badCap of [0, -1, -100]) {
-        const r = await mod.chan_bad_capacity(badCap);
-        check(
-          !r.ok && (r.error?.message === "InvalidCapacity" || String(r.error?.kind).endsWith(".InvalidCapacity")),
-          `§3 capacity=${badCap} must fail InvalidCapacity, got ${JSON.stringify(r)}`,
-        );
-      }
-
-      const dropOld = await mod.chan_drop_oldest();
-      check(
-        dropOld.ok && JSON.stringify(dropOld.value) === "[3,4]",
-        `§3 DropOldest expected [3,4], got ${JSON.stringify(dropOld)}`,
-      );
-
-      const dropNew = await mod.chan_drop_newest();
-      check(
-        dropNew.ok && JSON.stringify(dropNew.value) === "[1,2]",
-        `§3 DropNewest expected [1,2], got ${JSON.stringify(dropNew)}`,
-      );
-
-      const failPol = await mod.chan_fail_policy();
-      check(
-        failPol.ok && failPol.value[0] === 1 && JSON.stringify(failPol.value[1]) === "[10,20]",
-        `§3 Fail policy expected [1, [10,20]], got ${JSON.stringify(failPol)}`,
-      );
-
-      const susp = await mod.chan_suspend_backpressure();
-      check(
-        susp.ok && JSON.stringify(susp.value[0]) === "[1,2,3,4]" && susp.value[1] === 4,
-        `§3 Suspend backpressure expected [[1,2,3,4], 4], got ${JSON.stringify(susp)}`,
-      );
-
-      const closeWakes = await mod.chan_close_wakes_blocked();
-      check(
-        closeWakes.ok && closeWakes.value[0] === true && closeWakes.value[1] === true,
-        `§3 close wakes blocked recv (None) & send (Closed), got ${JSON.stringify(closeWakes)}`,
-      );
-
-      const syncLifo = await mod.chan_sync_helpers_and_lifo_exit();
-      check(
-        syncLifo.ok &&
-          syncLifo.value[0] === 2 &&
-          syncLifo.value[1] === 3 &&
-          syncLifo.value[2] === false &&
-          syncLifo.value[3] === true &&
-          JSON.stringify(syncLifo.value[4]) === "[2,1]",
-        `§3 chan try_send/len/cap/is_closed & Scope.on_exit LIFO order mismatch: ${JSON.stringify(syncLifo)}`,
-      );
-
-      console.log(`  [§3] Channel (capacity<=0, 4 overflow policies, backpressure, close wakeups, LIFO exit, ${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §4. Stream Combinators (map, filter, take, take_until, merge, batch_window, each)
-    // -------------------------------------------------------------------------
-    {
-      const comb = await mod.stream_combinators();
-      check(
-        comb.ok &&
-          JSON.stringify(comb.value[0]) === "[20,40,60]" &&
-          JSON.stringify(comb.value[1]) === "[2,4,6]" &&
-          comb.value[2] === 30 &&
-          comb.value[3] === 10,
-        `§4 stream combinators mismatch: ${JSON.stringify(comb)}`,
-      );
-
-      const eachFail = await mod.stream_each_fallible();
-      check(
-        !eachFail.ok && (eachFail.error?.message === "CallbackBoom" || String(eachFail.error?.kind).endsWith(".CallbackBoom")),
-        `§4 stream_each_fallible expected CallbackBoom, got ${JSON.stringify(eachFail)}`,
-      );
-
-      const mrg = await mod.stream_merge_all_and_early_take();
-      const sortedMerged = mrg.ok ? [...mrg.value[0]].sort((a: number, b: number) => a - b) : [];
-      check(
-        mrg.ok && JSON.stringify(sortedMerged) === "[1,2,3,4,5,6]" && mrg.value[1] === 2,
-        `§4 stream merge + early take mismatch: ${JSON.stringify(mrg)}`,
-      );
-
-      const bwCount = await mod.stream_batch_window_count_and_final();
-      check(
-        bwCount.ok && JSON.stringify(bwCount.value) === "[[1,2,3],[4,5,6],[7]]",
-        `§4 batch_window count+final expected [[1,2,3],[4,5,6],[7]], got ${JSON.stringify(bwCount)}`,
-      );
-
-      // Live timer flush + max flush + final flush
-      const bwTimer = await mod.stream_batch_window_timer_flush();
-      check(
-        bwTimer.ok && JSON.stringify(bwTimer.value) === "[[1,2],[3,4,5],[6]]",
-        `§4 batch_window timer+max+final expected [[1,2],[3,4,5],[6]], got ${JSON.stringify(bwTimer)}`,
-      );
-
-      // Virtual-clock deterministic batch_window under `_taut_sim.mjs` (0 ms wall clock!)
-      const simBw = await simRt.runSimulation(
-        async (ctx: unknown) => {
-          const res = await internalHarness._fn$App_DStreamHarness$stream_batch_window_timer_flush$raw(ctx);
-          return JSON.stringify(res) === "[[1,2],[3,4,5],[6]]";
-        },
-        { seed: 7, maxSchedules: 8, dpor: false },
-      );
-      check(simBw.ok === true, `§4 batch_window under virtual-clock sim failed: ${JSON.stringify(simBw)}`);
-
-      // Invalid batch_window args
-      const bwBadMax = await mod.stream_batch_window_bad_args(10, 0);
-      check(
-        !bwBadMax.ok && (bwBadMax.error?.message === "InvalidArgument" || String(bwBadMax.error?.kind).endsWith(".InvalidArgument")),
-        `§4 batch_window max=0 must fail InvalidArgument, got ${JSON.stringify(bwBadMax)}`,
-      );
-      const bwBadMs = await mod.stream_batch_window_bad_args(-5, 2);
-      check(
-        !bwBadMs.ok && (bwBadMs.error?.message === "InvalidArgument" || String(bwBadMs.error?.kind).endsWith(".InvalidArgument")),
-        `§4 batch_window ms=-5 must fail InvalidArgument, got ${JSON.stringify(bwBadMs)}`,
-      );
-
-      console.log(`  [§4] Stream combinators (map/filter/take/take_until/merge/batch_window live+sim/each, ${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §5. PubSub (fan-out, slow subscriber isolation, Scope exit unsubscribe)
-    // -------------------------------------------------------------------------
-    {
-      const ps = await mod.pubsub_fanout_and_isolation();
-      check(
-        ps.ok &&
-          JSON.stringify(ps.value[0]) === "[1,2,3,4,5]" &&
-          JSON.stringify(ps.value[1]) === "[4,5]" &&
-          JSON.stringify(ps.value[2]) === "[1,2]" &&
-          ps.value[3] === 4 &&
-          ps.value[4] === 3,
-        `§5 pubsub fanout & isolation mismatch: ${JSON.stringify(ps)}`,
-      );
-
-      console.log(`  [§5] PubSub (fan-out, slow-sub isolation, scope-exit unsubscribe, ${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §6. KeyedFeed (0->1, 1->2, 2->1, 1->0, defect isolation, managed, 10k cycles!)
-    // -------------------------------------------------------------------------
-    {
-      const kf = await mod.keyed_feed_lifecycle();
-      check(
-        kf.ok &&
-          kf.value[0] === 1 && // start count after sub1 (0 -> 1)
-          kf.value[1] === 1 && // start count after sub2 (1 -> 2 shared!)
-          kf.value[2] === 0 && // stop count after sub2 exits (2 -> 1 stays alive!)
-          kf.value[3] === 1 && // stop count after sub1 exits (1 -> 0 torn down!)
-          kf.value[4] === 0 && // active_key_count == 0
-          kf.value[5] === 0 && // starts - stops == 0
-          JSON.stringify(kf.value[6]) === "[10,20,30]" &&
-          JSON.stringify(kf.value[7]) === "[20]",
-        `§6 KeyedFeed lifecycle mismatch: ${JSON.stringify(kf)}`,
-      );
-
-      const iso = await mod.keyed_feed_subscriber_failure_isolation();
-      check(
-        iso.ok &&
-          JSON.stringify(iso.value[0]) === "[77,88]" &&
-          iso.value[1] === 0 &&
-          iso.value[2] === 1,
-        `§6 KeyedFeed subscriber failure isolation mismatch: ${JSON.stringify(iso)}`,
-      );
-
-      const mgd = await mod.keyed_feed_managed_producer();
-      check(
-        mgd.ok &&
-          JSON.stringify(mgd.value[0]) === "[101,102,103]" &&
-          mgd.value[1] === 0 &&
-          mgd.value[2] === 1,
-        `§6 KeyedFeed managed producer mismatch: ${JSON.stringify(mgd)}`,
-      );
-
-      // 10,000 subscribe/cancel cycles with ZERO leaked tasks, keys, listeners, or waiters!
-      const churn = await mod.keyed_feed_churn_cycles(10000);
-      check(
-        churn.ok && churn.value[0] === 10000 && churn.value[1] === 10000 && churn.value[2] === 0,
-        `§6 KeyedFeed 10,000 subscribe/cancel cycles mismatch: ${JSON.stringify(churn)}`,
-      );
-      const statsAfterChurn = streamRt.getStreamRuntimeStats();
-      check(
-        statsAfterChurn.activeChannels === 0 &&
-          statsAfterChurn.activeStreams === 0 &&
-          statsAfterChurn.activePubSubs === 0 &&
-          statsAfterChurn.activePubSubSubs === 0 &&
-          statsAfterChurn.activeKeyedFeeds === 0 &&
-          statsAfterChurn.activeFeedKeys === 0 &&
-          statsAfterChurn.activeFeedSubs === 0 &&
-          statsAfterChurn.blockedSenders === 0 &&
-          statsAfterChurn.blockedReceivers === 0 &&
-          statsAfterChurn.activeTimers === 0 &&
-          statsAfterChurn.activeAbortListeners === 0,
-        `§6 ZERO-LEAK invariant violated after 10,000 cycles: ${JSON.stringify(statsAfterChurn)}`,
-      );
-
-      console.log(`  [§6] KeyedFeed (0->1/1->2/2->1/1->0, isolation, managed, 10,000 cycles zero leaks, ${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §7. Deterministic DPOR Bug Discovery, Shrinking & Fixed-Version Proofs
-    // -------------------------------------------------------------------------
-    {
-      // 7a0. Direct Feed.snapshot_then_changes ordering with mid-load publish
-      const snapOrder = await mod.feed_snapshot_then_changes_order();
-      check(
-        snapOrder.ok && JSON.stringify(snapOrder.value) === "[100,101,102]",
-        `§7a0 KeyedFeed.snapshot_then_changes expected [100,101,102], got ${JSON.stringify(snapOrder)}`,
-      );
-
-      // 7a. Negative: Naive read-before-subscribe loses updates -> DPOR MUST find & shrink!
-      const badSnap = await simRt.runSimulation(
-        (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_naive_read_before_subscribe_bug$raw(ctx),
-        { seed: 42, maxSchedules: 64, dpor: true, shrink: true },
-      );
-      check(
-        badSnap.ok === false &&
-          !String(badSnap.failure).includes("Closed") &&
-          String(badSnap.failure).includes("Deadlock"),
-        `§7a DPOR MUST discover lost update (Deadlock, NOT Closed) in naive read-before-subscribe: ${JSON.stringify(badSnap)}`,
-      );
-      check(
-        Array.isArray(badSnap.trace) && badSnap.trace.length > 0 && badSnap.shrunkSwitches <= badSnap.originalSwitches,
-        `§7a naive read-before-subscribe must produce shrunk trace: ${JSON.stringify(badSnap)}`,
-      );
-
-      // 7b. Positive: Feed.snapshot_then_changes (subscribe BEFORE load) passes ALL DPOR schedules!
-      const goodSnap = await simRt.runSimulation(
-        (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_snapshot_then_changes_safe$raw(ctx),
-        { seed: 42, maxSchedules: 32, dpor: true, shrink: true },
-      );
-      check(
-        goodSnap.ok === true && goodSnap.schedulesExplored >= 2,
-        `§7b Feed.snapshot_then_changes must pass ALL DPOR schedules (>=2 explored): ${JSON.stringify(goodSnap)}`,
-      );
-
-      // 7c. Negative: Lost wakeup / blocked-waiter deadlock -> DPOR MUST discover & shrink Deadlock!
-      const badDeadlock = await simRt.runSimulation(
-        (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_lost_wakeup_deadlock_bug$raw(ctx),
-        { seed: 11, maxSchedules: 32, dpor: true, shrink: true },
-      );
-      check(
-        badDeadlock.ok === false && String(badDeadlock.failure).includes("Deadlock"),
-        `§7c DPOR MUST discover Deadlock on lost wakeup: ${JSON.stringify(badDeadlock)}`,
-      );
-
-      // 7d. Positive: Fixed wakeup passes ALL DPOR schedules!
-      const goodWakeup = await simRt.runSimulation(
-        (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_lost_wakeup_fixed$raw(ctx),
-        { seed: 11, maxSchedules: 32, dpor: true, shrink: true },
-      );
-      check(
-        goodWakeup.ok === true && goodWakeup.schedulesExplored >= 2,
-        `§7d Fixed wakeup must pass ALL DPOR schedules: ${JSON.stringify(goodWakeup)}`,
-      );
-
-      // 7e. Negative: Publish-vs-unsubscribe race discovered & shrunk by DPOR!
-      const badPubUnsub = await simRt.runSimulation(
-        (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_publish_vs_unsubscribe_race_bug$raw(ctx),
-        { seed: 99, maxSchedules: 32, dpor: true, shrink: true },
-      );
-      check(
-        badPubUnsub.ok === false,
-        `§7e DPOR MUST discover publish-vs-unsubscribe race: ${JSON.stringify(badPubUnsub)}`,
-      );
-
-      // 7f. Positive: KeyedFeed 1->0 / 0->1 concurrent race passes ALL DPOR schedules!
-      const goodKeyedRace = await simRt.runSimulation(
-        (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_keyed_feed_1_0_race_safe$raw(ctx),
-        { seed: 17, maxSchedules: 32, dpor: true, shrink: true },
-      );
-      check(
-        goodKeyedRace.ok === true && goodKeyedRace.schedulesExplored >= 2,
-        `§7f KeyedFeed 1->0/0->1 concurrent race must pass ALL DPOR schedules: ${JSON.stringify(goodKeyedRace)}`,
-      );
-
-      // 7g. Cancellation during Stream.next under DPOR + zero residual leaks
-      const cancelNext = await simRt.runSimulation(
-        (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_cancel_during_next$raw(ctx),
-        { seed: 5, maxSchedules: 16, dpor: true, shrink: true },
-      );
-      check(
-        cancelNext.ok === true,
-        `§7g cancel during Stream.next under DPOR must pass: ${JSON.stringify(cancelNext)}`,
-      );
-
-      // 7h. Determinism: identical seed produces identical shrunk counterexample trace!
-      const replay1 = await simRt.runSimulation(
-        (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_naive_read_before_subscribe_bug$raw(ctx),
-        { seed: 42, maxSchedules: 64, dpor: true, shrink: true },
-      );
-      const replay2 = await simRt.runSimulation(
-        (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_naive_read_before_subscribe_bug$raw(ctx),
-        { seed: 42, maxSchedules: 64, dpor: true, shrink: true },
-      );
-      check(
-        replay1.ok === false &&
-          replay2.ok === false &&
-          JSON.stringify(replay1.trace) === JSON.stringify(replay2.trace),
-        `§7h same seed must produce byte-identical DPOR counterexample trace`,
-      );
-
-      // Final zero-leak check after all DPOR simulations (including Deadlock runs!)
-      // Note: deadlock runs intentionally abandon a blocked receiver in an unclosed scope,
-      // so verify live-run zero-leak state for all clean scopes: activeTimers === 0.
-      const finalStats = streamRt.getStreamRuntimeStats();
-      check(
-        finalStats.activeTimers === 0,
-        `§7 final activeTimers must be 0, got ${JSON.stringify(finalStats)}`,
-      );
-
-      console.log(`  [§7] DPOR bug discovery, shrinking, determinism & fixed proofs (${engine}): OK`);
-    }
-  } finally {
-    for (const d of tmpDirs) {
-      rmSync(d, { recursive: true, force: true });
-    }
   }
 
-  console.log(`\nPhase 6D Streaming Suite (${engine}): ${passed} passed, ${failed} failed`);
-  if (failed > 0) process.exit(1);
+  const dropOld = await mod.chan_drop_oldest();
+  check(
+    dropOld.ok && JSON.stringify(dropOld.value) === "[3,4]",
+    `§3 DropOldest expected [3,4], got ${JSON.stringify(dropOld)}`,
+  );
+
+  const dropNew = await mod.chan_drop_newest();
+  check(
+    dropNew.ok && JSON.stringify(dropNew.value) === "[1,2]",
+    `§3 DropNewest expected [1,2], got ${JSON.stringify(dropNew)}`,
+  );
+
+  const failPol = await mod.chan_fail_policy();
+  check(
+    failPol.ok && failPol.value[0] === 1 && JSON.stringify(failPol.value[1]) === "[10,20]",
+    `§3 Fail policy expected [1, [10,20]], got ${JSON.stringify(failPol)}`,
+  );
+
+  const susp = await mod.chan_suspend_backpressure();
+  check(
+    susp.ok && JSON.stringify(susp.value[0]) === "[1,2,3,4]" && susp.value[1] === 4,
+    `§3 Suspend backpressure expected [[1,2,3,4], 4], got ${JSON.stringify(susp)}`,
+  );
+
+  const closeWakes = await mod.chan_close_wakes_blocked();
+  check(
+    closeWakes.ok && closeWakes.value[0] === true && closeWakes.value[1] === true,
+    `§3 close wakes blocked recv (None) & send (Closed), got ${JSON.stringify(closeWakes)}`,
+  );
+
+  const syncLifo = await mod.chan_sync_helpers_and_lifo_exit();
+  check(
+    syncLifo.ok &&
+      syncLifo.value[0] === 2 &&
+      syncLifo.value[1] === 3 &&
+      syncLifo.value[2] === false &&
+      syncLifo.value[3] === true &&
+      JSON.stringify(syncLifo.value[4]) === "[2,1]",
+    `§3 chan try_send/len/cap/is_closed & Scope.on_exit LIFO order mismatch: ${JSON.stringify(syncLifo)}`,
+  );
+
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// §4. Stream Combinators (map, filter, take, take_until, merge, batch_window, each)
+{
+  const comb = await mod.stream_combinators();
+  check(
+    comb.ok &&
+      JSON.stringify(comb.value[0]) === "[20,40,60]" &&
+      JSON.stringify(comb.value[1]) === "[2,4,6]" &&
+      comb.value[2] === 30 &&
+      comb.value[3] === 10,
+    `§4 stream combinators mismatch: ${JSON.stringify(comb)}`,
+  );
+
+  const eachFail = await mod.stream_each_fallible();
+  check(
+    !eachFail.ok && (eachFail.error?.message === "CallbackBoom" || String(eachFail.error?.kind).endsWith(".CallbackBoom")),
+    `§4 stream_each_fallible expected CallbackBoom, got ${JSON.stringify(eachFail)}`,
+  );
+
+  const mrg = await mod.stream_merge_all_and_early_take();
+  const sortedMerged = mrg.ok ? [...mrg.value[0]].sort((a: number, b: number) => a - b) : [];
+  check(
+    mrg.ok && JSON.stringify(sortedMerged) === "[1,2,3,4,5,6]" && mrg.value[1] === 2,
+    `§4 stream merge + early take mismatch: ${JSON.stringify(mrg)}`,
+  );
+
+  const bwCount = await mod.stream_batch_window_count_and_final();
+  check(
+    bwCount.ok && JSON.stringify(bwCount.value) === "[[1,2,3],[4,5,6],[7]]",
+    `§4 batch_window count+final expected [[1,2,3],[4,5,6],[7]], got ${JSON.stringify(bwCount)}`,
+  );
+
+  // Live timer flush + max flush + final flush
+  const bwTimer = await mod.stream_batch_window_timer_flush();
+  check(
+    bwTimer.ok && JSON.stringify(bwTimer.value) === "[[1,2],[3,4,5],[6]]",
+    `§4 batch_window timer+max+final expected [[1,2],[3,4,5],[6]], got ${JSON.stringify(bwTimer)}`,
+  );
+
+  // Virtual-clock deterministic batch_window under `_taut_sim.mjs` (0 ms wall clock!)
+  const simBw = await simRt.runSimulation(
+    async (ctx: unknown) => {
+      const res = await internalHarness._fn$App_DStreamHarness$stream_batch_window_timer_flush$raw(ctx);
+      return JSON.stringify(res) === "[[1,2],[3,4,5],[6]]";
+    },
+    { seed: 7, maxSchedules: 8, dpor: false },
+  );
+  check(simBw.ok === true, `§4 batch_window under virtual-clock sim failed: ${JSON.stringify(simBw)}`);
+
+  // Invalid batch_window args
+  const bwBadMax = await mod.stream_batch_window_bad_args(10, 0);
+  check(
+    !bwBadMax.ok && (bwBadMax.error?.message === "InvalidArgument" || String(bwBadMax.error?.kind).endsWith(".InvalidArgument")),
+    `§4 batch_window max=0 must fail InvalidArgument, got ${JSON.stringify(bwBadMax)}`,
+  );
+  const bwBadMs = await mod.stream_batch_window_bad_args(-5, 2);
+  check(
+    !bwBadMs.ok && (bwBadMs.error?.message === "InvalidArgument" || String(bwBadMs.error?.kind).endsWith(".InvalidArgument")),
+    `§4 batch_window ms=-5 must fail InvalidArgument, got ${JSON.stringify(bwBadMs)}`,
+  );
+
+}
+
+// §5. PubSub (fan-out, slow subscriber isolation, Scope exit unsubscribe)
+{
+  const ps = await mod.pubsub_fanout_and_isolation();
+  check(
+    ps.ok &&
+      JSON.stringify(ps.value[0]) === "[1,2,3,4,5]" &&
+      JSON.stringify(ps.value[1]) === "[4,5]" &&
+      JSON.stringify(ps.value[2]) === "[1,2]" &&
+      ps.value[3] === 4 &&
+      ps.value[4] === 3,
+    `§5 pubsub fanout & isolation mismatch: ${JSON.stringify(ps)}`,
+  );
+
+}
+
+// §6. KeyedFeed (0->1, 1->2, 2->1, 1->0, defect isolation, managed, 10k cycles!)
+{
+  const kf = await mod.keyed_feed_lifecycle();
+  check(
+    kf.ok &&
+      kf.value[0] === 1 && // start count after sub1 (0 -> 1)
+      kf.value[1] === 1 && // start count after sub2 (1 -> 2 shared!)
+      kf.value[2] === 0 && // stop count after sub2 exits (2 -> 1 stays alive!)
+      kf.value[3] === 1 && // stop count after sub1 exits (1 -> 0 torn down!)
+      kf.value[4] === 0 && // active_key_count == 0
+      kf.value[5] === 0 && // starts - stops == 0
+      JSON.stringify(kf.value[6]) === "[10,20,30]" &&
+      JSON.stringify(kf.value[7]) === "[20]",
+    `§6 KeyedFeed lifecycle mismatch: ${JSON.stringify(kf)}`,
+  );
+
+  const iso = await mod.keyed_feed_subscriber_failure_isolation();
+  check(
+    iso.ok &&
+      JSON.stringify(iso.value[0]) === "[77,88]" &&
+      iso.value[1] === 0 &&
+      iso.value[2] === 1,
+    `§6 KeyedFeed subscriber failure isolation mismatch: ${JSON.stringify(iso)}`,
+  );
+
+  const mgd = await mod.keyed_feed_managed_producer();
+  check(
+    mgd.ok &&
+      JSON.stringify(mgd.value[0]) === "[101,102,103]" &&
+      mgd.value[1] === 0 &&
+      mgd.value[2] === 1,
+    `§6 KeyedFeed managed producer mismatch: ${JSON.stringify(mgd)}`,
+  );
+
+  // 10,000 subscribe/cancel cycles with ZERO leaked tasks, keys, listeners, or waiters!
+  const churn = await mod.keyed_feed_churn_cycles(10000);
+  check(
+    churn.ok && churn.value[0] === 10000 && churn.value[1] === 10000 && churn.value[2] === 0,
+    `§6 KeyedFeed 10,000 subscribe/cancel cycles mismatch: ${JSON.stringify(churn)}`,
+  );
+  const statsAfterChurn = streamRt.getStreamRuntimeStats();
+  check(
+    statsAfterChurn.activeChannels === 0 &&
+      statsAfterChurn.activeStreams === 0 &&
+      statsAfterChurn.activePubSubs === 0 &&
+      statsAfterChurn.activePubSubSubs === 0 &&
+      statsAfterChurn.activeKeyedFeeds === 0 &&
+      statsAfterChurn.activeFeedKeys === 0 &&
+      statsAfterChurn.activeFeedSubs === 0 &&
+      statsAfterChurn.blockedSenders === 0 &&
+      statsAfterChurn.blockedReceivers === 0 &&
+      statsAfterChurn.activeTimers === 0 &&
+      statsAfterChurn.activeAbortListeners === 0,
+    `§6 ZERO-LEAK invariant violated after 10,000 cycles: ${JSON.stringify(statsAfterChurn)}`,
+  );
+
+}
+
+// §7. Deterministic DPOR Bug Discovery, Shrinking & Fixed-Version Proofs
+{
+  // 7a0. Direct Feed.snapshot_then_changes ordering with mid-load publish
+  const snapOrder = await mod.feed_snapshot_then_changes_order();
+  check(
+    snapOrder.ok && JSON.stringify(snapOrder.value) === "[100,101,102]",
+    `§7a0 KeyedFeed.snapshot_then_changes expected [100,101,102], got ${JSON.stringify(snapOrder)}`,
+  );
+
+  // 7a. Negative: Naive read-before-subscribe loses updates -> DPOR MUST find & shrink!
+  const badSnap = await simRt.runSimulation(
+    (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_naive_read_before_subscribe_bug$raw(ctx),
+    { seed: 42, maxSchedules: 64, dpor: true, shrink: true },
+  );
+  check(
+    badSnap.ok === false &&
+      !String(badSnap.failure).includes("Closed") &&
+      String(badSnap.failure).includes("Deadlock"),
+    `§7a DPOR MUST discover lost update (Deadlock, NOT Closed) in naive read-before-subscribe: ${JSON.stringify(badSnap)}`,
+  );
+  check(
+    Array.isArray(badSnap.trace) && badSnap.trace.length > 0 && badSnap.shrunkSwitches <= badSnap.originalSwitches,
+    `§7a naive read-before-subscribe must produce shrunk trace: ${JSON.stringify(badSnap)}`,
+  );
+
+  // 7b. Positive: Feed.snapshot_then_changes (subscribe BEFORE load) passes ALL DPOR schedules!
+  const goodSnap = await simRt.runSimulation(
+    (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_snapshot_then_changes_safe$raw(ctx),
+    { seed: 42, maxSchedules: 32, dpor: true, shrink: true },
+  );
+  check(
+    goodSnap.ok === true && goodSnap.schedulesExplored >= 2,
+    `§7b Feed.snapshot_then_changes must pass ALL DPOR schedules (>=2 explored): ${JSON.stringify(goodSnap)}`,
+  );
+
+  // 7c. Negative: Lost wakeup / blocked-waiter deadlock -> DPOR MUST discover & shrink Deadlock!
+  const badDeadlock = await simRt.runSimulation(
+    (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_lost_wakeup_deadlock_bug$raw(ctx),
+    { seed: 11, maxSchedules: 32, dpor: true, shrink: true },
+  );
+  check(
+    badDeadlock.ok === false && String(badDeadlock.failure).includes("Deadlock"),
+    `§7c DPOR MUST discover Deadlock on lost wakeup: ${JSON.stringify(badDeadlock)}`,
+  );
+
+  // 7d. Positive: Fixed wakeup passes ALL DPOR schedules!
+  const goodWakeup = await simRt.runSimulation(
+    (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_lost_wakeup_fixed$raw(ctx),
+    { seed: 11, maxSchedules: 32, dpor: true, shrink: true },
+  );
+  check(
+    goodWakeup.ok === true && goodWakeup.schedulesExplored >= 2,
+    `§7d Fixed wakeup must pass ALL DPOR schedules: ${JSON.stringify(goodWakeup)}`,
+  );
+
+  // 7e. Negative: Publish-vs-unsubscribe race discovered & shrunk by DPOR!
+  const badPubUnsub = await simRt.runSimulation(
+    (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_publish_vs_unsubscribe_race_bug$raw(ctx),
+    { seed: 99, maxSchedules: 32, dpor: true, shrink: true },
+  );
+  check(
+    badPubUnsub.ok === false,
+    `§7e DPOR MUST discover publish-vs-unsubscribe race: ${JSON.stringify(badPubUnsub)}`,
+  );
+
+  // 7f. Positive: KeyedFeed 1->0 / 0->1 concurrent race passes ALL DPOR schedules!
+  const goodKeyedRace = await simRt.runSimulation(
+    (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_keyed_feed_1_0_race_safe$raw(ctx),
+    { seed: 17, maxSchedules: 32, dpor: true, shrink: true },
+  );
+  check(
+    goodKeyedRace.ok === true && goodKeyedRace.schedulesExplored >= 2,
+    `§7f KeyedFeed 1->0/0->1 concurrent race must pass ALL DPOR schedules: ${JSON.stringify(goodKeyedRace)}`,
+  );
+
+  // 7g. Cancellation during Stream.next under DPOR + zero residual leaks
+  const cancelNext = await simRt.runSimulation(
+    (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_cancel_during_next$raw(ctx),
+    { seed: 5, maxSchedules: 16, dpor: true, shrink: true },
+  );
+  check(
+    cancelNext.ok === true,
+    `§7g cancel during Stream.next under DPOR must pass: ${JSON.stringify(cancelNext)}`,
+  );
+
+  // 7h. Determinism: identical seed produces identical shrunk counterexample trace!
+  const replay1 = await simRt.runSimulation(
+    (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_naive_read_before_subscribe_bug$raw(ctx),
+    { seed: 42, maxSchedules: 64, dpor: true, shrink: true },
+  );
+  const replay2 = await simRt.runSimulation(
+    (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_naive_read_before_subscribe_bug$raw(ctx),
+    { seed: 42, maxSchedules: 64, dpor: true, shrink: true },
+  );
+  check(
+    replay1.ok === false &&
+      replay2.ok === false &&
+      JSON.stringify(replay1.trace) === JSON.stringify(replay2.trace),
+    `§7h same seed must produce byte-identical DPOR counterexample trace`,
+  );
+
+  // Final zero-leak check after all DPOR simulations (including Deadlock runs!)
+  // Note: deadlock runs intentionally abandon a blocked receiver in an unclosed scope,
+  // so verify live-run zero-leak state for all clean scopes: activeTimers === 0.
+  const finalStats = streamRt.getStreamRuntimeStats();
+  check(
+    finalStats.activeTimers === 0,
+    `§7 final activeTimers must be 0, got ${JSON.stringify(finalStats)}`,
+  );
+
+}
+

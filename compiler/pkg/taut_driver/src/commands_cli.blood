@@ -1,0 +1,368 @@
+namespace taut_driver
+
+// `check`, `build`, `audit`, `query`, and `import-jsx`.
+
+fn run_check(raw: view Vec<str>, std_args: view StdArgs) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let args = CliArgs.parse("check", raw, 1)?
+    let (fix, json, stdin) = (args.has("--fix"), args.has("--json"), args.has("--stdin"))
+    let luse = lock_use("check", args)?
+    let sql_out = args.text("--emit-sql-manifest")
+    let root = args.operand(0)
+    if stdin {
+        if fix || luse != .IfPresent || !sql_out.is_empty() || !root.is_empty() {
+            fail usage_error("tautc check: '--stdin' cannot be combined with a path, '--fix', '--locked', '--update-lock', or '--emit-sql-manifest'")
+        }
+        let std_lib = require_std(std_args, false, json)?
+        let files = load_stdin_module("src/Main.tt")? ?? fail failure("tautc check: invalid UTF-8 on stdin")
+        require_std_imports(files, std_lib, json)?
+        let all = with_std(files, std_lib)
+        let tc = taut_typecheck.check_files(all.paths, all.contents)
+        let res = taut_audit.CheckFixResult {
+            ok: tc.env.diagnostics.is_empty(), fix: false, fixed_files: Vec.new(),
+            propagated_uses: Vec.new(), skipped_public: Vec.new(), diagnostics: tc.env.diagnostics,
+        }
+        if json { write_text(enrich_report_json_live(taut_audit.dump_check_fix_json(res), res.diagnostics))? }
+        else if !res.ok { fail diagnostics_exit(false, "", res.diagnostics) }
+        return if res.ok { 0 } else { 1 }
+    }
+    root = root_or_cwd("check", root, "<project-root> is required")?
+    require_path("check", root, json)?
+    let std_lib = require_std(std_args, false, json)?
+    let manifest = project_manifest("check", root)?
+    enforce_pkg_lockfile("check", root, manifest, luse, json)?
+    let imports = try { load_dependencies(root, manifest)? } catch {
+        LoadError { message } => fail rule_exit(json, false, message),
+        _ => ?,
+    }
+    let edits: Option<taut_audit.CheckFixResult> = if fix {
+        .Some(taut_audit.check_project_with_fix_in_src(root, manifest.src_dir, true)?)
+    } else { .None }
+    let files = try { load_tt_files(root, manifest.src_dir)? } catch {
+        LoadError { message } => fail rule_exit(json, false, message),
+        _ => ?,
+    }
+    let request = RuleRequest.new(.Check, root, manifest, json)
+    request.output = sql_out
+    request.edits = edits
+    run_rules(request, files, imports, std_lib)?
+}
+
+fn infer_jsx_module(path: view str) -> str {
+    let base: str = try { path.rsplit_once("/")?.after } catch { _ => path.to_owned() }
+    let base2: str = try { base.rsplit_once("\\")?.after } catch { _ => base }
+    let end = if base2.ends_with(".tsx") || base2.ends_with(".jsx") { base2.len() - 4 }
+        else if base2.ends_with(".ts") || base2.ends_with(".js") { base2.len() - 3 }
+        else { base2.len() }
+    let out = std.bytes.Bytes.new()
+    let cap = true
+    for b in std.bytes.of_str(base2[0..end]) {
+        if b >= 'a' && b <= 'z' { out.push_byte(if cap { b - 32 } else { b }); cap = false }
+        else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { out.push_byte(b); cap = false }
+        else { cap = true }
+    }
+    if out.is_empty() { "ImportedView" } else { out.to_str() ?? "ImportedView" }
+}
+
+fn run_import_jsx(raw: view Vec<str>) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let args = CliArgs.parse("import-jsx", raw, 1)?
+    let path = args.operand(0)
+    if path.is_empty() { fail usage_error("tautc import-jsx: usage 'tautc import-jsx [--json] [--module <Mod>] <file.jsx|.tsx>'") }
+    let mod_name = if args.text("--module").is_empty() { infer_jsx_module(path) } else { args.text("--module") }
+    let src = read_utf8(path)? ?? fail failure("tautc import-jsx: invalid UTF-8 in '${path}'")
+    let res = taut_audit.import_jsx_source(src, mod_name)
+    std.sys.Stdio.write_out(if args.has("--json") { taut_audit.format_import_jsx_json(res) } else { taut_audit.format_import_jsx_human(res) })?
+    if res.ok { 0 } else { 1 }
+}
+
+fn run_query(raw: view Vec<str>, std_args: view StdArgs) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let args = CliArgs.parse("query", raw, 2)?
+    let (json, lowered, cost, emitted) = (args.has("--json"), args.has("--lowered"), args.has("--cost"), args.has("--emitted"))
+    if (cost && lowered) || (emitted && (cost || lowered)) {
+        fail usage_error("tautc query: cannot combine '--cost', '--lowered', and '--emitted'")
+    }
+    let (pattern, root) = (args.operand(0), args.operand(1))
+    if emitted {
+        if root.is_empty() {
+            if !pattern.is_empty() {
+                if is_dir(pattern) || !std.sys.Fs.exists("taut.toml")? { root = pattern; pattern = "*" }
+                else { root = "." }
+            } else {
+                pattern = "*"
+                root = root_or_cwd("query", "", "usage 'tautc query --emitted [<pattern>] [--json] [<project-root>]'")?
+            }
+        }
+        require_path("query", root, json)?
+        let (ok, out) = taut_audit.query_emitted_symbols(root, pattern, json)
+        write_text(out)?
+        return if ok { 0 } else { 1 }
+    }
+    if cost {
+        if pattern.is_empty() { fail usage_error("tautc query: usage 'tautc query <Target> --cost [--json] [<project-root>]'") }
+        root = root_or_cwd("query", root, "usage 'tautc query <Target> --cost [--json] <project-root>'")?
+        require_path("query", root, json)?
+        let std_lib = require_std(std_args, false, json)?
+        let manifest = project_manifest("query", root)?
+        let project = try { load_project(root, manifest, std_lib)? } catch {
+            LoadError { message } => fail failure("tautc query --cost: ${message}"),
+            _ => ?,
+        }
+        require_std_imports(project.linked, std_lib, json)?
+        let all = with_std(project.linked, std_lib)
+        let rep = taut_audit.analyze_cost_files(all.paths, all.contents, pattern, std_lib)
+        if json { write_text(taut_audit.dump_cost_json(rep))? } else { std.sys.Stdio.write_out(taut_audit.format_cost_human(rep))? }
+        return if rep.ok { 0 } else { 1 }
+    }
+    if lowered {
+        if root.is_empty() && !pattern.is_empty() { root = pattern; pattern = "*" }
+        if root.is_empty() { fail usage_error("tautc query: usage 'tautc query --lowered [<pattern>] [--json] <project-root>'") }
+        require_path("query", root, json)?
+        let manifest = project_manifest("query", root)?
+        let (ok, out) = taut_audit.run_query_lowered_in_src(root, manifest.src_dir, pattern, json)
+        write_text(out)?
+        return if ok { 0 } else { 1 }
+    }
+    if pattern.is_empty() {
+        fail usage_error("tautc query: usage 'tautc query [--lowered | --cost | --emitted] <pattern> [--json] [<project-root>]'")
+    }
+    if root.is_empty() { root = "." }
+    require_path("query", root, json)?
+    let manifest = project_manifest("query", root)?
+    let res = taut_audit.query_project_in_src(root, manifest.src_dir, pattern)?
+    if json { write_text(enrich_report_json_live(taut_audit.dump_query_json(res), res.diagnostics))? }
+    else {
+        if !res.diagnostics.is_empty() { std.sys.Stdio.eprintln(describe_diagnostics(res.diagnostics, load_catalog_aliases())) }
+        std.sys.Stdio.write_out(taut_audit.format_query_human(res))?
+    }
+    if res.ok { 0 } else { 1 }
+}
+
+fn audit_parse_sources(root: view str, src_dir: view str) -> (Vec<str>, Vec<taut_syntax.Ast>, Vec<taut_typecheck.DeclDiag>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let paths: Vec<str> = Vec.new()
+    let asts: Vec<taut_syntax.Ast> = Vec.new()
+    let diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
+    let raw_files: Vec<(str, str)> = if root.ends_with(".tt") {
+        [(root.to_owned(), root.to_owned())]
+    } else {
+        let dir = strip_trailing_slash(root)
+        let found = taut_core.collect_tt_files_in_src(dir, src_dir)?
+        taut_core.sort_strs(mut found)
+        [(rel.clone(), "${dir}/${rel}") for rel in found]
+    }
+    for (rel, full) in raw_files {
+        let src = read_utf8(full)? ?? {
+            diags.push(taut_typecheck.DeclDiag.new("UnexpectedChar", rel, 1, 1, "File is not valid UTF-8"))
+            continue
+        }
+        try {
+            asts.push(taut_syntax.parse_module(src, false)?)
+            paths.push(rel.clone())
+        } catch {
+            taut_syntax.SyntaxDiag { code, message, line, col, .. } =>
+                diags.push(taut_typecheck.DeclDiag.new(taut_syntax.SyntaxCode.as_str(code), rel, line, col, message)),
+        }
+    }
+    (paths, asts, diags)
+}
+
+fn run_audit(raw: view Vec<str>, std_args: view StdArgs) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let args = CliArgs.parse("audit", raw, 1)?
+    let (json, ci) = (args.has("--json"), args.has("--ci"))
+    let views = AuditViews {
+        show_witnesses: args.has("--witnesses"),
+        show_interactions: args.has("--interactions"),
+        show_filmstrip: args.has("--filmstrip"),
+    }
+    let diff_base = args.text("--diff")
+    if std_args.allow_unpinned {
+        fail std_integrity_exit(taut_core.StdlibIntegrityError.new(
+            std_args.dir ?? "std", "`--allow-unpinned-std` is forbidden under `tautc audit` and `--ci`"), json)
+    }
+    let std_lib = require_std(std_args, true, json)?
+    let root = root_or_cwd("audit", args.operand(0), "<project-root> is required")?
+    require_path("audit", root, json)?
+    if !diff_base.is_empty() { require_path("audit", diff_base, json)? }
+    let manifest = if root.ends_with(".tt") { TautManifest.defaults() } else { project_manifest("audit", root)? }
+    if !diff_base.is_empty() {
+        let base_m = if diff_base.ends_with(".tt") { TautManifest.defaults() } else {
+            try { load_manifest(diff_base)? } catch {
+                ManifestError { message, .. } => fail rule_exit(json, false, message),
+                _ => ?,
+            }
+        }
+        return audit_rule_policy(diff_base, base_m, root, manifest, json, views, std_lib)?
+    }
+    if ci { fail rule_exit(json, false, "audit --ci requires --diff <base>") }
+    let (paths, asts, diags) = audit_parse_sources(root, manifest.src_dir)?
+    if !root.ends_with(".tt") && asts.is_empty() && diags.is_empty() {
+        let msg = "No .tt modules found under '${root}/${manifest.src_dir}' (pass the project root directory containing 'taut.toml' and '${manifest.src_dir}/', not '${manifest.src_dir}/' directly)"
+        if json {
+            fail CliExit { code: 1, message: "", json: error_json("NoModulesFound", ",\"message\":${taut_audit.json_str(msg)}", diagnostic_json("NoModulesFound", root, 1, 1, msg)) }
+        }
+        fail failure("tautc audit: ${msg}")
+    }
+    let ok = diags.is_empty()
+    if views.show_interactions {
+        let rep = taut_audit.analyze_project_interactions(asts.view_of(), root)
+        write_text(if json { taut_audit.format_interactions_json(rep) } else { taut_audit.format_interactions_human(rep) })?
+        return if ok { 0 } else { 1 }
+    }
+    if views.show_filmstrip {
+        let rep = taut_audit.extract_project_filmstrip(asts.view_of(), root)
+        write_text(if json { taut_audit.format_filmstrip_json(rep) } else { taut_audit.format_filmstrip_human(rep) })?
+        return if ok { 0 } else { 1 }
+    }
+    if views.show_witnesses {
+        let tables = project_witnesses(asts.view_of())
+        write_text(if json { taut_audit.format_witnesses_json(tables.view_of()) } else { taut_audit.format_witnesses_human(tables.view_of()) })?
+        return if ok { 0 } else { 1 }
+    }
+    let tcb_json = taut_audit.dump_tcb_json(taut_audit.collect_project_tcb(asts, paths)).into_str_lossy()
+    std.sys.Stdio.write_out("{\"ok\":${ok},\"project_root\":${taut_audit.json_str(root)},\"tcb\":${tcb_json},\"diagnostics\":[${diagnostics_json(diags)}]}\n")?
+    if ok { 0 } else { 1 }
+}
+
+fn run_build(raw: view Vec<str>, std_args: view StdArgs) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let args = CliArgs.parse("build", raw, 1)?
+    let (emit_js, emit_spa, emit_native, emit_wasm) = (args.has("--js"), args.has("--spa"), args.has("--native"), args.has("--wasm"))
+    let emit_c = args.has("--c") || emit_native
+    let (json, stdin, ci, no_cache) = (args.has("--json"), args.has("--stdin"), args.has("--ci"), args.has("--no-cache"))
+    let luse = lock_use("build", args)?
+    if !emit_js && !emit_spa && !emit_c && !emit_wasm { fail usage_error("tautc build: specify '--js', '--spa', '--c', '--native', or '--wasm'") }
+    if (emit_js || emit_spa) && (emit_c || emit_wasm) { fail usage_error("tautc build: cannot combine '--js'/'--spa' with '--c'/'--native'/'--wasm'") }
+    if emit_c && emit_wasm { fail usage_error("tautc build: cannot combine '--c'/'--native' with '--wasm'") }
+    if emit_spa && stdin { fail usage_error("tautc build: '--spa' requires a <project-root> directory (not '--stdin')") }
+    if stdin && luse == .Require { fail failure("tautc build: '--locked' requires a <project-root> directory (not '--stdin')") }
+    let root = args.operand(0)
+    if root.is_empty() && !stdin && std.sys.Fs.exists("taut.toml")? { root = "." }
+    if !stdin && !root.is_empty() { require_path("build", root, json)? }
+    let manifest = if !stdin && !root.is_empty() && !root.ends_with(".tt") {
+        let m = project_manifest("build", root)?
+        enforce_pkg_lockfile("build", root, m, luse, json)?
+        m
+    } else { TautManifest.defaults() }
+    let opt = args.toggle("--opt", "--no-opt") ?? manifest.opt
+    let verified = args.toggle("--verified", "--no-verified") ?? manifest.verified
+    let sourcemap = args.toggle("--sourcemap", "--no-sourcemap") ?? manifest.sourcemap
+    let pkg_json = args.toggle("--emit-pkg-json", "--no-emit-pkg-json") ?? manifest.emit_package_json
+    let link_rt = args.toggle("--link-runtime", "--no-link-runtime") ?? false
+    let rlimit = args.number("--rlimit") ?? if manifest.rlimit > 0 { manifest.rlimit } else { 1000000 }
+    let out_dir = if !args.text("--out").is_empty() { args.text("--out") }
+        else if manifest.has_file && !manifest.out_dir.is_empty() { in_project(root, manifest.out_dir) }
+        else if emit_wasm { "./dist-wasm" }
+        else { "" }
+    let std_lib = require_std(std_args, ci, json)?
+    if verified && std_cache_key(std_lib) != taut_core.PINNED_STD_SHA256 {
+        fail rule_exit(json, false, "Verified rule builds require the pinned standard library")
+    }
+    if stdin && verified { fail rule_exit(json, false, "Verified builds require a project and its reviewed policy lock") }
+    let check_specs = args.has("--runtime-check-specs")
+    let loop_checks = true
+    let project_opt: Option<Project> = .None
+    if !stdin {
+        if root.is_empty() {
+            fail usage_error(if emit_wasm { "tautc build --wasm: specify '--stdin' or <project-or-file>" } else { "tautc build: specify '--stdin' or <project-root>" })
+        }
+        let (files, deps) = try {
+            let files = load_tt_files(root, manifest.src_dir)?
+            let roots = resolve_dependencies(root, manifest)?
+            let pkgs = load_packages(roots.view_of())?
+            if verified { verify_rule_dependencies(roots.view_of(), pkgs.view_of(), json, rlimit, std_lib)? }
+            (files, select_dependencies(roots.clone(), roots.view_of(), pkgs.view_of())?)
+        } catch {
+            LoadError { message } => fail rule_exit(json, false, message),
+            _ => ?,
+        }
+        let req = RuleRequest.new(if verified { .Verify } else { .Build }, root, manifest, json)
+        req.release = verified
+        req.rlimit = rlimit
+        req.quiet = true
+        if run_rules(req, files, deps, std_lib)? != 0 { return 1 }
+        let linked = try { link_project(files, deps, std_lib)? } catch {
+            LoadError { message } => fail failure("${if emit_wasm { "tautc build --wasm" } else { "tautc build" }}: ${message}"),
+        }
+        project_opt = .Some(Project { files, deps, linked })
+        loop_checks = check_specs
+        check_specs = true
+        if verified { no_cache = true }
+    }
+    if out_dir.is_empty() { fail usage_error("tautc build: '--out <dir>' is required") }
+    if emit_wasm || emit_c {
+        let input = match project_opt {
+            .Some(p) => {
+                if p.files.paths.is_empty() { fail no_modules_found("build", root, manifest.src_dir, json) }
+                p.linked
+            },
+            .None => load_stdin_module("src/Main.tt")? ?? fail failure("tautc build: invalid UTF-8 on stdin"),
+        }
+        require_std_imports(input, std_lib, json)?
+        return if emit_wasm { run_wasm_build(input, out_dir, std_lib, json)? } else { run_c_build(input, out_dir, emit_native, opt, std_lib, json)? }
+    }
+    let opt_cfg = if opt { taut_js.JsOptConfig.opt_only() } else { taut_js.JsOptConfig.none() }
+    opt_cfg.loop_checks = loop_checks
+    if stdin {
+        let input = load_stdin_module("src/Main.tt")? ?? fail failure("tautc build: invalid UTF-8 on stdin")
+        require_std_imports(input, std_lib, json)?
+        let all = with_std(input, std_lib)
+        let res = taut_js.build_js_files_only_ex_opt_sm(all.paths, all.contents, check_specs, std.Set.new(), false, false, opt_cfg, sourcemap)
+        if res.ok {
+            let bundle = JsBundle { out_dir: out_dir.clone(), check_specs, sourcemap, package_json: pkg_json, package: manifest.name.clone(), link_runtime: link_rt }
+            let empty_shims = taut_cache.FfiShimPlan { ok: true, copies: Vec.new(), extra_std_rt_mask: 0, diagnostics: Vec.new() }
+            write_js_bundle(res, bundle, empty_shims, std_lib)?
+        }
+        if json { write_text(enrich_report_json_live(taut_js.dump_js_build_json(res, out_dir, check_specs), res.diagnostics))? }
+        else if !res.ok { fail diagnostics_exit(false, "", res.diagnostics) }
+        return if res.ok { 0 } else { 1 }
+    }
+    let project = project_opt ?? fail failure("tautc build: internal project snapshot missing")
+    if project.files.paths.is_empty() { fail no_modules_found("build", root, manifest.src_dir, json) }
+    require_std_imports(project.linked, std_lib, json)?
+    if emit_spa {
+        let spa = try { spa_client_sources(project.linked.paths, project.linked.contents)? } catch {
+            SpaRefusal { code, message } => {
+                if json {
+                    fail CliExit {
+                        code: 1,
+                        message: "",
+                        json: "{\"ok\":false,\"mode\":\"spa\",\"error\":${taut_audit.json_str(code)},\"diagnostics\":[${diagnostic_json(code, "", 1, 1, message)}]}\n",
+                    }
+                }
+                fail failure("[${code}] ${message}")
+            },
+        }
+        let all = with_std(TtFiles { paths: spa.paths, contents: spa.contents }, std_lib)
+        let js_spa = taut_js.build_js_target(all.paths, all.contents, check_specs, std.Set.new(), false, false, opt_cfg, sourcemap, opt && !sourcemap && spa.entry.is_app)
+        if !js_spa.ok {
+            if json { write_text(enrich_report_json_live(taut_js.dump_js_build_json(js_spa, out_dir, check_specs), js_spa.diagnostics))?; return 1 }
+            fail diagnostics_exit(false, "", js_spa.diagnostics)
+        }
+        let summary = spa_write_bundle(js_spa, spa.entry, SpaOptions {
+            root: root.clone(), out_dir: out_dir.clone(), package: manifest.name.clone(), optimize: opt, sourcemap, check_specs,
+        }, std_lib)?
+        if opt && !sourcemap { return if spa_package(out_dir, if json { summary } else { "" })? { 0 } else { 1 } }
+        if json { std.sys.Stdio.write_out(summary)? }
+        return 0
+    }
+    let all = with_std(project.linked, std_lib)
+    let shims = shim_roots(root, manifest, project.deps, project.linked)
+    let extra_rt: Vec<str> = Vec.new()
+    for u in manifest.runtime_units { if !extra_rt.contains(u) { extra_rt.push(u.clone()) } }
+    for (k, v) in args.flags { if k == "--runtime-unit" && !extra_rt.contains(v) { extra_rt.push(v.clone()) } }
+    let cache_dir = if !args.text("--cache-dir").is_empty() { args.text("--cache-dir") }
+        else if manifest.has_file && !manifest.cache_dir.is_empty() { in_project(root, manifest.cache_dir) }
+        else { "${root}/.taut-cache" }
+    let inc = taut_cache.build_project_incremental_linked_with_shims_and_runtime_units(
+        root, all.paths, all.contents, out_dir, cache_dir, !no_cache && !ci, check_specs, opt_cfg, sourcemap,
+        pkg_json, manifest.name, manifest.src_dir, std_lib, link_rt, shims, extra_rt,
+    )?
+    if json {
+        let raw_j = if opt { taut_cache.dump_incremental_build_json_opt(inc, out_dir, check_specs, true, "opt") }
+            else { taut_cache.dump_incremental_build_json(inc, out_dir, check_specs) }
+        write_text(enrich_report_json_live(raw_j, inc.diagnostics))?
+    } else if inc.ok {
+        let sum = taut_cache.format_host_surface_summary(inc)
+        if !sum.is_empty() { std.sys.Stdio.write_out(sum)? }
+    } else {
+        fail diagnostics_exit(false, "", inc.diagnostics)
+    }
+    if inc.ok { 0 } else { 1 }
+}

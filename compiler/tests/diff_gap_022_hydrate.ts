@@ -30,72 +30,15 @@
  *   bun run compiler/tests/diff_gap_022_hydrate.ts [--bin <path-to-tautc>]
  */
 
+import { check, mkTmp, parseBin, REPO_ROOT, RT_DIR, STD_DIR } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-const STD_DIR = resolve(REPO_ROOT, "std");
-const STD_RT_DIR = resolve(STD_DIR, "runtime");
-
-const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
-const engine = isBun
-  ? `Bun ${(globalThis as { Bun: { version: string } }).Bun.version}`
-  : `Node ${process.version}`;
-
-let passed = 0;
-let failed = 0;
 const temps: string[] = [];
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`FAIL: ${msg}`);
-  }
-}
-
-function mkTmp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  temps.push(dir);
-  return dir;
-}
-
-function resolveBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("--") && !bin) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (bin && existsSync(bin)) return bin;
-  for (const cand of [
-    "/tmp/tautc-gap022",
-    resolve(COMPILER_DIR, "tautc"),
-  ]) {
-    if (existsSync(cand)) return cand;
-  }
-  const out = join(mkTmp("tautc_gap022_bin_"), "tautc");
-  const br = spawnSync(
-    "blood",
-    ["build", "--release", "--opt", "3", "--lto", "thin", "-o", out, "taut_driver.main"],
-    { cwd: COMPILER_DIR, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
-  );
-  if (br.status !== 0) {
-    throw new Error(`blood build failed:\n${br.stdout}\n${br.stderr}`);
-  }
-  return out;
-}
 
 function resolveStdDirForCompile(): string {
   try {
@@ -162,9 +105,7 @@ function countChromiumByPid(pid: number): number {
   return r.status === 0 && r.stdout.trim().length > 0 ? 1 : 0;
 }
 
-// =============================================================================
 // 1. Exact spliit-taut Repro Module (`Probe.App`)
-// =============================================================================
 const PROBE_APP_TT = `module Probe.App
 realm client
 
@@ -246,10 +187,8 @@ pub export app ProbeApp {
 }
 `;
 
-// =============================================================================
 // 2. Rich Hydration Module (`Rich.App`): dynamic attrs, match, if, keyed list,
 //    sub-view, adjacent/empty text, SVG, and pre-hydration input edits!
-// =============================================================================
 const RICH_APP_TT = `module Rich.App
 realm client
 
@@ -444,9 +383,7 @@ pub view top_mix(s: RichState) -> View(RichMsg) content { Flow, Phrasing, Intera
 }
 `;
 
-// =============================================================================
 // 3. Adjacent Dynamic Text Roots Module (`Edge.App` — Astra P2-5)
-// =============================================================================
 const EDGE_APP_TT = `module Edge.App
 realm client
 
@@ -553,9 +490,7 @@ function parseSsrInto(html, el) {
 window.__runGap022 = async function () {
   const results = {};
 
-  // =========================================================================
   // TEST 1: Exact spliit-taut repro with UNWRAPPED _dom$Probe_DApp$probe_view!
-  // =========================================================================
   {
     const root = document.getElementById("probe-root");
     const initState = ProbeInt._mk$Probe_DApp$State(1);
@@ -610,10 +545,8 @@ window.__runGap022 = async function () {
     };
   }
 
-  // =========================================================================
   // TEST 2: Rich View (dynamic attrs, match, if, keyed for, sub-view, SVG,
   //         adjacent/empty text, pre-hydration <input> & <textarea> typing!)
-  // =========================================================================
   {
     const root = document.getElementById("rich-root-host");
     const initState = RichInt._fn$Rich_DApp$init_rich$raw();
@@ -742,9 +675,7 @@ window.__runGap022 = async function () {
     };
   }
 
-  // =========================================================================
   // TEST 3: opts.initialPatch === false -> adopted button still dispatches!
-  // =========================================================================
   {
     const root = document.getElementById("no-init-patch");
     const initState = RichInt._fn$Rich_DApp$init_rich$raw();
@@ -766,10 +697,8 @@ window.__runGap022 = async function () {
     res.destroy();
   }
 
-  // =========================================================================
   // TEST 4: Negative tests (empty root, mismatched DOM, truncated DOM,
   //         non-hydrating block factory, pre-adopting factory without .hydrate)
-  // =========================================================================
   {
     // 4a. Empty rootEl
     const rEmpty = document.getElementById("neg-empty");
@@ -885,9 +814,7 @@ window.__runGap022 = async function () {
     resPre.destroy();
   }
 
-  // =========================================================================
   // TEST 5: Astra P1-1 / P1-3 / P2-5 / P2-6 & Opus P0-1 / P2-9 Regressions!
-  // =========================================================================
   {
     const host = document.getElementById("astra-reg-host");
     const initState = ProbeInt._mk$Probe_DApp$State(1);
@@ -1203,391 +1130,381 @@ window.__runGap022 = async function () {
 </html>`;
 }
 
-async function main(): Promise<void> {
-  const bin = resolveBin();
-  const root = mkTmp("taut_gap022_hydrate_");
-  const projDir = join(root, "proj");
-  const outJs = join(root, "dist-js");
-  const outOpt = join(root, "dist-opt");
+const bin = parseBin();
+const root = mkTmp("taut_gap022_hydrate_");
+const projDir = join(root, "proj");
+const outJs = join(root, "dist-js");
+const outOpt = join(root, "dist-opt");
 
-  console.log(`=== GAP-022 Real In-Place Hydration Suite (${engine}, bin=${bin}) ===`);
+mkdirSync(join(projDir, "src/Probe"), { recursive: true });
+mkdirSync(join(projDir, "src/Rich"), { recursive: true });
+mkdirSync(join(projDir, "src/Edge"), { recursive: true });
+writeFileSync(join(projDir, "taut.toml"), `[package]\nname = "gap022_hydrate"\nversion = "0.1.0"\n`, "utf8");
+writeFileSync(join(projDir, "src/Probe/App.tt"), PROBE_APP_TT, "utf8");
+writeFileSync(join(projDir, "src/Rich/App.tt"), RICH_APP_TT, "utf8");
+writeFileSync(join(projDir, "src/Edge/App.tt"), EDGE_APP_TT, "utf8");
 
-  mkdirSync(join(projDir, "src/Probe"), { recursive: true });
-  mkdirSync(join(projDir, "src/Rich"), { recursive: true });
-  mkdirSync(join(projDir, "src/Edge"), { recursive: true });
-  writeFileSync(join(projDir, "taut.toml"), `[package]\nname = "gap022_hydrate"\nversion = "0.1.0"\n`, "utf8");
-  writeFileSync(join(projDir, "src/Probe/App.tt"), PROBE_APP_TT, "utf8");
-  writeFileSync(join(projDir, "src/Rich/App.tt"), RICH_APP_TT, "utf8");
-  writeFileSync(join(projDir, "src/Edge/App.tt"), EDGE_APP_TT, "utf8");
+// 1. Compile with `tautc check` and `tautc build --js`
+const chk = runBin(bin, ["check"], projDir);
+check(chk.status === 0, `tautc check failed:\n${chk.stdout}\n${chk.stderr}`);
+const bld = runBin(bin, ["build", "--js", projDir, "--out", outJs]);
+check(bld.status === 0, `tautc build --js failed:\n${bld.stdout}\n${bld.stderr}`);
+const bldOpt = runBin(bin, ["build", "--js", "--opt", "--no-cache", projDir, "--out", outOpt]);
+check(bldOpt.status === 0, `tautc build --js --opt failed:\n${bldOpt.stdout}\n${bldOpt.stderr}`);
+if (chk.status !== 0 || bld.status !== 0 || bldOpt.status !== 0) {
+  throw new Error("Compilation failed");
+}
 
-  // 1. Compile with `tautc check` and `tautc build --js`
-  const chk = runBin(bin, ["check"], projDir);
-  check(chk.status === 0, `tautc check failed:\n${chk.stdout}\n${chk.stderr}`);
-  const bld = runBin(bin, ["build", "--js", projDir, "--out", outJs]);
-  check(bld.status === 0, `tautc build --js failed:\n${bld.stdout}\n${bld.stderr}`);
-  const bldOpt = runBin(bin, ["build", "--js", "--opt", "--no-cache", projDir, "--out", outOpt]);
-  check(bldOpt.status === 0, `tautc build --js --opt failed:\n${bldOpt.stdout}\n${bldOpt.stderr}`);
-  if (chk.status !== 0 || bld.status !== 0 || bldOpt.status !== 0) {
-    throw new Error("Compilation failed");
-  }
+// 2. Verify SSR output directly on Node/Bun before launching Chromium
+const probePub = await import(`file://${join(outJs, "Probe.App.mjs")}`);
+const probeInt = await import(`file://${join(outJs, "_internal/Probe.App.mjs")}`);
+const ssrProbe = probePub.probe_viewSsr({ count: 1 });
+check(
+  ssrProbe === '<main id="m"><h1>Probe</h1><button type="button" id="b">1</button></main>',
+  `Unexpected Probe SSR HTML: ${ssrProbe}`,
+);
+const blockObj = probeInt._dom$Probe_DApp$probe_view();
+check(typeof blockObj.hydrate === "function", "Compiled _dom$... block MUST expose .hydrate()");
+check("nodes" in blockObj && "el" in blockObj, "Compiled _dom$... block MUST expose .el and .nodes");
 
-  // 2. Verify SSR output directly on Node/Bun before launching Chromium
-  const probePub = await import(`file://${join(outJs, "Probe.App.mjs")}`);
-  const probeInt = await import(`file://${join(outJs, "_internal/Probe.App.mjs")}`);
-  const ssrProbe = probePub.probe_viewSsr({ count: 1 });
-  check(
-    ssrProbe === '<main id="m"><h1>Probe</h1><button type="button" id="b">1</button></main>',
-    `Unexpected Probe SSR HTML: ${ssrProbe}`,
-  );
-  const blockObj = probeInt._dom$Probe_DApp$probe_view();
-  check(typeof blockObj.hydrate === "function", "Compiled _dom$... block MUST expose .hydrate()");
-  check("nodes" in blockObj && "el" in blockObj, "Compiled _dom$... block MUST expose .el and .nodes");
+// 3. Run full Real Headless Chromium CDP test suite!
+const browser = await CdpBrowser.launch();
+const browserPid = browser.pid;
+const server = await startTestServer(
+  {
+    "/proj-js/": outJs,
+    "/proj-opt/": outOpt,
+    "/std-rt/": RT_DIR,
+  },
+  async (req, res) => {
+    if (req.url === "/gap022.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(buildTestPageHtml());
+      return true;
+    }
+    return false;
+  },
+);
 
-  // 3. Run full Real Headless Chromium CDP test suite!
-  const browser = await CdpBrowser.launch();
-  const browserPid = browser.pid;
-  const server = await startTestServer(
-    {
-      "/proj-js/": outJs,
-      "/proj-opt/": outOpt,
-      "/std-rt/": STD_RT_DIR,
-    },
-    async (req, res) => {
-      if (req.url === "/gap022.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildTestPageHtml());
-        return true;
-      }
-      return false;
-    },
-  );
-
-  try {
-    browser.clearErrors();
-    await browser.navigate(`${server.url}/gap022.html`);
-    const r = await browser.evaluate<any>(`(async () => {
+try {
+  browser.clearErrors();
+  await browser.navigate(`${server.url}/gap022.html`);
+  const r = await browser.evaluate<any>(`(async () => {
       for (let i = 0; i < 80 && typeof window.__runGap022 !== "function"; i++) {
         await new Promise(r => setTimeout(r, 25));
       }
       return await window.__runGap022();
     })()`);
 
-    // Assert TEST 1: exact spliit-taut repro
-    check(r.probe.adoptedInPlace === true, `probe: expected adoptedInPlace=true, got ${r.probe.adoptedInPlace}`);
-    check(r.probe.mainsAfterHyd === 1, `probe: expected 1 #m, got ${r.probe.mainsAfterHyd}`);
-    check(r.probe.btnsAfterHyd === 1, `probe: expected 1 #b, got ${r.probe.btnsAfterHyd}`);
-    check(r.probe.sameMainHyd === true, "probe: #m must be exact SSR DOM node");
-    check(r.probe.sameH1Hyd === true, "probe: h1 must be exact SSR DOM node");
-    check(r.probe.sameBtnHyd === true, "probe: #b must be exact SSR DOM node");
-    check(r.probe.sameTextHyd === true, "probe: button text node must be adopted in-place");
-    check(r.probe.afterClick1Text === "2", `probe: click 1 expected text '2', got ${JSON.stringify(r.probe.afterClick1Text)}`);
-    check(r.probe.sameBtnAfterClick1 === true, "probe: #b must remain exact SSR node after click 1");
-    check(r.probe.sameTextAfterClick1 === true, "probe: button text node must remain exact SSR node after click 1");
-    check(r.probe.btnsAfterClick1 === 1, `probe: expected 1 #b after click 1, got ${r.probe.btnsAfterClick1}`);
-    check(r.probe.afterClick2Text === "3", `probe: click 2 expected text '3', got ${JSON.stringify(r.probe.afterClick2Text)}`);
-    check(r.probe.sameBtnAfterClick2 === true, "probe: #b must remain exact SSR node after click 2");
-    check(r.probe.countAfterClicks === 3, `probe: expected state.count=3, got ${r.probe.countAfterClicks}`);
-    console.log(`  [§1] Exact spliit-taut Probe.App repro (UNWRAPPED _dom$...): OK (adoptedInPlace=true, exact identity preserved, clicks 1->2->3)`);
+  // Assert TEST 1: exact spliit-taut repro
+  check(r.probe.adoptedInPlace === true, `probe: expected adoptedInPlace=true, got ${r.probe.adoptedInPlace}`);
+  check(r.probe.mainsAfterHyd === 1, `probe: expected 1 #m, got ${r.probe.mainsAfterHyd}`);
+  check(r.probe.btnsAfterHyd === 1, `probe: expected 1 #b, got ${r.probe.btnsAfterHyd}`);
+  check(r.probe.sameMainHyd === true, "probe: #m must be exact SSR DOM node");
+  check(r.probe.sameH1Hyd === true, "probe: h1 must be exact SSR DOM node");
+  check(r.probe.sameBtnHyd === true, "probe: #b must be exact SSR DOM node");
+  check(r.probe.sameTextHyd === true, "probe: button text node must be adopted in-place");
+  check(r.probe.afterClick1Text === "2", `probe: click 1 expected text '2', got ${JSON.stringify(r.probe.afterClick1Text)}`);
+  check(r.probe.sameBtnAfterClick1 === true, "probe: #b must remain exact SSR node after click 1");
+  check(r.probe.sameTextAfterClick1 === true, "probe: button text node must remain exact SSR node after click 1");
+  check(r.probe.btnsAfterClick1 === 1, `probe: expected 1 #b after click 1, got ${r.probe.btnsAfterClick1}`);
+  check(r.probe.afterClick2Text === "3", `probe: click 2 expected text '3', got ${JSON.stringify(r.probe.afterClick2Text)}`);
+  check(r.probe.sameBtnAfterClick2 === true, "probe: #b must remain exact SSR node after click 2");
+  check(r.probe.countAfterClicks === 3, `probe: expected state.count=3, got ${r.probe.countAfterClicks}`);
 
-    // Assert TEST 2: rich view
-    const id = r.rich.identityAfterHyd;
-    check(id.adoptedInPlace === true, `rich: expected adoptedInPlace=true, got ${id.adoptedInPlace}`);
-    check(id.rootCount === 1, `rich: expected 1 #rich-root, got ${id.rootCount}`);
-    check(id.sameSec === true, "rich: #rich-root must be exact SSR node");
-    check(id.sameTitle === true, "rich: #rich-title must be exact SSR node");
-    check(id.sameBadge === true, "rich: nested sub-view #sub-badge must be exact SSR node");
-    check(id.sameReady === true, "rich: match arm #st-ready must be exact SSR node");
-    check(id.sameCondOn === true, "rich: if branch #cond-on must be exact SSR node");
-    check(id.sameRow1 && id.sameRow2 && id.sameRow3, "rich: keyed list rows 1,2,3 must be exact SSR nodes");
-    check(id.sameDraft === true, "rich: #draft-in must be exact SSR node");
-    check(id.sameTa === true, "rich: #note-ta must be exact SSR node");
-    check(id.sameSvg && id.sameDot, "rich: SVG and circle must be exact SSR nodes");
-    check(id.svgNs === "http://www.w3.org/2000/svg" && id.dotNs === "http://www.w3.org/2000/svg", `rich: bad SVG NS ${id.svgNs}/${id.dotNs}`);
-    check(id.draftValuePreserved === "UserTypedDraft", `rich: pre-hydration <input> typing lost: ${id.draftValuePreserved}`);
-    check(id.taValuePreserved === "User note!!", `rich: pre-hydration <textarea> typing lost: ${id.taValuePreserved}`);
-    check(id.taSelStart === 3 && id.taSelEnd === 5, `rich: focused <textarea> selection [3,5] lost: [${id.taSelStart},${id.taSelEnd}]`);
-    check(id.titleText === "Count=10!", `rich: title text mismatch: ${JSON.stringify(id.titleText)}`);
-    check(id.badgeText === "Live: #10", `rich: sub-view badge text mismatch: ${JSON.stringify(id.badgeText)}`);
-    check(id.readyText === "Ready: Alpha & <Beta>", `rich: match arm text mismatch: ${JSON.stringify(id.readyText)}`);
+  // Assert TEST 2: rich view
+  const id = r.rich.identityAfterHyd;
+  check(id.adoptedInPlace === true, `rich: expected adoptedInPlace=true, got ${id.adoptedInPlace}`);
+  check(id.rootCount === 1, `rich: expected 1 #rich-root, got ${id.rootCount}`);
+  check(id.sameSec === true, "rich: #rich-root must be exact SSR node");
+  check(id.sameTitle === true, "rich: #rich-title must be exact SSR node");
+  check(id.sameBadge === true, "rich: nested sub-view #sub-badge must be exact SSR node");
+  check(id.sameReady === true, "rich: match arm #st-ready must be exact SSR node");
+  check(id.sameCondOn === true, "rich: if branch #cond-on must be exact SSR node");
+  check(id.sameRow1 && id.sameRow2 && id.sameRow3, "rich: keyed list rows 1,2,3 must be exact SSR nodes");
+  check(id.sameDraft === true, "rich: #draft-in must be exact SSR node");
+  check(id.sameTa === true, "rich: #note-ta must be exact SSR node");
+  check(id.sameSvg && id.sameDot, "rich: SVG and circle must be exact SSR nodes");
+  check(id.svgNs === "http://www.w3.org/2000/svg" && id.dotNs === "http://www.w3.org/2000/svg", `rich: bad SVG NS ${id.svgNs}/${id.dotNs}`);
+  check(id.draftValuePreserved === "UserTypedDraft", `rich: pre-hydration <input> typing lost: ${id.draftValuePreserved}`);
+  check(id.taValuePreserved === "User note!!", `rich: pre-hydration <textarea> typing lost: ${id.taValuePreserved}`);
+  check(id.taSelStart === 3 && id.taSelEnd === 5, `rich: focused <textarea> selection [3,5] lost: [${id.taSelStart},${id.taSelEnd}]`);
+  check(id.titleText === "Count=10!", `rich: title text mismatch: ${JSON.stringify(id.titleText)}`);
+  check(id.badgeText === "Live: #10", `rich: sub-view badge text mismatch: ${JSON.stringify(id.badgeText)}`);
+  check(id.readyText === "Ready: Alpha & <Beta>", `rich: match arm text mismatch: ${JSON.stringify(id.readyText)}`);
 
-    check(r.rich.afterInc.countAttr === "11", `rich: data-count attr mismatch: ${r.rich.afterInc.countAttr}`);
-    check(r.rich.afterInc.titleText === "Count=11!", `rich: title after inc mismatch: ${r.rich.afterInc.titleText}`);
-    check(r.rich.afterInc.badgeText === "Live: #11", `rich: sub-view badge after inc mismatch: ${r.rich.afterInc.badgeText}`);
-    check(r.rich.afterInc.sameSec && r.rich.afterInc.sameBadge, "rich: identity lost after Inc");
-    check(r.rich.afterInc.draftStillPreserved === "UserTypedDraft", "rich: draft input wiped on unrelated patch");
+  check(r.rich.afterInc.countAttr === "11", `rich: data-count attr mismatch: ${r.rich.afterInc.countAttr}`);
+  check(r.rich.afterInc.titleText === "Count=11!", `rich: title after inc mismatch: ${r.rich.afterInc.titleText}`);
+  check(r.rich.afterInc.badgeText === "Live: #11", `rich: sub-view badge after inc mismatch: ${r.rich.afterInc.badgeText}`);
+  check(r.rich.afterInc.sameSec && r.rich.afterInc.sameBadge, "rich: identity lost after Inc");
+  check(r.rich.afterInc.draftStillPreserved === "UserTypedDraft", "rich: draft input wiped on unrelated patch");
 
-    check(r.rich.statusBusyText === "Busy #11" && r.rich.readyGone === true, `rich: match Ready->Busy failed: ${r.rich.statusBusyText}`);
-    check(r.rich.statusDoneText === "All Done", `rich: match Busy->Done failed: ${r.rich.statusDoneText}`);
-    check(r.rich.statusBackText === "Ready: Back-11", `rich: match Done->Ready failed: ${r.rich.statusBackText}`);
+  check(r.rich.statusBusyText === "Busy #11" && r.rich.readyGone === true, `rich: match Ready->Busy failed: ${r.rich.statusBusyText}`);
+  check(r.rich.statusDoneText === "All Done", `rich: match Busy->Done failed: ${r.rich.statusDoneText}`);
+  check(r.rich.statusBackText === "Ready: Back-11", `rich: match Done->Ready failed: ${r.rich.statusBackText}`);
 
-    check(r.rich.afterToggle.secClass === "panel off", `rich: class toggle failed: ${r.rich.afterToggle.secClass}`);
-    check(r.rich.afterToggle.condOffText === "INACTIVE" && r.rich.afterToggle.condOnGone, "rich: if/else flip failed");
-    check(r.rich.afterToggle.dotR === "4" && r.rich.afterToggle.sameDot, "rich: SVG attr patch / identity failed");
+  check(r.rich.afterToggle.secClass === "panel off", `rich: class toggle failed: ${r.rich.afterToggle.secClass}`);
+  check(r.rich.afterToggle.condOffText === "INACTIVE" && r.rich.afterToggle.condOnGone, "rich: if/else flip failed");
+  check(r.rich.afterToggle.dotR === "4" && r.rich.afterToggle.sameDot, "rich: SVG attr patch / identity failed");
 
-    check(r.rich.afterPickRow1.row1Class === "item sel" && r.rich.afterPickRow1.row2Class === "item", `rich: keyed row click select failed: ${JSON.stringify(r.rich.afterPickRow1)}`);
-    check(r.rich.afterPickRow1.sameRow1 && r.rich.afterPickRow1.sameRow2, "rich: keyed row identity lost after select");
+  check(r.rich.afterPickRow1.row1Class === "item sel" && r.rich.afterPickRow1.row2Class === "item", `rich: keyed row click select failed: ${JSON.stringify(r.rich.afterPickRow1)}`);
+  check(r.rich.afterPickRow1.sameRow1 && r.rich.afterPickRow1.sameRow2, "rich: keyed row identity lost after select");
 
-    check(JSON.stringify(r.rich.listIds) === JSON.stringify(["row-3", "row-2", "row-1"]), `rich: keyed reverse order mismatch: ${JSON.stringify(r.rich.listIds)}`);
-    check(r.rich.sameRowsAfterReverse === true, "rich: keyed reverse did not preserve adopted row identities");
+  check(JSON.stringify(r.rich.listIds) === JSON.stringify(["row-3", "row-2", "row-1"]), `rich: keyed reverse order mismatch: ${JSON.stringify(r.rich.listIds)}`);
+  check(r.rich.sameRowsAfterReverse === true, "rich: keyed reverse did not preserve adopted row identities");
 
-    check(JSON.stringify(r.rich.listIdsAfterDrop) === JSON.stringify(["row-3", "row-1"]), `rich: keyed drop mismatch: ${JSON.stringify(r.rich.listIdsAfterDrop)}`);
-    check(r.rich.sameRowsAfterDrop === true, "rich: keyed drop did not preserve surviving row identities");
-    console.log(`  [§2] Rich view (attrs, match, if, keyed list, sub-view, SVG, pre-hydration inputs): OK`);
+  check(JSON.stringify(r.rich.listIdsAfterDrop) === JSON.stringify(["row-3", "row-1"]), `rich: keyed drop mismatch: ${JSON.stringify(r.rich.listIdsAfterDrop)}`);
+  check(r.rich.sameRowsAfterDrop === true, "rich: keyed drop did not preserve surviving row identities");
 
-    // Assert TEST 3: initialPatch: false
-    check(r.noInitialPatch.adoptedInPlace === true, "noInitialPatch: expected adoptedInPlace=true");
-    check(r.noInitialPatch.sameRow1 === true, "noInitialPatch: expected exact adopted row1");
-    check(r.noInitialPatch.selectedIdAfterClick === 1, `noInitialPatch: click handler did not fire, selected_id=${r.noInitialPatch.selectedIdAfterClick}`);
-    check(r.noInitialPatch.row1Class === "item sel", `noInitialPatch: row1 class not updated: ${r.noInitialPatch.row1Class}`);
-    console.log(`  [§3] opts.initialPatch=false immediate event handler dispatch: OK`);
+  // Assert TEST 3: initialPatch: false
+  check(r.noInitialPatch.adoptedInPlace === true, "noInitialPatch: expected adoptedInPlace=true");
+  check(r.noInitialPatch.sameRow1 === true, "noInitialPatch: expected exact adopted row1");
+  check(r.noInitialPatch.selectedIdAfterClick === 1, `noInitialPatch: click handler did not fire, selected_id=${r.noInitialPatch.selectedIdAfterClick}`);
+  check(r.noInitialPatch.row1Class === "item sel", `noInitialPatch: row1 class not updated: ${r.noInitialPatch.row1Class}`);
 
-    // Assert TEST 4: negative / fallback tests
-    check(r.negEmpty.adoptedInPlace === false && r.negEmpty.mains === 1 && r.negEmpty.btns === 1 && r.negEmpty.btnTextAfterClick === "2", `negEmpty failed: ${JSON.stringify(r.negEmpty)}`);
-    check(r.negMismatch.adoptedInPlace === false && r.negMismatch.wrongGone && r.negMismatch.mains === 1 && r.negMismatch.btns === 1 && r.negMismatch.btnTextAfterClick === "2", `negMismatch failed: ${JSON.stringify(r.negMismatch)}`);
-    check(r.negTruncated.adoptedInPlace === false && r.negTruncated.replacedOldMain && r.negTruncated.mains === 1 && r.negTruncated.btns === 1 && r.negTruncated.btnTextAfterClick === "2", `negTruncated failed: ${JSON.stringify(r.negTruncated)}`);
-    check(r.negNoHydrate.adoptedInPlace === false && r.negNoHydrate.mains === 1 && r.negNoHydrate.btns === 1 && r.negNoHydrate.oldBtnRemoved && r.negNoHydrate.btnTextAfterClick === "2", `negNoHydrate failed: ${JSON.stringify(r.negNoHydrate)}`);
-    check(r.preAdopt.adoptedInPlace === true && r.preAdopt.sameSec && r.preAdopt.sameVal && r.preAdopt.secCount === 1 && r.preAdopt.valAfterDispatch === "8", `preAdopt failed: ${JSON.stringify(r.preAdopt)}`);
-    console.log(`  [§4] Negative / fallback tests (empty, mismatch, truncated, non-hydrating, pre-adopt): OK`);
+  // Assert TEST 4: negative / fallback tests
+  check(r.negEmpty.adoptedInPlace === false && r.negEmpty.mains === 1 && r.negEmpty.btns === 1 && r.negEmpty.btnTextAfterClick === "2", `negEmpty failed: ${JSON.stringify(r.negEmpty)}`);
+  check(r.negMismatch.adoptedInPlace === false && r.negMismatch.wrongGone && r.negMismatch.mains === 1 && r.negMismatch.btns === 1 && r.negMismatch.btnTextAfterClick === "2", `negMismatch failed: ${JSON.stringify(r.negMismatch)}`);
+  check(r.negTruncated.adoptedInPlace === false && r.negTruncated.replacedOldMain && r.negTruncated.mains === 1 && r.negTruncated.btns === 1 && r.negTruncated.btnTextAfterClick === "2", `negTruncated failed: ${JSON.stringify(r.negTruncated)}`);
+  check(r.negNoHydrate.adoptedInPlace === false && r.negNoHydrate.mains === 1 && r.negNoHydrate.btns === 1 && r.negNoHydrate.oldBtnRemoved && r.negNoHydrate.btnTextAfterClick === "2", `negNoHydrate failed: ${JSON.stringify(r.negNoHydrate)}`);
+  check(r.preAdopt.adoptedInPlace === true && r.preAdopt.sameSec && r.preAdopt.sameVal && r.preAdopt.secCount === 1 && r.preAdopt.valAfterDispatch === "8", `preAdopt failed: ${JSON.stringify(r.preAdopt)}`);
 
-    // Assert TEST 5: Astra P1-1, P1-3, P2-5, P2-6 & Opus P0-1, P2-9 regressions
-    check(
-      r.hydrateApp.appAdopted === true &&
-        r.hydrateApp.appSameMain === true &&
-        r.hydrateApp.appSameBtn === true &&
-        r.hydrateApp.afterAppClick1 === "2" &&
-        r.hydrateApp.afterAppClick2 === "3" &&
-        r.hydrateApp.appSnapCount === 3 &&
-        r.hydrateApp.remainingAfterUnmount === 0,
-      `hydrateProbeApp failed: ${JSON.stringify(r.hydrateApp)}`,
-    );
+  // Assert TEST 5: Astra P1-1, P1-3, P2-5, P2-6 & Opus P0-1, P2-9 regressions
+  check(
+    r.hydrateApp.appAdopted === true &&
+      r.hydrateApp.appSameMain === true &&
+      r.hydrateApp.appSameBtn === true &&
+      r.hydrateApp.afterAppClick1 === "2" &&
+      r.hydrateApp.afterAppClick2 === "3" &&
+      r.hydrateApp.appSnapCount === 3 &&
+      r.hydrateApp.remainingAfterUnmount === 0,
+    `hydrateProbeApp failed: ${JSON.stringify(r.hydrateApp)}`,
+  );
 
-    const pv = r.probeVariants;
-    check(pv.extraRoot.adopt === false && pv.extraRoot.mains === 1 && pv.extraRoot.remaining === 0, `extraRoot failed: ${JSON.stringify(pv.extraRoot)}`);
-    check(pv.extraChild.adopt === false && pv.extraChild.btns === 1 && pv.extraChild.btnText === "2", `extraChild failed: ${JSON.stringify(pv.extraChild)}`);
-    check(pv.staleTitle.adopt === false && pv.staleTitle.h1 === "Probe", `staleTitle failed: ${JSON.stringify(pv.staleTitle)}`);
-    check(pv.truncatedTitle.adopt === false && pv.truncatedTitle.h1 === "Probe", `truncatedTitle failed: ${JSON.stringify(pv.truncatedTitle)}`);
-    check(pv.wrongId.adopt === false && pv.wrongId.btnId === "b", `wrongId failed: ${JSON.stringify(pv.wrongId)}`);
-    check(
-      pv.failedWithoutPatch.adopt === false &&
-        pv.failedWithoutPatch.beforeClickHtml.includes(">1<") &&
-        pv.failedWithoutPatch.btnText === "2",
-      `failedWithoutPatch rendered blank or failed: ${JSON.stringify(pv.failedWithoutPatch)}`,
-    );
-    check(
-      r.customDupHydrate.adopt === false && r.customDupHydrate.mains === 1,
-      `customDupHydrate must report adopt=false and leave 1 <main> (no duplicate): ${JSON.stringify(r.customDupHydrate)}`,
-    );
+  const pv = r.probeVariants;
+  check(pv.extraRoot.adopt === false && pv.extraRoot.mains === 1 && pv.extraRoot.remaining === 0, `extraRoot failed: ${JSON.stringify(pv.extraRoot)}`);
+  check(pv.extraChild.adopt === false && pv.extraChild.btns === 1 && pv.extraChild.btnText === "2", `extraChild failed: ${JSON.stringify(pv.extraChild)}`);
+  check(pv.staleTitle.adopt === false && pv.staleTitle.h1 === "Probe", `staleTitle failed: ${JSON.stringify(pv.staleTitle)}`);
+  check(pv.truncatedTitle.adopt === false && pv.truncatedTitle.h1 === "Probe", `truncatedTitle failed: ${JSON.stringify(pv.truncatedTitle)}`);
+  check(pv.wrongId.adopt === false && pv.wrongId.btnId === "b", `wrongId failed: ${JSON.stringify(pv.wrongId)}`);
+  check(
+    pv.failedWithoutPatch.adopt === false &&
+      pv.failedWithoutPatch.beforeClickHtml.includes(">1<") &&
+      pv.failedWithoutPatch.btnText === "2",
+    `failedWithoutPatch rendered blank or failed: ${JSON.stringify(pv.failedWithoutPatch)}`,
+  );
+  check(
+    r.customDupHydrate.adopt === false && r.customDupHydrate.mains === 1,
+    `customDupHydrate must report adopt=false and leave 1 <main> (no duplicate): ${JSON.stringify(r.customDupHydrate)}`,
+  );
 
-    const re = r.richEdge;
-    check(
-      re.lessBefore.adopt === false &&
-        JSON.stringify(re.lessBefore.initialList) === JSON.stringify(["row-1", "row-3"]) &&
-        JSON.stringify(re.lessBefore.listAfterRev) === JSON.stringify(["row-3", "row-1"]),
-      `lessBefore keyed mismatch failed: ${JSON.stringify(re.lessBefore)}`,
-    );
-    check(
-      re.dropAll.adopt === false && re.dropAll.initialList.length === 0,
-      `dropAll keyed mismatch failed: ${JSON.stringify(re.dropAll)}`,
-    );
-    check(
-      re.foreignObject.adopt === false && re.foreignObject.foreignCount === 0,
-      `foreignObject SVG leftover failed: ${JSON.stringify(re.foreignObject)}`,
-    );
-    check(
-      re.noPatch.adopt === true &&
-        re.noPatch.countAfterInc === 11 &&
-        JSON.stringify(re.noPatch.formBeforeInc) === JSON.stringify(["Keep Draft", "User note", "b", 1, 4]) &&
-        JSON.stringify(re.noPatch.formAfterInc) === JSON.stringify(["Keep Draft", "User note", "b", 1, 4]),
-      `noPatch lost pre-boot edits or selection on unrelated Inc: ${JSON.stringify(re.noPatch)}`,
-    );
+  const re = r.richEdge;
+  check(
+    re.lessBefore.adopt === false &&
+      JSON.stringify(re.lessBefore.initialList) === JSON.stringify(["row-1", "row-3"]) &&
+      JSON.stringify(re.lessBefore.listAfterRev) === JSON.stringify(["row-3", "row-1"]),
+    `lessBefore keyed mismatch failed: ${JSON.stringify(re.lessBefore)}`,
+  );
+  check(
+    re.dropAll.adopt === false && re.dropAll.initialList.length === 0,
+    `dropAll keyed mismatch failed: ${JSON.stringify(re.dropAll)}`,
+  );
+  check(
+    re.foreignObject.adopt === false && re.foreignObject.foreignCount === 0,
+    `foreignObject SVG leftover failed: ${JSON.stringify(re.foreignObject)}`,
+  );
+  check(
+    re.noPatch.adopt === true &&
+      re.noPatch.countAfterInc === 11 &&
+      JSON.stringify(re.noPatch.formBeforeInc) === JSON.stringify(["Keep Draft", "User note", "b", 1, 4]) &&
+      JSON.stringify(re.noPatch.formAfterInc) === JSON.stringify(["Keep Draft", "User note", "b", 1, 4]),
+    `noPatch lost pre-boot edits or selection on unrelated Inc: ${JSON.stringify(re.noPatch)}`,
+  );
 
-    for (const row of r.boundaries) {
-      const [name, adopted, before, yes, no, first, second, residue] = row;
-      check(adopted && before === first + second && yes === first + "yes" &&
-        no === first + second && !residue, name + " split ownership " + JSON.stringify(row));
-    }
-    for (const a of r.adjText) {
-      if (a.name === "choice") {
-        if (a.flag === true) {
-          check(
-            a.adopted === true && a.identity === true && a.textBefore === "yes" && a.textAfter === "no" && a.remaining === "",
-            `adjText choice(flag=true) failed: ${JSON.stringify(a)}`,
-          );
-        } else {
-          check(
-            a.adopted === false && a.textBefore === "no" && a.textAfter === "yes" && a.remaining === "",
-            `adjText choice(flag=false) failed: ${JSON.stringify(a)}`,
-          );
-        }
-        continue;
-      }
-      if (a.name === "nested" && a.flag === false) {
+  for (const row of r.boundaries) {
+    const [name, adopted, before, yes, no, first, second, residue] = row;
+    check(adopted && before === first + second && yes === first + "yes" &&
+      no === first + second && !residue, name + " split ownership " + JSON.stringify(row));
+  }
+  for (const a of r.adjText) {
+    if (a.name === "choice") {
+      if (a.flag === true) {
         check(
-          a.adopted === false && a.textBefore === `${a.first}${a.second}no` && a.textAfter === "CDyes" && a.remaining === "",
-          `adjText nested(flag=false) failed: ${JSON.stringify(a)}`,
+          a.adopted === true && a.identity === true && a.textBefore === "yes" && a.textAfter === "no" && a.remaining === "",
+          `adjText choice(flag=true) failed: ${JSON.stringify(a)}`,
         );
-        continue;
-      }
-      check(
-        a.adopted === true && a.remaining === "",
-        `adjText ${a.name}(${JSON.stringify(a.first)},${JSON.stringify(a.second)},${a.flag}) failed: ${JSON.stringify(a)}`,
-      );
-      if (a.name === "nested" || a.first !== "") {
-        check(a.identity === true, `adjText ${a.name} lost firstChild identity: ${JSON.stringify(a)}`);
-      }
-      const expAfter = a.name === "nested" ? "CDno" : "CD";
-      check(a.textAfter === expAfter, `adjText ${a.name} post-dispatch mismatch: ${JSON.stringify(a)}`);
-    }
-
-    // Assert 5f: ALL 5 dynamic-root cases across initialPatch: true/false AND dist/opt!
-    for (const row of r.dynamicRoots) {
-      check(
-        row.adopt === true &&
-          row.identity === true &&
-          row.after === row.before &&
-          row.after.length > 0 &&
-          row.residue === "",
-        `dynamicRoot ${row.modeName}/${row.name}(initialPatch=${row.initialPatch}) failed: ${JSON.stringify(row)}`,
-      );
-      if (row.name === "top_if") {
-        check(row.inc === "active" && row.clicked === "inactive", `top_if click/inc failed: ${JSON.stringify(row)}`);
-      } else if (row.name === "top_view") {
-        check(row.inc === "Count: #11", `top_view inc failed: ${JSON.stringify(row)}`);
       } else {
-        check(row.inc === row.before, `dynamicRoot ${row.name} went blank/corrupt on unrelated Inc: ${JSON.stringify(row)}`);
+        check(
+          a.adopted === false && a.textBefore === "no" && a.textAfter === "yes" && a.remaining === "",
+          `adjText choice(flag=false) failed: ${JSON.stringify(a)}`,
+        );
       }
+      continue;
+    }
+    if (a.name === "nested" && a.flag === false) {
+      check(
+        a.adopted === false && a.textBefore === `${a.first}${a.second}no` && a.textAfter === "CDyes" && a.remaining === "",
+        `adjText nested(flag=false) failed: ${JSON.stringify(a)}`,
+      );
+      continue;
     }
     check(
-      r.dynRootExtra.adopt === false && r.dynRootExtra.buttons === 1 && r.dynRootExtra.text === "active" && r.dynRootExtra.residue === "",
-      `dynRootExtra must reject trailing sibling cleanly: ${JSON.stringify(r.dynRootExtra)}`,
+      a.adopted === true && a.remaining === "",
+      `adjText ${a.name}(${JSON.stringify(a.first)},${JSON.stringify(a.second)},${a.flag}) failed: ${JSON.stringify(a)}`,
     );
+    if (a.name === "nested" || a.first !== "") {
+      check(a.identity === true, `adjText ${a.name} lost firstChild identity: ${JSON.stringify(a)}`);
+    }
+    const expAfter = a.name === "nested" ? "CDno" : "CD";
+    check(a.textAfter === expAfter, `adjText ${a.name} post-dispatch mismatch: ${JSON.stringify(a)}`);
+  }
+
+  // Assert 5f: ALL 5 dynamic-root cases across initialPatch: true/false AND dist/opt!
+  for (const row of r.dynamicRoots) {
     check(
-      r.dynRootForLess.adopt === false && r.dynRootForLess.buttons === 2 && r.dynRootForLess.text === "FirstThird" && r.dynRootForLess.residue === "",
-      `dynRootForLess must reject truncated keyed root cleanly: ${JSON.stringify(r.dynRootForLess)}`,
+      row.adopt === true &&
+        row.identity === true &&
+        row.after === row.before &&
+        row.after.length > 0 &&
+        row.residue === "",
+      `dynamicRoot ${row.modeName}/${row.name}(initialPatch=${row.initialPatch}) failed: ${JSON.stringify(row)}`,
     );
+    if (row.name === "top_if") {
+      check(row.inc === "active" && row.clicked === "inactive", `top_if click/inc failed: ${JSON.stringify(row)}`);
+    } else if (row.name === "top_view") {
+      check(row.inc === "Count: #11", `top_view inc failed: ${JSON.stringify(row)}`);
+    } else {
+      check(row.inc === row.before, `dynamicRoot ${row.name} went blank/corrupt on unrelated Inc: ${JSON.stringify(row)}`);
+    }
+  }
+  check(
+    r.dynRootExtra.adopt === false && r.dynRootExtra.buttons === 1 && r.dynRootExtra.text === "active" && r.dynRootExtra.residue === "",
+    `dynRootExtra must reject trailing sibling cleanly: ${JSON.stringify(r.dynRootExtra)}`,
+  );
+  check(
+    r.dynRootForLess.adopt === false && r.dynRootForLess.buttons === 2 && r.dynRootForLess.text === "FirstThird" && r.dynRootForLess.residue === "",
+    `dynRootForLess must reject truncated keyed root cleanly: ${JSON.stringify(r.dynRootForLess)}`,
+  );
+  check(
+    r.publicBlockCallback.adopted === true &&
+      r.publicBlockCallback.passes === true &&
+      r.publicBlockCallback.typeofMsg === "string" &&
+      r.publicBlockCallback.calls[0] === "Inc",
+    `P2-7 public probe_viewBlock() must dispatch public UiMsg 'Inc': ${JSON.stringify(r.publicBlockCallback)}`,
+  );
+  check(
+    r.publicRichCallbacks.richCalls[0]?.tag === "ToggleActive" &&
+      r.publicRichCallbacks.richCalls[1]?.tag === "SelectItem" &&
+      r.publicRichCallbacks.richCalls[1]?.value === 1,
+    `P2-7 public Rich block callbacks must dispatch public RichMsg: ${JSON.stringify(r.publicRichCallbacks)}`,
+  );
+
+  // §6. Fullstack Template E2E in Real Headless Chrome (ordinary & --link-runtime, P1-1 + P1-2)
+  {
+    const fsDir = join(root, "fsapp");
+    const initR = runBin(bin, ["init", fsDir, "--name", "fsapp", "--template", "fullstack"]);
+    check(initR.status === 0, `fullstack init failed:\n${initR.stdout}\n${initR.stderr}`);
+
+    // Verify Opus P1-3 AGENTS.md fixes
+    const agentsTxt = readFileSync(join(fsDir, "AGENTS.md"), "utf8");
     check(
-      r.publicBlockCallback.adopted === true &&
-        r.publicBlockCallback.passes === true &&
-        r.publicBlockCallback.typeofMsg === "string" &&
-        r.publicBlockCallback.calls[0] === "Inc",
-      `P2-7 public probe_viewBlock() must dispatch public UiMsg 'Inc': ${JSON.stringify(r.publicBlockCallback)}`,
+      agentsTxt.includes("Text.utf16_len(s)") &&
+        !agentsTxt.includes("Text.len(") &&
+        agentsTxt.includes("Array.fold(xs, init: 0, step:") &&
+        agentsTxt.includes("19 official packages + 2 tools"),
+      `Generated AGENTS.md missing Opus P1-3 fixes:\n${agentsTxt}`,
     );
+
+    const fsBld = runBin(bin, ["build", "--js", "--no-verified", fsDir, "--out", join(fsDir, "dist")]);
+    check(fsBld.status === 0, `fullstack build --js failed:\n${fsBld.stdout}\n${fsBld.stderr}`);
+    const fsLinked = runBin(bin, ["build", "--js", "--no-verified", "--link-runtime", fsDir, "--out", join(fsDir, "linked")]);
+    check(fsLinked.status === 0, `fullstack build --js --link-runtime failed:\n${fsLinked.stdout}\n${fsLinked.stderr}`);
+
+    // Ensure live updated `_taut_hydrate.mjs` is also used when running pre-pin
+    cpSync(join(RT_DIR, "_taut_hydrate.mjs"), join(fsDir, "dist/_taut_hydrate.mjs"));
+    cpSync(join(RT_DIR, "_taut_hydrate.d.ts"), join(fsDir, "dist/_taut_hydrate.d.ts"));
+    cpSync(join(RT_DIR, "_taut_hydrate.d.ts"), join(fsDir, "dist/_taut_hydrate.d.mts"));
+    cpSync(join(RT_DIR, "_taut_dom.d.ts"), join(fsDir, "dist/_taut_dom.d.ts"));
+    cpSync(join(RT_DIR, "_taut_dom.d.ts"), join(fsDir, "dist/_taut_dom.d.mts"));
+
+    const srvMod = await import(pathToFileURL(join(fsDir, "server.mjs")).href);
+    // Direct RPC probe (P1-2)
+    const rpcRes = await srvMod.handleRequest(
+      new Request("http://taut.test/_taut/rpc/Fsapp.Api/save_count", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fn: "Fsapp.Api.save_count", args: { count: 5 } }),
+      }),
+    );
+    const rpcBody = await rpcRes.json();
     check(
-      r.publicRichCallbacks.richCalls[0]?.tag === "ToggleActive" &&
-        r.publicRichCallbacks.richCalls[1]?.tag === "SelectItem" &&
-        r.publicRichCallbacks.richCalls[1]?.value === 1,
-      `P2-7 public Rich block callbacks must dispatch public RichMsg: ${JSON.stringify(r.publicRichCallbacks)}`,
+      rpcRes.status === 200 && rpcBody.ok === true && rpcBody.value?.count === 5 && rpcBody.value?.note === "saved",
+      `fullstack direct RPC failed: status=${rpcRes.status} body=${JSON.stringify(rpcBody)}`,
     );
-    console.log(`  [§5] Astra P1-1/P1-3/P2-5/P2-6/P2-7 & dynamic-root (dist+opt, initialPatch T/F) regressions: OK`);
+    const badRpcRes = await srvMod.handleRequest(
+      new Request("http://taut.test/_taut/rpc/Fsapp.Api/missing", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fn: "Fsapp.Api.missing", args: {} }),
+      }),
+    );
+    check(badRpcRes.status === 404, `fullstack unknown RPC expected 404, got ${badRpcRes.status}`);
 
-    // =========================================================================
-    // §6. Fullstack Template E2E in Real Headless Chrome (ordinary & --link-runtime, P1-1 + P1-2)
-    // =========================================================================
-    {
-      const fsDir = join(root, "fsapp");
-      const initR = runBin(bin, ["init", fsDir, "--name", "fsapp", "--template", "fullstack"]);
-      check(initR.status === 0, `fullstack init failed:\n${initR.stdout}\n${initR.stderr}`);
-
-      // Verify Opus P1-3 AGENTS.md fixes
-      const agentsTxt = readFileSync(join(fsDir, "AGENTS.md"), "utf8");
-      check(
-        agentsTxt.includes("Text.utf16_len(s)") &&
-          !agentsTxt.includes("Text.len(") &&
-          agentsTxt.includes("Array.fold(xs, init: 0, step:") &&
-          agentsTxt.includes("19 official packages + 2 tools"),
-        `Generated AGENTS.md missing Opus P1-3 fixes:\n${agentsTxt}`,
-      );
-
-      const fsBld = runBin(bin, ["build", "--js", "--no-verified", fsDir, "--out", join(fsDir, "dist")]);
-      check(fsBld.status === 0, `fullstack build --js failed:\n${fsBld.stdout}\n${fsBld.stderr}`);
-      const fsLinked = runBin(bin, ["build", "--js", "--no-verified", "--link-runtime", fsDir, "--out", join(fsDir, "linked")]);
-      check(fsLinked.status === 0, `fullstack build --js --link-runtime failed:\n${fsLinked.stdout}\n${fsLinked.stderr}`);
-
-      // Ensure live updated `_taut_hydrate.mjs` is also used when running pre-pin
-      cpSync(join(STD_RT_DIR, "_taut_hydrate.mjs"), join(fsDir, "dist/_taut_hydrate.mjs"));
-      cpSync(join(STD_RT_DIR, "_taut_hydrate.d.ts"), join(fsDir, "dist/_taut_hydrate.d.ts"));
-      cpSync(join(STD_RT_DIR, "_taut_hydrate.d.ts"), join(fsDir, "dist/_taut_hydrate.d.mts"));
-      cpSync(join(STD_RT_DIR, "_taut_dom.d.ts"), join(fsDir, "dist/_taut_dom.d.ts"));
-      cpSync(join(STD_RT_DIR, "_taut_dom.d.ts"), join(fsDir, "dist/_taut_dom.d.mts"));
-
-      const srvMod = await import(pathToFileURL(join(fsDir, "server.mjs")).href);
-      // Direct RPC probe (P1-2)
-      const rpcRes = await srvMod.handleRequest(
-        new Request("http://taut.test/_taut/rpc/Fsapp.Api/save_count", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ fn: "Fsapp.Api.save_count", args: { count: 5 } }),
-        }),
-      );
-      const rpcBody = await rpcRes.json();
-      check(
-        rpcRes.status === 200 && rpcBody.ok === true && rpcBody.value?.count === 5 && rpcBody.value?.note === "saved",
-        `fullstack direct RPC failed: status=${rpcRes.status} body=${JSON.stringify(rpcBody)}`,
-      );
-      const badRpcRes = await srvMod.handleRequest(
-        new Request("http://taut.test/_taut/rpc/Fsapp.Api/missing", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ fn: "Fsapp.Api.missing", args: {} }),
-        }),
-      );
-      check(badRpcRes.status === 404, `fullstack unknown RPC expected 404, got ${badRpcRes.status}`);
-
-      // Real Headless Chrome E2E for BOTH ordinary `dist/` and `--link-runtime` `linked/`!
-      for (const mode of ["dist", "linked"] as const) {
-        const rpcCalls: Array<{ path: string; status: number; body: string }> = [];
-        const fsSrv = await startTestServer({}, async (req, res) => {
-          const url = new URL(req.url ?? "/", "http://127.0.0.1");
-          if (url.pathname === "/" || req.method === "POST") {
-            let bodyText = "";
-            if (req.method === "POST") {
-              bodyText = await new Promise<string>((ok) => {
-                const chunks: Buffer[] = [];
-                req.on("data", (c) => chunks.push(Buffer.from(c)));
-                req.on("end", () => ok(Buffer.concat(chunks).toString("utf8")));
-              });
-            }
-            const webReq = new Request(url.href, {
-              method: req.method,
-              headers: req.headers as Record<string, string>,
-              body: req.method === "POST" ? bodyText : undefined,
+    // Real Headless Chrome E2E for BOTH ordinary `dist/` and `--link-runtime` `linked/`!
+    for (const mode of ["dist", "linked"] as const) {
+      const rpcCalls: Array<{ path: string; status: number; body: string }> = [];
+      const fsSrv = await startTestServer({}, async (req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        if (url.pathname === "/" || req.method === "POST") {
+          let bodyText = "";
+          if (req.method === "POST") {
+            bodyText = await new Promise<string>((ok) => {
+              const chunks: Buffer[] = [];
+              req.on("data", (c) => chunks.push(Buffer.from(c)));
+              req.on("end", () => ok(Buffer.concat(chunks).toString("utf8")));
             });
-            const webRes: Response = await srvMod.handleRequest(webReq);
-            let txt = await webRes.text();
-            if (req.method === "POST") {
-              rpcCalls.push({ path: url.pathname, status: webRes.status, body: txt });
-            } else {
-              txt = txt.replace(
-                '<script type="module"',
-                '<script>window.__ssrMain=document.querySelector("main")</script><script type="module"',
-              );
-            }
-            res.writeHead(webRes.status, {
-              "content-type": webRes.headers.get("content-type") || "text/html; charset=utf-8",
-              "cache-control": "no-store",
-            });
-            res.end(txt);
-            return true;
           }
-          const rel = mode === "linked" && url.pathname.startsWith("/dist/")
-            ? url.pathname.replace(/^\/dist\//, "linked/")
-            : url.pathname.replace(/^\//, "");
-          const filePath = join(fsDir, rel);
-          if (existsSync(filePath)) {
-            res.writeHead(200, {
-              "content-type": filePath.endsWith(".html") ? "text/html; charset=utf-8" : "text/javascript; charset=utf-8",
-              "cache-control": "no-store",
-            });
-            res.end(readFileSync(filePath));
-            return true;
+          const webReq = new Request(url.href, {
+            method: req.method,
+            headers: req.headers as Record<string, string>,
+            body: req.method === "POST" ? bodyText : undefined,
+          });
+          const webRes: Response = await srvMod.handleRequest(webReq);
+          let txt = await webRes.text();
+          if (req.method === "POST") {
+            rpcCalls.push({ path: url.pathname, status: webRes.status, body: txt });
+          } else {
+            txt = txt.replace(
+              '<script type="module"',
+              '<script>window.__ssrMain=document.querySelector("main")</script><script type="module"',
+            );
           }
-          return false;
-        });
+          res.writeHead(webRes.status, {
+            "content-type": webRes.headers.get("content-type") || "text/html; charset=utf-8",
+            "cache-control": "no-store",
+          });
+          res.end(txt);
+          return true;
+        }
+        const rel = mode === "linked" && url.pathname.startsWith("/dist/")
+          ? url.pathname.replace(/^\/dist\//, "linked/")
+          : url.pathname.replace(/^\//, "");
+        const filePath = join(fsDir, rel);
+        if (existsSync(filePath)) {
+          res.writeHead(200, {
+            "content-type": filePath.endsWith(".html") ? "text/html; charset=utf-8" : "text/javascript; charset=utf-8",
+            "cache-control": "no-store",
+          });
+          res.end(readFileSync(filePath));
+          return true;
+        }
+        return false;
+      });
 
-        try {
-          browser.clearErrors();
-          await browser.navigate(`${fsSrv.url}/`);
-          const fsRes = await browser.evaluate<any>(`(async () => {
+      try {
+        browser.clearErrors();
+        await browser.navigate(`${fsSrv.url}/`);
+        const fsRes = await browser.evaluate<any>(`(async () => {
             for (let i = 0; i < 80; i++) {
               const p = document.querySelector("main p");
               if (p && window.__ssrMain) break;
@@ -1608,51 +1525,48 @@ async function main(): Promise<void> {
             const sameMainAfterSave = document.querySelector("main") === window.__ssrMain;
             return { startText, afterIncText, sameMainAfterInc, afterSaveText, sameMainAfterSave, btnCount: btns.length };
           })()`);
-          check(
-            fsRes.startText === "Count: 0" &&
-              fsRes.afterIncText === "Count: 1" &&
-              fsRes.sameMainAfterInc === true &&
-              fsRes.afterSaveText === "Count: 1" &&
-              fsRes.sameMainAfterSave === true &&
-              fsRes.btnCount === 3,
-            `fullstack Chrome E2E (${mode}) failed: ${JSON.stringify(fsRes)}`,
-          );
-          check(
-            rpcCalls.length === 1 &&
-              rpcCalls[0].path === "/_taut/rpc/Fsapp.Api/save_count" &&
-              rpcCalls[0].status === 200 &&
-              rpcCalls[0].body.includes('"count":1'),
-            `fullstack Chrome Save RPC (${mode}) failed: ${JSON.stringify(rpcCalls)}`,
-          );
-          check(browser.getErrors().length === 0, `fullstack Chrome (${mode}) page errors: ${browser.getErrors().join(" | ")}`);
-        } finally {
-          await fsSrv.close();
-        }
+        check(
+          fsRes.startText === "Count: 0" &&
+            fsRes.afterIncText === "Count: 1" &&
+            fsRes.sameMainAfterInc === true &&
+            fsRes.afterSaveText === "Count: 1" &&
+            fsRes.sameMainAfterSave === true &&
+            fsRes.btnCount === 3,
+          `fullstack Chrome E2E (${mode}) failed: ${JSON.stringify(fsRes)}`,
+        );
+        check(
+          rpcCalls.length === 1 &&
+            rpcCalls[0].path === "/_taut/rpc/Fsapp.Api/save_count" &&
+            rpcCalls[0].status === 200 &&
+            rpcCalls[0].body.includes('"count":1'),
+          `fullstack Chrome Save RPC (${mode}) failed: ${JSON.stringify(rpcCalls)}`,
+        );
+        check(browser.getErrors().length === 0, `fullstack Chrome (${mode}) page errors: ${browser.getErrors().join(" | ")}`);
+      } finally {
+        await fsSrv.close();
       }
-      console.log(`  [§6] Fullstack SSR hydrate + '+' + 'Save' RPC E2E (ordinary & --link-runtime): OK`);
+    }
 
-      // =========================================================================
-      // §7. Strict TypeScript check (`tsc --noEmit --strict --module NodeNext`) (P2-7)
-      // =========================================================================
-      const tscCandidates = [
-        resolve(REPO_ROOT, "node_modules/.bin/tsc"),
-        resolve(REPO_ROOT, "phase0/0a-kernel/node_modules/.bin/tsc"),
-        "/Users/givigelashvili/Library/pnpm/tsc",
-      ];
-      let tscBin = tscCandidates.find((c) => existsSync(c)) ?? "";
-      if (!tscBin) {
-        const w = spawnSync("which", ["tsc"], { encoding: "utf8" });
-        if (w.status === 0) tscBin = w.stdout.trim();
-      }
-      check(Boolean(tscBin), "tsc binary not found for P2-7 strict check");
-      if (tscBin) {
-        cpSync(join(STD_RT_DIR, "_taut_hydrate.d.ts"), join(outJs, "_taut_hydrate.d.mts"));
-        cpSync(join(STD_RT_DIR, "_taut_dom.d.ts"), join(outJs, "_taut_dom.d.mts"));
-        const tscDir = join(root, "tsc-strict");
-        mkdirSync(tscDir, { recursive: true });
-        writeFileSync(
-          join(tscDir, "probe_check.mts"),
-          `import { probe_viewBlock, hydrateProbeApp, hydrate, type State, type UiMsg } from ${JSON.stringify(join(outJs, "Probe.App.mjs"))};
+    // §7. Strict TypeScript check (`tsc --noEmit --strict --module NodeNext`) (P2-7)
+    const tscCandidates = [
+      resolve(REPO_ROOT, "node_modules/.bin/tsc"),
+      resolve(REPO_ROOT, "phase0/0a-kernel/node_modules/.bin/tsc"),
+      "/Users/givigelashvili/Library/pnpm/tsc",
+    ];
+    let tscBin = tscCandidates.find((c) => existsSync(c)) ?? "";
+    if (!tscBin) {
+      const w = spawnSync("which", ["tsc"], { encoding: "utf8" });
+      if (w.status === 0) tscBin = w.stdout.trim();
+    }
+    check(Boolean(tscBin), "tsc binary not found for P2-7 strict check");
+    if (tscBin) {
+      cpSync(join(RT_DIR, "_taut_hydrate.d.ts"), join(outJs, "_taut_hydrate.d.mts"));
+      cpSync(join(RT_DIR, "_taut_dom.d.ts"), join(outJs, "_taut_dom.d.mts"));
+      const tscDir = join(root, "tsc-strict");
+      mkdirSync(tscDir, { recursive: true });
+      writeFileSync(
+        join(tscDir, "probe_check.mts"),
+        `import { probe_viewBlock, hydrateProbeApp, hydrate, type State, type UiMsg } from ${JSON.stringify(join(outJs, "Probe.App.mjs"))};
 import { hydrateDirect, hydrateCursor, type HydrateControllerLike } from ${JSON.stringify(join(outJs, "_taut_hydrate.mjs"))};
 declare const controller: HydrateControllerLike<State, UiMsg>;
 declare const root: Element;
@@ -1665,11 +1579,11 @@ const app1 = hydrateProbeApp(root, { hydrateDirect });
 const app2 = hydrate(root);
 void [adopted, nodes, first, app1.adoptedInPlace, app2.controller];
 `,
-          "utf8",
-        );
-        writeFileSync(
-          join(tscDir, "fs_check.mts"),
-          `import { hydrateFullstackApp, mountFullstackApp, hydrate } from ${JSON.stringify(join(fsDir, "dist/Fsapp.Client.mjs"))};
+        "utf8",
+      );
+      writeFileSync(
+        join(tscDir, "fs_check.mts"),
+        `import { hydrateFullstackApp, mountFullstackApp, hydrate } from ${JSON.stringify(join(fsDir, "dist/Fsapp.Client.mjs"))};
 import { hydrateDirect } from ${JSON.stringify(join(fsDir, "dist/_taut_hydrate.mjs"))};
 declare const root: Element;
 const h1 = hydrateFullstackApp(root, { hydrateDirect });
@@ -1677,115 +1591,101 @@ const h2 = hydrate(root);
 const m = mountFullstackApp(root);
 void [h1.adoptedInPlace, h2.controller, m.controller];
 `,
-          "utf8",
-        );
-        const tscR = spawnSync(
-          tscBin,
-          [
-            "--noEmit",
-            "--strict",
-            "--target",
-            "ES2022",
-            "--module",
-            "NodeNext",
-            "--moduleResolution",
-            "NodeNext",
-            "--skipLibCheck",
-            join(tscDir, "probe_check.mts"),
-            join(tscDir, "fs_check.mts"),
-          ],
-          { encoding: "utf8" },
-        );
-        check(
-          tscR.status === 0,
-          `P2-7 strict tsc check failed:\n${tscR.stdout}\n${tscR.stderr}`,
-        );
-        console.log(`  [§7] Strict tsc --noEmit --strict --module NodeNext on Probe + Fullstack: OK`);
-      }
-    }
-
-    // =========================================================================
-    // §8. `tautc init --agents` Safety (invalid UTF-8, unbalanced/reversed/dup markers, symlinks) (P1-4)
-    // =========================================================================
-    {
-      const agRoot = join(root, "agents_safety");
-      // 8a. Invalid UTF-8 (Windows-1252 0x96 en-dash)
-      const cpDir = join(agRoot, "cp1252");
-      mkdirSync(cpDir, { recursive: true });
-      const rawCp1252 = Buffer.from("Keep our team notes \x96 hello\n", "latin1");
-      writeFileSync(join(cpDir, "AGENTS.md"), rawCp1252);
-      for (let i = 0; i < 2; i++) {
-        const res = runBin(bin, ["init", cpDir, "--agents"]);
-        check(res.status !== 0, `init --agents cp1252 run ${i + 1} must fail closed, got status=${res.status}`);
-        check(Buffer.compare(readFileSync(join(cpDir, "AGENTS.md")), rawCp1252) === 0, `init --agents cp1252 modified file on run ${i + 1}`);
-      }
-
-      // 8b. Unmatched begin, unmatched end, reversed end-before-begin, duplicate begin
-      const badMarkerCases: Array<[string, string]> = [
-        ["unclosed", "intro\n<!-- taut:begin -->\nKeep our team notes\n"],
-        ["stray_end", "intro\n<!-- taut:end -->\nKeep our team notes\n"],
-        ["reversed", "intro\n<!-- taut:end -->\nmiddle\n<!-- taut:begin -->\nKeep our team notes\n"],
-        ["duplicate", "<!-- taut:begin -->\na\n<!-- taut:end -->\n<!-- taut:begin -->\nKeep our team notes\n"],
-      ];
-      for (const [label, body] of badMarkerCases) {
-        const d = join(agRoot, label);
-        mkdirSync(d, { recursive: true });
-        writeFileSync(join(d, "AGENTS.md"), body, "utf8");
-        for (let i = 0; i < 2; i++) {
-          const res = runBin(bin, ["init", d, "--agents"]);
-          check(res.status !== 0, `init --agents ${label} run ${i + 1} must fail closed, got status=${res.status}`);
-          check(readFileSync(join(d, "AGENTS.md"), "utf8") === body, `init --agents ${label} modified file on run ${i + 1}`);
-        }
-      }
-
-      // 8c. Symlinked AGENTS.md must NOT be replaced with a regular file!
-      const symDir = join(agRoot, "sym");
-      mkdirSync(symDir, { recursive: true });
-      const targetFile = join(agRoot, "shared_agents.md");
-      writeFileSync(targetFile, "# Shared team notes\n", "utf8");
-      symlinkSync(targetFile, join(symDir, "AGENTS.md"));
-      const symRes = runBin(bin, ["init", symDir, "--agents"]);
-      check(symRes.status !== 0, `init --agents on symlinked AGENTS.md must refuse, got status=${symRes.status}`);
-      check(lstatSync(join(symDir, "AGENTS.md")).isSymbolicLink(), "symlinked AGENTS.md was replaced by a regular file!");
-      check(readFileSync(targetFile, "utf8") === "# Shared team notes\n", "symlinked AGENTS.md target was modified!");
-
-      // 8d. Valid balanced markers update cleanly and preserve surrounding team notes idempotently
-      const okDir = join(agRoot, "complete");
-      mkdirSync(okDir, { recursive: true });
-      writeFileSync(join(okDir, "AGENTS.md"), "intro\n<!-- taut:begin -->\nold\n<!-- taut:end -->\nKeep our team notes\n", "utf8");
-      for (let i = 0; i < 2; i++) {
-        const res = runBin(bin, ["init", okDir, "--agents"]);
-        check(res.status === 0, `init --agents complete run ${i + 1} failed: ${res.stderr}`);
-        const after = readFileSync(join(okDir, "AGENTS.md"), "utf8");
-        check(
-          after.includes("intro") &&
-            after.includes("Keep our team notes") &&
-            !after.includes("\nold\n") &&
-            (after.match(/<!-- taut:begin -->/g)?.length ?? 0) === 1,
-          `init --agents complete run ${i + 1} corrupted markers`,
-        );
-      }
-      console.log(`  [§8] init --agents safety (invalid UTF-8, bad markers, symlink preservation): OK`);
-    }
-
-    check(browser.getErrors().length === 0, `Browser console/page errors: ${browser.getErrors().join(" | ")}`);
-  } finally {
-    await server.close();
-    await browser.close();
-    for (const d of temps) {
-      try { rmSync(d, { recursive: true, force: true }); } catch {}
+        "utf8",
+      );
+      const tscR = spawnSync(
+        tscBin,
+        [
+          "--noEmit",
+          "--strict",
+          "--target",
+          "ES2022",
+          "--module",
+          "NodeNext",
+          "--moduleResolution",
+          "NodeNext",
+          "--skipLibCheck",
+          join(tscDir, "probe_check.mts"),
+          join(tscDir, "fs_check.mts"),
+        ],
+        { encoding: "utf8" },
+      );
+      check(
+        tscR.status === 0,
+        `P2-7 strict tsc check failed:\n${tscR.stdout}\n${tscR.stderr}`,
+      );
     }
   }
 
-  check(countChromiumByPid(browserPid) === 0, `Orphan Chromium process detected (pid=${browserPid})`);
+  // §8. `tautc init --agents` Safety (invalid UTF-8, unbalanced/reversed/dup markers, symlinks) (P1-4)
+  {
+    const agRoot = join(root, "agents_safety");
+    // 8a. Invalid UTF-8 (Windows-1252 0x96 en-dash)
+    const cpDir = join(agRoot, "cp1252");
+    mkdirSync(cpDir, { recursive: true });
+    const rawCp1252 = Buffer.from("Keep our team notes \x96 hello\n", "latin1");
+    writeFileSync(join(cpDir, "AGENTS.md"), rawCp1252);
+    for (let i = 0; i < 2; i++) {
+      const res = runBin(bin, ["init", cpDir, "--agents"]);
+      check(res.status !== 0, `init --agents cp1252 run ${i + 1} must fail closed, got status=${res.status}`);
+      check(Buffer.compare(readFileSync(join(cpDir, "AGENTS.md")), rawCp1252) === 0, `init --agents cp1252 modified file on run ${i + 1}`);
+    }
 
-  console.log(
-    `PASS: GAP-022 In-Place Hydration (${engine}) — ${passed} assertions passed, ${failed} failed`,
-  );
-  if (failed > 0) process.exit(1);
+    // 8b. Unmatched begin, unmatched end, reversed end-before-begin, duplicate begin
+    const badMarkerCases: Array<[string, string]> = [
+      ["unclosed", "intro\n<!-- taut:begin -->\nKeep our team notes\n"],
+      ["stray_end", "intro\n<!-- taut:end -->\nKeep our team notes\n"],
+      ["reversed", "intro\n<!-- taut:end -->\nmiddle\n<!-- taut:begin -->\nKeep our team notes\n"],
+      ["duplicate", "<!-- taut:begin -->\na\n<!-- taut:end -->\n<!-- taut:begin -->\nKeep our team notes\n"],
+    ];
+    for (const [label, body] of badMarkerCases) {
+      const d = join(agRoot, label);
+      mkdirSync(d, { recursive: true });
+      writeFileSync(join(d, "AGENTS.md"), body, "utf8");
+      for (let i = 0; i < 2; i++) {
+        const res = runBin(bin, ["init", d, "--agents"]);
+        check(res.status !== 0, `init --agents ${label} run ${i + 1} must fail closed, got status=${res.status}`);
+        check(readFileSync(join(d, "AGENTS.md"), "utf8") === body, `init --agents ${label} modified file on run ${i + 1}`);
+      }
+    }
+
+    // 8c. Symlinked AGENTS.md must NOT be replaced with a regular file!
+    const symDir = join(agRoot, "sym");
+    mkdirSync(symDir, { recursive: true });
+    const targetFile = join(agRoot, "shared_agents.md");
+    writeFileSync(targetFile, "# Shared team notes\n", "utf8");
+    symlinkSync(targetFile, join(symDir, "AGENTS.md"));
+    const symRes = runBin(bin, ["init", symDir, "--agents"]);
+    check(symRes.status !== 0, `init --agents on symlinked AGENTS.md must refuse, got status=${symRes.status}`);
+    check(lstatSync(join(symDir, "AGENTS.md")).isSymbolicLink(), "symlinked AGENTS.md was replaced by a regular file!");
+    check(readFileSync(targetFile, "utf8") === "# Shared team notes\n", "symlinked AGENTS.md target was modified!");
+
+    // 8d. Valid balanced markers update cleanly and preserve surrounding team notes idempotently
+    const okDir = join(agRoot, "complete");
+    mkdirSync(okDir, { recursive: true });
+    writeFileSync(join(okDir, "AGENTS.md"), "intro\n<!-- taut:begin -->\nold\n<!-- taut:end -->\nKeep our team notes\n", "utf8");
+    for (let i = 0; i < 2; i++) {
+      const res = runBin(bin, ["init", okDir, "--agents"]);
+      check(res.status === 0, `init --agents complete run ${i + 1} failed: ${res.stderr}`);
+      const after = readFileSync(join(okDir, "AGENTS.md"), "utf8");
+      check(
+        after.includes("intro") &&
+          after.includes("Keep our team notes") &&
+          !after.includes("\nold\n") &&
+          (after.match(/<!-- taut:begin -->/g)?.length ?? 0) === 1,
+        `init --agents complete run ${i + 1} corrupted markers`,
+      );
+    }
+  }
+
+  check(browser.getErrors().length === 0, `Browser console/page errors: ${browser.getErrors().join(" | ")}`);
+} finally {
+  await server.close();
+  await browser.close();
+  for (const d of temps) {
+    try { rmSync(d, { recursive: true, force: true }); } catch {}
+  }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+check(countChromiumByPid(browserPid) === 0, `Orphan Chromium process detected (pid=${browserPid})`);
+

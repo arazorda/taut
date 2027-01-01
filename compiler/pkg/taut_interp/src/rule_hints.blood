@@ -2,6 +2,7 @@ namespace taut_interp
 
 // Sampling hints only. The interpreter still validates every generated
 // argument against the original invariants and guard before counting it.
+@derive(Copy)
 struct SampleBounds {
     lo: i64,
     hi: i64,
@@ -14,16 +15,7 @@ fn open_bounds() -> SampleBounds {
 fn hint_path(m: view CoreModule, id: CoreId) -> str {
     match m.exprs[id.raw.to_u64()] {
         CoreExpr.Var { name } => name.clone(),
-        CoreExpr.Path { segs } => {
-            let s = ""
-            let j = 0u64
-            while j < segs.len() {
-                if j > 0u64 { s = "${s}." }
-                s = "${s}${segs[j]}"
-                j = j + 1u64
-            }
-            s
-        },
+        CoreExpr.Path { segs } => join_segs_prefix(segs, 0u64),
         CoreExpr.Field { target, field } => "${hint_path(m, target)}.${field}",
         CoreExpr.Call { callee, args, .. } => {
             if args.len == 1u32 && hint_path(m, callee) == "Array.len" {
@@ -39,14 +31,12 @@ fn hint_literal(m: view CoreModule, id: CoreId) -> Option<i64> {
     match m.exprs[id.raw.to_u64()] {
         CoreExpr.LitInt { raw } => {
             let n = 0i64
-            let i = 0u64
-            while i < raw.len() {
+            for i in 0..raw.len() {
                 let c = raw.byte(i)
                 if c != 95u8 {
                     if c < 48u8 || c > 57u8 || n > 900719925474099i64 { return .None }
                     n = n * 10i64 + (c - 48u8).to_i64()
                 }
-                i = i + 1u64
             }
             if n > 9007199254740991i64 { return .None }
             .Some(n)
@@ -59,56 +49,46 @@ fn hint_literal(m: view CoreModule, id: CoreId) -> Option<i64> {
 }
 
 fn collect_bounds(m: view CoreModule, id: CoreId, prefix: view str, mut limits: std.Map<str, SampleBounds>) {
-    match m.exprs[id.raw.to_u64()] {
-        CoreExpr.Binary { op, left, right } => {
-            if op == taut_syntax.BinOp.And {
-                collect_bounds(m, left, prefix, mut limits)
-                collect_bounds(m, right, prefix, mut limits)
-                return
-            }
-            let reversed = false
-            let n = match hint_literal(m, right) {
-                .Some(v) => v,
-                .None => {
-                    reversed = true
-                    match hint_literal(m, left) { .Some(v) => v, .None => return }
-                },
-            }
-            let path = hint_path(m, if reversed { right } else { left })
-            if path.len() == 0u64 { return }
-            let key = if prefix.len() > 0u64 && path.starts_with("self.") { "${prefix}${path[4u64..path.len()]}" } else { path }
-            let b = match limits.get_view_str(key) { .Some(v) => SampleBounds { lo: v.lo, hi: v.hi }, .None => open_bounds() }
-            if op == taut_syntax.BinOp.Eq { b.lo = n; b.hi = n }
-            if op == taut_syntax.BinOp.LtEq || op == taut_syntax.BinOp.GtEq || op == taut_syntax.BinOp.Lt || op == taut_syntax.BinOp.Gt {
-                let extra = if op == taut_syntax.BinOp.Lt || op == taut_syntax.BinOp.Gt { 1i64 } else { 0i64 }
-                if (op == taut_syntax.BinOp.Lt || op == taut_syntax.BinOp.LtEq) != reversed {
-                    if n - extra < b.hi { b.hi = n - extra }
-                } else if n + extra > b.lo { b.lo = n + extra }
-            }
-            limits.insert(key, b)
-        },
-        _ => {},
+    if m.exprs[id.raw.to_u64()] is CoreExpr.Binary { op, left, right } {
+        if op == taut_syntax.BinOp.And {
+            collect_bounds(m, left, prefix, mut limits)
+            collect_bounds(m, right, prefix, mut limits)
+            return
+        }
+        let reversed = false
+        let n = match hint_literal(m, right) {
+            .Some(v) => v,
+            .None => {
+                reversed = true
+                match hint_literal(m, left) { .Some(v) => v, .None => return }
+            },
+        }
+        let path = hint_path(m, if reversed { right } else { left })
+        if path.len() == 0u64 { return }
+        let key = if prefix.len() > 0u64 && path.starts_with("self.") { "${prefix}${path[4u64..path.len()]}" } else { path }
+        let b = match limits.get_view_str(key) { .Some(v) => SampleBounds { lo: v.lo, hi: v.hi }, .None => open_bounds() }
+        if op == taut_syntax.BinOp.Eq { b.lo = n; b.hi = n }
+        if op == taut_syntax.BinOp.LtEq || op == taut_syntax.BinOp.GtEq || op == taut_syntax.BinOp.Lt || op == taut_syntax.BinOp.Gt {
+            let extra = if op == taut_syntax.BinOp.Lt || op == taut_syntax.BinOp.Gt { 1i64 } else { 0i64 }
+            if (op == taut_syntax.BinOp.Lt || op == taut_syntax.BinOp.LtEq) != reversed {
+                if n - extra < b.hi { b.hi = n - extra }
+            } else if n + extra > b.lo { b.lo = n + extra }
+        }
+        limits.insert(key, b)
     }
 }
 
 fn struct_bounds(rt: view Interp, ty: taut_typecheck.TypeId, path: view str, depth: u32, mut limits: std.Map<str, SampleBounds>) {
     if depth > 8u32 { return }
-    match rt.env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Struct { def, .. } => {
-            let idx = match rt.find_struct_by_def(def.raw) { .Some(v) => v, .None => return }
-            let s = rt.structs[idx]
-            let i = 0u64
-            while i < s.invariants.len() {
-                collect_bounds(rt.modules[s.mod_idx.to_u64()], s.invariants[i], path, mut limits)
-                i = i + 1u64
-            }
-            i = 0u64
-            while i < s.field_names.len() {
-                struct_bounds(rt, s.field_types[i], "${path}.${s.field_names[i]}", depth + 1u32, mut limits)
-                i = i + 1u64
-            }
-        },
-        _ => {},
+    if rt.env.pool.kind(ty) is taut_typecheck.TypeKind.Struct { def, .. } {
+        let idx = match rt.find_struct_by_def(def.raw) { .Some(v) => v, .None => return }
+        let s = rt.structs[idx]
+        for i in 0..s.invariants.len() {
+            collect_bounds(rt.modules[s.mod_idx.to_u64()], s.invariants[i], path, mut limits)
+        }
+        for i in 0..s.field_names.len() {
+            struct_bounds(rt, s.field_types[i], "${path}.${s.field_names[i]}", depth + 1u32, mut limits)
+        }
     }
 }
 
@@ -116,15 +96,11 @@ fn rule_bounds(rt: view Interp, mi: u32, fi: u32) -> std.Map<str, SampleBounds> 
     let m = rt.modules[mi.to_u64()]
     let f = m.fns[fi.to_u64()]
     let limits: std.Map<str, SampleBounds> = std.Map.new()
-    let i = 0u64
-    while i < f.params.len() {
+    for i in 0..f.params.len() {
         struct_bounds(rt, f.param_tys[i], f.params[i], 0u32, mut limits)
-        i = i + 1u64
     }
-    let j = 0u32
-    while j < f.req_clauses.len {
+    for j in 0..f.req_clauses.len {
         collect_bounds(m, m.id_at(f.req_clauses, j), "", mut limits)
-        j = j + 1u32
     }
     limits
 }
@@ -169,8 +145,7 @@ fn partition_sum(m: view CoreModule, f: view CoreFn, id: CoreId, mut vp: ValPool
             let names: Vec<str> = Vec.new()
             if !sum_binders(m, left, mut names) || names.len() < 2u64 { return }
             let word = seed
-            let i = 0u64
-            while i < names.len() {
+            for i in 0..names.len() {
                 let j = 0u64
                 while j < f.params.len() && f.params[j] != names[i] { j = j + 1u64 }
                 if j >= args.len() || !(vp.vals[args[j].raw.to_u64()] is Value.Int53) { return }
@@ -178,7 +153,6 @@ fn partition_sum(m: view CoreModule, f: view CoreFn, id: CoreId, mut vp: ValPool
                 let part = if i + 1u64 == names.len() { n } else { (word % (n.to_u64() + 1u64)).to_i64() }
                 args[j] = vp.mk_int(part)
                 n = n - part
-                i = i + 1u64
             }
         },
         _ => {},

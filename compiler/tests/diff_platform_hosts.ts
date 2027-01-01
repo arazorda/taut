@@ -156,25 +156,21 @@ function checkRecipe() {
   assert.equal(r.status, 0, r.stdout + r.stderr);
 }
 
-async function main() {
-  try {
-    for (const mod of ["Std.Clipboard", "Std.Router", "Std.Storage"]) {
-      const wrong = build(["check", "--stdin", "--json"], "module Bad\nrealm server\nimport " + mod + "\n");
-      assert.equal(wrong.status, 1, mod + wrong.stdout);
-      assert.match(wrong.stdout, /Realm/);
-    }
-    checkRecipe();
-    const project = join(root, "compiler/tests/fixtures/hosts");
-    for (const linked of [false, true]) {
-      const dir = join(tmp, linked ? "linked" : "dist");
-      const r = build(["build", "--js", "--no-cache", "--opt",
-        ...(linked ? ["--link-runtime"] : []), "--out", dir, project]);
-      assert.equal(r.status, 0, r.stdout + r.stderr);
-      await server(dir);
-      await client(dir);
-    }
-    await spa();
-    console.log("PASS platform hosts and GET routes");
-  } finally { rmSync(tmp, { recursive: true, force: true }); }
-}
-main().catch(e => { console.error(e); process.exitCode = 1; });
+try {
+  for (const mod of ["Std.Clipboard", "Std.Router", "Std.Storage"]) {
+    const wrong = build(["check", "--stdin", "--json"], "module Bad\nrealm server\nimport " + mod + "\n");
+    assert.equal(wrong.status, 1, mod + wrong.stdout);
+    assert.match(wrong.stdout, /Realm/);
+  }
+  checkRecipe();
+  const project = join(root, "compiler/tests/fixtures/hosts");
+  for (const linked of [false, true]) {
+    const dir = join(tmp, linked ? "linked" : "dist");
+    const r = build(["build", "--js", "--no-cache", "--opt",
+      ...(linked ? ["--link-runtime"] : []), "--out", dir, project]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    await server(dir);
+    await client(dir);
+  }
+  await spa();
+} finally { rmSync(tmp, { recursive: true, force: true }); }

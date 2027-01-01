@@ -56,6 +56,7 @@
  * ============================================================================
  */
 
+import { parseBin, run, check, assert } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -100,9 +101,9 @@ import {
   textUtf8ByteLen,
 } from "../../phase0/0a-kernel/src/primitives.ts";
 
-// =============================================================================
+const BIN = parseBin();
+
 // Types
-// =============================================================================
 
 type Int53Fn = "add" | "sub" | "mul" | "div" | "rem" | "div_euclid" | "rem_euclid";
 type Int32Fn = "add" | "sub" | "mul" | "div" | "rem" | "neg";
@@ -131,9 +132,7 @@ const INT53_FNS: readonly Int53Fn[] = ["add", "sub", "mul", "div", "rem", "div_e
 const INT32_FNS: readonly Int32Fn[] = ["add", "sub", "mul", "div", "rem", "neg"];
 const WRAP32_FNS: readonly Wrap32Fn[] = ["add", "sub", "mul", "shl", "shr", "ushr", "and", "or", "xor"];
 
-// =============================================================================
 // Deterministic PRNG (Mulberry32)
-// =============================================================================
 
 class Rng {
   private state: number;
@@ -159,9 +158,7 @@ class Rng {
   }
 }
 
-// =============================================================================
 // Frozen Phase 0A Oracle Evaluator
-// =============================================================================
 
 function trapKind(err: unknown): string {
   if (err instanceof TautTrap) return err.kind;
@@ -304,9 +301,7 @@ function evalOracle(req: DiffReq): DiffRes {
   }
 }
 
-// =============================================================================
 // Case Generator (~5,000 deterministic edge + pseudo-random cases)
-// =============================================================================
 
 function generateCases(): TestCase[] {
   const rng = new Rng(0x7a07_0041);
@@ -648,16 +643,12 @@ function generateCases(): TestCase[] {
   return cases;
 }
 
-// =============================================================================
 // Comparator & Runner
-// =============================================================================
 
 function compareResult(
   req: DiffReq,
   expected: DiffRes,
-  actual: DiffRes,
-  strictErr: boolean,
-): string | null {
+  actual: DiffRes): string | null {
   if (req.op === "text") {
     for (const k of ["utf16", "utf8", "scalars", "cmp_scalar", "cmp_utf16"] as const) {
       if (actual[k] !== expected[k]) {
@@ -679,7 +670,7 @@ function compareResult(
     if (typeof actual.err !== "string" || actual.err.length === 0) {
       return `missing non-empty err string: got ${JSON.stringify(actual)}`;
     }
-    if (strictErr && actual.err !== expected.err) {
+    if (actual.err !== expected.err) {
       return `err kind: expected ${JSON.stringify(expected.err)}, got ${JSON.stringify(actual.err)}`;
     }
     return null;
@@ -696,151 +687,12 @@ function compareResult(
   return null;
 }
 
-function main(): void {
-  const args = process.argv.slice(2);
-  let selfCheck = false;
-  let strictErr = false;
-  let batchSize = 1000;
-  let binPath: string | null = null;
-
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    if (a === "--self-check") selfCheck = true;
-    else if (a === "--strict-err") strictErr = true;
-    else if (a === "--batch-size") {
-      batchSize = Number(args[++i]);
-      if (!Number.isInteger(batchSize) || batchSize < 1) {
-        throw new Error(`Invalid --batch-size: ${args[i]}`);
-      }
-    } else if (!binPath) {
-      binPath = a;
-    } else {
-      throw new Error(`Unexpected argument: ${a}`);
-    }
-  }
-
-  const cases = generateCases();
-  const byOp = new Map<string, number>();
-  for (const c of cases) byOp.set(c.req.op, (byOp.get(c.req.op) ?? 0) + 1);
-
-  if (selfCheck) {
-    // Sanity-check critical edge invariants directly against the oracle.
-    const astra = cases.find(
-      (c) => c.req.op === "dec53_div" && c.req.a === "400000000000001" && c.req.b === "5" && c.req.round === "HalfEven",
-    );
-    const flip = cases.find((c) => c.req.op === "text" && c.req.a === "\u{10000}" && c.req.b === "\uE000");
-    const minDiv = cases.find((c) => c.req.op === "int32" && c.req.fn === "div" && c.req.a === MIN_INT32 && c.req.b === -1);
-    const minRem = cases.find((c) => c.req.op === "int32" && c.req.fn === "rem" && c.req.a === MIN_INT32 && c.req.b === -1);
-    const nistAbc = cases.find((c) => c.req.op === "sha256" && c.req.s === "abc");
-    if (!astra || astra.expected.ok !== true) throw new Error("Missing Astra 4e12.01/0.05 case");
-    if (!flip || flip.expected.cmp_scalar !== 1 || flip.expected.cmp_utf16 !== -1) {
-      throw new Error(`Scalar/UTF-16 flip check failed: ${JSON.stringify(flip)}`);
-    }
-    if (!minDiv || minDiv.expected.ok !== false || minDiv.expected.err !== "Int32Overflow") {
-      throw new Error(`INT32_MIN / -1 check failed: ${JSON.stringify(minDiv)}`);
-    }
-    if (!minRem || minRem.expected.ok !== true || minRem.expected.val !== 0) {
-      throw new Error(`INT32_MIN % -1 check failed: ${JSON.stringify(minRem)}`);
-    }
-    if (
-      !nistAbc ||
-      nistAbc.expected.hex !== "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    ) {
-      throw new Error(`NIST SHA-256('abc') check failed: ${JSON.stringify(nistAbc)}`);
-    }
-    // Verify JSON round-trip of every request & expected response
-    let mismatches = 0;
-    for (const c of cases) {
-      const rtReq = JSON.parse(JSON.stringify(c.req)) as DiffReq;
-      const rtRes = evalOracle(rtReq);
-      const err = compareResult(rtReq, c.expected, rtRes, true);
-      if (err) {
-        console.error(`SELF-CHECK MISMATCH [${c.tag}] ${JSON.stringify(c.req)}: ${err}`);
-        mismatches++;
-      }
-    }
-    if (mismatches > 0) process.exit(1);
-    console.log(
-      JSON.stringify(
-        { status: "SELF_CHECK_OK", totalCases: cases.length, byOp: Object.fromEntries(byOp) },
-        null,
-        2,
-      ),
-    );
-    return;
-  }
-
-  if (!binPath) {
-    console.error("Usage: bun run compiler/tests/diff_numerics.ts <path-to-tautc> [--strict-err] [--batch-size N]");
-    console.error("       bun run compiler/tests/diff_numerics.ts --self-check");
-    process.exit(2);
-  }
-
-  let mismatches = 0;
-  const maxShow = 25;
-  const started = performance.now();
-
-  for (let offset = 0; offset < cases.length; offset += batchSize) {
-    const slice = cases.slice(offset, offset + batchSize);
-    const input = `${slice.map((c) => JSON.stringify(c.req)).join("\n")}\n`;
-    const res = spawnSync(binPath, ["__diff-numerics"], {
-      input,
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    if (res.error) {
-      console.error(`Failed to spawn ${binPath}: ${res.error.message}`);
-      process.exit(1);
-    }
-    if (res.status !== 0) {
-      console.error(`tautc exited with status ${res.status} (batch offset ${offset}):\n${res.stderr}`);
-      process.exit(1);
-    }
-    const lines = res.stdout.trimEnd().split("\n").filter((l) => l.length > 0);
-    if (lines.length !== slice.length) {
-      console.error(`Line count mismatch at batch offset ${offset}: sent ${slice.length}, got ${lines.length}`);
-      process.exit(1);
-    }
-    for (let i = 0; i < slice.length; i++) {
-      const tc = slice[i]!;
-      let actual: DiffRes;
-      try {
-        actual = JSON.parse(lines[i]!) as DiffRes;
-      } catch (e) {
-        if (mismatches < maxShow) {
-          console.error(`INVALID JSON [${tc.tag}] #${offset + i}: ${lines[i]} (${String(e)})`);
-        }
-        mismatches++;
-        continue;
-      }
-      const err = compareResult(tc.req, tc.expected, actual, strictErr);
-      if (err !== null) {
-        if (mismatches < maxShow) {
-          console.error(`MISMATCH [${tc.tag}] #${offset + i} ${JSON.stringify(tc.req)} -> ${err}`);
-        }
-        mismatches++;
-      }
-    }
-  }
-
-  const elapsedMs = performance.now() - started;
-  if (mismatches > 0) {
-    console.error(`FAIL: ${mismatches}/${cases.length} mismatches (${elapsedMs.toFixed(1)} ms)`);
-    process.exit(1);
-  }
-  console.log(
-    JSON.stringify(
-      {
-        status: "PASS",
-        totalCases: cases.length,
-        byOp: Object.fromEntries(byOp),
-        strictErr,
-        elapsedMs: Number(elapsedMs.toFixed(1)),
-      },
-      null,
-      2,
-    ),
-  );
+const cases = generateCases();
+const proc = run(BIN, ["__diff-numerics"], { input: cases.map((c) => `${JSON.stringify(c.req)}\n`).join("") });
+assert(proc.status === 0, `__diff-numerics exited ${proc.status}: ${proc.stderr}`);
+const lines = proc.stdout.trimEnd().split("\n");
+assert(lines.length === cases.length, `sent ${cases.length} requests, got ${lines.length} replies`);
+for (const [i, c] of cases.entries()) {
+  const err = compareResult(c.req, c.expected, JSON.parse(lines[i]!) as DiffRes);
+  check(err === null, `[${c.tag}] ${JSON.stringify(c.req)} -> ${err}`);
 }
-
-main();

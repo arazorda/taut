@@ -1,0 +1,212 @@
+namespace taut_cache
+
+// What a build tells its users: `package.json`, `_taut_artifacts.json`, the host surface summary and
+// the `--json` report.
+
+/// One built module as its importers see it.
+@derive(bind.Pack)
+pub struct BuiltModule {
+    pub name: str,
+    /// Taut declarations that the module offers.
+    pub exports: Vec<str>,
+    /// Names that `<Mod>.mjs` really exports.
+    pub js_exports: Vec<str>,
+    /// `(function, parameter index, largest length)`.
+    pub hoisted_len_caps: Vec<(str, u32, str)>,
+}
+
+pub struct IncrementalBuildResult {
+    pub ok: bool,
+    pub diagnostics: Vec<taut_typecheck.DeclDiag>,
+    pub modules: Vec<BuiltModule> = [],
+    /// Empty when the build ran without a cache.
+    pub cache_dir: str = "",
+    pub recompiled_modules: Vec<str> = [],
+    pub skipped_modules: Vec<str> = [],
+    pub elapsed_ms: u64 = 0,
+    pub artifacts_file: str = "",
+    pub host_surfaces: Vec<str> = [],
+}
+
+fn json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+fn json_strs(items: view Vec<str>, separator: str) -> str {
+    std.text.join([json_str(s) for s in items], separator)
+}
+
+/// Body of a pretty-printed object or array whose entries start on their own lines.
+fn json_block(entries: view Vec<str>) -> str {
+    if entries.len() == 0 { "" } else { "${std.text.join(entries, ",")}\n  " }
+}
+
+pub fn emit_package_json_bytes_ex(pkg_name: view str, mod_names: view Vec<str>, include_ui_runtime: bool) -> std.bytes.Bytes {
+    let names = [name.clone() for name in mod_names if !name.starts_with("_")]
+    names.sort()
+    if include_ui_runtime { names.push("_taut_ui") }
+    let entries: Vec<str> = []
+    for name in names {
+        entries.push("\n    \"./${name}\": {\n      \"types\": \"./${name}.d.mts\",\n      \"import\": \"./${name}.mjs\"\n    }")
+    }
+    let title = json_str(if pkg_name == "" { "taut-app" } else { pkg_name.to_owned() })
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"name\": ${title},\n  \"type\": \"module\",\n  \"sideEffects\": false,\n")
+    out.push_str("  \"exports\": {${json_block(entries)}}\n}\n")
+    out
+}
+
+/// Package name for an output directory: its own name, or its parent's when it is called `dist`.
+fn package_name_of(out_dir: str) -> str {
+    let dir = std.path.normalize(out_dir)
+    let name = std.path.file_name(dir) ?? ""
+    if name == "dist" { name = std.path.file_name(std.path.parent(dir) ?? "") ?? name }
+    if name == "" || name == "." { "taut-app" } else { name }
+}
+
+fn push_host_line(mut lines: Vec<str>, move names: Vec<str>, topic: str) {
+    if names.len() == 0 { return }
+    names.sort()
+    names.dedup()
+    lines.push("host: ${std.text.join(names, ", ")} (docs: tautc docs ${topic})")
+}
+
+/// One line per kind of host integration that the build offers, such as
+/// `host: heroSsr, __tautSsrMeta (docs: tautc docs ssr)`.
+fn host_surface_lines(modules: view Vec<BuiltModule>, requested: view Vec<str>) -> Vec<str> {
+    let ssr: Vec<str> = []
+    let page: Vec<str> = []
+    let http: Vec<str> = []
+    for m in modules {
+        if taut_core.is_std_namespace(m.name) { continue }
+        for name in m.js_exports {
+            if name == "__tautSsrMeta" || (name.ends_with("Ssr") && name != "Ssr") {
+                ssr.push(name.clone())
+            } else if (name.ends_with("Block") && name != "Block")
+                || name.starts_with("mount")
+                || name.starts_with("register")
+                || (name.starts_with("create") && name.ends_with("Controller"))
+            {
+                page.push(name.clone())
+            } else if name == "__tautHttpRoutes" || name == "__tautAuthVerifiers" || name == "__tautRemoteHandlers" {
+                http.push(name.clone())
+            }
+        }
+    }
+    if requested.contains("ssr") && ssr.len() == 0 { ssr.push(rt_file("ssr")) }
+    if requested.contains("hydrate") { ssr.push(rt_file("hydrate")) }
+    if requested.contains("http_server") && http.len() == 0 { http.push(rt_file("http_server")) }
+    let browser: Vec<str> = ["router", "storage", "sse_client", "dom", "ui"]
+    let runtime = [rt_file(id) for id in requested if browser.contains(id)]
+    let lines: Vec<str> = []
+    push_host_line(mut lines, move ssr, "ssr")
+    push_host_line(mut lines, move page, "browser")
+    push_host_line(mut lines, move http, "http")
+    push_host_line(mut lines, move runtime, "browser")
+    lines
+}
+
+pub fn format_host_surface_summary(res: view IncrementalBuildResult) -> str {
+    std.text.join(["${line}\n" for line in res.host_surfaces], "")
+}
+
+/// The runtime files of a finished build.
+struct RuntimeOutputs {
+    mask: u64,
+    requested: Vec<str>,
+    link: bool,
+    /// Name of the linked runtime; `""` when units are separate files or none is needed.
+    linked_fname: str,
+}
+
+fn runtime_artifact_json(
+    id: str,
+    rt: view RuntimeOutputs,
+    out_dir: str,
+    std_snap: view Option<taut_core.StdSnapshot>,
+) -> str needs { std.sys.Fs } {
+    let requested = rt.requested.contains(id)
+    let linked = rt.linked_fname != ""
+    let file = if linked && !requested { rt.linked_fname.clone() } else { rt_file(id) }
+    let dts = "_taut_${id}.d.ts"
+    if !(std.sys.Fs.exists("${out_dir}/${dts}") ?? false) { dts = "" }
+    let fields: Vec<str> = ["\"file\": \"${file}\"", "\"dts\": \"${dts}\"", "\"requested\": ${requested}"]
+    if linked {
+        fields.push("\"linked_bundle\": \"${rt.linked_fname}\"")
+        fields.push("\"linked_namespace\": \"_u$$${id}\"")
+        fields.push("\"forwarding\": ${requested}")
+        fields.push("\"exports\": [${json_strs(rt_exports(id, std_snap), ", ")}]")
+    }
+    "\n    \"${id}\": {\n      ${std.text.join(fields, ",\n      ")}\n    }"
+}
+
+/// `_taut_artifacts.json`: every emitted module, runtime unit and host surface.
+fn artifacts_json(
+    out_dir: str,
+    modules: view Vec<BuiltModule>,
+    rt: view RuntimeOutputs,
+    host_surfaces: view Vec<str>,
+    std_snap: view Option<taut_core.StdSnapshot>,
+) -> str needs { std.sys.Fs } {
+    let sorted = modules.to_owned()
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    let module_entries: Vec<str> = []
+    for m in sorted {
+        let files = "\"file\": \"${m.name}.mjs\",\n      \"dts\": \"${m.name}.d.ts\",\n      \"dmts\": \"${m.name}.d.mts\""
+        let exports = json_strs(m.js_exports, ", ")
+        module_entries.push("\n    \"${m.name}\": {\n      ${files},\n      \"exports\": [${exports}]\n    }")
+    }
+    let ids: Vec<str> = []
+    for (id, js_bit, _) in RT_UNITS {
+        if (rt.mask & js_bit) != 0 || (js_bit == RT_CORE && !rt.link) { ids.push(id.clone()) }
+    }
+    ids.sort()
+    let unit_entries = [runtime_artifact_json(id, rt, out_dir, std_snap) for id in ids]
+    let surface_entries = ["\n    ${json_str(line)}" for line in host_surfaces]
+    let out = "{\n  \"format_version\": 1,\n  \"link_runtime\": ${rt.link},\n  \"linked_runtime\": \"${rt.linked_fname}\",\n"
+    out.push("  \"modules\": {${json_block(module_entries)}},\n")
+    out.push("  \"runtime\": {${json_block(unit_entries)}},\n")
+    out.push("  \"host_surfaces\": [${json_block(surface_entries)}]\n}\n")
+    out
+}
+
+pub fn dump_incremental_build_json(res: IncrementalBuildResult, out_dir: view str, runtime_check_specs: bool) -> str {
+    dump_incremental_build_json_opt(res, out_dir, runtime_check_specs, false, "")
+}
+
+@inline(never)
+pub fn dump_incremental_build_json_opt(
+    res: IncrementalBuildResult,
+    out_dir: view str,
+    runtime_check_specs: bool,
+    include_opt_fields: bool,
+    opt_mode_label: view str,
+) -> str {
+    let modules: Vec<str> = []
+    for m in res.modules {
+        let caps: Vec<str> = []
+        for (fn_name, param_idx, max_len) in m.hoisted_len_caps {
+            caps.push("{\"fn\":${json_str(fn_name)},\"param_idx\":${param_idx},\"max_len\":${max_len}}")
+        }
+        let files = "\"file\":\"${m.name}.mjs\",\"dts_file\":\"${m.name}.d.ts\",\"map_file\":\"${m.name}.mjs.map\""
+        let exports = json_strs(m.exports, ",")
+        modules.push("{\"name\":\"${m.name}\",${files},\"exports\":[${exports}],\"hoisted_len_caps\":[${std.text.join(caps, ",")}]}")
+    }
+    let diagnostics: Vec<str> = []
+    for d in res.diagnostics {
+        let place = "\"file\":${json_str(d.file)},\"line\":${d.line},\"col\":${d.col}"
+        diagnostics.push("{\"code\":${json_str(d.code)},${place},\"message\":${json_str(d.message)}}")
+    }
+    let out = "{\"ok\":${res.ok},\"out_dir\":${json_str(out_dir)},\"runtime_check_specs\":${runtime_check_specs}"
+    if include_opt_fields { out.push(",\"opt_mode\":${json_str(opt_mode_label)}") }
+    out.push(",\"cache_dir\":${json_str(res.cache_dir)},\"cache_enabled\":${res.cache_dir != ""}")
+    out.push(",\"cache_hits\":${res.skipped_modules.len()},\"cache_misses\":${res.recompiled_modules.len()}")
+    out.push(",\"recompiled_modules\":[${json_strs(res.recompiled_modules, ",")}]")
+    out.push(",\"skipped_modules\":[${json_strs(res.skipped_modules, ",")}]")
+    out.push(",\"elapsed_ms\":${res.elapsed_ms},\"artifacts_file\":${json_str(res.artifacts_file)}")
+    out.push(",\"host_surfaces\":[${json_strs(res.host_surfaces, ",")}]")
+    out.push(",\"modules\":[${std.text.join(modules, ",")}],\"diagnostics\":[${std.text.join(diagnostics, ",")}]}")
+    out
+}

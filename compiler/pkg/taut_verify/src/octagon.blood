@@ -1,382 +1,159 @@
 namespace taut_verify
 
-// Taut Phase 2 — Sound In-Process Octagon / Difference-Bound Matrix (DBM) Prover.
-// Implements Miné's (2006) Octagon abstract domain over signed doubled variables:
+// A quick prover for range claims: Miné's (2006) octagon domain over signed doubled variables.
 //   index `2*i` represents `+v_i`, index `2*i + 1` represents `-v_i`.
 // Matrix entry `(p, q)` stores an upper bound `c` for `v'_p - v'_q <= c`.
 //
-// Soundness guarantee:
-//   - All arithmetic uses explicit overflow-checked `i64` operations (no trapping, no wrapping).
-//   - Overflow during constraint insertion drops only that constraint (loosening the octagon,
-//     which is strictly sound — never produces a false `Proved`).
-//   - Overflow during closure simply skips that tightening step (also strictly sound).
-//   - Negative odd sums in strengthening use exact `floor(s / 2)` (never truncating toward zero).
+// Overflow is never wrapped. A constraint or a tightening step that overflows is dropped, which only
+// loosens the octagon and can never prove a false claim. Halving an odd sum rounds down.
 
-@derive(std.Eq, Copy)
-pub enum OctResult {
-    Proved,
-    Unknown,
+const OCT_MAX_VARS: u64 = 24u64
+const OCT_DIM: u64 = OCT_MAX_VARS * 2u64
+/// The entry of a pair without a known bound.
+const OCT_INF: i64 = 9223372036854775807i64
+/// Doubling a literal up to this size, or the next one, cannot overflow.
+const OCT_LITERAL_MAX: i64 = 4611686018427387902i64
+
+struct Octagon {
+    m: Vec<i64>,
+    /// Integer terms that are not literals, by their SMT text.
+    vars: std.Map<str, u64>,
 }
 
 @derive(Copy)
-priv struct OctVal {
-    inf: bool,
-    v: i64,
+enum OctTerm {
+    Literal(i64),
+    Var(u64),
+    Untracked,
 }
 
-priv fn oct_inf() -> OctVal {
-    OctVal { inf: true, v: 0i64 }
-}
-
-priv fn oct_fin(v: i64) -> OctVal {
-    OctVal { inf: false, v }
-}
-
-priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
-    if b > 0i64 && a > 9223372036854775807i64 - b {
-        return Option.None
+/// Whether the range claim `claim` follows from `facts` and `more` alone.
+/// Contradictory facts prove nothing here, so that vacuity stays visible.
+fn octagon_proves(pool: SmtPool, facts: [SmtExpr], more: [SmtExpr], claim: SmtExpr) -> bool {
+    let o = Octagon {
+        m: [if i % (OCT_DIM + 1u64) == 0u64 { 0i64 } else { OCT_INF } for i in 0..(OCT_DIM * OCT_DIM)],
+        vars: std.Map.new(),
     }
-    if b < 0i64 && a < (-9223372036854775807i64 - 1i64) - b {
-        return Option.None
-    }
-    Option.Some(a + b)
+    for e in facts { o.assume(pool, e) }
+    for e in more { o.assume(pool, e) }
+    o.close() && o.entails(pool, claim)
 }
 
-priv fn checked_neg_i64(a: i64) -> Option<i64> {
-    if a == (-9223372036854775807i64 - 1i64) {
-        return Option.None
-    }
-    Option.Some(-a)
-}
-
-priv fn checked_mul2_i64(a: i64) -> Option<i64> {
-    if a > 4611686018427387903i64 || a < -4611686018427387904i64 {
-        return Option.None
-    }
-    Option.Some(a * 2i64)
-}
-
-/// Exact mathematical floor division by 2: `floor(s / 2)`.
-priv fn floor_div2_i64(s: i64) -> i64 {
-    if s >= 0i64 || (s % 2i64) == 0i64 {
-        s / 2i64
-    } else {
-        (s / 2i64) - 1i64
+fn Octagon.assume(mut o: Octagon, pool: SmtPool, e: SmtExpr) {
+    if pool.nodes[e.raw.to_u64()] is SmtNode.App { op, arg_start, arg_len } {
+        let at = arg_start.to_u64()
+        if op == "and" {
+            for i in at..(at + arg_len.to_u64()) { o.assume(pool, pool.expr_args[i]) }
+        } else if arg_len == 2u32 && (op == "<=" || op == ">=" || op == "<" || op == ">" || op == "=") {
+            let a = o.term(pool, pool.expr_args[at], true)
+            let b = o.term(pool, pool.expr_args[at + 1u64], true)
+            if op != ">=" && op != ">" { o.assume_le(a, b, op == "<") }
+            if op != "<=" && op != "<" { o.assume_le(b, a, op == ">") }
+        }
     }
 }
 
-priv fn oct_add(a: OctVal, b: OctVal) -> OctVal {
-    if a.inf || b.inf { return oct_inf() }
-    match checked_add_i64(a.v, b.v) {
-        Option.Some(s) => oct_fin(s),
-        Option.None => oct_inf(),
+fn Octagon.assume_le(mut o: Octagon, a: OctTerm, b: OctTerm, strict: bool) {
+    if oct_bound(a, b, strict) is .Some((row, col, max)) {
+        for idx in [row * OCT_DIM + col, (col ^ 1u64) * OCT_DIM + (row ^ 1u64)] {
+            if max < o.m[idx] { o.m[idx] = max }
+        }
     }
 }
 
-priv fn oct_min(a: OctVal, b: OctVal) -> OctVal {
-    if a.inf { return b }
-    if b.inf { return a }
-    if b.v < a.v { b } else { a }
-}
-
-priv fn oct_le_val(a: OctVal, c: i64) -> bool {
-    !a.inf && a.v <= c
-}
-
-pub struct Octagon {
-    num_vars: u32,
-    dim: u32,
-    m: Vec<OctVal>,
-    dirty: bool,
-    unsat: bool,
-}
-
-pub fn Octagon.new(num_vars: u32) -> Octagon {
-    let dim = num_vars * 2u32
-    let total = dim.to_u64() * dim.to_u64()
-    let m: Vec<OctVal> = Vec.with_capacity(total)
-    let i: u32 = 0u32
-    while i < dim {
-        let j: u32 = 0u32
-        while j < dim {
-            if i == j {
-                m.push(oct_fin(0i64))
-            } else {
-                m.push(oct_inf())
+fn Octagon.entails(mut o: Octagon, pool: SmtPool, claim: SmtExpr) -> bool {
+    if pool.nodes[claim.raw.to_u64()] is SmtNode.App { op, arg_start, arg_len } {
+        let at = arg_start.to_u64()
+        if op == "and" {
+            for i in at..(at + arg_len.to_u64()) {
+                if !o.entails(pool, pool.expr_args[i]) { return false }
             }
-            j = j + 1u32
+            return arg_len > 0u32
         }
-        i = i + 1u32
+        if arg_len != 2u32 { return false }
+        let a = o.term(pool, pool.expr_args[at], false)
+        let b = o.term(pool, pool.expr_args[at + 1u64], false)
+        let bound: Option<(u64, u64, i64)> = match op {
+            "<=" => oct_bound(a, b, false),
+            ">=" => oct_bound(b, a, false),
+            "<" => oct_bound(a, b, true),
+            ">" => oct_bound(b, a, true),
+            _ => .None,
+        }
+        if bound is .Some((row, col, max)) && o.m[row * OCT_DIM + col] != OCT_INF {
+            let known = o.m[row * OCT_DIM + col]
+            // Strict claims about two variables are left to the solver.
+            return if (row ^ 1u64) != col { op.len() == 2u64 && known <= max } else { floor_half(known) * 2i64 <= max }
+        }
     }
-    Octagon {
-        num_vars,
-        dim,
-        m,
-        dirty: false,
-        unsat: false,
-    }
+    false
 }
 
-priv fn oct_idx(dim: u32, r: u32, c: u32) -> u64 {
-    r.to_u64() * dim.to_u64() + c.to_u64()
-}
-
-priv fn tighten(mut o: Octagon, r: u32, c: u32, val: i64) {
-    let idx = oct_idx(o.dim, r, c)
-    let cur = o.m[idx]
-    if cur.inf || val < cur.v {
-        o.m[idx] = oct_fin(val)
-        o.dirty = true
-    }
-}
-
-/// Constrains `x <= c`.
-pub fn Octagon.add_le_const(mut o: Octagon, x: u32, c: i64) {
-    if x >= o.num_vars { return }
-    match checked_mul2_i64(c) {
-        Option.Some(c2) => tighten(mut o, x * 2u32, x * 2u32 + 1u32, c2),
-        Option.None => {},
+/// The matrix entry that `a <= b` (or `a < b`) bounds, and its bound.
+fn oct_bound(a: OctTerm, b: OctTerm, strict: bool) -> Option<(u64, u64, i64)> {
+    let slack = if strict { -1i64 } else { 0i64 }
+    match (a, b) {
+        (.Var(x), .Var(y)) => .Some((x * 2u64, y * 2u64, slack)),
+        (.Var(x), .Literal(n)) => .Some((x * 2u64, x * 2u64 + 1u64, (n + slack) * 2i64)),
+        (.Literal(n), .Var(y)) => .Some((y * 2u64 + 1u64, y * 2u64, (slack - n) * 2i64)),
+        _ => .None,
     }
 }
 
-/// Constrains `x >= c` (i.e. `-x <= -c`).
-pub fn Octagon.add_ge_const(mut o: Octagon, x: u32, c: i64) {
-    if x >= o.num_vars { return }
-    match checked_neg_i64(c) {
-        Option.Some(nc) => {
-            match checked_mul2_i64(nc) {
-                Option.Some(nc2) => tighten(mut o, x * 2u32 + 1u32, x * 2u32, nc2),
-                Option.None => {},
+/// Reads an integer term. With `track`, a new term becomes a variable while there is room.
+fn Octagon.term(mut o: Octagon, pool: SmtPool, e: SmtExpr, track: bool) -> OctTerm {
+    let text = serialize_expr(pool, e)
+    if parse_smt_i64(text) is .Some(n) {
+        return if n >= -OCT_LITERAL_MAX && n <= OCT_LITERAL_MAX { .Literal(n) } else { .Untracked }
+    }
+    if o.vars.get_view_str(text) is .Some(v) { return .Var(v) }
+    if !track || o.vars.len() >= OCT_MAX_VARS { return .Untracked }
+    let id = o.vars.len()
+    o.vars.insert(text, id)
+    .Var(id)
+}
+
+/// `123` or `(- 123)`.
+fn parse_smt_i64(s: view str) -> Option<i64> {
+    let magnitude: view str = if s.starts_with("(- ") && s.ends_with(")") { s[3u64..(s.len() - 1u64)] } else { s }
+    let n = try { std.num.parse_i64(magnitude)? } catch { _ => return .None }
+    .Some(if magnitude.len() == s.len() { n } else { -n })
+}
+
+fn oct_add(a: i64, b: i64) -> i64 {
+    if a == OCT_INF || b == OCT_INF { OCT_INF } else { std.i64.checked_add(a, b) ?? OCT_INF }
+}
+
+fn floor_half(s: i64) -> i64 { std.i64.div_floor(s, 2i64) }
+
+/// Computes the strong closure (Floyd-Warshall and strengthening). False if the facts contradict.
+fn Octagon.close(mut o: Octagon) -> bool {
+    let dim = o.vars.len() * 2u64
+    for k in 0..o.vars.len() {
+        let k0 = k * 2u64
+        let k1 = k0 + 1u64
+        for i in 0..dim {
+            let to_k0 = o.m[i * OCT_DIM + k0]
+            let to_k1 = o.m[i * OCT_DIM + k1]
+            // The best way from `i` to each of the two nodes of `k`, possibly through the other.
+            let via_k0 = std.num.min(to_k0, oct_add(to_k1, o.m[k1 * OCT_DIM + k0]))
+            let via_k1 = std.num.min(to_k1, oct_add(to_k0, o.m[k0 * OCT_DIM + k1]))
+            for j in 0..dim {
+                let idx = i * OCT_DIM + j
+                let best = std.num.min(oct_add(via_k0, o.m[k0 * OCT_DIM + j]), oct_add(via_k1, o.m[k1 * OCT_DIM + j]))
+                if best < o.m[idx] { o.m[idx] = best }
             }
-        },
-        Option.None => {},
-    }
-}
-
-/// Constrains `x == c`.
-pub fn Octagon.add_eq_const(mut o: Octagon, x: u32, c: i64) {
-    o.add_le_const(x, c)
-    o.add_ge_const(x, c)
-}
-
-/// Constrains `a - b <= c`.
-pub fn Octagon.add_sub_le(mut o: Octagon, a: u32, b: u32, c: i64) {
-    if a >= o.num_vars || b >= o.num_vars { return }
-    if a == b {
-        if c < 0i64 {
-            o.unsat = true
         }
-        return
-    }
-    let pa = a * 2u32
-    let pb = b * 2u32
-    tighten(mut o, pa, pb, c)
-    tighten(mut o, pb + 1u32, pa + 1u32, c)
-}
-
-/// Constrains `a + b <= c`.
-pub fn Octagon.add_add_le(mut o: Octagon, a: u32, b: u32, c: i64) {
-    if a >= o.num_vars || b >= o.num_vars { return }
-    if a == b {
-        o.add_le_const(a, floor_div2_i64(c))
-        return
-    }
-    let pa = a * 2u32
-    let pb = b * 2u32
-    tighten(mut o, pa, pb + 1u32, c)
-    tighten(mut o, pb, pa + 1u32, c)
-}
-
-/// Constrains `-a - b <= c` (i.e. `a + b >= -c`).
-pub fn Octagon.add_neg_add_le(mut o: Octagon, a: u32, b: u32, c: i64) {
-    if a >= o.num_vars || b >= o.num_vars { return }
-    if a == b {
-        match checked_neg_i64(floor_div2_i64(c)) {
-            Option.Some(lo) => o.add_ge_const(a, lo),
-            Option.None => {},
-        }
-        return
-    }
-    let pa = a * 2u32
-    let pb = b * 2u32
-    tighten(mut o, pa + 1u32, pb, c)
-    tighten(mut o, pb + 1u32, pa, c)
-}
-
-/// Constrains `a == b + c`.
-pub fn Octagon.add_eq_add_const(mut o: Octagon, a: u32, b: u32, c: i64) {
-    o.add_sub_le(a, b, c)
-    match checked_neg_i64(c) {
-        Option.Some(nc) => o.add_sub_le(b, a, nc),
-        Option.None => {},
-    }
-}
-
-/// Constrains `a == b`.
-pub fn Octagon.add_eq(mut o: Octagon, a: u32, b: u32) {
-    o.add_sub_le(a, b, 0i64)
-    o.add_sub_le(b, a, 0i64)
-}
-
-priv fn strengthen(mut o: Octagon) {
-    let dim = o.dim
-    let i: u32 = 0u32
-    while i < dim {
-        let i_bar = i ^ 1u32
-        let u_i = o.m[oct_idx(dim, i, i_bar)]
-        let j: u32 = 0u32
-        while j < dim {
-            let j_bar = j ^ 1u32
-            let u_j = o.m[oct_idx(dim, j_bar, j)]
-            if !u_i.inf && !u_j.inf {
-                match checked_add_i64(u_i.v, u_j.v) {
-                    Option.Some(s) => {
-                        let cand = floor_div2_i64(s)
-                        let idx = oct_idx(dim, i, j)
-                        let cur = o.m[idx]
-                        if cur.inf || cand < cur.v {
-                            o.m[idx] = oct_fin(cand)
-                        }
-                    },
-                    Option.None => {},
-                }
+        for i in 0..dim {
+            for j in 0..dim {
+                let idx = i * OCT_DIM + j
+                let twice = oct_add(o.m[i * OCT_DIM + (i ^ 1u64)], o.m[(j ^ 1u64) * OCT_DIM + j])
+                if twice != OCT_INF && floor_half(twice) < o.m[idx] { o.m[idx] = floor_half(twice) }
             }
-            j = j + 1u32
-        }
-        i = i + 1u32
-    }
-}
-
-/// Computes Miné's strong closure (Floyd-Warshall + strengthening).
-pub fn Octagon.close(mut o: Octagon) {
-    if o.unsat || !o.dirty { return }
-    let dim = o.dim
-    let n = o.num_vars
-    let kp: u32 = 0u32
-    while kp < n {
-        let k0 = kp * 2u32
-        let k1 = k0 + 1u32
-        let i: u32 = 0u32
-        while i < dim {
-            let m_ik0 = o.m[oct_idx(dim, i, k0)]
-            let m_ik1 = o.m[oct_idx(dim, i, k1)]
-            let j: u32 = 0u32
-            while j < dim {
-                let idx = oct_idx(dim, i, j)
-                let cur = o.m[idx]
-                let c0 = oct_add(m_ik0, o.m[oct_idx(dim, k0, j)])
-                let c1 = oct_add(m_ik1, o.m[oct_idx(dim, k1, j)])
-                let c2 = oct_add(oct_add(m_ik0, o.m[oct_idx(dim, k0, k1)]), o.m[oct_idx(dim, k1, j)])
-                let c3 = oct_add(oct_add(m_ik1, o.m[oct_idx(dim, k1, k0)]), o.m[oct_idx(dim, k0, j)])
-                let best = oct_min(cur, oct_min(oct_min(c0, c1), oct_min(c2, c3)))
-                o.m[idx] = best
-                j = j + 1u32
-            }
-            i = i + 1u32
-        }
-        strengthen(mut o)
-        kp = kp + 1u32
-    }
-    let d: u32 = 0u32
-    while d < dim {
-        let diag = o.m[oct_idx(dim, d, d)]
-        if !diag.inf && diag.v < 0i64 {
-            o.unsat = true
-            break
-        }
-        d = d + 1u32
-    }
-    o.dirty = false
-}
-
-pub fn Octagon.is_unsat(mut o: Octagon) -> bool {
-    o.close()
-    o.unsat
-}
-
-/// Checks whether `a - b <= c` is entailed by the octagon.
-pub fn Octagon.check_le(mut o: Octagon, a: u32, b: u32, c: i64) -> OctResult {
-    o.close()
-    if o.unsat { return OctResult.Proved }
-    if a >= o.num_vars || b >= o.num_vars { return OctResult.Unknown }
-    if a == b {
-        return if c >= 0i64 { OctResult.Proved } else { OctResult.Unknown }
-    }
-    let v = o.m[oct_idx(o.dim, a * 2u32, b * 2u32)]
-    if oct_le_val(v, c) { OctResult.Proved } else { OctResult.Unknown }
-}
-
-/// Checks whether `a + b <= c` is entailed by the octagon.
-pub fn Octagon.check_add_le(mut o: Octagon, a: u32, b: u32, c: i64) -> OctResult {
-    o.close()
-    if o.unsat { return OctResult.Proved }
-    if a >= o.num_vars || b >= o.num_vars { return OctResult.Unknown }
-    if a == b {
-        return o.check_le_const(a, floor_div2_i64(c))
-    }
-    let v = o.m[oct_idx(o.dim, a * 2u32, b * 2u32 + 1u32)]
-    if oct_le_val(v, c) { OctResult.Proved } else { OctResult.Unknown }
-}
-
-/// Checks whether `x <= c` is entailed by the octagon.
-pub fn Octagon.check_le_const(mut o: Octagon, x: u32, c: i64) -> OctResult {
-    o.close()
-    if o.unsat { return OctResult.Proved }
-    if x >= o.num_vars { return OctResult.Unknown }
-    let v = o.m[oct_idx(o.dim, x * 2u32, x * 2u32 + 1u32)]
-    if !v.inf && floor_div2_i64(v.v) <= c {
-        OctResult.Proved
-    } else {
-        OctResult.Unknown
-    }
-}
-
-/// Checks whether `x >= c` is entailed by the octagon.
-pub fn Octagon.check_ge_const(mut o: Octagon, x: u32, c: i64) -> OctResult {
-    o.close()
-    if o.unsat { return OctResult.Proved }
-    if x >= o.num_vars { return OctResult.Unknown }
-    let v = o.m[oct_idx(o.dim, x * 2u32 + 1u32, x * 2u32)]
-    if !v.inf {
-        match checked_neg_i64(floor_div2_i64(v.v)) {
-            Option.Some(lo) => if lo >= c { return OctResult.Proved },
-            Option.None => {},
         }
     }
-    OctResult.Unknown
-}
-
-/// Checks whether `lo <= x <= hi` is entailed by the octagon.
-pub fn Octagon.check_bound(mut o: Octagon, x: u32, lo: i64, hi: i64) -> OctResult {
-    if o.check_ge_const(x, lo) is OctResult.Proved && o.check_le_const(x, hi) is OctResult.Proved {
-        OctResult.Proved
-    } else {
-        OctResult.Unknown
+    for i in 0..dim {
+        if o.m[i * OCT_DIM + i] < 0i64 { return false }
     }
-}
-
-/// Returns `(has_lo, lo, has_hi, hi)` for variable `x`.
-pub fn Octagon.get_bound(mut o: Octagon, x: u32) -> (bool, i64, bool, i64) {
-    o.close()
-    if x >= o.num_vars { return (false, 0i64, false, 0i64) }
-    let has_lo = false
-    let lo: i64 = 0i64
-    let v_lo = o.m[oct_idx(o.dim, x * 2u32 + 1u32, x * 2u32)]
-    if !v_lo.inf {
-        match checked_neg_i64(floor_div2_i64(v_lo.v)) {
-            Option.Some(lv) => {
-                has_lo = true
-                lo = lv
-            },
-            Option.None => {},
-        }
-    }
-    let has_hi = false
-    let hi: i64 = 0i64
-    let v_hi = o.m[oct_idx(o.dim, x * 2u32, x * 2u32 + 1u32)]
-    if !v_hi.inf {
-        has_hi = true
-        hi = floor_div2_i64(v_hi.v)
-    }
-    (has_lo, lo, has_hi, hi)
+    true
 }

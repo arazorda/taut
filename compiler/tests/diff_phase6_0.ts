@@ -29,93 +29,29 @@
  *   6. Automated individual callable-symbol completeness check against `check_call.blood` and `spec --json`.
  */
 
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { assert, check, mkTmp, parseBin, run, TESTS_DIR, writeProjFile } from "./helpers/harness.ts";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const CHECK_CALL_PATH = resolve(__dirname, "../pkg/taut_typecheck/src/check_call.blood");
-
-interface CmdResult {
-  status: number | null;
-  stdout: string;
-  stderr: string;
-}
-
-function assert(cond: unknown, msg: string): asserts cond {
-  if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    }
-  }
-  if (!bin) {
-    const candidate = resolve(__dirname, "../tautc");
-    if (existsSync(candidate)) bin = candidate;
-  }
-  if (!bin || !existsSync(bin)) {
-    throw new Error("Missing --bin <path-to-tautc> (binary not found)");
-  }
-  return bin;
-}
-
-function runBin(bin: string, args: string[], input?: string, cwd?: string): CmdResult {
-  const r = spawnSync(bin, args, {
-    encoding: "utf8",
-    input,
-    cwd,
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const p = join(root, rel);
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, content, "utf8");
-}
+const CHECK_CALL_PATH = resolve(TESTS_DIR, "../pkg/taut_typecheck/src/check_call.blood");
 
 function typecheckStdin(bin: string, src: string): { ok: boolean; diagnostics: Array<{ code: string; message: string }> } {
-  const r = runBin(bin, ["__diff-typecheck", "--stdin"], src);
+  const r = run(bin, ["__diff-typecheck", "--stdin"], { input: src });
   assert(r.status === 0, `__diff-typecheck crashed: ${r.stderr}`);
   return JSON.parse(r.stdout.trim()) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
 }
 
-async function main(): Promise<void> {
-  const bin = parseBin();
-  const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
-  const engine = isBun ? "bun" : "node";
-  const tmpDirs: string[] = [];
-  const mkTmp = (prefix: string): string => {
-    const d = mkdtempSync(join(tmpdir(), prefix));
-    tmpDirs.push(d);
-    return d;
-  };
+const bin = parseBin();
 
-  let checks = 0;
-  const check = (cond: unknown, label: string): void => {
-    assert(cond, label);
-    checks++;
-  };
-
-  try {
-    // -------------------------------------------------------------------------
-    // §1. Json.decode_string + Decimal.decimal_string_schema + Schema hardening
-    // -------------------------------------------------------------------------
-    {
-      const proj = mkTmp("taut_p60_json_");
-      const out = join(proj, "out");
-      writeProjFile(
-        proj,
-        "src/App/JsonTest.tt",
-        `module App.JsonTest
+// §1. Json.decode_string + Decimal.decimal_string_schema + Schema hardening
+{
+  const proj = mkTmp("taut_p60_json_");
+  const out = join(proj, "out");
+  writeProjFile(
+    proj,
+    "src/App/JsonTest.tt",
+    `module App.JsonTest
 realm server
 
 pub domain Qty = Int in 1..=100
@@ -164,187 +100,184 @@ pub export fn decode_box(s: Schema(Box(Array(Int)), Text, Text), raw: Text) -> B
   Json.decode_string(s, raw)
 }
 `,
-      );
-      const b = runBin(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
-      check(b.status === 0, `§1 build failed: ${b.stdout}\n${b.stderr}`);
+  );
+  const b = run(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
+  check(b.status === 0, `§1 build failed: ${b.stdout}\n${b.stderr}`);
 
-      // Verify .d.ts emits TautSchema<...> (NOT unknown)
-      const dts = readFileSync(join(out, "App.JsonTest.d.ts"), "utf8");
-      check(dts.includes("export interface TautSchema<T>"), `§1 .d.ts missing TautSchema<T>:\n${dts}`);
-      check(dts.includes("TautSchema<OrderReq>") && !dts.includes("s: unknown"), `§1 .d.ts must type Schema as TautSchema<...>, got:\n${dts}`);
+  // Verify .d.ts emits TautSchema<...> (NOT unknown)
+  const dts = readFileSync(join(out, "App.JsonTest.d.ts"), "utf8");
+  check(dts.includes("export interface TautSchema<T>"), `§1 .d.ts missing TautSchema<T>:\n${dts}`);
+  check(dts.includes("TautSchema<OrderReq>") && !dts.includes("s: unknown"), `§1 .d.ts must type Schema as TautSchema<...>, got:\n${dts}`);
 
-      const mod = await import(pathToFileURL(join(out, "App.JsonTest.mjs")).href);
+  const mod = await import(pathToFileURL(join(out, "App.JsonTest.mjs")).href);
 
-      const sc = mod.dec_schema();
-      check(sc.ok && sc.value._tautSchema === "Decimal53" && sc.value.scale === 2 && Object.isFrozen(sc.value),
-        `Decimal.decimal_string_schema(2) unexpected: ${JSON.stringify(sc)}`);
+  const sc = mod.dec_schema();
+  check(sc.ok && sc.value._tautSchema === "Decimal53" && sc.value.scale === 2 && Object.isFrozen(sc.value),
+    `Decimal.decimal_string_schema(2) unexpected: ${JSON.stringify(sc)}`);
 
-      // Schema echo returns frozen plain copy (not caller's mutable object!)
-      const callerSc = { _tautSchema: "Text" };
-      const echoed = mod.echo_schema(callerSc);
-      check(echoed.ok && echoed.value !== callerSc && Object.isFrozen(echoed.value) && echoed.value._tautSchema === "Text",
-        `echo_schema must clone & freeze Schema descriptor: ${JSON.stringify(echoed)}`);
+  // Schema echo returns frozen plain copy (not caller's mutable object!)
+  const callerSc = { _tautSchema: "Text" };
+  const echoed = mod.echo_schema(callerSc);
+  check(echoed.ok && echoed.value !== callerSc && Object.isFrozen(echoed.value) && echoed.value._tautSchema === "Text",
+    `echo_schema must clone & freeze Schema descriptor: ${JSON.stringify(echoed)}`);
 
-      // Schema ingress rejects wrong tag/scale, prototype fakes, and Proxies
-      const badScale = mod.decode_dec_param({ _tautSchema: "OrderReq", scale: 6 }, '"19.99"');
-      check(!badScale.ok, `wrong schema tag/scale must fail ingress: ${JSON.stringify(badScale)}`);
-      const badScale2 = mod.decode_dec_param({ _tautSchema: "Decimal53", scale: 4 }, '"19.99"');
-      check(!badScale2.ok, `wrong Decimal53 scale must fail ingress: ${JSON.stringify(badScale2)}`);
-      const protoFake = mod.decode_order(Object.create({ _tautSchema: "OrderReq" }), '{"amount":"19.99","qty":5}');
-      check(!protoFake.ok, `prototype-inherited _tautSchema must fail ingress: ${JSON.stringify(protoFake)}`);
-      const proxyFake = mod.decode_dec_param(new Proxy({}, { get: () => "x" }), '"19.99"');
-      check(!proxyFake.ok, `Proxy schema fake must fail ingress: ${JSON.stringify(proxyFake)}`);
+  // Schema ingress rejects wrong tag/scale, prototype fakes, and Proxies
+  const badScale = mod.decode_dec_param({ _tautSchema: "OrderReq", scale: 6 }, '"19.99"');
+  check(!badScale.ok, `wrong schema tag/scale must fail ingress: ${JSON.stringify(badScale)}`);
+  const badScale2 = mod.decode_dec_param({ _tautSchema: "Decimal53", scale: 4 }, '"19.99"');
+  check(!badScale2.ok, `wrong Decimal53 scale must fail ingress: ${JSON.stringify(badScale2)}`);
+  const protoFake = mod.decode_order(Object.create({ _tautSchema: "OrderReq" }), '{"amount":"19.99","qty":5}');
+  check(!protoFake.ok, `prototype-inherited _tautSchema must fail ingress: ${JSON.stringify(protoFake)}`);
+  const proxyFake = mod.decode_dec_param(new Proxy({}, { get: () => "x" }), '"19.99"');
+  check(!proxyFake.ok, `Proxy schema fake must fail ingress: ${JSON.stringify(proxyFake)}`);
 
-      const d1 = mod.decode_dec_inline('"19.99"');
-      check(d1.ok && d1.value === "19.99", `decode_dec_inline("19.99") failed: ${JSON.stringify(d1)}`);
+  const d1 = mod.decode_dec_inline('"19.99"');
+  check(d1.ok && d1.value === "19.99", `decode_dec_inline("19.99") failed: ${JSON.stringify(d1)}`);
 
-      const d2 = mod.decode_dec_param(sc.value, '"42.50"');
-      check(d2.ok && d2.value === "42.50", `decode_dec_param("42.50") failed: ${JSON.stringify(d2)}`);
+  const d2 = mod.decode_dec_param(sc.value, '"42.50"');
+  check(d2.ok && d2.value === "42.50", `decode_dec_param("42.50") failed: ${JSON.stringify(d2)}`);
 
-      const o1 = mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.99","qty":5}');
-      check(o1.ok && o1.value.amount === "19.99" && o1.value.qty === 5, `decode_order valid failed: ${JSON.stringify(o1)}`);
+  const o1 = mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.99","qty":5}');
+  check(o1.ok && o1.value.amount === "19.99" && o1.value.qty === 5, `decode_order valid failed: ${JSON.stringify(o1)}`);
 
-      // Unit decodes JSON null
-      const u1 = mod.decode_unit({ _tautSchema: "Unit" }, "null");
-      check(u1.ok && u1.value === undefined, `decode_unit("null") failed: ${JSON.stringify(u1)}`);
+  // Unit decodes JSON null
+  const u1 = mod.decode_unit({ _tautSchema: "Unit" }, "null");
+  check(u1.ok && u1.value === undefined, `decode_unit("null") failed: ${JSON.stringify(u1)}`);
 
-      // Valid Float64
-      const f1 = mod.decode_f64({ _tautSchema: "Float64" }, "1.5");
-      check(f1.ok && f1.value === 1.5, `decode_f64("1.5") failed: ${JSON.stringify(f1)}`);
+  // Valid Float64
+  const f1 = mod.decode_f64({ _tautSchema: "Float64" }, "1.5");
+  check(f1.ok && f1.value === 1.5, `decode_f64("1.5") failed: ${JSON.stringify(f1)}`);
 
-      const expectDecodeTrap = (label: string, fn: () => unknown, wantSubKind?: string) => {
-        let trapped = false;
-        let kind = "";
-        let decErr: { kind?: string; message?: string; path?: string } | undefined;
-        try {
-          fn();
-        } catch (e: unknown) {
-          trapped = true;
-          const eo = e as { kind?: string; name?: string; decodeError?: { kind?: string; message?: string; path?: string } };
-          kind = eo?.kind ?? eo?.name ?? "";
-          decErr = eo?.decodeError;
-        }
-        check(trapped && kind === "JsonDecodeError", `${label}: expected JsonDecodeError trap, got trapped=${trapped} kind=${kind}`);
-        check(
-          decErr !== undefined && typeof decErr.kind === "string" && typeof decErr.message === "string" && typeof decErr.path === "string",
-          `${label}: missing structured decodeError { kind, message, path }, got ${JSON.stringify(decErr)}`,
-        );
-        if (wantSubKind) {
-          check(decErr!.kind === wantSubKind, `${label}: expected decodeError.kind=${wantSubKind}, got ${decErr!.kind}`);
-        }
-      };
-
-      expectDecodeTrap("invalid JSON", () => mod.decode_order({ _tautSchema: "OrderReq" }, "{not-json"));
-      expectDecodeTrap("wrong field type", () => mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":1999,"qty":5}'));
-      expectDecodeTrap("bad decimal scale", () => mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.999","qty":5}'));
-      expectDecodeTrap("domain bound violation", () => mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.99","qty":999}'));
-      expectDecodeTrap("prototype pollution", () =>
-        mod.decode_order({ _tautSchema: "OrderReq" }, '{"__proto__":{"polluted":true},"amount":"19.99","qty":5}'),
-        "Taut.Boundary.PrototypePollution",
-      );
-      expectDecodeTrap("duplicate key", () =>
-        mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.99","qty":5,"qty":6}'),
-        "Taut.Boundary.DuplicateKey",
-      );
-      expectDecodeTrap("extra unknown struct field", () =>
-        mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.99","qty":5,"extra":1}'),
-        "Taut.Boundary.UnknownField",
-      );
-      // Hostile numeric lexemes (Astra C2 / Opus H3)
-      expectDecodeTrap("Int 9007199254740991.4", () => mod.decode_int({ _tautSchema: "Int" }, "9007199254740991.4"));
-      expectDecodeTrap("Int 1.00000000000000001", () => mod.decode_int({ _tautSchema: "Int" }, "1.00000000000000001"));
-      expectDecodeTrap("Int 1e-1000", () => mod.decode_int({ _tautSchema: "Int" }, "1e-1000"));
-      expectDecodeTrap("Float64 1e400", () => mod.decode_f64({ _tautSchema: "Float64" }, "1e400"), "Taut.Boundary.InvalidNumber");
-      // Generic Box(Array(Int)) 250k node budget (Neon 1.3)
-      const bigArrJson = '{"items":[' + "1,".repeat(260_000) + "1]}";
-      expectDecodeTrap("Box(Array(Int)) >250k nodes", () => mod.decode_box({ _tautSchema: "Box" }, bigArrJson), "Taut.Boundary.NodeLimitExceeded");
-      // Depth > 32 rejected during parse
-      expectDecodeTrap("depth > 32", () => mod.decode_int({ _tautSchema: "Int" }, "[".repeat(40) + "1" + "]".repeat(40)), "Taut.Boundary.DepthLimitExceeded");
-
-      // Compile-time Schema rejections: StaticText, Url, ClassList, Fn, Ref, Scope, Task, View, polymorphic Schema(a, ...)
-      const badSchemas: Array<[string, string]> = [
-        ["StaticText in Schema", `module T.S1\npub fn f(s: Schema({ sql: StaticText, params: Array(Int) }, Text, Text), raw: Text) -> Int = 0\n`],
-        ["Url in Schema", `module T.S2\npub fn f(s: Schema(Url, Text, Text)) -> Int = 0\n`],
-        ["ClassList in Schema", `module T.S3\npub fn f(s: Schema(ClassList, Text, Text)) -> Int = 0\n`],
-        ["Fn in Schema", `module T.S4\npub fn f(s: Schema(fn(Int) -> Int, Text, Text)) -> Int = 0\n`],
-        ["Ref in Schema", `module T.S5\npub fn f(s: Schema(Ref(Int), Text, Text)) -> Int = 0\n`],
-        ["View in Schema", `module T.S6\nrealm client\npub type M = | A\npub fn f(s: Schema(View(M), Text, Text)) -> Int = 0\n`],
-        ["polymorphic Json.decode_string", `module T.S7\npub fn decode_any(s: Schema(a, Text, Text), raw: Text) -> a = Json.decode_string(s, raw)\n`],
-      ];
-      for (const [label, src] of badSchemas) {
-        const j = typecheckStdin(bin, src);
-        check(!j.ok && j.diagnostics.some((d) => d.code === "InvalidSchema"),
-          `§1 ${label} must fail with InvalidSchema, got ${JSON.stringify(j)}`);
-      }
-
-      // taut_interp (`tautc run`) parity for Json.decode_string
-      const irDec = runBin(bin, ["run", proj, "--fn", "App.JsonTest.decode_dec_inline", "--args", JSON.stringify([{ k: "Text", v: '"1.23"' }]), "--json"]);
-      check(irDec.status === 0, `tautc run decode_dec_inline failed: ${irDec.stdout}\n${irDec.stderr}`);
-      const irDecJ = JSON.parse(irDec.stdout.trim()) as { status: string; value?: { k?: string; c?: string; s?: number } };
-      check(irDecJ.status === "ok" && irDecJ.value?.k === "Decimal53" && irDecJ.value?.c === "123" && irDecJ.value?.s === 2,
-        `interp decode_dec_inline mismatch: ${JSON.stringify(irDecJ)}`);
-
-      const irBad = runBin(bin, ["run", proj, "--fn", "App.JsonTest.decode_dec_inline", "--args", JSON.stringify([{ k: "Text", v: '"1.234"' }]), "--json"]);
-      check(irBad.status === 0 && JSON.parse(irBad.stdout.trim()).status === "trap", `interp bad decimal scale must trap: ${irBad.stdout}`);
-      console.log(`  [§1] Json.decode_string, lexeme-preserving limits, Schema hardening & interp parity (${engine}): OK`);
+  const expectDecodeTrap = (label: string, fn: () => unknown, wantSubKind?: string) => {
+    let trapped = false;
+    let kind = "";
+    let decErr: { kind?: string; message?: string; path?: string } | undefined;
+    try {
+      fn();
+    } catch (e: unknown) {
+      trapped = true;
+      const eo = e as { kind?: string; name?: string; decodeError?: { kind?: string; message?: string; path?: string } };
+      kind = eo?.kind ?? eo?.name ?? "";
+      decErr = eo?.decodeError;
     }
+    check(trapped && kind === "JsonDecodeError", `${label}: expected JsonDecodeError trap, got trapped=${trapped} kind=${kind}`);
+    check(
+      decErr !== undefined && typeof decErr.kind === "string" && typeof decErr.message === "string" && typeof decErr.path === "string",
+      `${label}: missing structured decodeError { kind, message, path }, got ${JSON.stringify(decErr)}`,
+    );
+    if (wantSubKind) {
+      check(decErr!.kind === wantSubKind, `${label}: expected decodeError.kind=${wantSubKind}, got ${decErr!.kind}`);
+    }
+  };
 
-    // -------------------------------------------------------------------------
-    // §2. Debug.show confidentiality/soundness/parity + Sql.query + Html/Shell
-    // -------------------------------------------------------------------------
-    {
-      // Confidentiality & soundness compile-time checks (Astra C1, Opus H4, Neon 1.1)
-      const badDebugs: Array<[string, string]> = [
-        [
-          "toJSON Secret leak via generic where a: Debug",
-          `module T.C1\nrealm server\npub fn pretty(x: a) -> Text where a: Debug = Debug.show(x)\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub export fn f() -> Text = pretty(x: { toJSON: token })\n`,
-        ],
-        [
-          "where a: Debug rejects toJSON fn even without Debug.show",
-          `module T.C1a\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub fn f() -> Int = { let _ = id_dbg(x: { toJSON: token })\n 0 }\n`,
-        ],
-        [
-          "Secret via generic where a: Debug",
-          `module T.C1b\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn f() -> Int = { let _ = id_dbg(x: Secret.wrap("canary"))\n 0 }\n`,
-        ],
-        [
-          "generic Debug.show(x: a) where a: Debug rejected cleanly (no raw JS encoding leak)",
-          `module T.GenDbg\nrealm server\npub fn show_any(x: a) -> Text where a: Debug = Debug.show(x)\n`,
-        ],
-        [
-          "Debug.show on Fn",
-          `module T.DbgFn\nimport Core.Text\npub export fn crash() -> Int = Text.utf16_len(Debug.show(fn(x: Int) => x))\n`,
-        ],
-        [
-          "Debug.show on Schema",
-          `module T.DbgSc\npub fn bad() -> Text = Debug.show(Decimal.decimal_string_schema(2))\n`,
-        ],
-      ];
-      for (const [label, src] of badDebugs) {
-        const j = typecheckStdin(bin, src);
-        check(!j.ok, `§2 ${label} must be rejected at compile time, got ${JSON.stringify(j)}`);
-      }
+  expectDecodeTrap("invalid JSON", () => mod.decode_order({ _tautSchema: "OrderReq" }, "{not-json"));
+  expectDecodeTrap("wrong field type", () => mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":1999,"qty":5}'));
+  expectDecodeTrap("bad decimal scale", () => mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.999","qty":5}'));
+  expectDecodeTrap("domain bound violation", () => mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.99","qty":999}'));
+  expectDecodeTrap("prototype pollution", () =>
+    mod.decode_order({ _tautSchema: "OrderReq" }, '{"__proto__":{"polluted":true},"amount":"19.99","qty":5}'),
+    "Taut.Boundary.PrototypePollution",
+  );
+  expectDecodeTrap("duplicate key", () =>
+    mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.99","qty":5,"qty":6}'),
+    "Taut.Boundary.DuplicateKey",
+  );
+  expectDecodeTrap("extra unknown struct field", () =>
+    mod.decode_order({ _tautSchema: "OrderReq" }, '{"amount":"19.99","qty":5,"extra":1}'),
+    "Taut.Boundary.UnknownField",
+  );
+  // Hostile numeric lexemes (Astra C2 / Opus H3)
+  expectDecodeTrap("Int 9007199254740991.4", () => mod.decode_int({ _tautSchema: "Int" }, "9007199254740991.4"));
+  expectDecodeTrap("Int 1.00000000000000001", () => mod.decode_int({ _tautSchema: "Int" }, "1.00000000000000001"));
+  expectDecodeTrap("Int 1e-1000", () => mod.decode_int({ _tautSchema: "Int" }, "1e-1000"));
+  expectDecodeTrap("Float64 1e400", () => mod.decode_f64({ _tautSchema: "Float64" }, "1e400"), "Taut.Boundary.InvalidNumber");
+  // Generic Box(Array(Int)) 250k node budget (Neon 1.3)
+  const bigArrJson = '{"items":[' + "1,".repeat(260_000) + "1]}";
+  expectDecodeTrap("Box(Array(Int)) >250k nodes", () => mod.decode_box({ _tautSchema: "Box" }, bigArrJson), "Taut.Boundary.NodeLimitExceeded");
+  // Depth > 32 rejected during parse
+  expectDecodeTrap("depth > 32", () => mod.decode_int({ _tautSchema: "Int" }, "[".repeat(40) + "1" + "]".repeat(40)), "Taut.Boundary.DepthLimitExceeded");
 
-      // Sql.query param admissibility rejections (Astra H8, Opus M5, Neon 1.8)
-      const badSqls: Array<[string, string, string]> = [
-        ["generic Array(a) param", `module T.Sq1\npub fn f(xs: Array(a)) -> Int = { let _ = Sql.query("SELECT $1", xs)\n 1 }\n`, "TypeMismatch"],
-        ["nested Array param", `module T.Sq2\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [[42]])\n 1 }\n`, "TypeMismatch"],
-        ["Fn param", `module T.Sq3\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [fn() => 42])\n 1 }\n`, "TypeMismatch"],
-        ["Ref param", `module T.Sq4\npub fn f() -> Int = { let r = Ref.new(1)\n let _ = Sql.query("SELECT $1", [r])\n 1 }\n`, "TypeMismatch"],
-        ["Secret param", `module T.Sq5\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [Secret.wrap(42)])\n 1 }\n`, "SecretLeak"],
-        ["1-arg non-Array record params", `module T.BadSql\nrealm server\npub fn bad() -> { sql: StaticText, params: Int } = Sql.query("SELECT 1")\n`, "TypeMismatch"],
-      ];
-      for (const [label, src, code] of badSqls) {
-        const j = typecheckStdin(bin, src);
-        check(!j.ok && j.diagnostics.some((d) => d.code === code), `§2 Sql.query ${label} expected ${code}, got ${JSON.stringify(j)}`);
-      }
+  // Compile-time Schema rejections: StaticText, Url, ClassList, Fn, Ref, Scope, Task, View, polymorphic Schema(a, ...)
+  const badSchemas: Array<[string, string]> = [
+    ["StaticText in Schema", `module T.S1\npub fn f(s: Schema({ sql: StaticText, params: Array(Int) }, Text, Text), raw: Text) -> Int = 0\n`],
+    ["Url in Schema", `module T.S2\npub fn f(s: Schema(Url, Text, Text)) -> Int = 0\n`],
+    ["ClassList in Schema", `module T.S3\npub fn f(s: Schema(ClassList, Text, Text)) -> Int = 0\n`],
+    ["Fn in Schema", `module T.S4\npub fn f(s: Schema(fn(Int) -> Int, Text, Text)) -> Int = 0\n`],
+    ["Ref in Schema", `module T.S5\npub fn f(s: Schema(Ref(Int), Text, Text)) -> Int = 0\n`],
+    ["View in Schema", `module T.S6\nrealm client\npub type M = | A\npub fn f(s: Schema(View(M), Text, Text)) -> Int = 0\n`],
+    ["polymorphic Json.decode_string", `module T.S7\npub fn decode_any(s: Schema(a, Text, Text), raw: Text) -> a = Json.decode_string(s, raw)\n`],
+  ];
+  for (const [label, src] of badSchemas) {
+    const j = typecheckStdin(bin, src);
+    check(!j.ok && j.diagnostics.some((d) => d.code === "InvalidSchema"),
+      `§1 ${label} must fail with InvalidSchema, got ${JSON.stringify(j)}`);
+  }
 
-      const proj = mkTmp("taut_p60_sinks_");
-      const out = join(proj, "out");
-      writeProjFile(
-        proj,
-        "src/App/Sinks.tt",
-        `module App.Sinks
+  // taut_interp (`tautc run`) parity for Json.decode_string
+  const irDec = run(bin, ["run", proj, "--fn", "App.JsonTest.decode_dec_inline", "--args", JSON.stringify([{ k: "Text", v: '"1.23"' }]), "--json"]);
+  check(irDec.status === 0, `tautc run decode_dec_inline failed: ${irDec.stdout}\n${irDec.stderr}`);
+  const irDecJ = JSON.parse(irDec.stdout.trim()) as { status: string; value?: { k?: string; c?: string; s?: number } };
+  check(irDecJ.status === "ok" && irDecJ.value?.k === "Decimal53" && irDecJ.value?.c === "123" && irDecJ.value?.s === 2,
+    `interp decode_dec_inline mismatch: ${JSON.stringify(irDecJ)}`);
+
+  const irBad = run(bin, ["run", proj, "--fn", "App.JsonTest.decode_dec_inline", "--args", JSON.stringify([{ k: "Text", v: '"1.234"' }]), "--json"]);
+  check(irBad.status === 0 && JSON.parse(irBad.stdout.trim()).status === "trap", `interp bad decimal scale must trap: ${irBad.stdout}`);
+}
+
+// §2. Debug.show confidentiality/soundness/parity + Sql.query + Html/Shell
+{
+  // Confidentiality & soundness compile-time checks (Astra C1, Opus H4, Neon 1.1)
+  const badDebugs: Array<[string, string]> = [
+    [
+      "toJSON Secret leak via generic where a: Debug",
+      `module T.C1\nrealm server\npub fn pretty(x: a) -> Text where a: Debug = Debug.show(x)\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub export fn f() -> Text = pretty(x: { toJSON: token })\n`,
+    ],
+    [
+      "where a: Debug rejects toJSON fn even without Debug.show",
+      `module T.C1a\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub fn f() -> Int = { let _ = id_dbg(x: { toJSON: token })\n 0 }\n`,
+    ],
+    [
+      "Secret via generic where a: Debug",
+      `module T.C1b\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn f() -> Int = { let _ = id_dbg(x: Secret.wrap("canary"))\n 0 }\n`,
+    ],
+    [
+      "generic Debug.show(x: a) where a: Debug rejected cleanly (no raw JS encoding leak)",
+      `module T.GenDbg\nrealm server\npub fn show_any(x: a) -> Text where a: Debug = Debug.show(x)\n`,
+    ],
+    [
+      "Debug.show on Fn",
+      `module T.DbgFn\nimport Core.Text\npub export fn crash() -> Int = Text.utf16_len(Debug.show(fn(x: Int) => x))\n`,
+    ],
+    [
+      "Debug.show on Schema",
+      `module T.DbgSc\npub fn bad() -> Text = Debug.show(Decimal.decimal_string_schema(2))\n`,
+    ],
+  ];
+  for (const [label, src] of badDebugs) {
+    const j = typecheckStdin(bin, src);
+    check(!j.ok, `§2 ${label} must be rejected at compile time, got ${JSON.stringify(j)}`);
+  }
+
+  // Sql.query param admissibility rejections (Astra H8, Opus M5, Neon 1.8)
+  const badSqls: Array<[string, string, string]> = [
+    ["generic Array(a) param", `module T.Sq1\npub fn f(xs: Array(a)) -> Int = { let _ = Sql.query("SELECT $1", xs)\n 1 }\n`, "TypeMismatch"],
+    ["nested Array param", `module T.Sq2\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [[42]])\n 1 }\n`, "TypeMismatch"],
+    ["Fn param", `module T.Sq3\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [fn() => 42])\n 1 }\n`, "TypeMismatch"],
+    ["Ref param", `module T.Sq4\npub fn f() -> Int = { let r = Ref.new(1)\n let _ = Sql.query("SELECT $1", [r])\n 1 }\n`, "TypeMismatch"],
+    ["Secret param", `module T.Sq5\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [Secret.wrap(42)])\n 1 }\n`, "SecretLeak"],
+    ["1-arg non-Array record params", `module T.BadSql\nrealm server\npub fn bad() -> { sql: StaticText, params: Int } = Sql.query("SELECT 1")\n`, "TypeMismatch"],
+  ];
+  for (const [label, src, code] of badSqls) {
+    const j = typecheckStdin(bin, src);
+    check(!j.ok && j.diagnostics.some((d) => d.code === code), `§2 Sql.query ${label} expected ${code}, got ${JSON.stringify(j)}`);
+  }
+
+  const proj = mkTmp("taut_p60_sinks_");
+  const out = join(proj, "out");
+  writeProjFile(
+    proj,
+    "src/App/Sinks.tt",
+    `module App.Sinks
 realm server
 import Core.Array
 
@@ -432,113 +365,110 @@ pub export fn dbg_adt() -> Text = Debug.show(Maybe.Some(1.25d))
 pub export fn dbg_nonalpha_struct() -> Text = Debug.show(NonAlpha { z: 1, a: "hi" })
 pub export fn dbg_nonalpha_adt_rec() -> Text = Debug.show(Ev.Made { z: 1, a: "hi" })
 `,
-      );
-      const b = runBin(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
-      check(b.status === 0, `§2 build failed: ${b.stdout}\n${b.stderr}`);
+  );
+  const b = run(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
+  check(b.status === 0, `§2 build failed: ${b.stdout}\n${b.stderr}`);
 
-      const mod = await import(pathToFileURL(join(out, "App.Sinks.mjs")).href);
+  const mod = await import(pathToFileURL(join(out, "App.Sinks.mjs")).href);
 
-      const q1 = mod.sql_params(7);
-      check(
-        q1.ok &&
-          q1.value.sql === "SELECT id FROM orders WHERE id = $1" &&
-          JSON.stringify(q1.value.params) === "[7,8]" &&
-          Object.isFrozen(q1.value) &&
-          Object.isFrozen(q1.value.params),
-        `sql_params(7) unexpected: ${JSON.stringify(q1)}`,
-      );
-      check(mod.sql_no_params().value.sql === "SELECT 1", `sql_no_params failed`);
-      check(mod.sql_static_compat().value === "SELECT id FROM orders", `sql_static_compat failed`);
-      check(mod.sql_let_static().value === "SELECT 1", `sql_let_static failed`);
-      check(mod.sql_text_widen().value === "SELECT 1", `sql_text_widen failed`);
-      check(!mod.sql_cbv_order(true).ok, `sql_cbv_order failed`);
-      check(mod.sql_read_parts(5).value === 2, `sql_read_parts failed`);
-      check(mod.html_ok().value === "<p>Hello</p>", `html_ok failed`);
-      check(mod.shell_ok().value === "--verbose", `shell_ok failed`);
+  const q1 = mod.sql_params(7);
+  check(
+    q1.ok &&
+      q1.value.sql === "SELECT id FROM orders WHERE id = $1" &&
+      JSON.stringify(q1.value.params) === "[7,8]" &&
+      Object.isFrozen(q1.value) &&
+      Object.isFrozen(q1.value.params),
+    `sql_params(7) unexpected: ${JSON.stringify(q1)}`,
+  );
+  check(mod.sql_no_params().value.sql === "SELECT 1", `sql_no_params failed`);
+  check(mod.sql_static_compat().value === "SELECT id FROM orders", `sql_static_compat failed`);
+  check(mod.sql_let_static().value === "SELECT 1", `sql_let_static failed`);
+  check(mod.sql_text_widen().value === "SELECT 1", `sql_text_widen failed`);
+  check(!mod.sql_cbv_order(true).ok, `sql_cbv_order failed`);
+  check(mod.sql_read_parts(5).value === 2, `sql_read_parts failed`);
+  check(mod.html_ok().value === "<p>Hello</p>", `html_ok failed`);
+  check(mod.shell_ok().value === "--verbose", `shell_ok failed`);
 
-      // Verify JS == taut_interp parity on EVERY Debug.show case!
-      const dbgCases: Array<[string, unknown[], unknown[], string]> = [
-        ["dbg_int", [42], [{ k: "Int", v: "42" }], "42"],
-        ["dbg_text", ["hi"], [{ k: "Text", v: "hi" }], '"hi"'],
-        ["dbg_arr", [[1, 2]], [{ k: "Array", v: [{ k: "Int", v: "1" }, { k: "Int", v: "2" }] }], "[1,2]"],
-        ["dbg_unit", [], [], "()"],
-        ["dbg_unit_arr", [], [], "[()]"],
-        ["dbg_dec", [], [], "1.25"],
-        ["dbg_dec_arr", [], [], "[1.25,2.50]"],
-        ["dbg_big_arr", [], [], "[42,-7]"],
-        ["dbg_f64", [], [], "1.5"],
-        ["dbg_nan", [], [], "NaN"],
-        ["dbg_inf", [], [], "Infinity"],
-        ["dbg_neg0", [], [], "-0"],
-        ["dbg_escaped", [], [], '"a\\"b\\nc"'],
-        ["dbg_struct", [], [], "PairThen{a:1.25,then:3}"],
-        ["dbg_rec", [], [], "{b:2,then:1}"],
-        ["dbg_tuple", [], [], "(1,1.25)"],
-        ["dbg_enum", [], [], "Red"],
-        ["dbg_adt", [], [], "Some(1.25)"],
-        ["dbg_nonalpha_struct", [], [], 'NonAlpha{a:"hi",z:1}'],
-        ["dbg_nonalpha_adt_rec", [], [], 'Made{a:"hi",z:1}'],
-      ];
-      for (const [fnName, jsArgs, interpArgs, expected] of dbgCases) {
-        const jsRes = (mod[fnName] as (...a: unknown[]) => { ok: boolean; value: string })(...jsArgs);
-        check(jsRes.ok && jsRes.value === expected, `JS ${fnName} expected ${JSON.stringify(expected)}, got ${JSON.stringify(jsRes)}`);
-        const r = runBin(bin, ["run", proj, "--fn", `App.Sinks.${fnName}`, "--args", JSON.stringify(interpArgs), "--json"]);
-        check(r.status === 0, `tautc run ${fnName} failed: ${r.stdout}\n${r.stderr}`);
-        const ij = JSON.parse(r.stdout.trim()) as { status: string; value?: { v?: string } };
-        check(ij.status === "ok" && ij.value?.v === expected, `interp ${fnName} expected ${JSON.stringify(expected)}, got ${JSON.stringify(ij)}`);
-      }
+  // Verify JS == taut_interp parity on EVERY Debug.show case!
+  const dbgCases: Array<[string, unknown[], unknown[], string]> = [
+    ["dbg_int", [42], [{ k: "Int", v: "42" }], "42"],
+    ["dbg_text", ["hi"], [{ k: "Text", v: "hi" }], '"hi"'],
+    ["dbg_arr", [[1, 2]], [{ k: "Array", v: [{ k: "Int", v: "1" }, { k: "Int", v: "2" }] }], "[1,2]"],
+    ["dbg_unit", [], [], "()"],
+    ["dbg_unit_arr", [], [], "[()]"],
+    ["dbg_dec", [], [], "1.25"],
+    ["dbg_dec_arr", [], [], "[1.25,2.50]"],
+    ["dbg_big_arr", [], [], "[42,-7]"],
+    ["dbg_f64", [], [], "1.5"],
+    ["dbg_nan", [], [], "NaN"],
+    ["dbg_inf", [], [], "Infinity"],
+    ["dbg_neg0", [], [], "-0"],
+    ["dbg_escaped", [], [], '"a\\"b\\nc"'],
+    ["dbg_struct", [], [], "PairThen{a:1.25,then:3}"],
+    ["dbg_rec", [], [], "{b:2,then:1}"],
+    ["dbg_tuple", [], [], "(1,1.25)"],
+    ["dbg_enum", [], [], "Red"],
+    ["dbg_adt", [], [], "Some(1.25)"],
+    ["dbg_nonalpha_struct", [], [], 'NonAlpha{a:"hi",z:1}'],
+    ["dbg_nonalpha_adt_rec", [], [], 'Made{a:"hi",z:1}'],
+  ];
+  for (const [fnName, jsArgs, interpArgs, expected] of dbgCases) {
+    const jsRes = (mod[fnName] as (...a: unknown[]) => { ok: boolean; value: string })(...jsArgs);
+    check(jsRes.ok && jsRes.value === expected, `JS ${fnName} expected ${JSON.stringify(expected)}, got ${JSON.stringify(jsRes)}`);
+    const r = run(bin, ["run", proj, "--fn", `App.Sinks.${fnName}`, "--args", JSON.stringify(interpArgs), "--json"]);
+    check(r.status === 0, `tautc run ${fnName} failed: ${r.stdout}\n${r.stderr}`);
+    const ij = JSON.parse(r.stdout.trim()) as { status: string; value?: { v?: string } };
+    check(ij.status === "ok" && ij.value?.v === expected, `interp ${fnName} expected ${JSON.stringify(expected)}, got ${JSON.stringify(ij)}`);
+  }
 
-      // Check Sql.query CBV order in emitted JS: arg0 temp emitted BEFORE arg1!
-      const sinksIntJs = readFileSync(join(out, "_internal/App.Sinks.mjs"), "utf8");
-      check(!sinksIntJs.includes("JSON.stringify"), `Debug.show must NEVER emit JSON.stringify:\n${sinksIntJs}`);
-      console.log(`  [§2] Debug.show (confidentiality, ${dbgCases.length} JS==interp cases) & Sql.query (${engine}): OK`);
-    }
+  // Check Sql.query CBV order in emitted JS: arg0 temp emitted BEFORE arg1!
+  const sinksIntJs = readFileSync(join(out, "_internal/App.Sinks.mjs"), "utf8");
+  check(!sinksIntJs.includes("JSON.stringify"), `Debug.show must NEVER emit JSON.stringify:\n${sinksIntJs}`);
+}
 
-    // -------------------------------------------------------------------------
-    // §3. with_layer & LayerDecl (Prod == Sim, Array.build, AsyncLayer, interp, 0 B sync)
-    // -------------------------------------------------------------------------
-    {
-      // Expression-form layer must reject non-layer / non-record bodies (Astra H4 / Opus M7)
-      const badLayer = typecheckStdin(
-        bin,
-        `module T.BadLayer\nrealm server\npub cap DbCap in realm server\npub layer L provides { DbCap } = 5\n`,
-      );
-      check(!badLayer.ok && badLayer.diagnostics.some((d) => d.code === "InvalidLayerBinding"),
-        `expression-form layer = 5 must fail with InvalidLayerBinding, got ${JSON.stringify(badLayer)}`);
+// §3. with_layer & LayerDecl (Prod == Sim, Array.build, AsyncLayer, interp, 0 B sync)
+{
+  // Expression-form layer must reject non-layer / non-record bodies (Astra H4 / Opus M7)
+  const badLayer = typecheckStdin(
+    bin,
+    `module T.BadLayer\nrealm server\npub cap DbCap in realm server\npub layer L provides { DbCap } = 5\n`,
+  );
+  check(!badLayer.ok && badLayer.diagnostics.some((d) => d.code === "InvalidLayerBinding"),
+    `expression-form layer = 5 must fail with InvalidLayerBinding, got ${JSON.stringify(badLayer)}`);
 
-      // Pure sync 0 B overhead check
-      const pureProj = mkTmp("taut_p60_puresync_");
-      const pureOut = join(pureProj, "out");
-      writeProjFile(pureProj, "src/App/Pure.tt", `module App.Pure\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\n`);
-      const bp = runBin(bin, ["build", "--js", "--no-cache", pureProj, "--out", pureOut]);
-      check(bp.status === 0, `pure sync build failed: ${bp.stderr}`);
-      check(!existsSync(join(pureOut, "_taut_async.mjs")), `pure sync module must have 0 B async runtime overhead`);
+  // Pure sync 0 B overhead check
+  const pureProj = mkTmp("taut_p60_puresync_");
+  const pureOut = join(pureProj, "out");
+  writeProjFile(pureProj, "src/App/Pure.tt", `module App.Pure\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\n`);
+  const bp = run(bin, ["build", "--js", "--no-cache", pureProj, "--out", pureOut]);
+  check(bp.status === 0, `pure sync build failed: ${bp.stderr}`);
+  check(!existsSync(join(pureOut, "_taut_async.mjs")), `pure sync module must have 0 B async runtime overhead`);
 
-      // Main layer + cross-module cap collision + Array.build + AsyncLayer in nested block / retry / lambda
-      const proj = mkTmp("taut_p60_layer_");
-      const out = join(proj, "out");
-      writeProjFile(
-        proj,
-        "src/ModA/Cap.tt",
-        `module ModA.Cap
+  // Main layer + cross-module cap collision + Array.build + AsyncLayer in nested block / retry / lambda
+  const proj = mkTmp("taut_p60_layer_");
+  const out = join(proj, "out");
+  writeProjFile(
+    proj,
+    "src/ModA/Cap.tt",
+    `module ModA.Cap
 realm server
 pub cap Store in realm server
 pub layer LayerA provides { Store } = { Store: 111, }
 `,
-      );
-      writeProjFile(
-        proj,
-        "src/ModB/Cap.tt",
-        `module ModB.Cap
+  );
+  writeProjFile(
+    proj,
+    "src/ModB/Cap.tt",
+    `module ModB.Cap
 realm server
 pub cap Store in realm server
 pub layer LayerB provides { Store } = { Store: 222, }
 `,
-      );
-      writeProjFile(
-        proj,
-        "src/App/Layers.tt",
-        `module App.Layers
+  );
+  writeProjFile(
+    proj,
+    "src/App/Layers.tt",
+    `module App.Layers
 realm server
 import Core.Array
 import ModA.Cap
@@ -620,72 +550,72 @@ pub export fn run_sync_layer() -> Int = {
   with_layer(OuterLayer, fn() => with_layer(InnerLayer, fn() => 42))
 }
 `,
-      );
-      const b = runBin(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
-      check(b.status === 0, `§3 layer build failed: ${b.stdout}\n${b.stderr}`);
+  );
+  const b = run(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
+  check(b.status === 0, `§3 layer build failed: ${b.stdout}\n${b.stderr}`);
 
-      const internalJs = readFileSync(join(out, "_internal/App.Layers.mjs"), "utf8");
-      check(internalJs.includes('"App.Layers.DbCap"'), `LayerDecl must emit qualified cap key "App.Layers.DbCap":\n${internalJs}`);
-      check(internalJs.includes("const _lv = await _layer$App_DLayers$AsyncLayer(_ctx)"), `AsyncLayer must be awaited:\n${internalJs}`);
+  const internalJs = readFileSync(join(out, "_internal/App.Layers.mjs"), "utf8");
+  check(internalJs.includes('"App.Layers.DbCap"'), `LayerDecl must emit qualified cap key "App.Layers.DbCap":\n${internalJs}`);
+  check(internalJs.includes("const _lv = await _layer$App_DLayers$AsyncLayer(_ctx)"), `AsyncLayer must be awaited:\n${internalJs}`);
 
-      const rt = await import(pathToFileURL(join(out, "_taut_async.mjs")).href);
-      const imod = await import(pathToFileURL(join(out, "_internal/App.Layers.mjs")).href);
-      const pmod = await import(pathToFileURL(join(out, "App.Layers.mjs")).href);
-      const maMod = await import(pathToFileURL(join(out, "_internal/ModA.Cap.mjs")).href);
-      const mbMod = await import(pathToFileURL(join(out, "_internal/ModB.Cap.mjs")).href);
+  const rt = await import(pathToFileURL(join(out, "_taut_async.mjs")).href);
+  const imod = await import(pathToFileURL(join(out, "_internal/App.Layers.mjs")).href);
+  const pmod = await import(pathToFileURL(join(out, "App.Layers.mjs")).href);
+  const maMod = await import(pathToFileURL(join(out, "_internal/ModA.Cap.mjs")).href);
+  const mbMod = await import(pathToFileURL(join(out, "_internal/ModB.Cap.mjs")).href);
 
-      // Prod execution of all layer scenarios
-      check((await rt.runAsync((ctx: unknown) => imod.run_nested_async(ctx))) === 2, `run_nested_async failed`);
-      check((await rt.runAsync((ctx: unknown) => imod.run_async_layer_sync_body(ctx))) === 99, `run_async_layer_sync_body failed`);
-      check((await rt.runAsync((ctx: unknown) => imod.run_async_layer_nested_block(ctx))) === 41, `run_async_layer_nested_block failed`);
-      check((await rt.runAsync((ctx: unknown) => imod.run_async_layer_retry(ctx))) === 99, `run_async_layer_retry failed`);
-      check((await rt.runAsync((ctx: unknown) => imod.run_async_layer_lambda(ctx))) === 55, `run_async_layer_lambda failed`);
-      const abRes = await rt.runAsync((ctx: unknown) => imod.run_layer_in_array_build(ctx));
-      check(JSON.stringify(abRes) === "[11]", `run_layer_in_array_build expected [11], got ${JSON.stringify(abRes)}`);
-      check((await rt.runAsync((ctx: unknown) => imod.run_fail_restore(ctx))) === 1, `run_fail_restore failed`);
-      check(pmod.run_sync_layer().value === 42, `run_sync_layer expected 42`);
+  // Prod execution of all layer scenarios
+  check((await rt.runAsync((ctx: unknown) => imod.run_nested_async(ctx))) === 2, `run_nested_async failed`);
+  check((await rt.runAsync((ctx: unknown) => imod.run_async_layer_sync_body(ctx))) === 99, `run_async_layer_sync_body failed`);
+  check((await rt.runAsync((ctx: unknown) => imod.run_async_layer_nested_block(ctx))) === 41, `run_async_layer_nested_block failed`);
+  check((await rt.runAsync((ctx: unknown) => imod.run_async_layer_retry(ctx))) === 99, `run_async_layer_retry failed`);
+  check((await rt.runAsync((ctx: unknown) => imod.run_async_layer_lambda(ctx))) === 55, `run_async_layer_lambda failed`);
+  const abRes = await rt.runAsync((ctx: unknown) => imod.run_layer_in_array_build(ctx));
+  check(JSON.stringify(abRes) === "[11]", `run_layer_in_array_build expected [11], got ${JSON.stringify(abRes)}`);
+  check((await rt.runAsync((ctx: unknown) => imod.run_fail_restore(ctx))) === 1, `run_fail_restore failed`);
+  check(pmod.run_sync_layer().value === 42, `run_sync_layer expected 42`);
 
-      // Cross-module same-leaf-name cap keys do NOT collide!
-      const ca = maMod._layer$ModA_DCap$LayerA(null);
-      const cb = mbMod._layer$ModB_DCap$LayerB(null);
-      const merged = { ...ca, ...cb };
-      check(merged["ModA.Cap.Store"] === 111 && merged["ModB.Cap.Store"] === 222,
-        `cross-module cap keys collided: ${JSON.stringify(merged)}`);
+  // Cross-module same-leaf-name cap keys do NOT collide!
+  const ca = maMod._layer$ModA_DCap$LayerA(null);
+  const cb = mbMod._layer$ModB_DCap$LayerB(null);
+  const merged = { ...ca, ...cb };
+  check(merged["ModA.Cap.Store"] === 111 && merged["ModB.Cap.Store"] === 222,
+    `cross-module cap keys collided: ${JSON.stringify(merged)}`);
 
-      // Prod caps propagation + restoration on normal, throw, _Fail, Interrupt, Defect
-      const capTrace: unknown[] = [];
-      await rt.runAsync(async (rootCtx: any) => {
-        const outerCaps = await imod._layer$App_DLayers$OuterLayer(rootCtx);
-        const outerCtx = Object.assign(Object.create(Object.getPrototypeOf(rootCtx)), rootCtx, {
-          caps: Object.freeze({ ...(rootCtx.caps), ...outerCaps }),
-        });
-        await outerCtx.withScope(async (sc: any) => {
-          capTrace.push(sc.caps?.["App.Layers.DbCap"]);
-          const t = sc.spawn(async (fc: any) => fc.caps?.["App.Layers.DbCap"]);
-          capTrace.push(await t.join());
-          const innerCaps = await imod._layer$App_DLayers$InnerLayer(sc);
-          const innerCtx = Object.assign(Object.create(Object.getPrototypeOf(sc)), sc, {
-            caps: Object.freeze({ ...(sc.caps), ...innerCaps }),
-          });
-          capTrace.push(innerCtx.caps?.["App.Layers.DbCap"], innerCtx.caps?.["App.Layers.CacheCap"]);
-          // Throw inside inner does not mutate outerCtx.caps
-          try {
-            await (async (_c: any) => { throw new Error("defect"); })(innerCtx);
-          } catch { /* expected */ }
-        });
-        capTrace.push(outerCtx.caps?.["App.Layers.DbCap"], outerCtx.caps?.["App.Layers.CacheCap"] ?? null);
+  // Prod caps propagation + restoration on normal, throw, _Fail, Interrupt, Defect
+  const capTrace: unknown[] = [];
+  await rt.runAsync(async (rootCtx: any) => {
+    const outerCaps = await imod._layer$App_DLayers$OuterLayer(rootCtx);
+    const outerCtx = Object.assign(Object.create(Object.getPrototypeOf(rootCtx)), rootCtx, {
+      caps: Object.freeze({ ...(rootCtx.caps), ...outerCaps }),
+    });
+    await outerCtx.withScope(async (sc: any) => {
+      capTrace.push(sc.caps?.["App.Layers.DbCap"]);
+      const t = sc.spawn(async (fc: any) => fc.caps?.["App.Layers.DbCap"]);
+      capTrace.push(await t.join());
+      const innerCaps = await imod._layer$App_DLayers$InnerLayer(sc);
+      const innerCtx = Object.assign(Object.create(Object.getPrototypeOf(sc)), sc, {
+        caps: Object.freeze({ ...(sc.caps), ...innerCaps }),
       });
-      check(
-        JSON.stringify(capTrace) === JSON.stringify([100, 100, 200, 7, 100, null]),
-        `Prod _ctx.caps trace mismatch: ${JSON.stringify(capTrace)}`,
-      );
+      capTrace.push(innerCtx.caps?.["App.Layers.DbCap"], innerCtx.caps?.["App.Layers.CacheCap"]);
+      // Throw inside inner does not mutate outerCtx.caps
+      try {
+        await (async (_c: any) => { throw new Error("defect"); })(innerCtx);
+      } catch { /* expected */ }
+    });
+    capTrace.push(outerCtx.caps?.["App.Layers.DbCap"], outerCtx.caps?.["App.Layers.CacheCap"] ?? null);
+  });
+  check(
+    JSON.stringify(capTrace) === JSON.stringify([100, 100, 200, 7, 100, null]),
+    `Prod _ctx.caps trace mismatch: ${JSON.stringify(capTrace)}`,
+  );
 
-      // Sim (`--sim`) Prod == Sim parity via `tautc test --sim`
-      const simProj = mkTmp("taut_p60_sim_");
-      writeProjFile(
-        simProj,
-        "src/App/SimLayer.tt",
-        `module App.SimLayer
+  // Sim (`--sim`) Prod == Sim parity via `tautc test --sim`
+  const simProj = mkTmp("taut_p60_sim_");
+  writeProjFile(
+    simProj,
+    "src/App/SimLayer.tt",
+    `module App.SimLayer
 realm server
 
 pub cap DbCap in realm server
@@ -719,206 +649,172 @@ simulate "sim_with_layer_parity" uses { Async } = {
   Assert.that(v3 == 7, "sim fail restore must catch Boom")
 }
 `,
-      );
-      const simRun = runBin(bin, ["test", "--sim", "--no-cache", simProj]);
-      check(simRun.status === 0, `§3 tautc test --sim failed: ${simRun.stdout}\n${simRun.stderr}`);
+  );
+  const simRun = run(bin, ["test", "--sim", "--no-cache", simProj]);
+  check(simRun.status === 0, `§3 tautc test --sim failed: ${simRun.stdout}\n${simRun.stderr}`);
 
-      // taut_interp (`tautc run`) sync with_layer parity
-      const iLay = runBin(bin, ["run", proj, "--fn", "App.Layers.run_sync_layer", "--args", "[]", "--json"]);
-      check(iLay.status === 0, `tautc run run_sync_layer failed: ${iLay.stdout}\n${iLay.stderr}`);
-      const iLayJ = JSON.parse(iLay.stdout.trim()) as { status: string; value?: { v?: string } };
-      check(iLayJ.status === "ok" && iLayJ.value?.v === "42", `interp run_sync_layer mismatch: ${JSON.stringify(iLayJ)}`);
-      console.log(`  [§3] with_layer (Prod==Sim, Array.build, AsyncLayer, cap keys, interp, 0 B sync, ${engine}): OK`);
-    }
+  // taut_interp (`tautc run`) sync with_layer parity
+  const iLay = run(bin, ["run", proj, "--fn", "App.Layers.run_sync_layer", "--args", "[]", "--json"]);
+  check(iLay.status === 0, `tautc run run_sync_layer failed: ${iLay.stdout}\n${iLay.stderr}`);
+  const iLayJ = JSON.parse(iLay.stdout.trim()) as { status: string; value?: { v?: string } };
+  check(iLayJ.status === "ok" && iLayJ.value?.v === "42", `interp run_sync_layer mismatch: ${JSON.stringify(iLayJ)}`);
+}
 
-    // -------------------------------------------------------------------------
-    // §4. Core.* diagnostics (incl. foreign npm as Text, Int32, ArrayBuilder, no false UnknownField)
-    // -------------------------------------------------------------------------
-    {
-      const diagCases: Array<[string, string, string, string]> = [
-        ["Text.concat", `module T.M\nimport Core.Text\npub fn f(a: Text, b: Text) -> Text = Text.concat(a, b)\n`, "Text.concat", "Core.Text"],
-        ["Array.no_such_op", `module T.M\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.no_such_op(xs, fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
-        ["Int.no_such_op", `module T.M\nimport Core.Int\npub fn f(x: Int) -> Int = Int.no_such_op(x)\n`, "Int.no_such_op", "Core.Int"],
-        ["Int32.missing", `module T.M\nimport Core.Int32\npub fn f() -> Int = Int32.missing()\n`, "Int32.missing", "Core.Int32"],
-        ["ArrayBuilder.missing", `module T.M\nimport Core.ArrayBuilder\npub fn f() -> Int = ArrayBuilder.missing()\n`, "ArrayBuilder.missing", "Core.ArrayBuilder"],
-        ["Decimal.no_such_op", `module T.M\nimport Core.Decimal\npub fn f(x: Decimal53(2)) -> Decimal53(2) = Decimal.no_such_op(x)\n`, "Decimal.no_such_op", "Core.Decimal"],
-        ["Float64.abs", `module T.M\nimport Core.Float64\npub fn f(x: Float64) -> Float64 = Float64.abs(x)\n`, "Float64.abs", "Core.Float64"],
-        ["pipe Array.no_such_op", `module T.M\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = xs |> Array.no_such_op(fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
-        ["first-class Text.concat", `module T.M\nimport Core.Text\npub fn f() -> Int = { let _ = Text.concat\n 0 }\n`, "Text.concat", "Core.Text"],
-      ];
-      for (const [label, src, fnLabel, modLabel] of diagCases) {
-        const j = typecheckStdin(bin, src);
-        check(!j.ok, `§4 ${label} must fail typecheck`);
-        check(!j.diagnostics.some((d) => d.code === "UnknownIdentifier"),
-          `§4 ${label} must NOT report UnknownIdentifier: ${JSON.stringify(j.diagnostics)}`);
-        check(!j.diagnostics.some((d) => d.code === "InvalidPipeTarget"),
-          `§4 ${label} must NOT emit cascading InvalidPipeTarget: ${JSON.stringify(j.diagnostics)}`);
-        check(
-          j.diagnostics.some((d) => d.code === "UnknownField" && d.message.includes(fnLabel) && d.message.includes(modLabel)),
-          `§4 ${label} expected UnknownField naming '${fnLabel}' in '${modLabel}', got ${JSON.stringify(j.diagnostics)}`,
-        );
-      }
+// §4. Core.* diagnostics (incl. foreign npm as Text, Int32, ArrayBuilder, no false UnknownField)
+{
+  const diagCases: Array<[string, string, string, string]> = [
+    ["Text.concat", `module T.M\nimport Core.Text\npub fn f(a: Text, b: Text) -> Text = Text.concat(a, b)\n`, "Text.concat", "Core.Text"],
+    ["Array.no_such_op", `module T.M\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.no_such_op(xs, fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
+    ["Int.no_such_op", `module T.M\nimport Core.Int\npub fn f(x: Int) -> Int = Int.no_such_op(x)\n`, "Int.no_such_op", "Core.Int"],
+    ["Int32.missing", `module T.M\nimport Core.Int32\npub fn f() -> Int = Int32.missing()\n`, "Int32.missing", "Core.Int32"],
+    ["ArrayBuilder.missing", `module T.M\nimport Core.ArrayBuilder\npub fn f() -> Int = ArrayBuilder.missing()\n`, "ArrayBuilder.missing", "Core.ArrayBuilder"],
+    ["Decimal.no_such_op", `module T.M\nimport Core.Decimal\npub fn f(x: Decimal53(2)) -> Decimal53(2) = Decimal.no_such_op(x)\n`, "Decimal.no_such_op", "Core.Decimal"],
+    ["Float64.abs", `module T.M\nimport Core.Float64\npub fn f(x: Float64) -> Float64 = Float64.abs(x)\n`, "Float64.abs", "Core.Float64"],
+    ["pipe Array.no_such_op", `module T.M\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = xs |> Array.no_such_op(fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
+    ["first-class Text.concat", `module T.M\nimport Core.Text\npub fn f() -> Int = { let _ = Text.concat\n 0 }\n`, "Text.concat", "Core.Text"],
+  ];
+  for (const [label, src, fnLabel, modLabel] of diagCases) {
+    const j = typecheckStdin(bin, src);
+    check(!j.ok, `§4 ${label} must fail typecheck`);
+    check(!j.diagnostics.some((d) => d.code === "UnknownIdentifier"),
+      `§4 ${label} must NOT report UnknownIdentifier: ${JSON.stringify(j.diagnostics)}`);
+    check(!j.diagnostics.some((d) => d.code === "InvalidPipeTarget"),
+      `§4 ${label} must NOT emit cascading InvalidPipeTarget: ${JSON.stringify(j.diagnostics)}`);
+    check(
+      j.diagnostics.some((d) => d.code === "UnknownField" && d.message.includes(fnLabel) && d.message.includes(modLabel)),
+      `§4 ${label} expected UnknownField naming '${fnLabel}' in '${modLabel}', got ${JSON.stringify(j.diagnostics)}`,
+    );
+  }
 
-      // Local `foreign npm "kv" as Text` must NOT be intercepted by Core.Text UnknownField (Astra M1)
-      const foreignText = typecheckStdin(
-        bin,
-        `module T.FT\nrealm server\nimport Core.Text\npub cap KvCap in realm server\nforeign npm "kv" as Text\nforeign fn Text.put(k: Text) -> Int\n  access write\n  idempotent true\n  uses { KvCap }\npub fn wrap(k: Text) -> Int uses { KvCap, Write } = Text.put(k: k)\n`,
-      );
-      check(foreignText.ok, `§4 foreign npm as Text regressed: ${JSON.stringify(foreignText.diagnostics)}`);
+  // Local `foreign npm "kv" as Text` must NOT be intercepted by Core.Text UnknownField (Astra M1)
+  const foreignText = typecheckStdin(
+    bin,
+    `module T.FT\nrealm server\nimport Core.Text\npub cap KvCap in realm server\nforeign npm "kv" as Text\nforeign fn Text.put(k: Text) -> Int\n  access write\n  idempotent true\n  uses { KvCap }\npub fn wrap(k: Text) -> Int uses { KvCap, Write } = Text.put(k: k)\n`,
+  );
+  check(foreignText.ok, `§4 foreign npm as Text regressed: ${JSON.stringify(foreignText.diagnostics)}`);
 
-      // Real Core.Decimal / Core.Array members must NEVER emit false UnknownField (Neon 1.7)
-      const realMembers: Array<[string, string]> = [
-        ["Decimal.mul_int ref", `module T.R1\nimport Core.Decimal\npub fn f() -> Int = { let _ = Decimal.mul_int\n 0 }\n`],
-        ["Array.fold ref", `module T.R2\nimport Core.Array\npub fn f() -> Int = { let _ = Array.fold\n 0 }\n`],
-        ["Decimal.decimal_string_schema ref", `module T.R3\nimport Core.Decimal\npub fn f() -> Int = { let _ = Decimal.decimal_string_schema\n 0 }\n`],
-      ];
-      for (const [label, src] of realMembers) {
-        const j = typecheckStdin(bin, src);
-        check(!j.diagnostics.some((d) => d.code === "UnknownField"),
-          `§4 ${label} must NOT emit false UnknownField: ${JSON.stringify(j.diagnostics)}`);
-      }
-      const pipeDec = typecheckStdin(bin, `module T.PD\nimport Core.Decimal\npub fn f() -> Decimal53(2) = 1.25d |> Decimal.mul_int(2)\n`);
-      check(pipeDec.ok, `§4 1.25d |> Decimal.mul_int(2) failed: ${JSON.stringify(pipeDec.diagnostics)}`);
-      console.log(`  [§4] Core.* diagnostics + foreign npm as Text + no false UnknownField (${engine}): OK`);
-    }
+  // Real Core.Decimal / Core.Array members must NEVER emit false UnknownField (Neon 1.7)
+  const realMembers: Array<[string, string]> = [
+    ["Decimal.mul_int ref", `module T.R1\nimport Core.Decimal\npub fn f() -> Int = { let _ = Decimal.mul_int\n 0 }\n`],
+    ["Array.fold ref", `module T.R2\nimport Core.Array\npub fn f() -> Int = { let _ = Array.fold\n 0 }\n`],
+    ["Decimal.decimal_string_schema ref", `module T.R3\nimport Core.Decimal\npub fn f() -> Int = { let _ = Decimal.decimal_string_schema\n 0 }\n`],
+  ];
+  for (const [label, src] of realMembers) {
+    const j = typecheckStdin(bin, src);
+    check(!j.diagnostics.some((d) => d.code === "UnknownField"),
+      `§4 ${label} must NOT emit false UnknownField: ${JSON.stringify(j.diagnostics)}`);
+  }
+  const pipeDec = typecheckStdin(bin, `module T.PD\nimport Core.Decimal\npub fn f() -> Decimal53(2) = 1.25d |> Decimal.mul_int(2)\n`);
+  check(pipeDec.ok, `§4 1.25d |> Decimal.mul_int(2) failed: ${JSON.stringify(pipeDec.diagnostics)}`);
+}
 
-    // -------------------------------------------------------------------------
-    // §5. spec --json + warm-cache upgrade invalidation + C99 named refusals
-    // -------------------------------------------------------------------------
-    const specProc = runBin(bin, ["spec", "--json"]);
-    check(specProc.status === 0, `§5 spec --json failed: ${specProc.stderr}`);
-    const spec = JSON.parse(specProc.stdout.trim()) as {
-      compiler_version: string;
-      phase: string;
-      backends: string[];
-      capabilities: string[];
-      special_forms: string[];
-      builtins: Record<string, string[]>;
-    };
-    const verProc = runBin(bin, ["--version"]);
-    check(verProc.status === 0 && verProc.stdout.trim() === `tautc ${spec.compiler_version}`, `§5 version mismatch`);
-    check(!spec.builtins.ImgAlt.includes("ImgAlt.Decorative"), `§5 spec --json must not advertise unavailable ImgAlt.Decorative`);
-    for (const sf of ["with_scope", "with_layer", "text", "use_lemma"]) {
-      check(spec.special_forms.includes(sf), `§5 spec.special_forms missing '${sf}'`);
-    }
+// §5. spec --json + warm-cache upgrade invalidation + C99 named refusals
+const specProc = run(bin, ["spec", "--json"]);
+check(specProc.status === 0, `§5 spec --json failed: ${specProc.stderr}`);
+const spec = JSON.parse(specProc.stdout.trim()) as {
+  compiler_version: string;
+  phase: string;
+  backends: string[];
+  capabilities: string[];
+  special_forms: string[];
+  builtins: Record<string, string[]>;
+};
+const verProc = run(bin, ["--version"]);
+check(verProc.status === 0 && verProc.stdout.trim() === `tautc ${spec.compiler_version}`, `§5 version mismatch`);
+check(!spec.builtins.ImgAlt.includes("ImgAlt.Decorative"), `§5 spec --json must not advertise unavailable ImgAlt.Decorative`);
+for (const sf of ["with_scope", "with_layer", "text", "use_lemma"]) {
+  check(spec.special_forms.includes(sf), `§5 spec.special_forms missing '${sf}'`);
+}
 
-    // Warm-cache upgrade invalidation test (Astra H6)
-    {
-      const cProj = mkTmp("taut_p60_cache_");
-      const cOut = join(cProj, "out");
-      writeProjFile(cProj, "src/App/CacheTest.tt", `module App.CacheTest\nrealm shared\npub export fn f() -> Text = Debug.show(1.25d)\n`);
-      const b1 = runBin(bin, ["build", "--js", cProj, "--out", cOut]);
-      check(b1.status === 0, `§5 warm cache initial build failed: ${b1.stderr}`);
-      // Tamper cached .tmi compiler version to old "tautc-phase5b-c169" and corrupt emitted JS with old hollow code
-      const cacheDir = join(cProj, ".taut-cache");
-      let tamperedTmi = 0;
-      if (existsSync(cacheDir)) {
-        for (const f of readdirSync(cacheDir)) {
-          if (f.endsWith(".tmi")) {
-            const p = join(cacheDir, f);
-            const buf = readFileSync(p);
-            const curVer = "tautc-phase6a-c183";
-            const oldIdx = buf.indexOf(Buffer.from(curVer));
-            if (oldIdx >= 0) {
-              const patched = Buffer.concat([
-                buf.subarray(0, oldIdx),
-                Buffer.from("tautc-phase5b-c169"),
-                buf.subarray(oldIdx + curVer.length),
-              ]);
-              writeFileSync(p, patched);
-              tamperedTmi++;
-            }
-          }
+// Warm-cache upgrade invalidation test (Astra H6)
+{
+  const cProj = mkTmp("taut_p60_cache_");
+  const cOut = join(cProj, "out");
+  writeProjFile(cProj, "src/App/CacheTest.tt", `module App.CacheTest\nrealm shared\npub export fn f() -> Text = Debug.show(1.25d)\n`);
+  const b1 = run(bin, ["build", "--js", cProj, "--out", cOut]);
+  check(b1.status === 0, `§5 warm cache initial build failed: ${b1.stderr}`);
+  // Tamper cached .tmi compiler version to old "tautc-phase5b-c169" and corrupt emitted JS with old hollow code
+  const cacheDir = join(cProj, ".taut-cache");
+  let tamperedTmi = 0;
+  if (existsSync(cacheDir)) {
+    for (const f of readdirSync(cacheDir)) {
+      if (f.endsWith(".tmi")) {
+        const p = join(cacheDir, f);
+        const buf = readFileSync(p);
+        const curVer = "tautc-phase6a-c183";
+        const oldIdx = buf.indexOf(Buffer.from(curVer));
+        if (oldIdx >= 0) {
+          const patched = Buffer.concat([
+            buf.subarray(0, oldIdx),
+            Buffer.from("tautc-phase5b-c169"),
+            buf.subarray(oldIdx + curVer.length),
+          ]);
+          writeFileSync(p, patched);
+          tamperedTmi++;
         }
       }
-      check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c183 in ${cacheDir}`);
-      writeFileSync(join(cOut, "_internal/App.CacheTest.mjs"), "// STALE_PHASE5B_HOLLOW\n", "utf8");
-      const b2 = runBin(bin, ["build", "--js", cProj, "--out", cOut]);
-      check(b2.status === 0, `§5 warm cache rebuild failed: ${b2.stderr}`);
-      const rebuilt = readFileSync(join(cOut, "_internal/App.CacheTest.mjs"), "utf8");
-      check(!rebuilt.includes("STALE_PHASE5B_HOLLOW") && rebuilt.includes("_fmtDec53"),
-        `§5 stale cache was NOT invalidated on compiler version bump:\n${rebuilt}`);
     }
+  }
+  check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c183 in ${cacheDir}`);
+  writeFileSync(join(cOut, "_internal/App.CacheTest.mjs"), "// STALE_PHASE5B_HOLLOW\n", "utf8");
+  const b2 = run(bin, ["build", "--js", cProj, "--out", cOut]);
+  check(b2.status === 0, `§5 warm cache rebuild failed: ${b2.stderr}`);
+  const rebuilt = readFileSync(join(cOut, "_internal/App.CacheTest.mjs"), "utf8");
+  check(!rebuilt.includes("STALE_PHASE5B_HOLLOW") && rebuilt.includes("_fmtDec53"),
+    `§5 stale cache was NOT invalidated on compiler version bump:\n${rebuilt}`);
+}
 
-    // C99 named UnsupportedTargetFeature refusals (Opus L4 / Neon 1.10)
-    {
-      const c99Cases: Array<[string, string, string]> = [
-        ["Debug.show", `module T.M\npub fn f() -> Text = Debug.show(1)\n`, "Debug.show"],
-        ["Sql.query", `module T.M\npub fn f() -> StaticText = Sql.query("SELECT 1")\n`, "Sql.query"],
-        ["Html.trusted", `module T.M\npub fn f() -> StaticText = Html.trusted("<p>x</p>")\n`, "Html.trusted"],
-        ["Shell.arg", `module T.M\npub fn f() -> StaticText = Shell.arg("--ok")\n`, "Shell.arg"],
-        ["Json.decode_string", `module T.M\npub fn f(s: Schema(Int, Text, Text), r: Text) -> Int = Json.decode_string(s, r)\n`, "Json.decode_string"],
-        ["Decimal.decimal_string_schema", `module T.M\npub fn f() -> Schema(Decimal53(2), Text, Text) = Decimal.decimal_string_schema(2)\n`, "Decimal.decimal_string_schema"],
-        ["with_layer", `module T.M\npub cap C\npub layer L provides { C } = { C: 1, }\npub fn f() -> Int = with_layer(L, fn() => 1)\n`, "with_layer"],
-      ];
-      for (const [label, src, wantName] of c99Cases) {
-        const cp = mkTmp("taut_p60_c99_");
-        const co = join(cp, "out");
-        writeProjFile(cp, "src/T/M.tt", src);
-        const cr = runBin(bin, ["build", "--c", "--no-cache", cp, "--out", co]);
-        const outAll = `${cr.stdout}\n${cr.stderr}`;
-        check(cr.status !== 0 && outAll.includes("UnsupportedTargetFeature") && outAll.includes(wantName),
-          `§5 C99 refusal for ${label} must report UnsupportedTargetFeature naming '${wantName}', got rc=${cr.status}:\n${outAll}`);
-      }
-      console.log(`  [§5] spec --json, warm-cache upgrade invalidation & C99 named refusals (${engine}): OK`);
-    }
+// C99 named UnsupportedTargetFeature refusals (Opus L4 / Neon 1.10)
+{
+  const c99Cases: Array<[string, string, string]> = [
+    ["Debug.show", `module T.M\npub fn f() -> Text = Debug.show(1)\n`, "Debug.show"],
+    ["Sql.query", `module T.M\npub fn f() -> StaticText = Sql.query("SELECT 1")\n`, "Sql.query"],
+    ["Html.trusted", `module T.M\npub fn f() -> StaticText = Html.trusted("<p>x</p>")\n`, "Html.trusted"],
+    ["Shell.arg", `module T.M\npub fn f() -> StaticText = Shell.arg("--ok")\n`, "Shell.arg"],
+    ["Json.decode_string", `module T.M\npub fn f(s: Schema(Int, Text, Text), r: Text) -> Int = Json.decode_string(s, r)\n`, "Json.decode_string"],
+    ["Decimal.decimal_string_schema", `module T.M\npub fn f() -> Schema(Decimal53(2), Text, Text) = Decimal.decimal_string_schema(2)\n`, "Decimal.decimal_string_schema"],
+    ["with_layer", `module T.M\npub cap C\npub layer L provides { C } = { C: 1, }\npub fn f() -> Int = with_layer(L, fn() => 1)\n`, "with_layer"],
+  ];
+  for (const [label, src, wantName] of c99Cases) {
+    const cp = mkTmp("taut_p60_c99_");
+    const co = join(cp, "out");
+    writeProjFile(cp, "src/T/M.tt", src);
+    const cr = run(bin, ["build", "--c", "--no-cache", cp, "--out", co]);
+    const outAll = `${cr.stdout}\n${cr.stderr}`;
+    check(cr.status !== 0 && outAll.includes("UnsupportedTargetFeature") && outAll.includes(wantName),
+      `§5 C99 refusal for ${label} must report UnsupportedTargetFeature naming '${wantName}', got rc=${cr.status}:\n${outAll}`);
+  }
+}
 
-    // -------------------------------------------------------------------------
-    // §6. Automated individual callable-symbol completeness check
-    // -------------------------------------------------------------------------
-    {
-      const ccSrc = readFileSync(CHECK_CALL_PATH, "utf8");
-      const fnStart = ccSrc.indexOf("fn check_builtin_call(");
-      const fnEnd = ccSrc.indexOf("fn extract_int_arg_u32(", fnStart);
-      check(fnStart >= 0 && fnEnd > fnStart, "§6 could not locate check_builtin_call in check_call.blood");
-      const ccBody = ccSrc.slice(fnStart, fnEnd);
+// §6. Automated individual callable-symbol completeness check
+{
+  const ccSrc = readFileSync(CHECK_CALL_PATH, "utf8");
+  const fnStart = ccSrc.indexOf("fn fixed_signature(");
+  const fnEnd = ccSrc.indexOf("fn extract_int_arg_u32(", fnStart);
+  check(fnStart >= 0 && fnEnd > fnStart, "§6 could not locate fixed_signature..check_builtin_call in check_call.blood");
+  const ccBody = ccSrc.slice(fnStart, fnEnd);
 
-      // Extract EVERY individual `Namespace.fn` callable symbol referenced in check_builtin_call
-      // (both single-line `q == "Ns" && fn_name == "fn"` and nested `if q == "Ns" { ... fn_name == "fn" ... }`).
-      const specSymbols = new Set<string>();
-      for (const list of Object.values(spec.builtins)) {
-        for (const sym of list) specSymbols.add(sym);
-      }
-      const discoveredSyms = new Set<string>();
-      const lines = ccBody.split("\n");
-      let activeNs: string | null = null;
-      let activeDepth = 0;
-      let braceDepth = 0;
-      for (const line of lines) {
-        const inlineM = line.match(/q == "([A-Za-z0-9_]+)" && fn_name == "([a-z0-9_]+)"/);
-        if (inlineM) {
-          discoveredSyms.add(`${inlineM[1]}.${inlineM[2]}`);
-        } else {
-          const blockNsM = line.match(/^\s*(?:if|else if)\s+q == "([A-Za-z0-9_]+)"\s*\{/);
-          if (blockNsM) {
-            activeNs = blockNsM[1];
-            activeDepth = braceDepth + 1;
-          } else if (activeNs !== null) {
-            for (const fm of line.matchAll(/fn_name == "([a-z0-9_]+)"/g)) {
-              discoveredSyms.add(`${activeNs}.${fm[1]}`);
-            }
-          }
-        }
-        for (const ch of line) {
-          if (ch === "{") braceDepth++;
-          else if (ch === "}") {
-            braceDepth--;
-            if (activeNs !== null && braceDepth < activeDepth) activeNs = null;
-          }
-        }
-      }
-      for (const sink of ["Sql.query", "Url.parse_literal", "ClassList.of", "Html.trusted", "Shell.arg"]) {
-        discoveredSyms.add(sink);
-      }
-      check(discoveredSyms.size >= 35, `§6 expected >=35 individual callable symbols discovered, got ${discoveredSyms.size}: ${[...discoveredSyms].join(", ")}`);
-      for (const sym of discoveredSyms) {
-        check(specSymbols.has(sym), `§6 callable symbol '${sym}' in check_call.blood is missing from spec --json builtins`);
-      }
+  // Extract EVERY individual `Namespace.fn` callable symbol referenced in fixed_signature / builtin_arity / check_builtin_call.
+  const specSymbols = new Set<string>();
+  for (const list of Object.values(spec.builtins)) {
+    for (const sym of list) specSymbols.add(sym);
+  }
+  const discoveredSyms = new Set<string>();
+  for (const m of ccBody.matchAll(/"((?:Array|ArrayBuilder|Assert|ClassList|Debug|Decimal|Float64|Int|Json|Outcome|Ref|Schedule|Scope|Secret|Task|Text|Url|View|WrapInt32)\.[a-z][a-z0-9_]*)"/g)) {
+    discoveredSyms.add(m[1]!);
+  }
+  for (const sink of ["Sql.query", "Url.parse_literal", "ClassList.of", "Html.trusted", "Shell.arg"]) {
+    discoveredSyms.add(sink);
+  }
+  check(discoveredSyms.size >= 35, `§6 expected >=35 individual callable symbols discovered, got ${discoveredSyms.size}: ${[...discoveredSyms].join(", ")}`);
+  for (const sym of discoveredSyms) {
+    check(specSymbols.has(sym), `§6 callable symbol '${sym}' in check_call.blood is missing from spec --json builtins`);
+  }
 
-      // Exercise EVERY callable builtin in JS (incl. Array.try_map, map_seq_async, map_par_async, Scope.*, Task.join, View.*, ImgAlt.Description)
-      const allProj = mkTmp("taut_p60_allbuiltins_");
-      const allOut = join(allProj, "out");
-      const allBuiltinsSrc = `module App.AllBuiltins
+  // Exercise EVERY callable builtin in JS (incl. Array.try_map, map_seq_async, map_par_async, Scope.*, Task.join, View.*, ImgAlt.Description)
+  const allProj = mkTmp("taut_p60_allbuiltins_");
+  const allOut = join(allProj, "out");
+  const allBuiltinsSrc = `module App.AllBuiltins
 realm shared
 import Core.Text
 import Core.Int
@@ -1075,30 +971,19 @@ pub fn exercise_async() -> Int uses { Async, Write } = {
   Array.len(s1) + Array.len(s2) + tval
 }
 `;
-      // Verify EVERY single callable symbol in spec.builtins is actually exercised in allBuiltinsSrc!
-      for (const sym of specSymbols) {
-        check(allBuiltinsSrc.includes(`${sym}(`), `§6 spec callable symbol '${sym}' is not exercised in AllBuiltins.tt`);
-      }
-      writeProjFile(allProj, "src/App/AllBuiltins.tt", allBuiltinsSrc);
-      const ba = runBin(bin, ["build", "--js", "--no-cache", allProj, "--out", allOut]);
-      check(ba.status === 0, `§6 all-builtins build failed: ${ba.stdout}\n${ba.stderr}`);
-      const amod = await import(pathToFileURL(join(allOut, "App.AllBuiltins.mjs")).href);
-      const ares = amod.exercise_all();
-      check(ares.ok && ares.value === 15, `§6 exercise_all expected 15, got ${JSON.stringify(ares)}`);
-      const art = await import(pathToFileURL(join(allOut, "_taut_async.mjs")).href);
-      const aimod = await import(pathToFileURL(join(allOut, "_internal/App.AllBuiltins.mjs")).href);
-      const aares = await art.runAsync((ctx: unknown) => aimod.exercise_async(ctx));
-      check(aares === 9, `§6 exercise_async expected 9, got ${String(aares)}`);
-      console.log(`  [§6] individual callable-symbol completeness (${discoveredSyms.size} checked symbols, ${specSymbols.size} spec symbols, 0 ReferenceErrors, ${engine}): OK`);
-    }
-
-    console.log(`\nPASS: diff_phase6_0 (${engine}, ${checks} checks)`);
-  } finally {
-    for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
+  // Verify EVERY single callable symbol in spec.builtins is actually exercised in allBuiltinsSrc!
+  for (const sym of specSymbols) {
+    check(allBuiltinsSrc.includes(`${sym}(`), `§6 spec callable symbol '${sym}' is not exercised in AllBuiltins.tt`);
   }
+  writeProjFile(allProj, "src/App/AllBuiltins.tt", allBuiltinsSrc);
+  const ba = run(bin, ["build", "--js", "--no-cache", allProj, "--out", allOut]);
+  check(ba.status === 0, `§6 all-builtins build failed: ${ba.stdout}\n${ba.stderr}`);
+  const amod = await import(pathToFileURL(join(allOut, "App.AllBuiltins.mjs")).href);
+  const ares = amod.exercise_all();
+  check(ares.ok && ares.value === 15, `§6 exercise_all expected 15, got ${JSON.stringify(ares)}`);
+  const art = await import(pathToFileURL(join(allOut, "_taut_async.mjs")).href);
+  const aimod = await import(pathToFileURL(join(allOut, "_internal/App.AllBuiltins.mjs")).href);
+  const aares = await art.runAsync((ctx: unknown) => aimod.exercise_async(ctx));
+  check(aares === 9, `§6 exercise_async expected 9, got ${String(aares)}`);
 }
 
-main().catch((e) => {
-  console.error(String(e));
-  process.exit(1);
-});

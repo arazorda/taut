@@ -170,7 +170,6 @@ try {
     assert.equal((await get("br")).headers.get("content-encoding"), null);
     writeFileSync(join(dir, "app.mjs"), "changed");
     assert.equal(await (await get("gzip")).text(), "changed");
-    console.log(app, report.js_requests, report.js_raw_bytes, report.js_gzip_bytes, report.js_brotli_bytes);
   }
 
   // A retained public view can still hydrate. App.mjs and the generated

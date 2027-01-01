@@ -1,287 +1,102 @@
 namespace taut_driver
 
-// Phase 5B & Gate 5 Track 1 CLI driver for `tautc build --c`, `--native`, and `--wasm`.
+// CLI driver for `tautc build --c`, `--native`, and `--wasm`.
 
 fn find_cc_binary() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
-    match std.sys.Env.var("CC") {
-        Option.Some(v) => {
-            if v.len() > 0u64 { return v }
-        },
-        Option.None => {},
-    }
-    match std.sys.which("cc", std.sys.WhichMode.BinaryOnly) {
-        Option.Some(p) => p,
-        Option.None => "cc",
-    }
+    if std.sys.Env.var("CC") is .Some(v) && !v.is_empty() { return v }
+    std.sys.which("cc", std.sys.WhichMode.BinaryOnly) ?? "cc"
 }
 
-@inline(never)
-fn push_decl_diags_json(mut buf: std.bytes.Bytes, diags: view Vec<taut_typecheck.DeclDiag>) {
-    let di: u64 = 0u64
-    while di < diags.len() {
-        let d: view taut_typecheck.DeclDiag = diags[di]
-        if di > 0u64 { buf.push_byte(44u8) }
-        buf.push_str("{\"code\":")
-        taut_audit.push_json_str(mut buf, d.code)
-        buf.push_str(",\"file\":")
-        taut_audit.push_json_str(mut buf, d.file)
-        buf.push_str(",\"line\":")
-        buf.push_u64(d.line.to_u64())
-        buf.push_str(",\"col\":")
-        buf.push_u64(d.col.to_u64())
-        buf.push_str(",\"message\":")
-        taut_audit.push_json_str(mut buf, d.message)
-        buf.push_byte(125u8)
-        di = di + 1u64
-    }
+fn c_report_decl_diags(backend: view str, diags: view Vec<taut_typecheck.DeclDiag>, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json { std.sys.Stdio.write_out("{\"ok\":false,\"backend\":\"${backend}\",\"diagnostics\":[${diagnostics_json(diags)}]}\n")? }
+    else { for d in diags { std.sys.Stdio.eprintln("[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}") } }
 }
 
-@inline(never)
-fn c_report_decl_diags(
-    backend: view str,
-    diags: view Vec<taut_typecheck.DeclDiag>,
-    emit_json: bool,
-) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if emit_json {
-        let buf = std.bytes.Bytes.new()
-        buf.push_str("{\"ok\":false,\"backend\":\"")
-        buf.push_str(backend)
-        buf.push_str("\",\"diagnostics\":[")
-        push_decl_diags_json(mut buf, diags)
-        buf.push_str("]}\n")
-        let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
-        std.sys.Stdio.write_out(s)?
+fn c_report_c_diags(backend: view str, diags: view Vec<taut_c.CDiag>, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        let items = [diagnostic_json(d.code, d.module_name, d.line, d.col, d.message) for d in diags]
+        std.sys.Stdio.write_out("{\"ok\":false,\"backend\":\"${backend}\",\"diagnostics\":[${std.text.join(items, ",")}]}\n")?
     } else {
-        eprint_decl_diags(diags)
+        for d in diags { std.sys.Stdio.eprintln("[${d.code}] ${d.module_name}:${d.line}:${d.col}: ${d.message}") }
     }
 }
 
-@inline(never)
-fn c_report_c_diags(
-    backend: view str,
-    diags: view Vec<taut_c.CDiag>,
-    emit_json: bool,
-) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if emit_json {
-        let buf = std.bytes.Bytes.new()
-        buf.push_str("{\"ok\":false,\"backend\":\"")
-        buf.push_str(backend)
-        buf.push_str("\",\"diagnostics\":[")
-        let di: u64 = 0u64
-        while di < diags.len() {
-            let d: view taut_c.CDiag = diags[di]
-            if di > 0u64 { buf.push_byte(44u8) }
-            buf.push_str("{\"code\":")
-            taut_audit.push_json_str(mut buf, d.code)
-            buf.push_str(",\"file\":")
-            taut_audit.push_json_str(mut buf, d.module_name)
-            buf.push_str(",\"line\":")
-            buf.push_u64(d.line.to_u64())
-            buf.push_str(",\"col\":")
-            buf.push_u64(d.col.to_u64())
-            buf.push_str(",\"message\":")
-            taut_audit.push_json_str(mut buf, d.message)
-            buf.push_byte(125u8)
-            di = di + 1u64
-        }
-        buf.push_str("]}\n")
-        let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
-        std.sys.Stdio.write_out(s)?
-    } else {
-        let di: u64 = 0u64
-        while di < diags.len() {
-            let d: view taut_c.CDiag = diags[di]
-            std.sys.Stdio.eprintln("[${d.code}] ${d.module_name}:${d.line}:${d.col}: ${d.message}")
-            di = di + 1u64
-        }
-    }
-}
-
-@inline(never)
-fn c_align_expr_types(
-    asts: view Vec<taut_syntax.Ast>,
-    reports: view Vec<taut_typecheck.ModuleCheckReport>,
-) -> Vec<Vec<taut_typecheck.TypeId>> {
-    let expr_types: Vec<Vec<taut_typecheck.TypeId>> = Vec.with_capacity(asts.len())
-    let ai: u64 = 0u64
-    while ai < asts.len() {
-        let mname: str = taut_syntax.Ast.path_str(asts[ai], asts[ai].header.name)
+fn c_align_expr_types(asts: view Vec<taut_syntax.Ast>, reports: view Vec<taut_typecheck.ModuleCheckReport>) -> Vec<Vec<taut_typecheck.TypeId>> {
+    let out: Vec<Vec<taut_typecheck.TypeId>> = Vec.with_capacity(asts.len())
+    for ast in asts {
+        let mname = taut_syntax.Ast.path_str(ast, ast.header.name)
         let mod_etys: Vec<taut_typecheck.TypeId> = Vec.new()
-        let ri: u64 = 0u64
-        while ri < reports.len() {
-            if reports[ri].name == mname {
-                let ei: u64 = 0u64
-                while ei < reports[ri].expr_types.len() {
-                    mod_etys.push(reports[ri].expr_types[ei])
-                    ei = ei + 1u64
-                }
-                break
-            }
-            ri = ri + 1u64
-        }
-        expr_types.push(move mod_etys)
-        ai = ai + 1u64
+        for r in reports { if r.name == mname { mod_etys = r.expr_types.clone(); break } }
+        out.push(move mod_etys)
     }
-    expr_types
+    out
 }
 
-@inline(never)
 fn run_c_build(
-    paths: Vec<str>,
-    srcs: Vec<str>,
+    files: view TtFiles,
     out_dir: view str,
     emit_native: bool,
-    opt_flag: bool,
-    std_snap_opt: view Option<taut_core.StdSnapshot>,
-    emit_json: bool,
+    opt: bool,
+    std_lib: view Option<taut_core.StdSnapshot>,
+    json: bool,
 ) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let backend_s: view str = if emit_native { "native" } else { "c" }
-
-    let (all_paths, all_srcs, _std_pairs) = augment_with_reachable_std(paths, srcs, std_snap_opt)
-    let (tc_res, asts, _path_to_ast) = taut_typecheck.check_files_reuse_asts(all_paths, all_srcs)
-    if tc_res.env.diagnostics.len() > 0u64 {
-        c_report_decl_diags(backend_s, tc_res.env.diagnostics, emit_json)?
-        return 1u8
-    }
-
-    let expr_types: Vec<Vec<taut_typecheck.TypeId>> = c_align_expr_types(asts, tc_res.reports)
-    let c_res: taut_c.CEmitResult = taut_c.emit_project_c_with_types(
-        asts.view_of(),
-        mut tc_res.env,
-        expr_types.view_of(),
-        emit_native,
-    )
-    if !c_res.ok {
-        c_report_c_diags(backend_s, c_res.diagnostics, emit_json)?
-        return 1u8
-    }
-
+    let backend: view str = if emit_native { "native" } else { "c" }
+    let all = with_std(files, std_lib)
+    let (tc, asts, _) = taut_typecheck.check_files_reuse_asts(all.paths, all.contents)
+    if !tc.env.diagnostics.is_empty() { c_report_decl_diags(backend, tc.env.diagnostics, json)?; return 1 }
+    let expr_types = c_align_expr_types(asts, tc.reports)
+    let c_res = taut_c.emit_project_c_with_types(asts.view_of(), mut tc.env, expr_types.view_of(), emit_native)
+    if !c_res.ok { c_report_c_diags(backend, c_res.diagnostics, json)?; return 1 }
     std.sys.Fs.make_dir_all(out_dir)?
-    let rt_path: str = "${out_dir}/taut_rt.h"
-    let h_path: str = "${out_dir}/taut_module.h"
-    let c_path: str = "${out_dir}/taut_module.c"
-    std.sys.Fs.write_atomic(rt_path, std.bytes.of_str(c_res.rt_h).view_of())?
-    std.sys.Fs.write_atomic(h_path, std.bytes.of_str(c_res.out_h).view_of())?
+    let c_path = "${out_dir}/taut_module.c"
+    std.sys.Fs.write_atomic("${out_dir}/taut_rt.h", std.bytes.of_str(c_res.rt_h).view_of())?
+    std.sys.Fs.write_atomic("${out_dir}/taut_module.h", std.bytes.of_str(c_res.out_h).view_of())?
     std.sys.Fs.write_atomic(c_path, std.bytes.of_str(c_res.out_c).view_of())?
-
-    let bin_path: str = "${out_dir}/taut_app"
+    let bin_path = "${out_dir}/taut_app"
     if emit_native {
-        let cc: str = find_cc_binary()
-        let cmd = std.sys.command(cc)
-        std.sys.arg(mut cmd, "-std=c99")
-        std.sys.arg(mut cmd, if opt_flag { "-O2" } else { "-O1" })
-        std.sys.arg(mut cmd, "-o")
-        std.sys.arg(mut cmd, bin_path)
-        std.sys.arg(mut cmd, c_path)
-        let cc_out = std.sys.Process.run_status(cmd)?
-        let cc_ec: i32 = match cc_out.status {
-            std.sys.Exit.Code(c) => c.to_i32(),
-            _ => -1i32,
-        }
-        if cc_ec != 0i32 {
-            let err_msg: view str = if cc_out.stderr.len() > 0u64 { cc_out.stderr } else { cc_out.stdout }
-            if emit_json {
-                let buf = std.bytes.Bytes.new()
-                buf.push_str("{\"ok\":false,\"backend\":\"native\",\"diagnostics\":[{\"code\":\"NativeCompileError\",\"file\":")
-                taut_audit.push_json_str(mut buf, c_path)
-                buf.push_str(",\"line\":0,\"col\":0,\"message\":")
-                taut_audit.push_json_str(mut buf, err_msg)
-                buf.push_str("}]}\n")
-                let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false}\n" }
-                std.sys.Stdio.write_out(s)?
+        let cc = find_cc_binary()
+        let cmd = std.sys.command(cc.clone())
+        for a in ["-std=c99", if opt { "-O2" } else { "-O1" }, "-o", bin_path.clone(), c_path.clone()] { std.sys.arg(mut cmd, a) }
+        let out = std.sys.Process.run_status(cmd)?
+        let ec = match out.status { std.sys.Exit.Code(c) => c.to_i32(), _ => -1 }
+        if ec != 0 {
+            let err: view str = if !out.stderr.is_empty() { out.stderr } else { out.stdout }
+            if json {
+                std.sys.Stdio.write_out("{\"ok\":false,\"backend\":\"native\",\"diagnostics\":[${diagnostic_json("NativeCompileError", c_path, 0, 0, err)}]}\n")?
             } else {
-                std.sys.Stdio.eprintln("tautc build --native: C compiler '${cc}' failed (status ${cc_ec}):\n${err_msg}")
+                std.sys.Stdio.eprintln("tautc build --native: C compiler '${cc}' failed (status ${ec}):\n${err}")
             }
-            return 1u8
+            return 1
         }
     }
-
-
-    if emit_json {
-        let buf = std.bytes.Bytes.new()
-        buf.push_str("{\"ok\":true,\"backend\":\"")
-        buf.push_str(backend_s)
-        buf.push_str("\",\"out_dir\":")
-        taut_audit.push_json_str(mut buf, out_dir)
-        if emit_native {
-            buf.push_str(",\"binary\":")
-            taut_audit.push_json_str(mut buf, bin_path)
-        }
-        buf.push_str(",\"files\":[\"taut_rt.h\",\"taut_module.h\",\"taut_module.c\"]}\n")
-        let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":true}\n" }
-        std.sys.Stdio.write_out(s)?
+    if json {
+        let bin_field = if emit_native { ",\"binary\":${taut_audit.json_str(bin_path)}" } else { "" }
+        std.sys.Stdio.write_out("{\"ok\":true,\"backend\":\"${backend}\",\"out_dir\":${taut_audit.json_str(out_dir)}${bin_field},\"files\":[\"taut_rt.h\",\"taut_module.h\",\"taut_module.c\"]}\n")?
     }
-    0u8
+    0
 }
 
-// Gate 5 Track 1 CLI driver for `tautc build --wasm [--out <dir>]`.
-@inline(never)
 fn run_wasm_build(
-    paths: Vec<str>,
-    srcs: Vec<str>,
+    files: view TtFiles,
     out_dir: view str,
-    opt_flag: bool,
-    std_snap_opt: view Option<taut_core.StdSnapshot>,
-    emit_json: bool,
+    std_lib: view Option<taut_core.StdSnapshot>,
+    json: bool,
 ) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-
-    let (all_paths, all_srcs, _std_pairs) = augment_with_reachable_std(paths, srcs, std_snap_opt)
-    let (tc_res, asts, _path_to_ast) = taut_typecheck.check_files_reuse_asts(all_paths, all_srcs)
-    if tc_res.env.diagnostics.len() > 0u64 {
-        c_report_decl_diags("wasm", tc_res.env.diagnostics, emit_json)?
-        return 1u8
-    }
-
-    let expr_types: Vec<Vec<taut_typecheck.TypeId>> = c_align_expr_types(asts, tc_res.reports)
-    let w_res: taut_c.WasmEmitResult = taut_c.emit_project_wasm_with_types(
-        asts.view_of(),
-        mut tc_res.env,
-        expr_types.view_of(),
-    )
-    if !w_res.ok {
-        c_report_c_diags("wasm", w_res.diagnostics, emit_json)?
-        return 1u8
-    }
-
+    let all = with_std(files, std_lib)
+    let (tc, asts, _) = taut_typecheck.check_files_reuse_asts(all.paths, all.contents)
+    if !tc.env.diagnostics.is_empty() { c_report_decl_diags("wasm", tc.env.diagnostics, json)?; return 1 }
+    let expr_types = c_align_expr_types(asts, tc.reports)
+    let w_res = taut_c.emit_project_wasm_with_types(asts.view_of(), mut tc.env, expr_types.view_of())
+    if !w_res.ok { c_report_c_diags("wasm", w_res.diagnostics, json)?; return 1 }
     std.sys.Fs.make_dir_all(out_dir)?
-    let wasm_file: str = "${w_res.module_name}.wasm"
-    let loader_file: str = "${w_res.module_name}.wasm.mjs"
-    let c_file: str = "${w_res.module_name}.wasm.c"
+    let (wasm_file, loader_file, c_file) = ("${w_res.module_name}.wasm", "${w_res.module_name}.wasm.mjs", "${w_res.module_name}.wasm.c")
     std.sys.Fs.write_atomic("${out_dir}/${wasm_file}", w_res.wasm_bytes.view_of())?
     std.sys.Fs.write_atomic("${out_dir}/${loader_file}", std.bytes.of_str(w_res.loader_mjs).view_of())?
     std.sys.Fs.write_atomic("${out_dir}/${c_file}", std.bytes.of_str(w_res.out_c).view_of())?
-
-
-    if emit_json {
-        let buf = std.bytes.Bytes.new()
-        buf.push_str("{\"ok\":true,\"backend\":\"wasm\",\"module\":")
-        taut_audit.push_json_str(mut buf, w_res.module_name)
-        buf.push_str(",\"out_dir\":")
-        taut_audit.push_json_str(mut buf, out_dir)
-        buf.push_str(",\"wasm_file\":")
-        taut_audit.push_json_str(mut buf, wasm_file)
-        buf.push_str(",\"loader_file\":")
-        taut_audit.push_json_str(mut buf, loader_file)
-        buf.push_str(",\"c_file\":")
-        taut_audit.push_json_str(mut buf, c_file)
-        buf.push_str(",\"wasm_bytes\":")
-        buf.push_u64(w_res.wasm_bytes.len())
-        buf.push_str(",\"files\":[")
-        taut_audit.push_json_str(mut buf, wasm_file)
-        buf.push_byte(44u8)
-        taut_audit.push_json_str(mut buf, loader_file)
-        buf.push_byte(44u8)
-        taut_audit.push_json_str(mut buf, c_file)
-        buf.push_str("],\"exports\":[")
-        let xi: u64 = 0u64
-        while xi < w_res.exports.len() {
-            if xi > 0u64 { buf.push_byte(44u8) }
-            taut_audit.push_json_str(mut buf, w_res.exports[xi].export_name)
-            xi = xi + 1u64
-        }
-        buf.push_str("]}\n")
-        let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":true}\n" }
-        std.sys.Stdio.write_out(s)?
+    if json {
+        let exports = taut_audit.json_strs([e.export_name.clone() for e in w_res.exports], ",")
+        let files_j = taut_audit.json_strs([wasm_file.clone(), loader_file.clone(), c_file.clone()], ",")
+        std.sys.Stdio.write_out("{\"ok\":true,\"backend\":\"wasm\",\"module\":${taut_audit.json_str(w_res.module_name)},\"out_dir\":${taut_audit.json_str(out_dir)},\"wasm_file\":${taut_audit.json_str(wasm_file)},\"loader_file\":${taut_audit.json_str(loader_file)},\"c_file\":${taut_audit.json_str(c_file)},\"wasm_bytes\":${w_res.wasm_bytes.len()},\"files\":[${files_j}],\"exports\":[${exports}]}\n")?
     }
-    0u8
+    0
 }

@@ -1,81 +1,26 @@
 namespace taut_js
 
-// Commit 53: Real Base64-VLQ v3 sourcemap generator (`.mjs.map`).
-// Follows Source Map Revision 3 specification exactly.
+// Source maps (revision 3) for the emitted `.mjs` files.
 
 const B64_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-fn b64_digit(v: u8) -> u8 {
-    B64_CHARS.byte((v & 63u8).to_u64())
+/// Appends `val` as a Base64 variable-length quantity.
+fn encode_vlq_i64(val: i64, mut out: std.bytes.Bytes) {
+    let rest = if val < 0i64 { ((-val).to_u64() << 1u64) | 1u64 } else { val.to_u64() << 1u64 }
+    while rest > 31u64 {
+        out.push_byte(B64_CHARS.byte((rest & 31u64) | 32u64))
+        rest = rest >> 5u64
+    }
+    out.push_byte(B64_CHARS.byte(rest))
 }
 
-fn b64_decode_digit(b: u8) -> Option<u8> {
-    if b >= 65u8 && b <= 90u8 { .Some(b - 65u8) }
-    else if b >= 97u8 && b <= 122u8 { .Some(b - 71u8) }
-    else if b >= 48u8 && b <= 57u8 { .Some(b + 4u8) }
-    else if b == 43u8 { .Some(62u8) }
-    else if b == 47u8 { .Some(63u8) }
-    else { .None }
-}
-
-/// Encodes a signed 64-bit integer as Source Map v3 Base64-VLQ.
-pub fn encode_vlq_i64(val: i64, mut out: std.bytes.Bytes) {
-    let vlq: u64 = if val < 0i64 {
-        (((-val).to_u64()) << 1u64) | 1u64
-    } else {
-        (val.to_u64()) << 1u64
-    }
-    let done: bool = false
-    while !done {
-        let digit: u64 = vlq & 31u64
-        vlq = vlq >> 5u64
-        if vlq > 0u64 {
-            digit = digit | 32u64
-        } else {
-            done = true
-        }
-        out.push_byte(b64_digit(digit.to_u8()))
-    }
-}
-
-/// Decodes one Source Map v3 Base64-VLQ signed integer starting at `pos`.
-pub fn decode_vlq_i64(s: view str, mut pos: u64) -> Option<i64> {
-    let result: u64 = 0u64
-    let shift: u64 = 0u64
-    let cont: bool = true
-    while cont {
-        if pos >= s.len() {
-            return .None
-        }
-        let d_opt = b64_decode_digit(s.byte(pos))
-        let d: u8 = match d_opt {
-            .Some(v) => v,
-            .None => return .None,
-        }
-        pos = pos + 1u64
-        cont = (d & 32u8) != 0u8
-        let val_bits: u64 = (d & 31u8).to_u64()
-        result = result | (val_bits << shift)
-        shift = shift + 5u64
-        if shift > 60u64 && cont {
-            return .None
-        }
-    }
-    let neg: bool = (result & 1u64) != 0u64
-    let mag: u64 = result >> 1u64
-    if neg {
-        .Some(-(mag.to_i64()))
-    } else {
-        .Some(mag.to_i64())
-    }
-}
-
+/// One mapping from the generated file to the source. All positions count from 0.
 pub struct SourceMapSeg {
-    pub gen_line: u32, // 0-based
-    pub gen_col: u32,  // 0-based
-    pub src_line: u32, // 0-based
-    pub src_col: u32,  // 0-based
-    pub name_idx: i32, // -1 if none
+    pub gen_line: u32,
+    pub gen_col: u32,
+    pub src_line: u32,
+    pub src_col: u32,
+    pub name_idx: Option<u32>,
 }
 
 pub struct SourceMapBuilder {
@@ -89,11 +34,7 @@ pub struct SourceMapBuilder {
     pub cur_gen_col: u32,
 }
 
-pub fn SourceMapBuilder.new(
-    gen_file: view str,
-    src_file: view str,
-    src_content: view str,
-) -> SourceMapBuilder {
+pub fn SourceMapBuilder.new(gen_file: view str, src_file: view str, src_content: view str) -> SourceMapBuilder {
     SourceMapBuilder {
         gen_file: gen_file.to_owned(),
         src_file: src_file.to_owned(),
@@ -106,247 +47,74 @@ pub fn SourceMapBuilder.new(
     }
 }
 
+/// Moves the current position past `data`.
 pub fn SourceMapBuilder.advance_bytes(mut sm: SourceMapBuilder, data: [u8]) {
-    let i: u64 = 0u64
-    let n: u64 = data.len()
-    while i < n {
+    for i in 0..data.len() {
         if data[i] == 10u8 {
-            sm.cur_gen_line = sm.cur_gen_line + 1u32
+            sm.cur_gen_line += 1u32
             sm.cur_gen_col = 0u32
         } else {
-            sm.cur_gen_col = sm.cur_gen_col + 1u32
-        }
-        i = i + 1u64
-    }
-}
-
-pub fn SourceMapBuilder.record_span(
-    mut sm: SourceMapBuilder,
-    span: taut_syntax.NodeSpan,
-    name: view str,
-) {
-    if span.line == 0u32 {
-        return
-    }
-    let src_line: u32 = span.line - 1u32
-    let src_col: u32 = if span.col > 0u32 { span.col - 1u32 } else { 0u32 }
-    // Avoid emitting duplicate mapping at the exact same generated position.
-    if sm.segs.len() > 0u64 {
-        let last = sm.segs[sm.segs.len() - 1u64]
-        if last.gen_line == sm.cur_gen_line && last.gen_col == sm.cur_gen_col {
-            return
-        }
-    }
-    sm.add_mapping(sm.cur_gen_line, sm.cur_gen_col, src_line, src_col, name)
-}
-
-pub fn SourceMapBuilder.intern_name(mut sm: SourceMapBuilder, name: view str) -> i32 {
-    if name.is_empty() {
-        return -1i32
-    }
-    match sm.name_to_idx.get_view_str(name) {
-        .Some(idx) => idx.to_i32(),
-        .None => {
-            let idx: u32 = sm.names.len().to_u32()
-            sm.names.push(name.to_owned())
-            sm.name_to_idx.insert(name.to_owned(), idx)
-            idx.to_i32()
+            sm.cur_gen_col += 1u32
         }
     }
 }
 
-pub fn SourceMapBuilder.add_mapping(
-    mut sm: SourceMapBuilder,
-    gen_line: u32,
-    gen_col: u32,
-    src_line: u32,
-    src_col: u32,
-    name: view str,
-) {
-    let nidx = sm.intern_name(name)
+/// Maps the current position to `span`. A position keeps its first mapping; line 0 means the node has no source.
+pub fn SourceMapBuilder.record_span(mut sm: SourceMapBuilder, span: taut_syntax.NodeSpan, name: view str) {
+    if span.line == 0u32 { return }
+    let n = sm.segs.len()
+    if n > 0u64 && sm.segs[n - 1u64].gen_line == sm.cur_gen_line && sm.segs[n - 1u64].gen_col == sm.cur_gen_col { return }
+    let name_idx: Option<u32> =if name.is_empty() { .None } else { .Some(sm.intern_name(name)) }
     sm.segs.push(SourceMapSeg {
-        gen_line,
-        gen_col,
-        src_line,
-        src_col,
-        name_idx: nidx,
+        gen_line: sm.cur_gen_line,
+        gen_col: sm.cur_gen_col,
+        src_line: span.line - 1u32,
+        src_col: if span.col > 0u32 { span.col - 1u32 } else { 0u32 },
+        name_idx,
     })
 }
 
-fn sm_push_json_str(mut out: std.bytes.Bytes, s: view str) {
-    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
-    std.json.push_str_with(mut out, s, opts)
+fn SourceMapBuilder.intern_name(mut sm: SourceMapBuilder, name: view str) -> u32 {
+    if sm.name_to_idx.get_view_str(name) is .Some(idx) { return idx }
+    let idx = sm.names.len().to_u32()
+    sm.names.push(name.to_owned())
+    sm.name_to_idx.insert(name.to_owned(), idx)
+    idx
+}
+
+/// Shifts every mapping down by the length of a header that was written afterwards.
+fn SourceMapBuilder.move_down(mut sm: SourceMapBuilder, lines: u32) {
+    for i in 0..sm.segs.len() { sm.segs[i].gen_line += lines }
 }
 
 pub fn SourceMapBuilder.to_json(sm: SourceMapBuilder) -> std.bytes.Bytes {
-    let mappings: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sm.segs.len() * 8u64 + 16u64)
-    let cur_gen_line: u32 = 0u32
-    let prev_gen_col: i64 = 0i64
-    let prev_src_idx: i64 = 0i64
-    let prev_src_line: i64 = 0i64
-    let prev_src_col: i64 = 0i64
-    let prev_name_idx: i64 = 0i64
-    let first_in_line: bool = true
-
-    let i: u64 = 0u64
-    while i < sm.segs.len() {
-        let seg = sm.segs[i]
-        while cur_gen_line < seg.gen_line {
-            mappings.push_byte(59u8) // ';'
-            cur_gen_line = cur_gen_line + 1u32
-            prev_gen_col = 0i64
-            first_in_line = true
+    let names = [fg_json_str(n) for n in sm.names]
+    let out = std.bytes.Bytes.with_capacity(sm.segs.len() * 8u64 + sm.src_content.len() + 256u64)
+    out.push_str("{\"version\":3,\"file\":${fg_json_str(sm.gen_file)},\"sourceRoot\":\"\",\"sources\":[${fg_json_str(sm.src_file)}]")
+    out.push_str(",\"sourcesContent\":[${fg_json_str(sm.src_content)}],\"names\":[${std.text.join(names, ",")}],\"mappings\":\"")
+    let line = 0u32
+    let last = SourceMapSeg { gen_line: 0u32, gen_col: 0u32, src_line: 0u32, src_col: 0u32, name_idx: .None }
+    let last_name = 0u32
+    let starts_line = true
+    for seg in sm.segs {
+        while line < seg.gen_line {
+            out.push_str(";")
+            line += 1u32
+            last.gen_col = 0u32
+            starts_line = true
         }
-        if !first_in_line {
-            mappings.push_byte(44u8) // ','
+        if !starts_line { out.push_str(",") }
+        starts_line = false
+        encode_vlq_i64(seg.gen_col.to_i64() - last.gen_col.to_i64(), mut out)
+        encode_vlq_i64(0i64, mut out) // the only source file
+        encode_vlq_i64(seg.src_line.to_i64() - last.src_line.to_i64(), mut out)
+        encode_vlq_i64(seg.src_col.to_i64() - last.src_col.to_i64(), mut out)
+        if seg.name_idx is .Some(idx) {
+            encode_vlq_i64(idx.to_i64() - last_name.to_i64(), mut out)
+            last_name = idx
         }
-        first_in_line = false
-        encode_vlq_i64(seg.gen_col.to_i64() - prev_gen_col, mut mappings)
-        prev_gen_col = seg.gen_col.to_i64()
-        encode_vlq_i64(0i64 - prev_src_idx, mut mappings)
-        prev_src_idx = 0i64
-        encode_vlq_i64(seg.src_line.to_i64() - prev_src_line, mut mappings)
-        prev_src_line = seg.src_line.to_i64()
-        encode_vlq_i64(seg.src_col.to_i64() - prev_src_col, mut mappings)
-        prev_src_col = seg.src_col.to_i64()
-        if seg.name_idx >= 0i32 {
-            encode_vlq_i64(seg.name_idx.to_i64() - prev_name_idx, mut mappings)
-            prev_name_idx = seg.name_idx.to_i64()
-        }
-        i = i + 1u64
+        last = seg.clone()
     }
-
-    let map_str = try { std.bytes.Bytes.into_str(move mappings)? } catch { _ => "" }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(map_str.len() + sm.src_content.len() + 256u64)
-    out.push_str("{\"version\":3,\"file\":")
-    sm_push_json_str(mut out, sm.gen_file)
-    out.push_str(",\"sourceRoot\":\"\",\"sources\":[")
-    sm_push_json_str(mut out, sm.src_file)
-    out.push_str("],\"sourcesContent\":[")
-    sm_push_json_str(mut out, sm.src_content)
-    out.push_str("],\"names\":[")
-    let ni: u64 = 0u64
-    while ni < sm.names.len() {
-        if ni > 0u64 { out.push_byte(44u8) }
-        sm_push_json_str(mut out, sm.names[ni])
-        ni = ni + 1u64
-    }
-    out.push_str("],\"mappings\":")
-    sm_push_json_str(mut out, map_str)
-    out.push_str(",\"x_tautc\":true}\n")
+    out.push_str("\",\"x_tautc\":true}\n")
     out
-}
-
-/// Emits a valid VLQ v3 sourcemap `.mjs.map` mapping every generated line to the module source.
-/// Records exported function names (`export function <name>(`) in `names` and maps their lines
-/// cleanly to matching source declaration lines when present.
-pub fn emit_simple_sourcemap(
-    gen_file: view str,
-    src_file: view str,
-    src_content: view str,
-    js_src: view str,
-) -> std.bytes.Bytes {
-    let sm = SourceMapBuilder.new(gen_file, src_file, src_content)
-    let gen_line: u32 = 0u32
-    let pos: u64 = 0u64
-    let n: u64 = js_src.len()
-    let src_lines: u32 = 0u32
-    let sp: u64 = 0u64
-    while sp < src_content.len() {
-        if src_content.byte(sp) == 10u8 {
-            src_lines = src_lines + 1u32
-        }
-        sp = sp + 1u64
-    }
-    let max_src_line: u32 = src_lines
-    while pos < n {
-        let end: u64 = pos
-        while end < n && js_src.byte(end) != 10u8 {
-            end = end + 1u64
-        }
-        let line: view str = js_src[pos..end]
-        if line.len() > 0u64 {
-            let fn_name: str = ""
-            if line.starts_with("export function ") {
-                let rest: view str = line[16u64..]
-                let paren: u64 = 0u64
-                while paren < rest.len() && rest.byte(paren) != 40u8 {
-                    paren = paren + 1u64
-                }
-                if paren > 0u64 {
-                    fn_name = rest[0u64..paren].clone()
-                }
-            } else if line.starts_with("export { ") {
-                // skip alias boilerplate
-            } else if line.starts_with("function _fn$$") {
-                let rest: view str = line[14u64..]
-                let d1: u64 = 0u64
-                while d1 + 1u64 < rest.len() && !(rest.byte(d1) == 36u8 && rest.byte(d1 + 1u64) == 36u8) {
-                    d1 = d1 + 1u64
-                }
-                if d1 + 2u64 < rest.len() {
-                    let after_mod: view str = rest[(d1 + 2u64)..]
-                    let d2: u64 = 0u64
-                    while d2 < after_mod.len() && after_mod.byte(d2) != 40u8 && !(d2 + 1u64 < after_mod.len() && after_mod.byte(d2) == 36u8 && after_mod.byte(d2 + 1u64) == 36u8) {
-                        d2 = d2 + 1u64
-                    }
-                    if d2 > 0u64 {
-                        fn_name = after_mod[0u64..d2].clone()
-                    }
-                }
-            }
-            if !fn_name.is_empty() {
-                match find_fn_src_line(src_content, fn_name) {
-                    .Some(src_l) => {
-                        let col: u32 = 0u32
-                        if line.starts_with("export function ") { col = 0u32 }
-                        sm.add_mapping(gen_line, col, src_l, 0u32, fn_name)
-                    }
-                    .None => {}
-                }
-            }
-        }
-        gen_line = gen_line + 1u32
-        pos = if end < n { end + 1u64 } else { n }
-    }
-    sm.to_json()
-}
-
-/// `#449` wrapper matching `emit_module.blood`'s exact signature.
-pub fn vlq_encode_signed(n: i64, mut out: std.bytes.Bytes) {
-    encode_vlq_i64(n, mut out)
-}
-
-/// `#449` wrapper generating a valid VLQ v3 `.mjs.map` from raw JS bytes.
-pub fn emit_module_sourcemap(
-    mod_name: view str,
-    file_name: view str,
-    source_path: view str,
-    source_content: view str,
-    js_bytes: [u8],
-) -> std.bytes.Bytes {
-    let _ = mod_name
-    let jb = std.bytes.Bytes.with_capacity(js_bytes.len())
-    jb.push_bytes(js_bytes)
-    let js_s = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "" }
-    emit_simple_sourcemap(file_name, source_path, source_content, js_s)
-}
-
-fn find_fn_src_line(src: view str, fn_name: view str) -> Option<u32> {
-    let needle = "fn ${fn_name}("
-    let line_idx: u32 = 0u32
-    let pos: u64 = 0u64
-    let n: u64 = src.len()
-    while pos < n {
-        let end: u64 = pos
-        while end < n && src.byte(end) != 10u8 {
-            end = end + 1u64
-        }
-        if src[pos..end].contains(needle) {
-            return .Some(line_idx)
-        }
-        line_idx = line_idx + 1u32
-        pos = if end < n { end + 1u64 } else { n }
-    }
-    .None
 }

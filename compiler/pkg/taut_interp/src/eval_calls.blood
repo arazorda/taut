@@ -1,0 +1,2543 @@
+namespace taut_interp
+
+// Function/closure/pipe/HOF/constructor/record/struct-literal evaluation.
+
+fn Interp.eff_expr_ty(rt: Interp, expr_id: CoreId, exp_ty: taut_typecheck.TypeId) -> taut_typecheck.TypeId {
+    if exp_ty.raw != taut_typecheck.NO_TYPE { return exp_ty }
+    if expr_id.raw != NO_CORE && expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+        rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[expr_id.raw.to_u64()]
+    } else {
+        taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+    }
+}
+
+@derive(Copy)
+struct EvalMode {
+    is_tail: bool,
+    gh: bool,
+}
+
+fn EvalMode.plain() -> EvalMode { EvalMode { is_tail: false, gh: false } }
+
+fn Interp.eval_with_expect(
+    mut rt: Interp,
+    expr_id: CoreId,
+    env_id: u32,
+    exp_ty: taut_typecheck.TypeId,
+    mode: EvalMode,
+) -> EvalSig fails { InterpTrap } {
+    rt.pending_expect_ty = exp_ty
+    rt.in_generic_arg_hint = mode.gh
+    let res = try { rt.eval_expr(expr_id, env_id, mode.is_tail)? } catch {
+        e => {
+            rt.in_generic_arg_hint = false
+            rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+            fail e
+        }
+    }
+    rt.in_generic_arg_hint = false
+    rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+    res
+}
+
+fn join_segs_prefix(segs: view Vec<str>, drop_last: u64) -> str {
+    if segs.len() <= drop_last { return "" }
+    let end: u64 = segs.len() - drop_last
+    let acc: str = segs[0u64].clone()
+    for i in 1u64..end { acc = "${acc}.${segs[i]}" }
+    acc
+}
+
+fn strip_core_prefix(ns: view str) -> view str {
+    if ns.starts_with("Core.") { ns[5u64..ns.len()] } else { ns }
+}
+
+fn mk_fn_closure(mut vp: ValPool, mod_idx: u32, fn_idx: u32) -> ValId {
+    vp.mk_closure(ClosureInfo {
+        mod_idx,
+        fn_idx,
+        is_lambda: false,
+        params: Vec.new(),
+        param_tys: Vec.new(),
+        ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+        body: CoreId { raw: NO_CORE },
+        env_id: NO_VAL,
+        builtin_name: "",
+    })
+}
+
+fn mk_builtin_closure(mut vp: ValPool, builtin_name: view str, move param_tys: Vec<taut_typecheck.TypeId>, env_id: u32) -> ValId {
+    vp.mk_closure(ClosureInfo {
+        mod_idx: 0u32,
+        fn_idx: 0u32,
+        is_lambda: false,
+        params: Vec.new(),
+        param_tys,
+        ret_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+        body: CoreId { raw: NO_CORE },
+        env_id,
+        builtin_name: builtin_name.to_owned(),
+    })
+}
+
+priv fn is_pipe_builtin_ns(ns: view str) -> bool {
+    ns == "Int" || ns == "Int32" || ns == "WrapInt32" || ns == "Decimal" || ns == "Decimal53"
+        || ns == "DecimalBig" || ns == "Text" || ns == "Array" || ns == "ArrayBuilder"
+        || ns == "Float64" || ns == "FiniteFloat" || ns == "Secret"
+}
+
+priv fn is_call_builtin_ns(ns: view str) -> bool {
+    is_pipe_builtin_ns(ns)
+        || ns == "Sql" || ns == "Html" || ns == "Shell" || ns == "Url"
+        || ns == "ClassList" || ns == "Debug" || ns == "Json"
+}
+
+priv fn is_domain_from_fn(f: view str) -> bool {
+    f == "from_int" || f == "from_decimal" || f == "from_bigint"
+        || f == "from_int32" || f == "from_text" || f == "from_float64"
+}
+
+priv fn is_domain_to_fn(f: view str) -> bool {
+    f == "to_int" || f == "to_decimal" || f == "to_int32" || f == "unwrap"
+}
+
+fn Interp.call_fn(
+    mut rt: Interp,
+    mod_idx: u32,
+    fn_idx: u32,
+    args: Vec<ValId>,
+) -> EvalSig fails { InterpTrap } {
+    if rt.call_depth >= MAX_CALL_DEPTH {
+        fail InterpTrap.new(TrapKind.StackOverflow, "StackOverflow: maximum call depth exceeded")
+    }
+    rt.call_depth = rt.call_depth + 1u32
+    let entering = rt.rule_active && rt.in_contract && !rt.modules[mod_idx.to_u64()].fns[fn_idx.to_u64()].is_spec
+    if entering { rt.in_contract = false }
+    let res: EvalSig = try { rt.call_fn_inner(mod_idx, fn_idx, args)? } catch {
+        e => {
+            rt.call_depth = rt.call_depth - 1u32
+            if entering { rt.in_contract = true }
+            fail e
+        }
+    }
+    rt.call_depth = rt.call_depth - 1u32
+    if entering {
+        rt.in_contract = true
+        let memo: std.Map<u32, u32> = std.Map.new()
+        if res.kind == 0u8 { res.val = to_contract_val(mut rt.vp, res.val, mut memo) }
+        if res.kind == 1u8 { res.err = to_contract_val(mut rt.vp, res.err, mut memo) }
+    }
+    res
+}
+
+priv fn ordered_measure(vp: ValPool, v: ValId) -> bool {
+    match vp.vals[v.raw.to_u64()] {
+        Value.MathInt { .. } => true,
+        Value.Tuple { elems } => {
+            for i in 0..elems.len {
+                if !(vp.vals[vp.id_pool[(elems.start + i).to_u64()].to_u64()] is Value.MathInt { .. }) { return false }
+            }
+            elems.len > 0u32
+        },
+        _ => false,
+    }
+}
+
+priv fn negative_measure(vp: ValPool, v: ValId) -> bool {
+    match vp.vals[v.raw.to_u64()] { Value.MathInt { val } => val.is_neg(), _ => false }
+}
+
+priv fn Interp.enter_measure(mut rt: Interp, mod_idx: u32, fn_idx: u32, frame: u32, replace: bool) fails { InterpTrap } {
+    let expr = rt.modules[mod_idx.to_u64()].fns[fn_idx.to_u64()].measure
+    let scope = rt.push_env(NO_VAL)
+    let memo: std.Map<u32, u32> = std.Map.new()
+    let names = rt.envs[frame.to_u64()].names.clone()
+    for i in 0..names.len() {
+        let v = to_contract_val(mut rt.vp, rt.envs[frame.to_u64()].vals[i], mut memo)
+        rt.bind(scope, names[i], v)
+    }
+    let contract = rt.in_contract
+    rt.in_contract = true
+    rt.cur_mod_idx = mod_idx
+    rt.tail_active = false
+    let sig = rt.eval_expr(expr, scope, false)?
+    rt.in_contract = contract
+    if sig.kind != 0u8 { fail InterpTrap.new(TrapKind.Internal, "`decreases` value failed") }
+    let next = sig.val
+    let k = rt.measures.len()
+    while k > 0u64 {
+        k = k - 1u64
+        let (m, f, prev) = rt.measures[k]
+        if m == mod_idx && f == fn_idx {
+            if ordered_measure(rt.vp, prev) && ordered_measure(rt.vp, next)
+                && (val_cmp(rt.vp, next, prev)? >= 0i32 || negative_measure(rt.vp, prev))
+            {
+                let fname: view str = rt.modules[mod_idx.to_u64()].fns[fn_idx.to_u64()].name
+                fail InterpTrap.new(TrapKind.PreconditionFailed, "`decreases` value did not decrease in ${fname}")
+            }
+            break
+        }
+    }
+    if replace && rt.measures.len() > 0u64 { rt.measures.truncate(rt.measures.len() - 1u64) }
+    rt.measures.push((mod_idx, fn_idx, next))
+}
+
+@derive(Copy)
+priv struct FnCtxSnap {
+    in_contains_arg: bool,
+    in_eq_rhs: bool,
+    cur_mod_idx: u32,
+    cur_fn_idx: u32,
+    tail_active: bool,
+    tail_mod_idx: u32,
+    tail_fn_idx: u32,
+}
+
+priv fn Interp.snap_fn_ctx(rt: Interp) -> FnCtxSnap {
+    FnCtxSnap {
+        in_contains_arg: rt.in_contains_arg,
+        in_eq_rhs: rt.in_eq_rhs,
+        cur_mod_idx: rt.cur_mod_idx,
+        cur_fn_idx: rt.cur_fn_idx,
+        tail_active: rt.tail_active,
+        tail_mod_idx: rt.tail_mod_idx,
+        tail_fn_idx: rt.tail_fn_idx,
+    }
+}
+
+priv fn Interp.restore_fn_ctx(mut rt: Interp, s: FnCtxSnap) {
+    rt.in_contains_arg = s.in_contains_arg
+    rt.in_eq_rhs = s.in_eq_rhs
+    rt.cur_mod_idx = s.cur_mod_idx
+    rt.cur_fn_idx = s.cur_fn_idx
+    rt.tail_active = s.tail_active
+    rt.tail_mod_idx = s.tail_mod_idx
+    rt.tail_fn_idx = s.tail_fn_idx
+}
+
+priv fn Interp.check_fn_clauses(
+    mut rt: Interp,
+    mod_idx: u32,
+    fparams: view Vec<str>,
+    frame_env: u32,
+    clauses: view Vec<CoreId>,
+    outcome_sig: Option<EvalSig>,
+    trap_kind: TrapKind,
+    trap_msg: view str,
+) fails { InterpTrap } {
+    let pic: bool = rt.in_contract
+    rt.in_contract = true
+    rt.cur_mod_idx = mod_idx
+    rt.tail_active = false
+    let cenv: u32 = rt.push_env(NO_VAL)
+    let memo: std.Map<u32, u32> = std.Map.new()
+    for ci in 0..fparams.len() {
+        let cv = to_contract_val(mut rt.vp, rt.envs[frame_env.to_u64()].vals[ci], mut memo)
+        rt.bind(cenv, fparams[ci], cv)
+    }
+    if outcome_sig is .Some(fsig) {
+        let (tag, inner) = if fsig.kind == 0u8 { ("Ok", fsig.val) } else { ("Fail", fsig.err) }
+        let cv = to_contract_val(mut rt.vp, inner, mut memo)
+        let one: [ValId; 1] = [cv]
+        rt.bind(cenv, "outcome", rt.vp.mk_variant_tuple("Core.Outcome", 0u32, tag, one))
+    }
+    for ci in 0..clauses.len() {
+        let ok = try { rt.eval_bool_expr(clauses[ci], cenv)? } catch {
+            e => { rt.in_contract = pic; fail e }
+        }
+        if !ok {
+            rt.in_contract = pic
+            fail InterpTrap.new(trap_kind, trap_msg)
+        }
+    }
+    rt.in_contract = pic
+}
+
+priv fn Interp.call_fn_inner(
+    mut rt: Interp,
+    mod_idx: u32,
+    fn_idx: u32,
+    args: Vec<ValId>,
+) -> EvalSig fails { InterpTrap } {
+    let snap = rt.snap_fn_ctx()
+    rt.in_contains_arg = false
+    rt.in_eq_rhs = false
+
+    let fparams: Vec<str> = Vec.new()
+    let fptys: Vec<taut_typecheck.TypeId> = Vec.new()
+    let reqs: Vec<CoreId> = Vec.new()
+    let enss: Vec<CoreId> = Vec.new()
+    let body_id: CoreId = CoreId { raw: NO_CORE }
+    let ret_ty: taut_typecheck.TypeId = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+    let is_spec: bool = false
+    let observe_later: bool = false
+    let measured: bool = false
+    {
+        let m: view CoreModule = rt.modules[mod_idx.to_u64()]
+        let f: view CoreFn = m.fns[fn_idx.to_u64()]
+        body_id = f.body
+        ret_ty = f.ret_ty
+        is_spec = f.is_spec
+        observe_later = rt.rule_active && f.has_rule_summary
+        measured = rt.rule_active && f.measure.raw != NO_CORE
+        for i in 0..f.params.len() { fparams.push(f.params[i].clone()) }
+        for i in 0..f.param_tys.len() { fptys.push(f.param_tys[i]) }
+        for ri in 0..f.req_clauses.len { reqs.push(m.id_at(f.req_clauses, ri)) }
+        for ei in 0..f.ens_clauses.len { enss.push(m.id_at(f.ens_clauses, ei)) }
+    }
+
+    let check_req: bool = (rt.check_contracts || rt.in_contract) && reqs.len() > 0u64
+    let check_ens: bool = !observe_later && !rt.in_contract && rt.check_contracts && enss.len() > 0u64
+    let can_tco: bool = !check_ens && !is_spec
+    let cur_args: Vec<ValId> = [args[k] for k in 0..args.len()]
+    let bounced = false
+
+    let out: EvalSig = try {
+        let res_sig = sig_ok(V_UNIT)
+        while true {
+            let frame_env: u32 = rt.push_env(NO_VAL)
+            if cur_args.len() != fparams.len() {
+                fail InterpTrap.new(TrapKind.TypeError, "Arity mismatch: expected ${fparams.len()}, got ${cur_args.len()}")
+            }
+            for ai in 0..fparams.len() {
+                let av: ValId = if ai < fptys.len() { rt.coerce_val_to_ty(cur_args[ai], fptys[ai])? } else { cur_args[ai] }
+                rt.envs[frame_env.to_u64()].names.push(fparams[ai].clone())
+                rt.envs[frame_env.to_u64()].vals.push(av)
+            }
+            if check_req {
+                rt.check_fn_clauses(
+                    mod_idx, fparams, frame_env, reqs, .None,
+                    TrapKind.PreconditionFailed, "Precondition violated in function call",
+                )?
+            }
+            if measured {
+                rt.enter_measure(mod_idx, fn_idx, frame_env, bounced)?
+                bounced = true
+            }
+            rt.cur_mod_idx = mod_idx
+            rt.cur_fn_idx = fn_idx
+            rt.tail_active = can_tco
+            rt.tail_mod_idx = mod_idx
+            rt.tail_fn_idx = fn_idx
+            let sig = rt.eval_with_expect(body_id, frame_env, ret_ty, EvalMode { is_tail: can_tco, gh: false })?
+            if sig.kind == 2u8 {
+                cur_args = sig.bounce_args
+                continue
+            }
+            if measured && rt.measures.len() > 0u64 { rt.measures.truncate(rt.measures.len() - 1u64) }
+            let final_sig: EvalSig = if sig.kind == 0u8 { sig_ok(rt.coerce_val_to_ty(sig.val, ret_ty)?) } else { sig }
+            if check_ens {
+                rt.check_fn_clauses(
+                    mod_idx, fparams, frame_env, enss, .Some(final_sig.clone()),
+                    TrapKind.PostconditionFailed, "Postcondition violated in function call",
+                )?
+            }
+            res_sig = final_sig
+            break
+        }
+        res_sig
+    } catch {
+        e => { rt.restore_fn_ctx(snap); fail e }
+    }
+    rt.restore_fn_ctx(snap)
+    out
+}
+
+fn Interp.call_closure(mut rt: Interp, cl_idx: u32, args: Vec<ValId>) -> EvalSig fails { InterpTrap } {
+    rt.call_closure_with_ret(cl_idx, args, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })?
+}
+
+fn Interp.call_closure_with_ret(
+    mut rt: Interp,
+    cl_idx: u32,
+    args: Vec<ValId>,
+    override_ret_ty: taut_typecheck.TypeId,
+) -> EvalSig fails { InterpTrap } {
+    let bn: str = rt.vp.closures[cl_idx.to_u64()].builtin_name.clone()
+    if bn.len() > 0u64 {
+        let dot_pos: u64 = 0u64
+        while dot_pos < bn.len() && bn.byte(dot_pos) != 46u8 { dot_pos = dot_pos + 1u64 }
+        if dot_pos < bn.len() {
+            let bns: view str = bn[0u64..dot_pos]
+            let bfn: view str = bn[(dot_pos + 1u64)..bn.len()]
+            let eff_args: Vec<ValId> = if !rt.in_contract
+                && (bns == "Array" || bns == "Text" || bns == "Int" || bns == "Float64")
+                && rt.vp.closures[cl_idx.to_u64()].param_tys.len() > 0u64
+            {
+                let ca_out: Vec<ValId> = Vec.with_capacity(args.len())
+                for ai in 0..args.len() {
+                    let av: ValId = args[ai]
+                    if ai < rt.vp.closures[cl_idx.to_u64()].param_tys.len() {
+                        let pty = rt.vp.closures[cl_idx.to_u64()].param_tys[ai]
+                        if pty.raw != taut_typecheck.NO_TYPE && !(rt.env.pool.kind(pty) is taut_typecheck.TypeKind.Fn { .. }) {
+                            av = rt.coerce_val_to_ty(av, pty)?
+                        }
+                    }
+                    ca_out.push(av)
+                }
+                ca_out
+            } else {
+                args.clone()
+            }
+            if bns == "ArrayBuilder" && bfn == "push" && eff_args.len() == 1u64 {
+                let cl_env: u32 = rt.vp.closures[cl_idx.to_u64()].env_id
+                let .Some(bv) = rt.lookup_local(cl_env, "__b") else {
+                    fail InterpTrap.new(TrapKind.TypeError, "Missing captured ArrayBuilder for push closure")
+                }
+                let pv: ValId = eff_args[0u64]
+                if !rt.in_contract && rt.vp.closures[cl_idx.to_u64()].param_tys.len() > 0u64 {
+                    let ety = rt.vp.closures[cl_idx.to_u64()].param_tys[0u64]
+                    if ety.raw != taut_typecheck.NO_TYPE { pv = rt.coerce_val_to_ty(pv, ety)? }
+                }
+                let pair: [ValId; 2] = [bv, pv]
+                return sig_ok(call_builtin(mut rt.vp, "ArrayBuilder", "push", pair, rt.in_contract)?)
+            }
+            if bns == "Array" && (bfn == "map" || bfn == "count_by" || bfn == "all") && eff_args.len() == 2u64 {
+                let Value.Array { elems: arr_r } = rt.vp.vals[eff_args[0u64].raw.to_u64()] else {
+                    fail InterpTrap.new(TrapKind.TypeError, "Expected Array for Array.${bfn}")
+                }
+                let Value.Closure { info_idx: cb_idx } = rt.vp.vals[eff_args[1u64].raw.to_u64()] else {
+                    fail InterpTrap.new(TrapKind.TypeError, "Expected closure for Array.${bfn}")
+                }
+                return rt.eval_simple_arr_hof(bfn, arr_r, cb_idx)?
+            }
+            return sig_ok(call_builtin(mut rt.vp, bns, bfn, eff_args.view_of(), rt.in_contract)?)
+        }
+    }
+    let mod_idx: u32 = rt.vp.closures[cl_idx.to_u64()].mod_idx
+    let fn_idx: u32 = rt.vp.closures[cl_idx.to_u64()].fn_idx
+    if !rt.vp.closures[cl_idx.to_u64()].is_lambda {
+        return rt.call_fn(mod_idx, fn_idx, args)?
+    }
+    let body: CoreId = rt.vp.closures[cl_idx.to_u64()].body
+    let parent_env: u32 = rt.vp.closures[cl_idx.to_u64()].env_id
+    let cl_ret_ty: taut_typecheck.TypeId = rt.vp.closures[cl_idx.to_u64()].ret_ty
+    let ret_ty: taut_typecheck.TypeId = if cl_ret_ty.raw != taut_typecheck.NO_TYPE && (
+        override_ret_ty.raw == taut_typecheck.NO_TYPE
+        || (!ty_has_pred(rt.env.pool, cl_ret_ty, TyPred.Unnarrowed) && ty_has_pred(rt.env.pool, override_ret_ty, TyPred.Unnarrowed))
+        || (rt.env.pool.kind(cl_ret_ty) is taut_typecheck.TypeKind.Opaque { .. } && cl_ret_ty.raw != override_ret_ty.raw)
+        || (ty_has_pred(rt.env.pool, cl_ret_ty, TyPred.NarrowedOrOpaque) && !ty_has_pred(rt.env.pool, override_ret_ty, TyPred.NarrowedOrOpaque))
+    ) {
+        cl_ret_ty
+    } else if override_ret_ty.raw != taut_typecheck.NO_TYPE {
+        override_ret_ty
+    } else {
+        cl_ret_ty
+    }
+    let pnames: Vec<str> = [rt.vp.closures[cl_idx.to_u64()].params[pi].clone() for pi in 0..rt.vp.closures[cl_idx.to_u64()].params.len()]
+    let ptys: Vec<taut_typecheck.TypeId> = [
+        if pi < rt.vp.closures[cl_idx.to_u64()].param_tys.len() {
+            rt.vp.closures[cl_idx.to_u64()].param_tys[pi]
+        } else {
+            taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        }
+        for pi in 0..pnames.len()
+    ]
+    let e_id: u32 = rt.push_env(parent_env)
+    let ai: u64 = 0u64
+    while ai < pnames.len() && ai < args.len() {
+        let av: ValId = if ptys[ai].raw != taut_typecheck.NO_TYPE { rt.coerce_val_to_ty(args[ai], ptys[ai])? } else { args[ai] }
+        rt.bind(e_id, pnames[ai], av)
+        ai = ai + 1u64
+    }
+    if rt.call_depth >= MAX_CALL_DEPTH {
+        fail InterpTrap.new(TrapKind.StackOverflow, "StackOverflow: maximum call depth exceeded")
+    }
+    let prev_mod: u32 = rt.cur_mod_idx
+    let prev_tail: bool = rt.tail_active
+    let prev_eq_r: bool = rt.in_eq_rhs
+    rt.call_depth = rt.call_depth + 1u32
+    rt.cur_mod_idx = mod_idx
+    rt.tail_active = false
+    rt.in_eq_rhs = false
+    let sig: EvalSig = try { rt.eval_with_expect(body, e_id, ret_ty, EvalMode.plain())? } catch {
+        e => {
+            rt.cur_mod_idx = prev_mod
+            rt.tail_active = prev_tail
+            rt.in_eq_rhs = prev_eq_r
+            rt.call_depth = rt.call_depth - 1u32
+            fail e
+        }
+    }
+    rt.cur_mod_idx = prev_mod
+    rt.tail_active = prev_tail
+    rt.in_eq_rhs = prev_eq_r
+    rt.call_depth = rt.call_depth - 1u32
+    if sig.kind == 0u8 && ret_ty.raw != taut_typecheck.NO_TYPE {
+        return sig_ok(rt.coerce_val_to_ty(sig.val, ret_ty)?)
+    }
+    sig
+}
+
+fn Interp.lookup_ctor_owner(rt: Interp, mod_idx: u32, tag_name: view str) -> Option<str> {
+    if rt.ctor_owner_by_mod_and_name.get_view("${mod_idx}:${tag_name}") is .Some(v) { return .Some(v.to_owned()) }
+    if mod_idx.to_u64() < rt.env.modules.len() {
+        for imp in rt.env.modules[mod_idx.to_u64()].imports {
+            if rt.mod_by_name.get_view_str(imp) is .Some(tmod) {
+                if rt.ctor_owner_by_mod_and_name.get_view("${tmod}:${tag_name}") is .Some(ov) {
+                    return .Some(ov.to_owned())
+                }
+                let lp: str = "${taut_core.module_leaf_name(imp)}."
+                let fp: str = "${imp}."
+                let rest: Option<view str> = if tag_name.starts_with(fp) {
+                    .Some(tag_name[fp.len()..tag_name.len()])
+                } else if tag_name.starts_with(lp) {
+                    .Some(tag_name[lp.len()..tag_name.len()])
+                } else {
+                    .None
+                }
+                if rest is .Some(r) && rt.ctor_owner_by_mod_and_name.get_view("${tmod}:${r}") is .Some(ov2) {
+                    return .Some(ov2.to_owned())
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn Interp.lookup_ctor_owner_for_ty(
+    rt: Interp,
+    mod_idx: u32,
+    tag_name: view str,
+    eff_ty: taut_typecheck.TypeId,
+) -> Option<str> {
+    if eff_ty.raw != taut_typecheck.NO_TYPE {
+        let leaf: view str = taut_core.module_leaf_name(tag_name)
+        match rt.env.pool.kind(eff_ty) {
+            taut_typecheck.TypeKind.Adt { def, .. } => {
+                if rt.env.adt_by_def.get_view(def.raw) is .Some(ai) {
+                    let ad: view taut_typecheck.AdtInfo = rt.env.adts[ai.to_u64()]
+                    for v in ad.variants {
+                        if v.name == leaf { return .Some("${rt.env.modules[ad.mod_idx.to_u64()].name}.${ad.name}") }
+                    }
+                }
+            },
+            taut_typecheck.TypeKind.Error { def } => {
+                if rt.env.error_by_def.get_view(def.raw) is .Some(ei) {
+                    let er: view taut_typecheck.ErrorInfo = rt.env.errors[ei.to_u64()]
+                    for v in er.variants {
+                        if v.name == leaf { return .Some("${rt.env.modules[er.mod_idx.to_u64()].name}.${er.name}") }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    rt.lookup_ctor_owner(mod_idx, tag_name)
+}
+
+priv fn collect_variant_field_tys(
+    variants: view Vec<taut_typecheck.VariantInfo>,
+    leaf: view str,
+    is_record: bool,
+    mut rec_fnames: Vec<str>,
+    mut tys: Vec<taut_typecheck.TypeId>,
+) -> bool {
+    for v in variants {
+        if v.name == leaf {
+            if is_record && v.is_record {
+                let k: u64 = 0u64
+                while k < v.field_names.len() && k < v.field_types.len() {
+                    rec_fnames.push(v.field_names[k].clone())
+                    tys.push(v.field_types[k])
+                    k = k + 1u64
+                }
+            } else if !is_record && v.is_tuple {
+                for k in 0..v.tuple_types.len() { tys.push(v.tuple_types[k]) }
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn Interp.resolve_ctor_field_tys_for_ty(
+    rt: Interp,
+    mod_idx: u32,
+    tag_name: view str,
+    is_record: bool,
+    eff_ty: taut_typecheck.TypeId,
+) -> (Vec<str>, Vec<taut_typecheck.TypeId>) {
+    let rec_fnames: Vec<str> = Vec.new()
+    let tys: Vec<taut_typecheck.TypeId> = Vec.new()
+    let .Some(owner) = rt.lookup_ctor_owner_for_ty(mod_idx, tag_name, eff_ty) else { return (rec_fnames, tys) }
+    let leaf: view str = taut_core.module_leaf_name(tag_name)
+    let owner_leaf: view str = taut_core.module_leaf_name(owner)
+    let owner_mod_len: u64 = if owner.len() > owner_leaf.len() + 1u64 { owner.len() - owner_leaf.len() - 1u64 } else { 0u64 }
+    let owner_mod: view str = owner[0u64..owner_mod_len]
+    if rt.mod_by_name.get_view(owner_mod) is .Some(omi_v) {
+        let om: view taut_typecheck.ModuleEnv = rt.env.modules[omi_v.to_u64()]
+        for ai in 0..om.adt_ids.len() {
+            let ad: view taut_typecheck.AdtInfo = rt.env.adts[om.adt_ids[ai].to_u64()]
+            if ad.name == owner_leaf && collect_variant_field_tys(ad.variants, leaf, is_record, mut rec_fnames, mut tys) {
+                return (rec_fnames, tys)
+            }
+        }
+        for ei in 0..om.error_ids.len() {
+            let er: view taut_typecheck.ErrorInfo = rt.env.errors[om.error_ids[ei].to_u64()]
+            if er.name == owner_leaf && collect_variant_field_tys(er.variants, leaf, is_record, mut rec_fnames, mut tys) {
+                return (rec_fnames, tys)
+            }
+        }
+    }
+    (rec_fnames, tys)
+}
+
+fn Interp.subst_ctor_field_tys(
+    mut rt: Interp,
+    mod_idx: u32,
+    tag_name: view str,
+    is_record: bool,
+    eff_ty: taut_typecheck.TypeId,
+) -> (Vec<str>, Vec<taut_typecheck.TypeId>) {
+    let (rec_fnames, tys) = rt.resolve_ctor_field_tys_for_ty(mod_idx, tag_name, is_record, eff_ty)
+    if eff_ty.raw == taut_typecheck.NO_TYPE || tys.len() == 0u64 { return (rec_fnames, tys) }
+    if rt.env.pool.kind(eff_ty) is taut_typecheck.TypeKind.Adt { def, args, .. } && args.len > 0u32
+        && rt.env.adt_by_def.get_view(def.raw) is .Some(ai)
+    {
+        let arg_tys: Vec<taut_typecheck.TypeId> = [rt.env.pool.id_at(args, i) for i in 0..args.len]
+        let ad: view taut_typecheck.AdtInfo = rt.env.adts[ai.to_u64()]
+        let tp_names: Vec<str> = [ad.type_params[k].clone() for k in 0..ad.type_params.len()]
+        if tp_names.len() > 0u64 {
+            for ti in 0..tys.len() { tys[ti] = interp_subst_ty(mut rt.env.pool, tys[ti], tp_names, arg_tys, 0u32) }
+        }
+    }
+    (rec_fnames, tys)
+}
+
+fn Interp.closure_param_meta(rt: Interp, cl_idx: u32) -> (Vec<str>, Vec<taut_typecheck.TypeId>) {
+    let cl: view ClosureInfo = rt.vp.closures[cl_idx.to_u64()]
+    if cl.builtin_name.len() > 0u64 {
+        return (Vec.new(), [cl.param_tys[i] for i in 0..cl.param_tys.len()])
+    }
+    if cl.is_lambda {
+        let pns: Vec<str> = [cl.params[i].clone() for i in 0..cl.params.len()]
+        let pts: Vec<taut_typecheck.TypeId> = [cl.param_tys[i] for i in 0..cl.param_tys.len()]
+        return (pns, pts)
+    }
+    if cl.mod_idx.to_u64() < rt.modules.len() && cl.fn_idx.to_u64() < rt.modules[cl.mod_idx.to_u64()].fns.len() {
+        let tf: view CoreFn = rt.modules[cl.mod_idx.to_u64()].fns[cl.fn_idx.to_u64()]
+        return ([tf.params[i].clone() for i in 0..tf.params.len()], [tf.param_tys[i] for i in 0..tf.param_tys.len()])
+    }
+    (Vec.new(), Vec.new())
+}
+
+fn Interp.eval_ctor(
+    mut rt: Interp,
+    mod_idx: u32,
+    tag_name: view str,
+    arg_vals: Vec<ValId>,
+    rec_names: Vec<str>,
+    is_record: bool,
+) -> Option<ValId> fails { InterpTrap } {
+    rt.eval_ctor_for_ty(mod_idx, tag_name, arg_vals, rec_names, is_record, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })?
+}
+
+fn Interp.eval_ctor_for_ty(
+    mut rt: Interp,
+    mod_idx: u32,
+    tag_name: view str,
+    arg_vals: Vec<ValId>,
+    rec_names: Vec<str>,
+    is_record: bool,
+    eff_ty: taut_typecheck.TypeId,
+) -> Option<ValId> fails { InterpTrap } {
+    if (tag_name == "Ok" || tag_name == "Fail") && !is_record && arg_vals.len() == 1u64 {
+        let is_outcome_eff: bool = eff_ty.raw != taut_typecheck.NO_TYPE
+            && rt.env.pool.kind(eff_ty) is taut_typecheck.TypeKind.Adt { def, .. }
+            && def.raw == rt.env.outcome_def.raw
+        if is_outcome_eff || rt.lookup_ctor_owner_for_ty(mod_idx, tag_name, eff_ty) is .None {
+            return .Some(rt.vp.mk_variant_tuple("Core.Outcome", 0u32, tag_name, arg_vals.view_of()))
+        }
+    }
+    let opt_leaf: view str = taut_core.module_leaf_name(tag_name)
+    if (opt_leaf == "None" || opt_leaf == "Some") && !is_record {
+        let is_opt_eff: bool = eff_ty.raw != taut_typecheck.NO_TYPE
+            && rt.env.pool.kind(eff_ty) is taut_typecheck.TypeKind.Adt { def, .. }
+            && taut_typecheck.is_core_option_def(rt.env, def)
+        if is_opt_eff || rt.lookup_ctor_owner_for_ty(mod_idx, tag_name, eff_ty) is .None {
+            if opt_leaf == "None" && arg_vals.len() == 0u64 { return .Some(mk_opt_none(mut rt.vp)) }
+            if opt_leaf == "Some" && arg_vals.len() == 1u64 { return .Some(mk_opt_some(mut rt.vp, arg_vals[0u64])) }
+        }
+    }
+    let .Some(owner) = rt.lookup_ctor_owner_for_ty(mod_idx, tag_name, eff_ty) else { return .None }
+    let leaf: str = opt_leaf.to_owned()
+    let (rec_fnames, ctor_tys) = rt.resolve_ctor_field_tys_for_ty(mod_idx, tag_name, is_record, eff_ty)
+    if is_record {
+        let coerced: Vec<ValId> = Vec.with_capacity(arg_vals.len())
+        for ri in 0..arg_vals.len() {
+            let av: ValId = arg_vals[ri]
+            for fj in 0..rec_fnames.len() {
+                if rec_fnames[fj] == rec_names[ri] { av = rt.coerce_val_to_ty(av, ctor_tys[fj])?; break }
+            }
+            coerced.push(av)
+        }
+        .Some(rt.vp.mk_variant_record(owner, 0u32, leaf, rec_names.view_of(), coerced.view_of()))
+    } else if arg_vals.len() == 0u64 {
+        .Some(rt.vp.mk_variant_nullary(owner, 0u32, leaf))
+    } else {
+        let coerced: Vec<ValId> = Vec.with_capacity(arg_vals.len())
+        for ti in 0..arg_vals.len() {
+            let av: ValId = if ti < ctor_tys.len() { rt.coerce_val_to_ty(arg_vals[ti], ctor_tys[ti])? } else { arg_vals[ti] }
+            coerced.push(av)
+        }
+        .Some(rt.vp.mk_variant_tuple(owner, 0u32, leaf, coerced.view_of()))
+    }
+}
+
+priv fn Interp.eval_simple_arr_hof(
+    mut rt: Interp,
+    bfn: view str,
+    arr_r: ValRange,
+    cb_idx: u32,
+) -> EvalSig fails { InterpTrap } {
+    if bfn == "map" {
+        let out: Vec<ValId> = Vec.with_capacity(arr_r.len.to_u64())
+        for i in 0..arr_r.len {
+            let rs = rt.call_closure(cb_idx, [rt.vp.id_at(arr_r, i)])?
+            if rs.kind != 0u8 { return rs }
+            out.push(rs.val)
+        }
+        return sig_ok(rt.vp.mk_array(out.view_of()))
+    }
+    if bfn == "count_by" {
+        let cnt: i64 = 0i64
+        for i in 0..arr_r.len {
+            let rs = rt.call_closure(cb_idx, [rt.vp.id_at(arr_r, i)])?
+            if rs.kind != 0u8 { return rs }
+            if rt.vp.vals[rs.val.raw.to_u64()] is Value.Bool { val: true } { cnt = cnt + 1i64 }
+        }
+        return sig_ok(if rt.in_contract { rt.vp.mk_math_int(taut_base.BigInt.from_i64(cnt)) } else { rt.vp.mk_int(cnt) })
+    }
+    // `all`
+    for i in 0..arr_r.len {
+        let rs = rt.call_closure(cb_idx, [rt.vp.id_at(arr_r, i)])?
+        if rs.kind != 0u8 { return rs }
+        if !(rt.vp.vals[rs.val.raw.to_u64()] is Value.Bool { val: true }) { return sig_ok(V_FALSE) }
+    }
+    sig_ok(V_TRUE)
+}
+
+priv fn Interp.eval_hof(
+    mut rt: Interp,
+    ns: view str,
+    fn_name: view str,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    cur_gh: bool,
+) -> EvalSig fails { InterpTrap } {
+    if ns == "Outcome" && fn_name == "attempt" {
+        if args_r.len < 1u32 { fail InterpTrap.new(TrapKind.TypeError, "Outcome.attempt expects 1 argument") }
+        let thunk_expr = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+        let fn_sig = rt.eval_expr(thunk_expr, env_id, false)?
+        if fn_sig.kind != 0u8 { return fn_sig }
+        let Value.Closure { info_idx: cl_idx } = rt.vp.vals[fn_sig.val.raw.to_u64()] else {
+            fail InterpTrap.new(TrapKind.TypeError, "Outcome.attempt expects a function")
+        }
+        let res_sig = rt.call_closure(cl_idx, Vec.new())?
+        let (tag, payload_v) = if res_sig.kind == 1u8 { ("Fail", res_sig.err) } else { ("Ok", res_sig.val) }
+        let one: [ValId; 1] = [payload_v]
+        return sig_ok(rt.vp.mk_variant_tuple("Core.Outcome", 0u32, tag, one))
+    }
+    if ns != "Array" { fail InterpTrap.new(TrapKind.Internal, "Unknown HOF '${ns}.${fn_name}'") }
+    let pos_exprs: Vec<CoreId> = Vec.new()
+    let init_expr = CoreId { raw: NO_CORE }
+    let step_expr = CoreId { raw: NO_CORE }
+    let inv_expr = CoreId { raw: NO_CORE }
+    let inv_params: Vec<str> = Vec.new()
+    let body_expr = CoreId { raw: NO_CORE }
+    let from_expr = CoreId { raw: NO_CORE }
+    let items_expr = CoreId { raw: NO_CORE }
+    let of_expr = CoreId { raw: NO_CORE }
+    for ai in 0..args_r.len {
+        let ca: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + ai).to_u64()].clone()
+        if ca.kind == 2u8 { inv_expr = ca.value; inv_params = ca.inv_params }
+        else if ca.kind == 1u8 {
+            if ca.label == "init" { init_expr = ca.value }
+            else if ca.label == "step" { step_expr = ca.value }
+            else if ca.label == "items" { items_expr = ca.value }
+            else if ca.label == "from" { from_expr = ca.value }
+            else if ca.label == "of" { of_expr = ca.value }
+            else if ca.label == "body" { body_expr = ca.value }
+            else { pos_exprs.push(ca.value) }
+        } else {
+            pos_exprs.push(ca.value)
+        }
+    }
+    if fn_name == "build" {
+        let b_expr: CoreId = if body_expr.raw != NO_CORE { body_expr }
+            else if pos_exprs.len() > 0u64 { pos_exprs[0u64] }
+            else { fail InterpTrap.new(TrapKind.TypeError, "Array.build expects a lambda body") }
+        let b_sig = rt.eval_expr(b_expr, env_id, false)?
+        if b_sig.kind != 0u8 { return b_sig }
+        let Value.Closure { info_idx: cl_idx } = rt.vp.vals[b_sig.val.raw.to_u64()] else {
+            fail InterpTrap.new(TrapKind.TypeError, "Array.build expects closure")
+        }
+        let b_id: ValId = rt.vp.mk_builder()
+        let b_idx: u32 = match rt.vp.vals[b_id.raw.to_u64()] { Value.ArrayBuilder { builder_idx } => builder_idx, _ => 0u32 }
+        let rsig = rt.call_closure(cl_idx, [b_id])?
+        rt.vp.builders[b_idx.to_u64()].closed = true
+        if rsig.kind != 0u8 { return rsig }
+        let elems_c: Vec<ValId> = [rt.vp.builders[b_idx.to_u64()].elems[k] for k in 0..rt.vp.builders[b_idx.to_u64()].elems.len()]
+        return sig_ok(rt.vp.mk_array(elems_c.view_of()))
+    }
+    let arr_val: ValId = if has_lhs {
+        lhs_val
+    } else {
+        let ae = if items_expr.raw != NO_CORE { items_expr }
+            else if from_expr.raw != NO_CORE { from_expr }
+            else if pos_exprs.len() > 0u64 { pos_exprs[0u64] }
+            else { fail InterpTrap.new(TrapKind.TypeError, "Array.${fn_name} missing array argument") }
+        let s = rt.eval_expr(ae, env_id, false)?
+        if s.kind != 0u8 { return s }
+        s.val
+    }
+    if fn_name == "fold" {
+        return rt.eval_hof_fold(arr_val, pos_exprs, has_lhs, items_expr, init_expr, step_expr, inv_expr, inv_params, env_id, call_expr_id, exp_ty)?
+    }
+    let fn_expr: CoreId = if of_expr.raw != NO_CORE { of_expr }
+        else if fn_name == "prefix_sum_by" { if has_lhs { pos_exprs[1u64] } else { pos_exprs[2u64] } }
+        else if has_lhs || items_expr.raw != NO_CORE || from_expr.raw != NO_CORE { pos_exprs[0u64] }
+        else { pos_exprs[1u64] }
+    let fn_sig = rt.eval_expr(fn_expr, env_id, false)?
+    if fn_sig.kind != 0u8 { return fn_sig }
+    let Value.Closure { info_idx: cl_idx } = rt.vp.vals[fn_sig.val.raw.to_u64()] else {
+        fail InterpTrap.new(TrapKind.TypeError, "Expected callback closure for Array.${fn_name}")
+    }
+    let Value.Array { elems: arr_r } = rt.vp.vals[arr_val.raw.to_u64()] else {
+        fail InterpTrap.new(TrapKind.TypeError, "Expected Array for Array.${fn_name}")
+    }
+    if fn_name == "map" || fn_name == "try_map" {
+        let map_eff_ty = rt.eff_expr_ty(call_expr_id, exp_ty)
+        let map_elem_ret = if map_eff_ty.raw != taut_typecheck.NO_TYPE
+            && rt.env.pool.kind(map_eff_ty) is taut_typecheck.TypeKind.Array { elem }
+        {
+            if cur_gh { unnarrow_domains_ty(mut rt.env.pool, elem) } else { elem }
+        } else {
+            taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        }
+        let out: Vec<ValId> = Vec.with_capacity(arr_r.len.to_u64())
+        for i in 0..arr_r.len {
+            let rs = rt.call_closure_with_ret(cl_idx, [rt.vp.id_at(arr_r, i)], map_elem_ret)?
+            if rs.kind != 0u8 { return rs }
+            let rs2 = if cur_gh { rs } else {
+                rt.narrow_closure_call_ret(rs, fn_expr, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })?
+            }
+            out.push(rs2.val)
+        }
+        return sig_ok(rt.vp.mk_array(out.view_of()))
+    }
+    if fn_name == "all" || fn_name == "count_by" { return rt.eval_simple_arr_hof(fn_name, arr_r, cl_idx)? }
+    if fn_name == "any" || fn_name == "find" || fn_name == "find_index" {
+        for i in 0..arr_r.len {
+            let el = rt.vp.id_at(arr_r, i)
+            let rs = rt.call_closure(cl_idx, [el])?
+            if rs.kind != 0u8 { return rs }
+            if rt.vp.vals[rs.val.raw.to_u64()] is Value.Bool { val: true } {
+                if fn_name == "any" { return sig_ok(V_TRUE) }
+                let hit = if fn_name == "find" { el } else { rt.vp.mk_int(i.to_i64()) }
+                return sig_ok(mk_opt_some(mut rt.vp, hit))
+            }
+        }
+        return sig_ok(if fn_name == "any" { V_FALSE } else { mk_opt_none(mut rt.vp) })
+    }
+    if fn_name == "filter" || fn_name == "partition" {
+        let yes: Vec<ValId> = Vec.new()
+        let no: Vec<ValId> = Vec.new()
+        for i in 0..arr_r.len {
+            let el = rt.vp.id_at(arr_r, i)
+            let rs = rt.call_closure(cl_idx, [el])?
+            if rs.kind != 0u8 { return rs }
+            if rt.vp.vals[rs.val.raw.to_u64()] is Value.Bool { val: true } { yes.push(el) } else { no.push(el) }
+        }
+        let a_yes = rt.vp.mk_array(yes.view_of())
+        if fn_name == "filter" { return sig_ok(a_yes) }
+        let tup: [ValId; 2] = [a_yes, rt.vp.mk_array(no.view_of())]
+        return sig_ok(rt.vp.mk_tuple(tup))
+    }
+    if fn_name == "filter_map" || fn_name == "flat_map" {
+        let out: Vec<ValId> = Vec.new()
+        for i in 0..arr_r.len {
+            let rs = rt.call_closure(cl_idx, [rt.vp.id_at(arr_r, i)])?
+            if rs.kind != 0u8 { return rs }
+            if fn_name == "filter_map" {
+                if rt.vp.vals[rs.val.raw.to_u64()] is Value.Variant { tag, payload, .. }
+                    && tag == "Some" && payload is VariantPayload.Tuple { args: va } && va.len >= 1u32
+                {
+                    out.push(rt.vp.id_at(va, 0u32))
+                }
+            } else {
+                let Value.Array { elems: sub_r } = rt.vp.vals[rs.val.raw.to_u64()] else {
+                    fail InterpTrap.new(TrapKind.TypeError, "Array.flat_map callback must return Array")
+                }
+                for j in 0..sub_r.len { out.push(rt.vp.id_at(sub_r, j)) }
+            }
+        }
+        return sig_ok(rt.vp.mk_array(out.view_of()))
+    }
+    if fn_name == "dedupe_by" || fn_name == "group_by" {
+        let g_keys: Vec<ValId> = Vec.new()
+        let g_vals: Vec<Vec<ValId>> = Vec.new()
+        let out: Vec<ValId> = Vec.new()
+        for i in 0..arr_r.len {
+            let el = rt.vp.id_at(arr_r, i)
+            let rs = rt.call_closure(cl_idx, [el])?
+            if rs.kind != 0u8 { return rs }
+            let found_idx: u64 = g_keys.len()
+            for k in 0..g_keys.len() {
+                if val_eq_checked(rt.vp, g_keys[k], rs.val, rt.in_contract)? { found_idx = k; break }
+            }
+            if found_idx == g_keys.len() {
+                g_keys.push(rs.val)
+                if fn_name == "dedupe_by" { out.push(el) } else { g_vals.push([el]) }
+            } else if fn_name == "group_by" {
+                g_vals[found_idx].push(el)
+            }
+        }
+        if fn_name == "dedupe_by" { return sig_ok(rt.vp.mk_array(out.view_of())) }
+        let gout: Vec<ValId> = Vec.with_capacity(g_keys.len())
+        for gi in 0..g_keys.len() {
+            let pair: [ValId; 2] = [g_keys[gi], rt.vp.mk_array(g_vals[gi].view_of())]
+            gout.push(rt.vp.mk_tuple(pair))
+        }
+        return sig_ok(rt.vp.mk_array(gout.view_of()))
+    }
+    if fn_name == "sort_by" {
+        let n: u64 = arr_r.len.to_u64()
+        let elems_s: Vec<ValId> = Vec.with_capacity(n)
+        let keys_s: Vec<ValId> = Vec.with_capacity(n)
+        let idx_a: Vec<u64> = [i for i in 0..n]
+        let idx_b: Vec<u64> = [0u64 for _ in 0..n]
+        for i in 0..arr_r.len {
+            let el = rt.vp.id_at(arr_r, i)
+            let rs = rt.call_closure(cl_idx, [el])?
+            if rs.kind != 0u8 { return rs }
+            elems_s.push(el); keys_s.push(rs.val)
+        }
+        let width: u64 = 1u64
+        while width < n {
+            let lo: u64 = 0u64
+            while lo < n {
+                let mid = if lo + width < n { lo + width } else { n }
+                let hi = if lo + width * 2u64 < n { lo + width * 2u64 } else { n }
+                let l = lo; let r = mid; let dst = lo
+                while l < mid && r < hi {
+                    if val_cmp(rt.vp, keys_s[idx_a[l]], keys_s[idx_a[r]])? <= 0i32 {
+                        idx_b[dst] = idx_a[l]; l = l + 1u64
+                    } else {
+                        idx_b[dst] = idx_a[r]; r = r + 1u64
+                    }
+                    dst = dst + 1u64
+                }
+                while l < mid { idx_b[dst] = idx_a[l]; l = l + 1u64; dst = dst + 1u64 }
+                while r < hi { idx_b[dst] = idx_a[r]; r = r + 1u64; dst = dst + 1u64 }
+                lo = lo + width * 2u64
+            }
+            for cp_i in 0..n { idx_a[cp_i] = idx_b[cp_i] }
+            width = width * 2u64
+        }
+        let out: Vec<ValId> = [elems_s[idx_a[oi]] for oi in 0..n]
+        return sig_ok(rt.vp.mk_array(out.view_of()))
+    }
+    if fn_name == "sum_by" || fn_name == "prefix_sum_by" {
+        let limit: u32 = if fn_name == "prefix_sum_by" {
+            let lim_expr = if has_lhs { pos_exprs[0u64] } else { pos_exprs[1u64] }
+            let ls = rt.eval_expr(lim_expr, env_id, false)?
+            if ls.kind != 0u8 { return ls }
+            let lv: i64 = match val_as_math_int(rt.vp, ls.val) {
+                .Some(b) => b.to_i64_checked() ?? -1i64,
+                .None => -1i64,
+            }
+            if lv < 0i64 || lv > arr_r.len.to_i64() {
+                fail InterpTrap.new(TrapKind.ArrayBounds, "prefix_sum_by index ${lv} out of bounds (len=${arr_r.len})")
+            }
+            lv.to_u32()
+        } else {
+            arr_r.len
+        }
+        let is_dec = false
+        let dec_scale: u32 = 0u32
+        let acc_i = taut_base.BigInt.zero()
+        let acc_d = taut_base.BigInt.zero()
+        for i in 0..limit {
+            let rs = rt.call_closure(cl_idx, [rt.vp.id_at(arr_r, i)])?
+            if rs.kind != 0u8 { return rs }
+            let rs2 = rt.narrow_closure_call_ret(rs, fn_expr, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })?
+            match val_as_math_dec(rt.vp, rs2.val) {
+                .Some((dc, ds)) => {
+                    if i == 0u32 { is_dec = true; dec_scale = ds }
+                    else if ds != dec_scale { fail InterpTrap.new(TrapKind.ScaleMismatch, "sum_by scale mismatch") }
+                    acc_d = acc_d.add(dc)
+                },
+                .None => match val_as_math_int(rt.vp, rs2.val) {
+                    .Some(iv) => { acc_i = acc_i.add(iv) },
+                    .None => fail InterpTrap.new(TrapKind.TypeError, "sum_by/prefix_sum_by callback must return numeric value"),
+                },
+            }
+        }
+        if is_dec { return sig_ok(rt.vp.mk_math_dec(acc_d, dec_scale)) }
+        if limit == 0u32 {
+            let ty = rt.eff_expr_ty(call_expr_id, exp_ty)
+            if ty.raw == taut_typecheck.NO_TYPE { ty = rt.vp.closures[cl_idx.to_u64()].ret_ty }
+            if ty.raw != taut_typecheck.NO_TYPE {
+                match rt.env.pool.kind(ty) {
+                    taut_typecheck.TypeKind.Decimal53 { scale } => {
+                        return sig_ok(rt.vp.mk_math_dec(taut_base.BigInt.zero(), scale.to_u32()))
+                    },
+                    taut_typecheck.TypeKind.DecimalBig { scale } => {
+                        return sig_ok(rt.vp.mk_math_dec(taut_base.BigInt.zero(), scale))
+                    },
+                    _ => {},
+                }
+            }
+            let zv = rt.vp.mk_math_int(taut_base.BigInt.zero())
+            let _ = rt.poly_zero_ids.insert(zv.raw)
+            return sig_ok(zv)
+        }
+        return sig_ok(rt.vp.mk_math_int(acc_i))
+    }
+    fail InterpTrap.new(TrapKind.Internal, "Unhandled HOF '${ns}.${fn_name}'")
+}
+
+priv fn Interp.eval_hof_fold(
+    mut rt: Interp,
+    arr_val: ValId,
+    pos_exprs: view Vec<CoreId>,
+    has_lhs: bool,
+    items_expr: CoreId,
+    init_expr: CoreId,
+    step_expr: CoreId,
+    inv_expr: CoreId,
+    inv_params: view Vec<str>,
+    env_id: u32,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+) -> EvalSig fails { InterpTrap } {
+    let base_idx: u64 = if has_lhs || items_expr.raw != NO_CORE { 0u64 } else { 1u64 }
+    let ie: CoreId = if init_expr.raw != NO_CORE { init_expr }
+        else if base_idx < pos_exprs.len() { pos_exprs[base_idx] }
+        else { fail InterpTrap.new(TrapKind.TypeError, "Array.fold missing init argument") }
+    let se: CoreId = if step_expr.raw != NO_CORE { step_expr }
+        else if base_idx + 1u64 < pos_exprs.len() { pos_exprs[base_idx + 1u64] }
+        else { fail InterpTrap.new(TrapKind.TypeError, "Array.fold missing step argument") }
+    let ssot_acc_ty = rt.lookup_fold_acc_ty(call_expr_id)
+    let has_ssot = ssot_acc_ty.raw != taut_typecheck.NO_TYPE
+    let ssot_unn = has_ssot && rt.env.pool.kind(ssot_acc_ty) is taut_typecheck.TypeKind.Domain { unnarrowed: true, .. }
+    let init_ho = (has_ssot && ssot_unn) || rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(ie)
+    let init_exp = if has_ssot {
+        if ssot_unn { taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE } } else { ssot_acc_ty }
+    } else {
+        let ie_e = rt.modules[rt.cur_mod_idx.to_u64()].expr_expected_ty_at(ie)
+        if ie_e.raw == taut_typecheck.NO_TYPE && exp_ty.raw != taut_typecheck.NO_TYPE && !init_ho { exp_ty } else { ie_e }
+    }
+    let saved_eq_r = rt.in_eq_rhs; let saved_eq_l = rt.in_eq_lhs; let saved_ica = rt.in_contains_arg
+    rt.in_eq_rhs = false; rt.in_eq_lhs = false; rt.in_contains_arg = false
+    let eff_init_exp = if init_ho && init_exp.raw != taut_typecheck.NO_TYPE {
+        unnarrow_domains_ty(mut rt.env.pool, init_exp)
+    } else {
+        init_exp
+    }
+    let isig = try { rt.eval_with_expect(ie, env_id, eff_init_exp, EvalMode { is_tail: false, gh: init_ho })? } catch {
+        e => { rt.in_eq_rhs = saved_eq_r; rt.in_eq_lhs = saved_eq_l; rt.in_contains_arg = saved_ica; fail e }
+    }
+    rt.in_eq_rhs = saved_eq_r; rt.in_eq_lhs = saved_eq_l; rt.in_contains_arg = saved_ica
+    if isig.kind != 0u8 { return isig }
+
+    let acc_ty = if has_ssot {
+        ssot_acc_ty
+    } else {
+        let t0 = rt.eff_expr_ty(call_expr_id, exp_ty)
+        if t0.raw != taut_typecheck.NO_TYPE { t0 } else { rt.eff_expr_ty(ie, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }) }
+    }
+    let acc: ValId = isig.val
+    let pre_acc_ty = if has_ssot && ssot_unn { taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE } } else { acc_ty }
+    let pre_coerced = false
+    if !rt.in_contract && pre_acc_ty.raw != taut_typecheck.NO_TYPE {
+        acc = rt.coerce_val_to_ty(acc, pre_acc_ty)?
+        pre_coerced = true
+    }
+    let ssig = rt.eval_expr(se, env_id, false)?
+    if ssig.kind != 0u8 { return ssig }
+    let Value.Closure { info_idx: cl_idx } = rt.vp.vals[ssig.val.raw.to_u64()] else {
+        fail InterpTrap.new(TrapKind.TypeError, "Array.fold step must be a closure")
+    }
+    let (_, step_ptys) = rt.closure_param_meta(cl_idx)
+    let step_p0_ty = if step_ptys.len() > 0u64 { step_ptys[0u64] } else { taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE } }
+    let step_ret_ty = rt.vp.closures[cl_idx.to_u64()].ret_ty
+    let rec_acc_ty = if has_ssot && ssot_unn {
+        taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+    } else if acc_ty.raw != taut_typecheck.NO_TYPE {
+        acc_ty
+    } else {
+        exp_ty
+    }
+    if !pre_coerced && rec_acc_ty.raw != taut_typecheck.NO_TYPE { acc = rt.coerce_val_to_ty(acc, rec_acc_ty)? }
+    if step_p0_ty.raw != taut_typecheck.NO_TYPE && (!pre_coerced || step_p0_ty.raw != pre_acc_ty.raw) {
+        acc = rt.coerce_val_to_ty(acc, step_p0_ty)?
+    }
+    let Value.Array { elems: arr_r } = rt.vp.vals[arr_val.raw.to_u64()] else {
+        fail InterpTrap.new(TrapKind.TypeError, "Array.fold expects an Array")
+    }
+    let check_inv = rt.check_contracts && inv_expr.raw != NO_CORE
+    if check_inv { rt.check_fold_inv(inv_expr, inv_params, env_id, acc, 0u32)? }
+    let call_ret_ty = if step_ret_ty.raw != taut_typecheck.NO_TYPE { step_ret_ty }
+        else if step_p0_ty.raw != taut_typecheck.NO_TYPE { step_p0_ty }
+        else { rec_acc_ty }
+    for i in 0..arr_r.len {
+        rt.in_generic_arg_hint = false
+        let rs = rt.call_closure_with_ret(cl_idx, [acc, rt.vp.id_at(arr_r, i)], call_ret_ty)?
+        if rs.kind != 0u8 { return rs }
+        let rs2 = rt.narrow_closure_call_ret(rs, se, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })?
+        let next_acc = rs2.val
+        if step_ret_ty.raw != taut_typecheck.NO_TYPE { next_acc = rt.coerce_val_to_ty(next_acc, step_ret_ty)? }
+        if step_p0_ty.raw != taut_typecheck.NO_TYPE && step_p0_ty.raw != step_ret_ty.raw {
+            next_acc = rt.coerce_val_to_ty(next_acc, step_p0_ty)?
+        }
+        if rec_acc_ty.raw != taut_typecheck.NO_TYPE && rec_acc_ty.raw != step_ret_ty.raw && rec_acc_ty.raw != step_p0_ty.raw {
+            next_acc = rt.coerce_val_to_ty(next_acc, rec_acc_ty)?
+        }
+        acc = next_acc
+        if check_inv { rt.check_fold_inv(inv_expr, inv_params, env_id, acc, i + 1u32)? }
+    }
+    sig_ok(acc)
+}
+
+priv fn Interp.check_fold_inv(
+    mut rt: Interp,
+    inv_expr: CoreId,
+    inv_params: view Vec<str>,
+    env_id: u32,
+    cur_acc: ValId,
+    idx_i: u32,
+) fails { InterpTrap } {
+    let pic = rt.in_contract
+    let ptail = rt.tail_active
+    rt.in_contract = true
+    rt.tail_active = false
+    let ienv = rt.push_env(env_id)
+    let memo: std.Map<u32, u32> = std.Map.new()
+    let ca = to_contract_val(mut rt.vp, cur_acc, mut memo)
+    let ci = rt.vp.mk_math_int(taut_base.BigInt.from_i64(idx_i.to_i64()))
+    if inv_params.len() >= 1u64 { rt.bind(ienv, inv_params[0u64], ci) }
+    if inv_params.len() >= 2u64 { rt.bind(ienv, inv_params[1u64], ca) }
+    let ok = try { rt.eval_bool_expr(inv_expr, ienv)? } catch {
+        e => { rt.in_contract = pic; rt.tail_active = ptail; fail e }
+    }
+    rt.in_contract = pic
+    rt.tail_active = ptail
+    if !ok { fail InterpTrap.new(TrapKind.InvariantViolation, "LoopInvariantViolation at step ${idx_i}") }
+}
+
+@inline(never)
+fn Interp.eval_record_arm(
+    mut rt: Interp,
+    expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    spread: CoreId,
+    fields: CoreRange,
+    env_id: u32,
+    cur_gh: bool,
+) -> EvalSig fails { InterpTrap } {
+    let eff_ty = rt.eff_expr_ty(expr_id, exp_ty)
+    let rec_ty_opt: Option<taut_typecheck.TyRange> = if eff_ty.raw != taut_typecheck.NO_TYPE
+        && rt.env.pool.kind(eff_ty) is taut_typecheck.TypeKind.Record { fields: rf }
+    {
+        .Some(rf)
+    } else {
+        .None
+    }
+    if rec_ty_opt is .None && spread.raw != NO_CORE {
+        let sty = rt.eff_expr_ty(spread, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })
+        if sty.raw != taut_typecheck.NO_TYPE && rt.env.pool.kind(sty) is taut_typecheck.TypeKind.Record { fields: srf } {
+            rec_ty_opt = .Some(srf)
+        }
+    }
+    let names: Vec<str> = Vec.new()
+    let vals: Vec<ValId> = Vec.new()
+    if spread.raw != NO_CORE {
+        let sp_sig = rt.eval_expr(spread, env_id, false)?
+        if sp_sig.kind != 0u8 { return sp_sig }
+        let Value.Record { fields: sf } = rt.vp.vals[sp_sig.val.raw.to_u64()] else {
+            fail InterpTrap.new(TrapKind.TypeError, "Record spread expects record")
+        }
+        for i in 0..sf.len {
+            let f: view ValField = rt.vp.fields[(sf.start + i).to_u64()]
+            names.push(f.name.clone()); vals.push(f.val)
+        }
+    }
+    let rec_ho: bool = cur_gh || rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(expr_id)
+    for fi in 0..fields.len {
+        let cf: CoreField = rt.modules[rt.cur_mod_idx.to_u64()].fields[(fields.start + fi).to_u64()].clone()
+        let matched_fty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        if rec_ty_opt is .Some(rf) {
+            for rj in 0..rf.len {
+                let fe = rt.env.pool.field_at(rf, rj)
+                if rt.env.interner.resolve(fe.name) == cf.name { matched_fty = fe.ty; break }
+            }
+        }
+        let skip_sp_fb = rt.in_contains_arg && matched_fty.raw != taut_typecheck.NO_TYPE
+        if !rec_ho && !skip_sp_fb && spread.raw != NO_CORE
+            && (matched_fty.raw == taut_typecheck.NO_TYPE || ty_has_pred(rt.env.pool, matched_fty, TyPred.Unnarrowed))
+        {
+            let sty = rt.eff_expr_ty(spread, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })
+            if sty.raw != taut_typecheck.NO_TYPE && rt.env.pool.kind(sty) is taut_typecheck.TypeKind.Record { fields: srf } {
+                for sj in 0..srf.len {
+                    let sfe = rt.env.pool.field_at(srf, sj)
+                    if rt.env.interner.resolve(sfe.name) == cf.name { matched_fty = sfe.ty; break }
+                }
+            }
+        }
+        let f_gh = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(cf.value)
+        let fv_sig = rt.eval_with_expect(cf.value, env_id, matched_fty, EvalMode { is_tail: false, gh: f_gh })?
+        if fv_sig.kind != 0u8 { return fv_sig }
+        let fv: ValId = if !f_gh && !rec_ho && !(rt.in_contract && rt.in_contains_arg) && matched_fty.raw != taut_typecheck.NO_TYPE {
+            if rt.in_contains_arg { rt.coerce_contains_val(fv_sig.val, matched_fty)? }
+            else { rt.coerce_val_to_ty(fv_sig.val, matched_fty)? }
+        } else {
+            fv_sig.val
+        }
+        let replaced = for k in 0..names.len() {
+            if names[k] == cf.name { vals[k] = fv; break true }
+        } else {
+            false
+        }
+        if !replaced { names.push(cf.name); vals.push(fv) }
+    }
+    sig_ok(rt.vp.mk_record(names.view_of(), vals.view_of()))
+}
+
+priv fn Interp.extract_struct_type_args(
+    rt: Interp,
+    ty: taut_typecheck.TypeId,
+    sdef_id: u32,
+) -> Option<(Vec<str>, Vec<taut_typecheck.TypeId>)> {
+    if ty.raw == taut_typecheck.NO_TYPE { return .None }
+    let taut_typecheck.TypeKind.Struct { def, args } = rt.env.pool.kind(ty) else { return .None }
+    if def.raw != sdef_id || args.len == 0u32 { return .None }
+    let arg_tys: Vec<taut_typecheck.TypeId> = [rt.env.pool.id_at(args, ai) for ai in 0..args.len]
+    let tp_names: Vec<str> = match rt.env.struct_by_def.get_view(def.raw) {
+        .Some(si) => [rt.env.structs[si.to_u64()].type_params[k].clone() for k in 0..rt.env.structs[si.to_u64()].type_params.len()],
+        .None => Vec.new(),
+    }
+    .Some((tp_names, arg_tys))
+}
+
+priv fn Interp.unify_fields_tv_map(
+    mut rt: Interp,
+    fields: CoreRange,
+    decl_names: view Vec<str>,
+    decl_tys: view Vec<taut_typecheck.TypeId>,
+) -> std.Map<u32, taut_typecheck.TypeId> {
+    let tv_map: std.Map<u32, taut_typecheck.TypeId> = std.Map.new()
+    for ufi in 0..fields.len {
+        let cf_u: view CoreField = rt.modules[rt.cur_mod_idx.to_u64()].fields[(fields.start + ufi).to_u64()]
+        if cf_u.value.raw != NO_CORE && cf_u.value.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+            let f_actual = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[cf_u.value.raw.to_u64()]
+            for tki in 0..decl_names.len() {
+                if decl_names[tki] == cf_u.name {
+                    bind_typevar_from_ty(mut rt.env.pool, decl_tys[tki], f_actual, mut tv_map, true)
+                    break
+                }
+            }
+        }
+    }
+    tv_map
+}
+
+priv fn Interp.eval_typed_field(
+    mut rt: Interp,
+    val_expr: CoreId,
+    fty: taut_typecheck.TypeId,
+    env_id: u32,
+) -> EvalSig fails { InterpTrap } {
+    let f_ho = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(val_expr)
+    let src_f_exp = rt.modules[rt.cur_mod_idx.to_u64()].expr_expected_ty_at(val_expr)
+    let f_exp_unn = src_f_exp.raw != taut_typecheck.NO_TYPE && ty_has_pred(rt.env.pool, src_f_exp, TyPred.Unnarrowed)
+    let (field_exp_ty, gh) = if f_ho && fty.raw != taut_typecheck.NO_TYPE {
+        (unnarrow_domains_ty(mut rt.env.pool, fty), true)
+    } else if f_exp_unn && fty.raw != taut_typecheck.NO_TYPE {
+        (src_f_exp, true)
+    } else {
+        (fty, false)
+    }
+    let fv_sig = rt.eval_with_expect(val_expr, env_id, field_exp_ty, EvalMode { is_tail: false, gh })?
+    if fv_sig.kind != 0u8 { return fv_sig }
+    if fty.raw != taut_typecheck.NO_TYPE { sig_ok(rt.coerce_val_to_ty(fv_sig.val, fty)?) } else { fv_sig }
+}
+
+@inline(never)
+fn Interp.eval_struct_lit_arm(
+    mut rt: Interp,
+    expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    segs: Vec<str>,
+    spread: CoreId,
+    fields: CoreRange,
+    env_id: u32,
+    _cur_gh: bool,
+) -> EvalSig fails { InterpTrap } {
+    if segs.len() == 1u64 && segs[0u64] == "$$provide" {
+        let pnames: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+        let pvals: Vec<ValId> = Vec.with_capacity(fields.len.to_u64())
+        for fi in 0..fields.len {
+            let cf: CoreField = rt.modules[rt.cur_mod_idx.to_u64()].fields[(fields.start + fi).to_u64()].clone()
+            let s = rt.eval_expr(cf.value, env_id, false)?
+            if s.kind != 0u8 { return s }
+            pnames.push(rt.resolve_cap_qname_interp(cf.name))
+            pvals.push(s.val)
+        }
+        return sig_ok(rt.vp.mk_record(pnames.view_of(), pvals.view_of()))
+    }
+    let eff_ty = rt.eff_expr_ty(expr_id, exp_ty)
+    let sname: view str = if segs.len() > 0u64 { segs[segs.len() - 1u64] } else { "" }
+    let is_struct: Option<u32> = if eff_ty.raw != taut_typecheck.NO_TYPE
+        && rt.env.pool.kind(eff_ty) is taut_typecheck.TypeKind.Struct { def, .. }
+    {
+        rt.find_struct_by_def(def.raw)
+    } else {
+        .None
+    }
+    if is_struct is .None && segs.len() >= 2u64 {
+        if rt.resolve_mod_idx(join_segs_prefix(segs, 1u64)) is .Some(tmod) {
+            if rt.struct_by_qname.get_view("${rt.modules[tmod.to_u64()].name}.${sname}") is .Some(v) { is_struct = .Some(v) }
+        }
+    }
+    if is_struct is .None { is_struct = rt.find_struct_idx(rt.cur_mod_idx, sname) }
+
+    if is_struct is .Some(sidx) {
+        let sdef_name: str = rt.structs[sidx.to_u64()].qname.clone()
+        let sdef_id: u32 = rt.structs[sidx.to_u64()].def_id
+        let (tp_names, arg_tys) = rt.extract_struct_type_args(eff_ty, sdef_id) ?? (Vec.new(), Vec.new())
+        let s_fnames_snap: Vec<str> = [rt.structs[sidx.to_u64()].field_names[k].clone() for k in 0..rt.structs[sidx.to_u64()].field_names.len()]
+        let s_ftys_snap: Vec<taut_typecheck.TypeId> = [
+            rt.structs[sidx.to_u64()].field_types[k] for k in 0..rt.structs[sidx.to_u64()].field_types.len()
+        ]
+        if exp_ty.raw == taut_typecheck.NO_TYPE && spread.raw == NO_CORE && tp_names.len() > 0u64 {
+            let s_tv_map = rt.unify_fields_tv_map(fields, s_fnames_snap, s_ftys_snap)
+            if s_tv_map.len() > 0u64 && rt.env.struct_by_def.get_view(sdef_id) is .Some(si_l) {
+                let sinfo: view taut_typecheck.StructInfo = rt.env.structs[si_l.to_u64()]
+                for fki in 0..sinfo.field_types.len() {
+                    fill_struct_args_from_tv_map(rt.env.pool, sinfo.field_types[fki], s_tv_map, tp_names, mut arg_tys)
+                }
+            }
+        }
+        let exp_needs_spread = exp_ty.raw == taut_typecheck.NO_TYPE
+            || ty_has_pred(rt.env.pool, exp_ty, TyPred.AnyTvar)
+            || ty_has_pred(rt.env.pool, exp_ty, TyPred.Unnarrowed)
+        if exp_needs_spread && spread.raw != NO_CORE {
+            let sty = rt.eff_expr_ty(spread, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })
+            if rt.extract_struct_type_args(sty, sdef_id) is .Some((tp2, at2)) { tp_names = tp2; arg_tys = at2 }
+        }
+        if tp_names.len() == 0u64 {
+            let tv_map = rt.unify_fields_tv_map(fields, s_fnames_snap, s_ftys_snap)
+            if tv_map.len() > 0u64 && rt.env.struct_by_def.get_view(sdef_id) is .Some(si_l) {
+                let sinfo: view taut_typecheck.StructInfo = rt.env.structs[si_l.to_u64()]
+                for k in 0..sinfo.type_params.len() {
+                    tp_names.push(sinfo.type_params[k].clone())
+                    arg_tys.push(taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })
+                }
+                for fki in 0..sinfo.field_types.len() {
+                    fill_struct_args_from_tv_map(rt.env.pool, sinfo.field_types[fki], tv_map, tp_names, mut arg_tys)
+                }
+            }
+        }
+        let names: Vec<str> = Vec.new()
+        let vals: Vec<ValId> = Vec.new()
+        if spread.raw != NO_CORE {
+            let sp_sig = rt.eval_expr(spread, env_id, false)?
+            if sp_sig.kind != 0u8 { return sp_sig }
+            let Value.Struct { fields: sf, .. } = rt.vp.vals[sp_sig.val.raw.to_u64()] else {
+                fail InterpTrap.new(TrapKind.TypeError, "Struct spread expects struct")
+            }
+            for i in 0..sf.len {
+                let f: view ValField = rt.vp.fields[(sf.start + i).to_u64()]
+                names.push(f.name.clone()); vals.push(f.val)
+            }
+        }
+        let inst_s_ftys: Vec<taut_typecheck.TypeId> = rt.lookup_inst_params(expr_id) ?? Vec.new()
+        for fi in 0..fields.len {
+            let cf: CoreField = rt.modules[rt.cur_mod_idx.to_u64()].fields[(fields.start + fi).to_u64()].clone()
+            let fty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+            let f_decl_idx: u64 = 0u64
+            let f_found = for tki in 0..s_fnames_snap.len() {
+                if s_fnames_snap[tki] == cf.name { fty = s_ftys_snap[tki]; f_decl_idx = tki; break true }
+            } else {
+                false
+            }
+            if f_found && f_decl_idx < inst_s_ftys.len() && inst_s_ftys[f_decl_idx].raw != taut_typecheck.NO_TYPE {
+                fty = inst_s_ftys[f_decl_idx]
+            } else if fty.raw != taut_typecheck.NO_TYPE && tp_names.len() > 0u64 && arg_tys.len() > 0u64 {
+                fty = interp_subst_ty(mut rt.env.pool, fty, tp_names, arg_tys, 0u32)
+            }
+            let fv_sig = rt.eval_typed_field(cf.value, fty, env_id)?
+            if fv_sig.kind != 0u8 { return fv_sig }
+            let replaced = for k in 0..names.len() {
+                if names[k] == cf.name { vals[k] = fv_sig.val; break true }
+            } else {
+                false
+            }
+            if !replaced { names.push(cf.name); vals.push(fv_sig.val) }
+        }
+        let sv = rt.vp.mk_struct(sdef_name, sdef_id, names.view_of(), vals.view_of())
+        rt.check_struct_invs(sidx, sv, false)?
+        return sig_ok(sv)
+    }
+
+    // Record variant constructor
+    let vname: str = if segs.len() >= 2u64 {
+        let qn = join_segs_prefix(segs, 0u64)
+        if rt.lookup_ctor_owner_for_ty(rt.cur_mod_idx, qn, eff_ty) is .Some(_) {
+            qn
+        } else {
+            let qn2 = "${segs[segs.len() - 2u64]}.${sname}"
+            if rt.lookup_ctor_owner_for_ty(rt.cur_mod_idx, qn2, eff_ty) is .Some(_) { qn2 } else { sname.to_owned() }
+        }
+    } else {
+        sname.to_owned()
+    }
+    let (raw_fnames, raw_ftys) = rt.resolve_ctor_field_tys_for_ty(rt.cur_mod_idx, vname, true, eff_ty)
+    let (r_fnames, r_ftys) = match rt.lookup_inst_params(expr_id) {
+        .Some(ip) => if ip.len() == raw_fnames.len() && ip.len() > 0u64 { (raw_fnames.clone(), ip) } else {
+            rt.subst_ctor_field_tys(rt.cur_mod_idx, vname, true, eff_ty)
+        },
+        .None => rt.subst_ctor_field_tys(rt.cur_mod_idx, vname, true, eff_ty),
+    }
+    if rt.lookup_inst_params(expr_id) is .None && exp_ty.raw == taut_typecheck.NO_TYPE && fields.len > 0u32 {
+        let rv_has_tv = for rvi in 0..raw_ftys.len() {
+            if ty_has_pred(rt.env.pool, raw_ftys[rvi], TyPred.AnyTvar) { break true }
+        } else {
+            false
+        }
+        if rv_has_tv {
+            let rv_map = rt.unify_fields_tv_map(fields, raw_fnames, raw_ftys)
+            if rv_map.len() > 0u64 {
+                r_fnames = raw_fnames.clone()
+                r_ftys = [subst_typevar_map(mut rt.env.pool, raw_ftys[k], rv_map) for k in 0..raw_ftys.len()]
+            }
+        }
+    }
+    let names: Vec<str> = Vec.with_capacity(fields.len.to_u64())
+    let vals: Vec<ValId> = Vec.with_capacity(fields.len.to_u64())
+    for fi in 0..fields.len {
+        let cf: CoreField = rt.modules[rt.cur_mod_idx.to_u64()].fields[(fields.start + fi).to_u64()].clone()
+        let fty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        for fj in 0..r_fnames.len() { if r_fnames[fj] == cf.name { fty = r_ftys[fj]; break } }
+        let fv_sig = rt.eval_typed_field(cf.value, fty, env_id)?
+        if fv_sig.kind != 0u8 { return fv_sig }
+        names.push(cf.name); vals.push(fv_sig.val)
+    }
+    match rt.eval_ctor_for_ty(rt.cur_mod_idx, vname, vals, names, true, eff_ty)? {
+        .Some(cv) => sig_ok(cv),
+        .None => fail InterpTrap.new(TrapKind.TypeError, "Unknown struct/variant '${vname}'"),
+    }
+}
+
+priv fn Interp.eval_domain_conv(
+    mut rt: Interp,
+    didx: u32,
+    val: ValId,
+    is_from: bool,
+) -> ValId fails { InterpTrap } {
+    let dq: str = rt.domains[didx.to_u64()].qname.clone()
+    let ddef: u32 = rt.domains[didx.to_u64()].def_id
+    let bty: taut_typecheck.TypeId = rt.domains[didx.to_u64()].base_ty
+    let raw_inner = unwrap_domain(rt.vp, val)
+    let inner = if rt.in_contract { raw_inner } else { rt.coerce_val_to_ty(raw_inner, bty)? }
+    if is_from {
+        rt.check_domain_invs(didx, inner, false)?
+        rt.vp.mk_domain(dq, ddef, inner)
+    } else {
+        inner
+    }
+}
+
+priv fn Interp.eval_pipe_mod_member(
+    mut rt: Interp,
+    tmod: u32,
+    member: view str,
+    mod_label: view str,
+    ls_val: ValId,
+    left: CoreId,
+    cur_right: CoreId,
+    is_tail: bool,
+    pipe_expr_id: CoreId,
+    pipe_eff_ty: taut_typecheck.TypeId,
+) -> Option<EvalSig> fails { InterpTrap } {
+    if rt.modules[tmod.to_u64()].find_fn(member) is .Some(fi) {
+        let p0_val: ValId = if !rt.in_contract && rt.lookup_inst_params(pipe_expr_id) is .Some(ip) && ip.len() > 0u64 {
+            rt.adjust_and_coerce_pipe_arg(ls_val, left, ip[0u64])?
+        } else {
+            ls_val
+        }
+        let one: Vec<ValId> = [p0_val]
+        if is_tail && rt.tail_active && rt.tail_mod_idx == tmod && rt.tail_fn_idx == fi {
+            return .Some(sig_bounce(one))
+        }
+        let rs_p = rt.call_fn(tmod, fi, one)?
+        return .Some(rt.unwrap_call_ret_if_concrete(rs_p, pipe_eff_ty)?)
+    }
+    if rt.modules[tmod.to_u64()].find_let(member) is .Some(li) {
+        let fv = rt.ensure_let_inited(tmod, li)?
+        let Value.Closure { info_idx } = rt.vp.vals[unwrap_opaque_val(rt.vp, fv).raw.to_u64()] else {
+            fail InterpTrap.new(TrapKind.TypeError, "Value '${mod_label}.${member}' is not callable")
+        }
+        let (_, pts) = rt.closure_param_meta(info_idx)
+        let p0_val = if pts.len() > 0u64 { rt.adjust_and_coerce_pipe_arg(ls_val, left, pts[0u64])? } else { ls_val }
+        let cs_l = rt.call_closure(info_idx, [p0_val])?
+        return .Some(rt.narrow_closure_call_ret(cs_l, cur_right, pipe_eff_ty)?)
+    }
+    .None
+}
+
+priv fn Interp.eval_pipe_closure_expr(
+    mut rt: Interp,
+    cur_right: CoreId,
+    env_id: u32,
+    ls_val: ValId,
+    left: CoreId,
+    pipe_expr_id: CoreId,
+    pipe_eff_ty: taut_typecheck.TypeId,
+    err_msg: view str,
+) -> EvalSig fails { InterpTrap } {
+    let rs = rt.eval_expr(cur_right, env_id, false)?
+    if rs.kind != 0u8 { return rs }
+    let Value.Closure { info_idx } = rt.vp.vals[unwrap_opaque_val(rt.vp, rs.val).raw.to_u64()] else {
+        fail InterpTrap.new(TrapKind.TypeError, err_msg)
+    }
+    let (_, pts) = rt.closure_param_meta(info_idx)
+    let arg0: ValId = if !rt.in_contract && rt.lookup_inst_params(pipe_expr_id) is .Some(ip) && ip.len() > 0u64 {
+        rt.adjust_and_coerce_pipe_arg(ls_val, left, ip[0u64])?
+    } else if pts.len() > 0u64 {
+        rt.adjust_and_coerce_pipe_arg(ls_val, left, pts[0u64])?
+    } else {
+        ls_val
+    }
+    let cs_p = rt.call_closure(info_idx, [arg0])?
+    rt.narrow_closure_call_ret(cs_p, cur_right, pipe_eff_ty)?
+}
+
+@inline(never)
+fn Interp.eval_pipe_arm(
+    mut rt: Interp,
+    left: CoreId,
+    right: CoreId,
+    env_id: u32,
+    pipe_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    mode: EvalMode,
+) -> EvalSig fails { InterpTrap } {
+    let is_tail = mode.is_tail
+    let saved_eq_pl = rt.in_eq_rhs
+    rt.in_eq_rhs = false
+    let ls = try { rt.eval_expr(left, env_id, false)? } catch { e => { rt.in_eq_rhs = saved_eq_pl; fail e } }
+    rt.in_eq_rhs = saved_eq_pl
+    if ls.kind != 0u8 { return ls }
+    let pipe_eff_ty = rt.eff_expr_ty(pipe_expr_id, exp_ty)
+    let cur_right: CoreId = right
+    let re: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[cur_right.raw.to_u64()].clone()
+    while re is CoreExpr.TryProp { target } {
+        cur_right = target
+        re = rt.modules[rt.cur_mod_idx.to_u64()].exprs[cur_right.raw.to_u64()].clone()
+    }
+    match re {
+        CoreExpr.TryProp { .. } => fail InterpTrap.new(TrapKind.TypeError, "Unsupported nested piped TryProp target"),
+        CoreExpr.Call { callee, args, .. } => {
+            rt.eval_call_core(callee, args, env_id, .Some((ls.val, left)), pipe_expr_id, exp_ty, mode)?
+        },
+        CoreExpr.Field { target, field } => {
+            if rt.field_chain_ns(target, env_id, false) is .Some(name) {
+                if (is_domain_from_fn(field) || is_domain_to_fn(field))
+                    && rt.find_domain_idx(rt.cur_mod_idx, name) is .Some(didx)
+                {
+                    return sig_ok(rt.eval_domain_conv(didx, ls.val, is_domain_from_fn(field))?)
+                }
+                if rt.resolve_mod_idx(name) is .Some(tmod) {
+                    if rt.eval_pipe_mod_member(tmod, field, name, ls.val, left, cur_right, is_tail, pipe_expr_id, pipe_eff_ty)? is .Some(s) {
+                        return s
+                    }
+                }
+                let ns = strip_core_prefix(name)
+                if is_pipe_builtin_ns(ns) {
+                    let one: [ValId; 1] = [ls.val]
+                    return sig_ok(call_builtin(mut rt.vp, ns, field, one, rt.in_contract)?)
+                }
+            }
+            rt.eval_pipe_closure_expr(cur_right, env_id, ls.val, left, pipe_expr_id, pipe_eff_ty, "Pipe field target is not callable")?
+        },
+        CoreExpr.Path { segs } => {
+            if segs.len() >= 2u64 {
+                let mod_path = join_segs_prefix(segs, 1u64)
+                let field: view str = segs[segs.len() - 1u64]
+                if rt.resolve_mod_idx(mod_path) is .Some(tmod) {
+                    if rt.eval_pipe_mod_member(tmod, field, mod_path, ls.val, left, cur_right, is_tail, pipe_expr_id, pipe_eff_ty)? is .Some(s) {
+                        return s
+                    }
+                }
+                let ns = strip_core_prefix(mod_path)
+                if is_pipe_builtin_ns(ns) {
+                    let one: [ValId; 1] = [ls.val]
+                    return sig_ok(call_builtin(mut rt.vp, ns, field, one, rt.in_contract)?)
+                }
+            }
+            rt.eval_pipe_closure_expr(cur_right, env_id, ls.val, left, pipe_expr_id, pipe_eff_ty, "Pipe path target is not callable")?
+        },
+        CoreExpr.Var { name } => {
+            if rt.modules[rt.cur_mod_idx.to_u64()].find_fn(name) is .Some(fi) {
+                let p0_val: ValId = if !rt.in_contract && rt.lookup_inst_params(pipe_expr_id) is .Some(ip) && ip.len() > 0u64 {
+                    rt.adjust_and_coerce_pipe_arg(ls.val, left, ip[0u64])?
+                } else {
+                    ls.val
+                }
+                let one: Vec<ValId> = [p0_val]
+                if is_tail && rt.tail_active && rt.tail_mod_idx == rt.cur_mod_idx && rt.tail_fn_idx == fi {
+                    return sig_bounce(one)
+                }
+                let rs_p = rt.call_fn(rt.cur_mod_idx, fi, one)?
+                return rt.unwrap_call_ret_if_concrete(rs_p, pipe_eff_ty)?
+            }
+            rt.eval_pipe_closure_expr(cur_right, env_id, ls.val, left, pipe_expr_id, pipe_eff_ty, "Pipe target '${name}' is not callable")?
+        },
+        _ => rt.eval_pipe_closure_expr(cur_right, env_id, ls.val, left, pipe_expr_id, pipe_eff_ty, "Pipe target is not callable")?,
+    }
+}
+
+fn Interp.eval_call_args_in_order(
+    mut rt: Interp,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    param_names: view Vec<str>,
+    param_tys: view Vec<taut_typecheck.TypeId>,
+) -> (bool, EvalSig, Vec<ValId>) fails { InterpTrap } {
+    rt.eval_call_args_in_order_raw(
+        args_r, env_id, has_lhs, lhs_val, lhs_expr_id,
+        param_names, param_tys, param_tys, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+    )?
+}
+
+fn Interp.eval_call_args_in_order_raw(
+    mut rt: Interp,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    param_names: view Vec<str>,
+    param_tys: view Vec<taut_typecheck.TypeId>,
+    raw_param_tys: view Vec<taut_typecheck.TypeId>,
+    raw_ret_ty: taut_typecheck.TypeId,
+) -> (bool, EvalSig, Vec<ValId>) fails { InterpTrap } {
+    let raw_labels: Vec<str> = Vec.new()
+    let raw_vals: Vec<ValId> = Vec.new()
+    if has_lhs {
+        raw_labels.push("")
+        let coerced = if param_tys.len() > 0u64 { rt.adjust_and_coerce_pipe_arg(lhs_val, lhs_expr_id, param_tys[0u64])? } else { lhs_val }
+        raw_vals.push(coerced)
+    }
+    let saved_eq_ca = rt.in_eq_rhs
+    for ai in 0..args_r.len {
+        let ca: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + ai).to_u64()].clone()
+        if ca.kind == 2u8 { continue }
+        let slot: u64 = raw_vals.len()
+        if ca.kind == 1u8 && ca.label.len() > 0u64 {
+            for pi in 0..param_names.len() { if param_names[pi] == ca.label { slot = pi; break } }
+        }
+        rt.in_eq_rhs = saved_eq_ca && if raw_param_tys.len() == 0u64 {
+            true
+        } else if raw_ret_ty.raw != taut_typecheck.NO_TYPE {
+            fn_slot_keeps_eq_rhs_interp(rt.env.pool, raw_param_tys, raw_ret_ty, slot)
+        } else {
+            slot < raw_param_tys.len() && ty_has_pred(rt.env.pool, raw_param_tys[slot], TyPred.AnyTvarNoFn)
+        }
+        let defer_domain = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(ca.value)
+            && slot < param_tys.len() && param_tys[slot].raw != taut_typecheck.NO_TYPE
+        let exp_arg_ty = if defer_domain {
+            unnarrow_domains_ty(mut rt.env.pool, param_tys[slot])
+        } else if slot < param_tys.len() {
+            param_tys[slot]
+        } else {
+            taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        }
+        let vs = try { rt.eval_with_expect(ca.value, env_id, exp_arg_ty, EvalMode { is_tail: false, gh: defer_domain })? } catch {
+            e => { rt.in_eq_rhs = saved_eq_ca; fail e }
+        }
+        if vs.kind != 0u8 { rt.in_eq_rhs = saved_eq_ca; return (true, vs, Vec.new()) }
+        let coerced = if slot < param_tys.len() {
+            if rt.in_contains_arg {
+                rt.coerce_contains_val(vs.val, param_tys[slot])?
+            } else {
+                let p_non_op_arr = rt.env.pool.kind(param_tys[slot]) is taut_typecheck.TypeKind.Array { elem }
+                    && !(rt.env.pool.kind(elem) is taut_typecheck.TypeKind.Opaque { .. })
+                let v_op_chk: std.Set<u32> = std.Set.new()
+                if p_non_op_arr && val_has_opaque_rec(rt.vp, vs.val, mut v_op_chk) {
+                    vs.val
+                } else {
+                    rt.coerce_val_to_ty(vs.val, param_tys[slot])?
+                }
+            }
+        } else {
+            vs.val
+        }
+        raw_labels.push(ca.label); raw_vals.push(coerced)
+    }
+    rt.in_eq_rhs = saved_eq_ca
+    if param_names.len() == 0u64 || param_names.len() != raw_vals.len() {
+        return (false, sig_ok(V_UNIT), raw_vals)
+    }
+    let ordered: Vec<ValId> = [V_UNIT for _ in 0..param_names.len()]
+    let used: Vec<bool> = [false for _ in 0..param_names.len()]
+    for ri in 0..raw_vals.len() {
+        if raw_labels[ri].len() > 0u64 {
+            for pi in 0..param_names.len() {
+                if param_names[pi] == raw_labels[ri] { ordered[pi] = raw_vals[ri]; used[pi] = true; break }
+            }
+        }
+    }
+    let next_slot: u64 = 0u64
+    for ri in 0..raw_vals.len() {
+        if raw_labels[ri].len() == 0u64 {
+            while next_slot < used.len() && used[next_slot] { next_slot = next_slot + 1u64 }
+            if next_slot < ordered.len() { ordered[next_slot] = raw_vals[ri]; used[next_slot] = true }
+        }
+    }
+    (false, sig_ok(V_UNIT), ordered)
+}
+
+fn Interp.eval_builder_method(
+    mut rt: Interp,
+    bv: ValId,
+    target_expr_id: CoreId,
+    field: view str,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+) -> EvalSig fails { InterpTrap } {
+    if field == "push" && ((has_lhs && args_r.len == 0u32) || (!has_lhs && args_r.len == 1u32)) {
+        let elem_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+        if !rt.in_contract {
+            let b_ty = rt.eff_expr_ty(target_expr_id, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE })
+            if b_ty.raw != taut_typecheck.NO_TYPE && rt.env.pool.kind(b_ty) is taut_typecheck.TypeKind.ArrayBuilder { elem, .. } {
+                elem_ty = elem
+            }
+        }
+        let raw_v: ValId = if has_lhs {
+            lhs_val
+        } else {
+            let a0_val = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+            let vs = rt.eval_with_expect(
+                a0_val, env_id, taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }, EvalMode { is_tail: false, gh: true },
+            )?
+            if vs.kind != 0u8 { return vs }
+            vs.val
+        }
+        let pv = if !rt.in_contract && elem_ty.raw != taut_typecheck.NO_TYPE { rt.coerce_val_to_ty(raw_v, elem_ty)? } else { raw_v }
+        let pair: [ValId; 2] = [bv, pv]
+        return sig_ok(call_builtin(mut rt.vp, "ArrayBuilder", "push", pair, rt.in_contract)?)
+    }
+    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(
+        args_r, env_id, true, bv, CoreId { raw: NO_CORE }, Vec.new(), Vec.new(),
+    )?
+    if aborted { return ab_sig }
+    sig_ok(call_builtin(mut rt.vp, "ArrayBuilder", field, vals.view_of(), rt.in_contract)?)
+}
+
+priv fn expect_ref_idx(vp: ValPool, val: ValId, op: view str) -> u64 fails { InterpTrap } {
+    match vp.vals[val.raw.to_u64()] {
+        Value.Opaque { def_id, inner, .. } => if def_id == 4294967294u32 {
+            match vp.vals[inner.raw.to_u64()] { Value.Int53 { val: idx } => idx.to_u64(), _ => 0u64 }
+        } else {
+            fail InterpTrap.new(TrapKind.TypeError, "Ref.${op} expects a Ref")
+        },
+        _ => fail InterpTrap.new(TrapKind.TypeError, "Ref.${op} expects a Ref"),
+    }
+}
+
+priv fn Interp.eval_call_user_fn(
+    mut rt: Interp,
+    tmod: u32,
+    fi: u32,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    is_tail: bool,
+    call_expr_id: CoreId,
+    call_eff_ty: taut_typecheck.TypeId,
+) -> EvalSig fails { InterpTrap } {
+    let tf: view CoreFn = rt.modules[tmod.to_u64()].fns[fi.to_u64()]
+    let pns: Vec<str> = [tf.params[i].clone() for i in 0..tf.params.len()]
+    let pts: Vec<taut_typecheck.TypeId> = [tf.param_tys[i] for i in 0..tf.param_tys.len()]
+    let rty_c = tf.ret_ty
+    let pts_raw = pts.clone()
+    let pts = rt.lookup_fn_call_param_tys(call_expr_id, args_r, has_lhs, lhs_expr_id, pns, pts, rty_c, call_eff_ty)
+    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order_raw(
+        args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts, pts_raw, rty_c,
+    )?
+    if aborted { return ab_sig }
+    if is_tail && rt.tail_active && rt.tail_mod_idx == tmod && rt.tail_fn_idx == fi {
+        return sig_bounce(vals)
+    }
+    let rs = rt.call_fn(tmod, fi, vals)?
+    rt.unwrap_call_ret_if_concrete(rs, call_eff_ty)?
+}
+
+priv fn Interp.eval_call_ctor(
+    mut rt: Interp,
+    tag_name: view str,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    call_eff_ty: taut_typecheck.TypeId,
+) -> Option<EvalSig> fails { InterpTrap } {
+    let empty_n: Vec<str> = Vec.new()
+    let (_, raw_c_tys) = rt.resolve_ctor_field_tys_for_ty(rt.cur_mod_idx, tag_name, false, call_eff_ty)
+    let c_tys: Vec<taut_typecheck.TypeId> = match rt.lookup_inst_params(call_expr_id) {
+        .Some(ip) => ip,
+        .None => if exp_ty.raw == taut_typecheck.NO_TYPE && raw_c_tys.len() > 0u64 {
+            rt.specialize_call_param_tys(
+                args_r, has_lhs, lhs_expr_id, empty_n, raw_c_tys,
+                taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
+                taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }, UnifyMode.FirstOcc,
+            )
+        } else {
+            let (_, s_tys) = rt.subst_ctor_field_tys(rt.cur_mod_idx, tag_name, false, call_eff_ty)
+            s_tys
+        },
+    }
+    let eff_c_tys = if (rt.in_eq_rhs || rt.in_contains_arg) && !rt.in_contract { Vec.new() } else { c_tys }
+    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, empty_n, eff_c_tys)?
+    if aborted { return .Some(ab_sig) }
+    match rt.eval_ctor_for_ty(rt.cur_mod_idx, tag_name, vals, Vec.new(), false, call_eff_ty)? {
+        .Some(cv) => .Some(sig_ok(cv)),
+        .None => .None,
+    }
+}
+
+priv fn Interp.eval_call_closure_val(
+    mut rt: Interp,
+    fn_val: ValId,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    callee: CoreId,
+    call_expr_id: CoreId,
+    call_eff_ty: taut_typecheck.TypeId,
+    use_inst_params: bool,
+    err_msg: view str,
+) -> EvalSig fails { InterpTrap } {
+    let cl_idx: u32 = match rt.vp.vals[unwrap_opaque_val(rt.vp, fn_val).raw.to_u64()] {
+        Value.Closure { info_idx } => info_idx,
+        _ => {
+            let (aborted, ab_sig, _) = rt.eval_call_args_in_order(
+                args_r, env_id, has_lhs, lhs_val, lhs_expr_id, Vec.new(), Vec.new(),
+            )?
+            if aborted { return ab_sig }
+            fail InterpTrap.new(TrapKind.TypeError, err_msg)
+        },
+    }
+    let (pns, pts_raw) = rt.closure_param_meta(cl_idx)
+    let pts = if use_inst_params && !rt.in_contract && rt.lookup_inst_params(call_expr_id) is .Some(ip) && ip.len() == pts_raw.len() {
+        ip
+    } else {
+        pts_raw
+    }
+    let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
+    if aborted { return ab_sig }
+    let cs = rt.call_closure(cl_idx, vals)?
+    rt.narrow_closure_call_ret(cs, callee, call_eff_ty)?
+}
+
+priv fn Interp.eval_contains_arg(
+    mut rt: Interp,
+    expr_id: CoreId,
+    env_id: u32,
+    exp_ty: taut_typecheck.TypeId,
+    gh: bool,
+) -> EvalSig fails { InterpTrap } {
+    let saved_ica = rt.in_contains_arg
+    rt.in_contains_arg = true
+    let res = try { rt.eval_with_expect(expr_id, env_id, exp_ty, EvalMode { is_tail: false, gh })? } catch {
+        e => { rt.in_contains_arg = saved_ica; fail e }
+    }
+    rt.in_contains_arg = saved_ica
+    res
+}
+
+@inline(never)
+priv fn Interp.eval_call_ns_field_arm(
+    mut rt: Interp,
+    target: CoreId,
+    field: str,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    is_tail: bool,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    call_eff_ty: taut_typecheck.TypeId,
+    callee: CoreId,
+    cur_gh: bool,
+) -> Option<EvalSig> fails { InterpTrap } {
+    let .Some(ns_raw) = rt.field_chain_ns(target, env_id, false) else { return .None }
+    let ns: view str = strip_core_prefix(ns_raw)
+    if rt.task.active {
+        if ns == "Ref" {
+            if field == "new" { fail incomplete("Unmodeled extra shared state") }
+            if !rt.task.callback { fail incomplete("Shared access outside a scheduled callback") }
+        }
+        if ns == "Scope" || ns == "Task" { fail incomplete("Unmodeled task operation") }
+    }
+    if ns == "Ref" && (field == "new" || field == "get" || field == "set") && !has_lhs {
+        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, false, lhs_val, lhs_expr_id, Vec.new(), Vec.new())?
+        if aborted { return .Some(ab_sig) }
+        if field == "new" && vals.len() == 1u64 {
+            let ridx = rt.refs.len().to_i64()
+            rt.refs.push(vals[0u64])
+            let idv = rt.vp.mk_int(ridx)
+            return .Some(sig_ok(rt.vp.push(Value.Opaque { def_name: "$$Ref", def_id: 4294967294u32, inner: idv })))
+        }
+        if field == "get" && vals.len() == 1u64 {
+            let ridx = expect_ref_idx(rt.vp, vals[0u64], "get")?
+            if ridx < rt.refs.len() { return .Some(sig_ok(rt.refs[ridx])) }
+            fail InterpTrap.new(TrapKind.TypeError, "Ref.get invalid ref index")
+        }
+        if field == "set" && vals.len() == 2u64 {
+            let ridx = expect_ref_idx(rt.vp, vals[0u64], "set")?
+            if ridx < rt.refs.len() { rt.refs[ridx] = vals[1u64]; return .Some(sig_ok(V_UNIT)) }
+            fail InterpTrap.new(TrapKind.TypeError, "Ref.set invalid ref index")
+        }
+    }
+    if ns == "Scope" && (field == "on_exit" || field == "on_abort") && args_r.len == 2u32 && !has_lhs {
+        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, false, lhs_val, lhs_expr_id, Vec.new(), Vec.new())?
+        if aborted { return .Some(ab_sig) }
+        let Value.Closure { info_idx: cl_idx } = rt.vp.vals[vals[1u64].raw.to_u64()] else {
+            fail InterpTrap.new(TrapKind.TypeError, "Scope.${field} expects a cleanup closure")
+        }
+        let sc_idx: u64 = match rt.vp.vals[vals[0u64].raw.to_u64()] {
+            Value.Int53 { val } => if val >= 0i64 { val.to_u64() } else { 0u64 },
+            _ => if rt.scope_finalizers.len() > 0u64 { rt.scope_finalizers.len() - 1u64 } else { 0u64 },
+        }
+        if sc_idx < rt.scope_finalizers.len() { rt.scope_finalizers[sc_idx].push((cl_idx, field == "on_exit")) }
+        return .Some(sig_ok(V_UNIT))
+    }
+    // Capability operation call `Cap.op(...)` / `Mod.Cap.op(...)`
+    let cap_segs = taut_typecheck.split_dot_path(ns_raw)
+    if cap_segs.len() > 0u64 {
+        let clk = taut_typecheck.resolve_symbol_path(rt.env, rt.modules[rt.cur_mod_idx.to_u64()].cur_env_mod_idx, cap_segs)
+        if clk.found && !clk.is_private && clk.kind == taut_typecheck.DECL_KIND_CAP {
+            let qkey = rt.env.cap_qname(clk.idx)
+            let op_pns: Vec<str> = Vec.new()
+            let op_pts: Vec<taut_typecheck.TypeId> = Vec.new()
+            for op in rt.env.caps[clk.idx.to_u64()].ops {
+                if op.name == field {
+                    for pi in 0..op.param_names.len() { op_pns.push(op.param_names[pi].clone()); op_pts.push(op.param_types[pi]) }
+                    break
+                }
+            }
+            let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, op_pns, op_pts)?
+            if aborted { return .Some(ab_sig) }
+            if rt.cap_env.len() == 0u64 {
+                fail InterpTrap.new(TrapKind.TypeError, "Missing capability '${qkey}' in active layer context")
+            }
+            let .Some(cap_val_v) = rt.cap_env[rt.cap_env.len() - 1u64].get_view_str(qkey) else {
+                fail InterpTrap.new(TrapKind.TypeError, "Capability '${qkey}' is not provided by any active layer")
+            }
+            let op_fn_val = rt.eval_field_on(cap_val_v.to_owned(), field)?
+            let Value.Closure { info_idx: cl_idx } = rt.vp.vals[unwrap_opaque_val(rt.vp, op_fn_val).raw.to_u64()] else {
+                fail InterpTrap.new(TrapKind.TypeError, "Capability operation '${qkey}.${field}' is not a function")
+            }
+            let cs_cap = rt.call_closure(cl_idx, vals)?
+            return .Some(rt.unwrap_call_ret_if_concrete(cs_cap, call_eff_ty)?)
+        }
+    }
+    if (is_domain_from_fn(field) || is_domain_to_fn(field)) && rt.find_domain_idx(rt.cur_mod_idx, ns) is .Some(didx) {
+        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, Vec.new(), Vec.new())?
+        if aborted { return .Some(ab_sig) }
+        return .Some(sig_ok(rt.eval_domain_conv(didx, vals[0u64], is_domain_from_fn(field))?))
+    }
+    if rt.resolve_mod_idx(ns_raw) is .Some(tmod) {
+        if rt.modules[tmod.to_u64()].find_fn(field) is .Some(fi) {
+            return .Some(rt.eval_call_user_fn(tmod, fi, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, is_tail, call_expr_id, call_eff_ty)?)
+        }
+        if rt.modules[tmod.to_u64()].find_let(field) is .Some(li) {
+            let fv = rt.ensure_let_inited(tmod, li)?
+            return .Some(rt.eval_call_closure_val(
+                fv, args_r, env_id, has_lhs, lhs_val, lhs_expr_id,
+                callee, call_expr_id, call_eff_ty, false, "Value '${ns_raw}.${field}' is not callable",
+            )?)
+        }
+    }
+    if is_hof_builtin(ns, field) {
+        return .Some(rt.eval_hof(ns, field, args_r, env_id, has_lhs, lhs_val, call_expr_id, exp_ty, cur_gh)?)
+    }
+    if is_call_builtin_ns(ns) {
+        return .Some(rt.eval_call_stdlib_builtin(
+            ns, field, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, call_expr_id, exp_ty, call_eff_ty, cur_gh,
+        )?)
+    }
+    if rt.lookup_local(env_id, ns_raw) is .Some(bv) && rt.vp.vals[bv.raw.to_u64()] is Value.ArrayBuilder { .. } {
+        return .Some(rt.eval_builder_method(bv, target, field, args_r, env_id, has_lhs, lhs_val)?)
+    }
+    let qtag: str = "${ns_raw}.${field}"
+    if rt.lookup_ctor_owner_for_ty(rt.cur_mod_idx, qtag, call_eff_ty) is .Some(_) {
+        if rt.eval_call_ctor(qtag, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, call_expr_id, exp_ty, call_eff_ty)? is .Some(s) {
+            return .Some(s)
+        }
+    } else if (ns == "Option" || ns_raw == "Core.Option") && field == "Some" {
+        let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, Vec.new(), Vec.new())?
+        if aborted { return .Some(ab_sig) }
+        if vals.len() == 1u64 { return .Some(sig_ok(mk_opt_some(mut rt.vp, vals[0u64]))) }
+    }
+    .None
+}
+
+priv fn Interp.eval_call_stdlib_builtin(
+    mut rt: Interp,
+    ns: view str,
+    field: view str,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    call_eff_ty: taut_typecheck.TypeId,
+    cur_gh: bool,
+) -> EvalSig fails { InterpTrap } {
+    let no_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+    let b_pns: Vec<str> = Vec.new()
+    let b_pts: Vec<taut_typecheck.TypeId> = Vec.new()
+    let builder_push_elem = no_ty
+    let contains_tys: Vec<taut_typecheck.TypeId> = Vec.new()
+    let arg0_expr = if has_lhs { lhs_expr_id }
+        else if args_r.len >= 1u32 { rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value }
+        else { CoreId { raw: NO_CORE } }
+
+    if ns == "Array" && field == "get" && !rt.in_contract && !cur_gh && exp_ty.raw != taut_typecheck.NO_TYPE
+        && ty_has_pred(rt.env.pool, exp_ty, TyPred.NarrowedOrOpaque)
+    {
+        b_pns.push("xs"); b_pns.push("")
+        b_pts.push(rt.env.pool.mk_array(exp_ty)); b_pts.push(no_ty)
+    } else if ns == "Array" && field == "slice" {
+        b_pns.push("xs"); b_pns.push("start"); b_pns.push("end")
+        if !rt.in_contract && exp_ty.raw != taut_typecheck.NO_TYPE {
+            b_pts.push(exp_ty); b_pts.push(no_ty); b_pts.push(no_ty)
+        }
+    } else if ns == "Int" && (field == "div_euclid" || field == "rem_euclid") {
+        b_pns.push("lhs"); b_pns.push("rhs")
+    } else if ns == "WrapInt32" {
+        if field == "from_int" { b_pts.push(taut_typecheck.TY_INT) }
+        else if field == "to_int" || field == "not" { b_pts.push(taut_typecheck.TY_WRAP_INT32) }
+        else if field == "shl" || field == "shr" || field == "ushr" { b_pts.push(taut_typecheck.TY_WRAP_INT32); b_pts.push(no_ty) }
+        else if field == "and" || field == "or" || field == "xor" || field == "bit_and" || field == "bit_or"
+            || field == "bit_xor" || field == "add" || field == "sub" || field == "mul"
+        {
+            b_pts.push(taut_typecheck.TY_WRAP_INT32); b_pts.push(taut_typecheck.TY_WRAP_INT32)
+        }
+    } else if ns == "ArrayBuilder" && field == "push" && !rt.in_contract {
+        let b_ty = rt.eff_expr_ty(arg0_expr, no_ty)
+        if b_ty.raw != taut_typecheck.NO_TYPE && rt.env.pool.kind(b_ty) is taut_typecheck.TypeKind.ArrayBuilder { elem, .. } {
+            builder_push_elem = elem
+        }
+    } else if ns == "Array" && field == "contains" && !rt.in_contract {
+        if rt.lookup_inst_params(call_expr_id) is .Some(ip) && ip.len() >= 2u64 {
+            contains_tys.push(ip[0u64]); contains_tys.push(ip[1u64])
+        }
+    } else if ns == "Array" && (field == "set" || field == "push" || (field == "concat" && !rt.in_contract)) {
+        let arr_expr_ty = rt.eff_expr_ty(arg0_expr, no_ty)
+        let arr_ty = if call_eff_ty.raw != taut_typecheck.NO_TYPE
+            && !ty_has_pred(rt.env.pool, call_eff_ty, TyPred.AnyTvar)
+            && !ty_has_pred(rt.env.pool, call_eff_ty, TyPred.Unnarrowed)
+        {
+            call_eff_ty
+        } else if arr_expr_ty.raw != taut_typecheck.NO_TYPE
+            && !ty_has_pred(rt.env.pool, arr_expr_ty, TyPred.AnyTvar)
+            && !ty_has_pred(rt.env.pool, arr_expr_ty, TyPred.Unnarrowed)
+        {
+            arr_expr_ty
+        } else if call_eff_ty.raw != taut_typecheck.NO_TYPE && !ty_has_pred(rt.env.pool, call_eff_ty, TyPred.AnyTvar) {
+            call_eff_ty
+        } else {
+            arr_expr_ty
+        }
+        if arr_ty.raw != taut_typecheck.NO_TYPE && rt.env.pool.kind(arr_ty) is taut_typecheck.TypeKind.Array { elem } {
+            let xs_ty = if rt.in_contract { no_ty } else { arr_ty }
+            if field == "set" {
+                b_pns.push("xs"); b_pns.push(""); b_pns.push("value")
+                b_pts.push(xs_ty); b_pts.push(no_ty); b_pts.push(elem)
+            } else if field == "push" {
+                b_pns.push("xs"); b_pns.push("value")
+                b_pts.push(xs_ty); b_pts.push(elem)
+            } else {
+                b_pns.push("xs"); b_pns.push("ys")
+                b_pts.push(xs_ty); b_pts.push(arr_ty)
+            }
+        }
+    }
+
+    let eff_has_lhs = has_lhs
+    let eff_lhs_val = lhs_val
+    let eff_args_r = args_r
+    if ns == "Array" && !has_lhs && args_r.len >= 1u32 && b_pts.len() > 0u64 {
+        let a0_ca: CoreCallArg = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].clone()
+        if a0_ca.kind != 2u8 {
+            let a0_sig = rt.eval_with_expect(a0_ca.value, env_id, no_ty, EvalMode.plain())?
+            if a0_sig.kind != 0u8 { return a0_sig }
+            eff_lhs_val = if b_pts[0u64].raw != taut_typecheck.NO_TYPE { rt.coerce_val_to_ty(a0_sig.val, b_pts[0u64])? } else { a0_sig.val }
+            b_pts[0u64] = no_ty
+            eff_has_lhs = true
+            eff_args_r = CoreRange { start: args_r.start + 1u32, len: args_r.len - 1u32 }
+        }
+    }
+
+    let (aborted, ab_sig, vals) = if contains_tys.len() == 2u64 && eff_args_r.len == (if eff_has_lhs { 1u32 } else { 2u32 }) {
+        let cv: Vec<ValId> = Vec.with_capacity(2u64)
+        let a1_expr = if eff_has_lhs {
+            cv.push(rt.coerce_contains_val_memo_non_lit(eff_lhs_val, contains_tys[0u64], lhs_expr_id)?)
+            rt.modules[rt.cur_mod_idx.to_u64()].args[eff_args_r.start.to_u64()].value
+        } else {
+            let a0_e = rt.modules[rt.cur_mod_idx.to_u64()].args[eff_args_r.start.to_u64()].value
+            let s0 = rt.eval_contains_arg(a0_e, env_id, no_ty, true)?
+            if s0.kind != 0u8 { return s0 }
+            cv.push(rt.coerce_contains_val_memo_non_lit(s0.val, contains_tys[0u64], a0_e)?)
+            rt.modules[rt.cur_mod_idx.to_u64()].args[(eff_args_r.start + 1u32).to_u64()].value
+        }
+        let s1 = rt.eval_contains_arg(a1_expr, env_id, no_ty, true)?
+        if s1.kind != 0u8 { return s1 }
+        cv.push(rt.coerce_contains_val_for_expr(s1.val, contains_tys[1u64], a1_expr)?)
+        (false, sig_ok(V_UNIT), cv)
+    } else if builder_push_elem.raw != taut_typecheck.NO_TYPE && eff_args_r.len == (if eff_has_lhs { 1u32 } else { 2u32 }) {
+        let pv: Vec<ValId> = Vec.with_capacity(2u64)
+        let a1_expr = if eff_has_lhs {
+            pv.push(eff_lhs_val)
+            rt.modules[rt.cur_mod_idx.to_u64()].args[eff_args_r.start.to_u64()].value
+        } else {
+            let a0_e = rt.modules[rt.cur_mod_idx.to_u64()].args[eff_args_r.start.to_u64()].value
+            let s0 = rt.eval_with_expect(a0_e, env_id, no_ty, EvalMode.plain())?
+            if s0.kind != 0u8 { return s0 }
+            pv.push(s0.val)
+            rt.modules[rt.cur_mod_idx.to_u64()].args[(eff_args_r.start + 1u32).to_u64()].value
+        }
+        let s1 = rt.eval_with_expect(a1_expr, env_id, no_ty, EvalMode { is_tail: false, gh: true })?
+        if s1.kind != 0u8 { return s1 }
+        pv.push(s1.val)
+        (false, sig_ok(V_UNIT), pv)
+    } else if ns == "Array" && field == "contains" {
+        let saved_ica = rt.in_contains_arg
+        rt.in_contains_arg = true
+        let r_fb = try {
+            rt.eval_call_args_in_order(eff_args_r, env_id, eff_has_lhs, eff_lhs_val, lhs_expr_id, b_pns, b_pts)?
+        } catch {
+            e => { rt.in_contains_arg = saved_ica; fail e }
+        }
+        rt.in_contains_arg = saved_ica
+        r_fb
+    } else {
+        rt.eval_call_args_in_order(eff_args_r, env_id, eff_has_lhs, eff_lhs_val, lhs_expr_id, b_pns, b_pts)?
+    }
+    if aborted { return ab_sig }
+    if builder_push_elem.raw != taut_typecheck.NO_TYPE && vals.len() == 2u64 {
+        vals[1u64] = rt.coerce_val_to_ty(vals[1u64], builder_push_elem)?
+    }
+    if rt.in_contract && (ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig") {
+        if field == "mul_int" && vals.len() == 2u64 {
+            if val_as_math_dec(rt.vp, vals[0u64]) is .Some((dc, ds)) && val_as_math_int(rt.vp, vals[1u64]) is .Some(iv) {
+                return sig_ok(rt.vp.mk_math_dec(dc.mul(iv), ds))
+            }
+        }
+        if field == "mul" && vals.len() == 4u64 {
+            if val_as_math_dec(rt.vp, vals[0u64]) is .Some((ac, a_s))
+                && val_as_math_dec(rt.vp, vals[1u64]) is .Some((bc, b_s))
+                && val_as_math_int(rt.vp, vals[2u64]) is .Some(to_b)
+            {
+                let to_s: u32 = (to_b.to_i64_checked() ?? 0i64).to_u32()
+                let rm = match rt.vp.vals[vals[3u64].raw.to_u64()] {
+                    Value.RoundingMode { mode } => mode,
+                    _ => taut_base.RoundingMode.HalfEven,
+                }
+                let rc = try { taut_base.decimal_big_mul(ac, a_s, bc, b_s, to_s, rm)? } catch { e => fail num_trap(e) }
+                return sig_ok(rt.vp.mk_math_dec(rc, to_s))
+            }
+        }
+    }
+    if ns == "Sql" && field == "query" && (vals.len() == 1u64 || vals.len() == 2u64) {
+        let is_st = call_eff_ty.raw == taut_typecheck.TY_STATIC_TEXT.raw || call_eff_ty.raw == taut_typecheck.TY_TEXT.raw
+            || exp_ty.raw == taut_typecheck.TY_STATIC_TEXT.raw || exp_ty.raw == taut_typecheck.TY_TEXT.raw
+        if vals.len() == 1u64 && is_st { return sig_ok(vals[0u64]) }
+        let pval = if vals.len() == 2u64 { vals[1u64] } else { let empty_v: [ValId; 0] = []; rt.vp.mk_array(empty_v) }
+        let rnames: [str; 2] = ["params", "sql"]
+        let rvals: [ValId; 2] = [pval, vals[0u64]]
+        return sig_ok(rt.vp.mk_record(rnames, rvals))
+    }
+    if ns == "Json" && field == "decode_string" && vals.len() == 2u64 {
+        let raw_s = expect_text(rt.vp, vals[1u64])?
+        let dec_ty = if call_eff_ty.raw != taut_typecheck.NO_TYPE { call_eff_ty } else { exp_ty }
+        return sig_ok(interp_json_decode_string(rt.env, mut rt.vp, vals[0u64], raw_s, dec_ty)?)
+    }
+    sig_ok(call_builtin(mut rt.vp, ns, field, vals.view_of(), rt.in_contract)?)
+}
+
+@inline(never)
+priv fn Interp.eval_call_path_arm(
+    mut rt: Interp,
+    segs: Vec<str>,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    is_tail: bool,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    call_eff_ty: taut_typecheck.TypeId,
+) -> Option<EvalSig> fails { InterpTrap } {
+    if segs.len() == 1u64 {
+        return rt.eval_call_ctor(segs[0u64], args_r, env_id, has_lhs, lhs_val, lhs_expr_id, call_expr_id, exp_ty, call_eff_ty)?
+    }
+    if segs.len() >= 2u64 {
+        let mod_path = join_segs_prefix(segs, 1u64)
+        let mem: view str = segs[segs.len() - 1u64]
+        if rt.resolve_mod_idx(mod_path) is .Some(tmod) && rt.modules[tmod.to_u64()].find_fn(mem) is .Some(fi) {
+            return .Some(rt.eval_call_user_fn(tmod, fi, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, is_tail, call_expr_id, call_eff_ty)?)
+        }
+        let qtag = "${mod_path}.${mem}"
+        if rt.lookup_ctor_owner_for_ty(rt.cur_mod_idx, qtag, call_eff_ty) is .Some(_) {
+            if rt.eval_call_ctor(qtag, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, call_expr_id, exp_ty, call_eff_ty)? is .Some(s) {
+                return .Some(s)
+            }
+        } else {
+            let p_ns = strip_core_prefix(mod_path)
+            if is_hof_builtin(p_ns, mem) {
+                return .Some(rt.eval_hof(p_ns, mem, args_r, env_id, has_lhs, lhs_val, call_expr_id, exp_ty, false)?)
+            }
+            if p_ns == "Option" && mem == "Some" {
+                let (aborted, ab_sig, vals) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, Vec.new(), Vec.new())?
+                if aborted { return .Some(ab_sig) }
+                if vals.len() == 1u64 { return .Some(sig_ok(mk_opt_some(mut rt.vp, vals[0u64]))) }
+            }
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn Interp.eval_call_var_arm(
+    mut rt: Interp,
+    name: str,
+    args_r: CoreRange,
+    env_id: u32,
+    has_lhs: bool,
+    lhs_val: ValId,
+    lhs_expr_id: CoreId,
+    is_tail: bool,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    call_eff_ty: taut_typecheck.TypeId,
+    callee: CoreId,
+) -> Option<EvalSig> fails { InterpTrap } {
+    if rt.rule_active && name.starts_with("capture:") {
+        let propagation = name == "capture:propagate"
+        let bit = if propagation { 0u64 } else {
+            try { std.num.parse_u64(name[8u64..name.len()])? } catch { _ => fail InterpTrap.new(TrapKind.Internal, "Invalid capture site") }
+        }
+        let target = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+        let value = rt.eval_expr(target, env_id, false)?
+        let ok = value.kind == 0u8
+        let payload: [ValId; 1] = [if ok { value.val } else { value.err }]
+        if !propagation { rt.rule_coverage = rt.rule_coverage | ((if ok { 1u64 } else { 2u64 }) << bit) }
+        return .Some(sig_ok(rt.vp.mk_variant_tuple("Core.Outcome", 0u32, if ok { "Ok" } else { "Fail" }, payload)))
+    }
+    if rt.lookup_local(env_id, name) is .Some(fv) {
+        return .Some(rt.eval_call_closure_val(
+            fv, args_r, env_id, has_lhs, lhs_val, lhs_expr_id,
+            callee, call_expr_id, call_eff_ty, false, "Value '${name}' is not callable",
+        )?)
+    }
+    if name == "use_lemma" {
+        if rt.rule_active && rt.in_contract && args_r.len == 1u32 {
+            check_rule_instance(mut rt, rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value, env_id)?
+        }
+        return .Some(sig_ok(V_UNIT))
+    }
+    if rt.task.active && (name == "with_layer" || name == "with_scoped_layer" || name == "with_scope") {
+        fail incomplete("Unmodeled task scope")
+    }
+    if ((name == "with_layer" && (args_r.len == 2u32 || args_r.len == 3u32))
+        || (name == "with_scoped_layer" && args_r.len == 2u32)) && !has_lhs
+    {
+        let is_auto_sc = name == "with_scoped_layer"
+        let has_sc_arg = name == "with_layer" && args_r.len == 3u32
+        let scope_val: ValId = if is_auto_sc {
+            let sidx = rt.scope_finalizers.len().to_i64()
+            rt.scope_finalizers.push(Vec.new())
+            rt.vp.mk_int(sidx)
+        } else if has_sc_arg {
+            let sc_sig = rt.eval_expr(rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value, env_id, false)?
+            if sc_sig.kind != 0u8 { return .Some(sc_sig) }
+            sc_sig.val
+        } else {
+            V_UNIT
+        }
+        let lay_arg = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + if has_sc_arg { 1u32 } else { 0u32 }).to_u64()].value
+        let cb_arg = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + if has_sc_arg { 2u32 } else { 1u32 }).to_u64()].value
+        let lv_sig = rt.eval_layer_core_expr(lay_arg, env_id, scope_val)?
+        if lv_sig.kind != 0u8 {
+            if is_auto_sc { rt.run_scope_finalizers(true)? }
+            return .Some(lv_sig)
+        }
+        rt.push_merged_caps(lv_sig.val)
+        let cb_sig = rt.eval_expr(cb_arg, env_id, false)?
+        if cb_sig.kind != 0u8 {
+            rt.pop_caps()
+            if is_auto_sc { rt.run_scope_finalizers(true)? }
+            return .Some(cb_sig)
+        }
+        let cl_idx: u32 = match rt.vp.vals[cb_sig.val.raw.to_u64()] {
+            Value.Closure { info_idx } => info_idx,
+            _ => {
+                rt.pop_caps()
+                if is_auto_sc { rt.run_scope_finalizers(true)? }
+                fail InterpTrap.new(TrapKind.TypeError, "with_layer expects a zero-argument body function")
+            },
+        }
+        let cs_w = rt.call_closure(cl_idx, Vec.new())?
+        rt.pop_caps()
+        if is_auto_sc { rt.run_scope_finalizers(cs_w.kind != 0u8)? }
+        return .Some(rt.narrow_closure_call_ret(cs_w, cb_arg, call_eff_ty)?)
+    }
+    if rt.modules[rt.cur_mod_idx.to_u64()].find_fn(name) is .Some(fi) {
+        return .Some(rt.eval_call_user_fn(rt.cur_mod_idx, fi, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, is_tail, call_expr_id, call_eff_ty)?)
+    }
+    if rt.modules[rt.cur_mod_idx.to_u64()].find_let(name) is .Some(li) {
+        let fv = rt.ensure_let_inited(rt.cur_mod_idx, li)?
+        return .Some(rt.eval_call_closure_val(
+            fv, args_r, env_id, has_lhs, lhs_val, lhs_expr_id,
+            callee, call_expr_id, call_eff_ty, false, "Value '${name}' is not callable",
+        )?)
+    }
+    match rt.eval_call_ctor(name, args_r, env_id, has_lhs, lhs_val, lhs_expr_id, call_expr_id, exp_ty, call_eff_ty)? {
+        .Some(s) => .Some(s),
+        .None => fail InterpTrap.new(TrapKind.TypeError, "UnknownFunction '${name}'"),
+    }
+}
+
+priv fn Interp.eval_paren_arr_tail(
+    mut rt: Interp,
+    cl_idx: u32,
+    bn_s: view str,
+    c0: ValId,
+    tgt_ty: taut_typecheck.TypeId,
+    arg_expr: CoreId,
+    mid_val: Option<ValId>,
+    env_id: u32,
+    callee: CoreId,
+    call_eff_ty: taut_typecheck.TypeId,
+) -> EvalSig fails { InterpTrap } {
+    let is_push_or_set = bn_s == "Array.push" || bn_s == "Array.set"
+    let has_dom = tgt_ty.raw != taut_typecheck.NO_TYPE && ty_has_pred(rt.env.pool, tgt_ty, TyPred.NarrowedOrOpaque)
+    let defer = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(arg_expr) || tgt_ty.raw == taut_typecheck.NO_TYPE || !has_dom
+    let exp_v = if is_push_or_set && !has_dom {
+        taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+    } else if defer && tgt_ty.raw != taut_typecheck.NO_TYPE {
+        unnarrow_domains_ty(mut rt.env.pool, tgt_ty)
+    } else {
+        tgt_ty
+    }
+    let s = if is_push_or_set && !has_dom {
+        rt.eval_contains_arg(arg_expr, env_id, exp_v, defer)?
+    } else {
+        rt.eval_with_expect(arg_expr, env_id, exp_v, EvalMode { is_tail: false, gh: defer })?
+    }
+    if s.kind != 0u8 { return s }
+    let c_arg = if !rt.in_contract && tgt_ty.raw != taut_typecheck.NO_TYPE
+        && !(rt.vp.vals[s.val.raw.to_u64()] is Value.Opaque { .. })
+    {
+        rt.coerce_val_to_ty(s.val, tgt_ty)?
+    } else {
+        s.val
+    }
+    let rev_op = is_push_or_set && rt.in_contract && tgt_ty.raw != taut_typecheck.NO_TYPE
+        && rt.env.pool.kind(tgt_ty) is taut_typecheck.TypeKind.Opaque { .. }
+        && !(rt.vp.vals[c_arg.raw.to_u64()] is Value.Opaque { .. })
+    let v_op_c0: std.Set<u32> = std.Set.new()
+    let keep_op = is_push_or_set && (rev_op || val_has_opaque_rec(rt.vp, c0, mut v_op_c0) || rt.vp.vals[c_arg.raw.to_u64()] is Value.Opaque { .. })
+    let cv: Vec<ValId> = match mid_val { .Some(m) => [c0, m, c_arg], .None => [c0, c_arg] }
+    let cs_g = rt.call_closure(cl_idx, cv)?
+    if keep_op { cs_g } else { rt.narrow_closure_call_ret(cs_g, callee, call_eff_ty)? }
+}
+
+@inline(never)
+fn Interp.eval_call_core(
+    mut rt: Interp,
+    callee: CoreId,
+    args_r: CoreRange,
+    env_id: u32,
+    lhs: Option<(ValId, CoreId)>,
+    call_expr_id: CoreId,
+    exp_ty: taut_typecheck.TypeId,
+    mode: EvalMode,
+) -> EvalSig fails { InterpTrap } {
+    let (has_lhs, lhs_val, lhs_expr_id) = match lhs {
+        .Some((v, e)) => (true, v, e),
+        .None => (false, V_UNIT, CoreId { raw: NO_CORE }),
+    }
+    let is_tail = mode.is_tail
+    let cur_gh = mode.gh
+    let call_eff_ty = rt.eff_expr_ty(call_expr_id, exp_ty)
+    let ce: CoreExpr = rt.modules[rt.cur_mod_idx.to_u64()].exprs[callee.raw.to_u64()].clone()
+    match ce {
+        CoreExpr.Field { target, field } => {
+            if rt.eval_call_ns_field_arm(
+                target, field, args_r, env_id, has_lhs, lhs_val, lhs_expr_id,
+                is_tail, call_expr_id, exp_ty, call_eff_ty, callee, cur_gh,
+            )? is .Some(rs) { return rs }
+        },
+        CoreExpr.Path { segs } => {
+            if rt.eval_call_path_arm(
+                segs, args_r, env_id, has_lhs, lhs_val, lhs_expr_id,
+                is_tail, call_expr_id, exp_ty, call_eff_ty,
+            )? is .Some(rs) { return rs }
+        },
+        CoreExpr.Var { name } => {
+            if rt.eval_call_var_arm(
+                name, args_r, env_id, has_lhs, lhs_val, lhs_expr_id,
+                is_tail, call_expr_id, exp_ty, call_eff_ty, callee,
+            )? is .Some(rs) { return rs }
+        },
+        _ => {},
+    }
+    if ce is CoreExpr.Field { target, field } {
+        let ts = rt.eval_expr(target, env_id, false)?
+        if ts.kind != 0u8 { return ts }
+        if rt.vp.vals[ts.val.raw.to_u64()] is Value.ArrayBuilder { .. } {
+            return rt.eval_builder_method(ts.val, target, field, args_r, env_id, has_lhs, lhs_val)?
+        }
+        let fv = rt.eval_field_on(ts.val, field)?
+        return rt.eval_call_closure_val(
+            fv, args_r, env_id, has_lhs, lhs_val, lhs_expr_id,
+            callee, call_expr_id, call_eff_ty, true, "Callee is not callable",
+        )?
+    }
+    let fs = rt.eval_expr(callee, env_id, false)?
+    if fs.kind != 0u8 { return fs }
+    let cl_idx: u32 = match rt.vp.vals[unwrap_opaque_val(rt.vp, fs.val).raw.to_u64()] {
+        Value.Closure { info_idx } => info_idx,
+        _ => {
+            let (aborted, ab_sig, _) = rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, Vec.new(), Vec.new())?
+            if aborted { return ab_sig }
+            fail InterpTrap.new(TrapKind.TypeError, "Callee is not callable")
+        },
+    }
+    let (pns, pts_raw) = rt.closure_param_meta(cl_idx)
+    let cl_bn: str = rt.vp.closures[cl_idx.to_u64()].builtin_name.clone()
+    let is_paren_contains = pts_raw.len() == 0u64 && cl_bn == "Array.contains"
+    let is_paren_arr_op = pts_raw.len() == 0u64
+        && (cl_bn == "Array.push" || cl_bn == "Array.set" || cl_bn == "Array.concat" || cl_bn == "Array.slice")
+    if is_paren_arr_op && !has_lhs {
+        let need_n: u32 = if cl_bn == "Array.set" || cl_bn == "Array.slice" { 3u32 } else { 2u32 }
+        if args_r.len == need_n {
+            let no_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+            let a0_e = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+            let a0_ho = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(a0_e)
+            let eff_arr_ty_p = if exp_ty.raw != taut_typecheck.NO_TYPE && ty_has_pred(rt.env.pool, exp_ty, TyPred.NarrowedOrOpaque) {
+                exp_ty
+            } else if rt.lookup_inst_params(call_expr_id) is .Some(ip) && ip.len() > 0u64
+                && ty_has_pred(rt.env.pool, ip[0u64], TyPred.NarrowedOrOpaque)
+            {
+                ip[0u64]
+            } else {
+                no_ty
+            }
+            let exp_arr_narrow = !rt.in_contract && eff_arr_ty_p.raw != taut_typecheck.NO_TYPE
+            let s0 = rt.eval_with_expect(
+                a0_e, env_id,
+                if exp_arr_narrow { eff_arr_ty_p } else { no_ty },
+                EvalMode { is_tail: false, gh: if exp_arr_narrow { false } else { a0_ho } },
+            )?
+            if s0.kind != 0u8 { return s0 }
+            let c0 = if exp_arr_narrow { rt.coerce_val_to_ty(s0.val, eff_arr_ty_p)? } else { s0.val }
+            let a0_ty = rt.eff_expr_ty(a0_e, no_ty)
+            let elem_ty = if a0_ty.raw != taut_typecheck.NO_TYPE && rt.env.pool.kind(a0_ty) is taut_typecheck.TypeKind.Array { elem } {
+                elem
+            } else {
+                no_ty
+            }
+            let a1_e = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + 1u32).to_u64()].value
+            if cl_bn == "Array.slice" || cl_bn == "Array.set" {
+                let s1 = rt.eval_expr(a1_e, env_id, false)?
+                if s1.kind != 0u8 { return s1 }
+                let a2_e = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + 2u32).to_u64()].value
+                if cl_bn == "Array.slice" {
+                    let s2 = rt.eval_expr(a2_e, env_id, false)?
+                    if s2.kind != 0u8 { return s2 }
+                    let cs_g = rt.call_closure(cl_idx, [c0, s1.val, s2.val])?
+                    return rt.narrow_closure_call_ret(cs_g, callee, call_eff_ty)?
+                }
+                return rt.eval_paren_arr_tail(cl_idx, cl_bn, c0, elem_ty, a2_e, .Some(s1.val), env_id, callee, call_eff_ty)?
+            }
+            let tgt_ty = if cl_bn == "Array.concat" { a0_ty } else { elem_ty }
+            return rt.eval_paren_arr_tail(cl_idx, cl_bn, c0, tgt_ty, a1_e, .None, env_id, callee, call_eff_ty)?
+        }
+    }
+    let pts = if (!rt.in_contract || is_paren_contains)
+        && rt.lookup_inst_params(call_expr_id) is .Some(ip)
+        && (ip.len() == pts_raw.len() || (pts_raw.len() == 0u64 && is_paren_contains))
+    {
+        ip
+    } else {
+        pts_raw
+    }
+    if is_paren_contains && !has_lhs && args_r.len == 2u32 && pts.len() == 2u64 {
+        let a0_e = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+        let a1_e = rt.modules[rt.cur_mod_idx.to_u64()].args[(args_r.start + 1u32).to_u64()].value
+        let d0 = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(a0_e) || !ty_has_pred(rt.env.pool, pts[0u64], TyPred.NarrowedOrOpaque)
+        let s0 = rt.eval_contains_arg(a0_e, env_id, if d0 { unnarrow_domains_ty(mut rt.env.pool, pts[0u64]) } else { pts[0u64] }, d0)?
+        if s0.kind != 0u8 { return s0 }
+        let c0 = if rt.in_contract { s0.val } else { rt.coerce_contains_val_memo_non_lit(s0.val, pts[0u64], a0_e)? }
+        let d1 = rt.modules[rt.cur_mod_idx.to_u64()].expr_hint_only_at(a1_e) || !ty_has_pred(rt.env.pool, pts[1u64], TyPred.NarrowedOrOpaque)
+        let s1 = rt.eval_contains_arg(a1_e, env_id, if d1 { unnarrow_domains_ty(mut rt.env.pool, pts[1u64]) } else { pts[1u64] }, d1)?
+        if s1.kind != 0u8 { return s1 }
+        let c1 = if rt.in_contract {
+            match rt.env.pool.kind(pts[1u64]) {
+                taut_typecheck.TypeKind.Adt { .. } | taut_typecheck.TypeKind.Array { .. } | taut_typecheck.TypeKind.Tuple { .. } => {
+                    rt.coerce_contains_val_for_expr(s1.val, pts[1u64], a1_e)?
+                },
+                _ => s1.val,
+            }
+        } else {
+            rt.coerce_contains_val_for_expr(s1.val, pts[1u64], a1_e)?
+        }
+        let cs_g = rt.call_closure(cl_idx, [c0, c1])?
+        return rt.narrow_closure_call_ret(cs_g, callee, call_eff_ty)?
+    }
+    let saved_eq_cl = rt.in_eq_rhs
+    let saved_ica_cl = rt.in_contains_arg
+    if cl_bn == "Array.get" { rt.in_eq_rhs = false; rt.in_contains_arg = false }
+    let (aborted, ab_sig, vals) = try {
+        rt.eval_call_args_in_order(args_r, env_id, has_lhs, lhs_val, lhs_expr_id, pns, pts)?
+    } catch {
+        e => { rt.in_eq_rhs = saved_eq_cl; rt.in_contains_arg = saved_ica_cl; fail e }
+    }
+    rt.in_eq_rhs = saved_eq_cl
+    rt.in_contains_arg = saved_ica_cl
+    if aborted { return ab_sig }
+    let cs_g = rt.call_closure(cl_idx, vals)?
+    rt.narrow_closure_call_ret(cs_g, callee, call_eff_ty)?
+}

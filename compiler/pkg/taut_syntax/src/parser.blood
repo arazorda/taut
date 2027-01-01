@@ -1,2740 +1,647 @@
 namespace taut_syntax
 
-// Head expression kind encoded as u8: 0=none, 1=if, 2=match, 3=for-iter, 4=for-key
-pub const HEAD_NONE: u8 = 0u8
-pub const HEAD_IF: u8 = 1u8
-pub const HEAD_MATCH: u8 = 2u8
-pub const HEAD_FOR_ITER: u8 = 3u8
-pub const HEAD_FOR_KEY: u8 = 4u8
+pub const MAX_PARSE_DEPTH: u32 = 128
 
-pub const MAX_PARSE_DEPTH: u32 = 128u32
+/// An unparenthesised `if`/`match`/`for`/`key` head, whose first `{` opens the body.
+@derive(Copy, Eq)
+enum Head { None, Plain, ForIter }
 
-pub struct Parser {
-    pub ts: TokenStream,
-    pub src: str,
-    pub pos: u64,
-    pub head_kind: u8,
-    pub in_contract: bool,
-    pub in_view_block: bool,
-    pub in_stmt_start: bool,
-    pub collect_lints: bool,
-    pub depth: u32,
-    pub ast: Ast,
+/// What an expression may contain where it stands: view blocks accept trailing-block calls.
+@derive(Copy)
+struct ExprScope { head: Head, view: bool }
+
+struct Parser {
+    ts: TokenStream,
+    src: str,
+    pos: u64,
+    scope: ExprScope,
+    in_stmt_start: bool,
+    collect_lints: bool,
+    depth: u32,
+    item_starts: Vec<u64>, // the first token of the header and of each import, declaration and rule
+    rule_slots: Vec<u64>, // for each rule, how many ordinary declarations precede it
+    ast: Ast,
 }
 
-pub fn Parser.new(src: view str, move ts: TokenStream, collect_lints: bool) -> Parser {
-    let empty_hdr = ModuleHeader {
-        name: NO_ID,
-        has_realm: false,
-        realm: Realm.Shared,
-        span: NodeSpan { start: 0u32, end: 0u32, line: 1u32, col: 1u32, end_line: 1u32, end_col: 1u32 },
-    }
+fn Parser.new(src: view str, move ts: TokenStream, collect_lints: bool) -> Parser {
+    let span = NodeSpan { start: 0, end: 0, line: 1, col: 1, end_line: 1, end_col: 1 }
     Parser {
         ts,
         src: src.to_owned(),
-        pos: 0u64,
-        head_kind: HEAD_NONE,
-        in_contract: false,
-        in_view_block: false,
+        pos: 0,
+        scope: ExprScope { head: .None, view: false },
         in_stmt_start: false,
         collect_lints,
-        depth: 0u32,
-        ast: Ast.new(empty_hdr),
+        depth: 0,
+        item_starts: [0],
+        rule_slots: [],
+        ast: Ast.new(ModuleHeader { name: NO_ID, has_realm: false, realm: .Shared, span }),
     }
 }
 
-pub fn p_enter_depth(mut p: Parser, tok: Token) fails { SyntaxDiag } {
-    if p.depth >= MAX_PARSE_DEPTH {
-        fail p_err_at(SyntaxCode.UnexpectedToken, "Maximum syntax nesting depth exceeded (128)", tok)
-    }
-    p.depth = p.depth + 1u32
+/// The token `offset` places ahead; the stream repeats its final `Eof`.
+fn Parser.peek(p: Parser, offset: u64) -> Token { p.ts.tokens[std.num.min(p.pos + offset, p.ts.tokens.len() - 1)] }
+
+/// The last consumed token. Every caller has consumed at least `module`.
+fn Parser.prev(p: Parser) -> Token { p.ts.tokens[p.pos - 1] }
+
+fn Parser.kind(p: Parser, offset: u64) -> TokenKind { p.peek(offset).kind }
+
+fn Parser.at(p: Parser, kind: TokenKind) -> bool { p.kind(0) == kind }
+
+/// `kind` comes next, on the line where the last token ended.
+fn Parser.at_glued(p: Parser, kind: TokenKind) -> bool { p.at(kind) && p.peek(0).line == p.prev().end_line }
+
+fn Parser.text(p: Parser, tok: Token) -> view str { p.ts.text_of(tok, p.src) }
+
+fn Parser.string(p: Parser, tok: Token) -> str { p.ts.strings[tok.aux.to_u64()].clone() }
+
+fn Parser.at_word(p: Parser, offset: u64, word: view str) -> bool {
+    let tok: Token = p.peek(offset)
+    tok.kind == .Ident && p.text(tok) == word
 }
 
-pub fn p_leave_depth(mut p: Parser) {
-    if p.depth > 0u32 {
-        p.depth = p.depth - 1u32
-    }
-}
-
-pub fn p_peek(p: Parser, offset: i64) -> Token {
-    let n: u64 = p.ts.tokens.len()
-    let raw: i64 = p.pos.to_i64() + offset
-    if raw < 0i64 {
-        p.ts.tokens[0u64]
-    } else if raw.to_u64() >= n {
-        p.ts.tokens[n - 1u64]
-    } else {
-        p.ts.tokens[raw.to_u64()]
-    }
-}
-
-pub fn p_prev(p: Parser) -> Token {
-    if p.pos == 0u64 {
-        p.ts.tokens[0u64]
-    } else {
-        p.ts.tokens[p.pos - 1u64]
-    }
-}
-
-pub fn p_text(p: Parser, tok: Token) -> view str {
-    if tok.kind == TokenKind.Eof {
-        ""
-    } else {
-        p.src[tok.start.to_u64()..tok.end.to_u64()]
-    }
-}
-
-pub fn p_is_end(p: Parser) -> bool {
-    p_peek(p, 0i64).kind == TokenKind.Eof
-}
-
-pub fn p_check(p: Parser, kind: TokenKind, offset: i64) -> bool {
-    p_peek(p, offset).kind == kind
-}
-
-pub fn p_is_ctx(p: Parser, word: view str, offset: i64) -> bool {
-    let tok: Token = p_peek(p, offset)
-    tok.kind == TokenKind.Ident && p_text(p, tok) == word
-}
-
-pub fn p_advance(mut p: Parser) -> Token {
-    let tok: Token = p_peek(p, 0i64)
-    if tok.kind != TokenKind.Eof {
-        p.pos = p.pos + 1u64
-    }
+fn Parser.next(mut p: Parser) -> Token {
+    let tok: Token = p.peek(0)
+    if tok.kind != .Eof { p.pos += 1 }
     tok
 }
 
-pub fn p_match(mut p: Parser, kind: TokenKind) -> bool {
-    if p_check(p, kind, 0i64) {
-        let _ = p_advance(mut p)
-        true
-    } else {
-        false
-    }
+fn Parser.eat(mut p: Parser, kind: TokenKind) -> bool {
+    let found: bool = p.at(kind)
+    if found { p.pos += 1 }
+    found
 }
 
-pub fn p_err_at(code: SyntaxCode, msg: str, tok: Token) -> SyntaxDiag {
-    SyntaxDiag.new(code, msg, tok.line, tok.col, tok.start, tok.end)
+fn Parser.eat_word(mut p: Parser, word: view str) -> bool {
+    let found: bool = p.at_word(0, word)
+    if found { p.pos += 1 }
+    found
 }
 
-pub fn p_err_hint(code: SyntaxCode, msg: str, tok: Token, hint: str) -> SyntaxDiag {
-    SyntaxDiag.with_hint(code, msg, tok.line, tok.col, tok.start, tok.end, hint)
-}
-
-pub fn p_err_span(code: SyntaxCode, msg: str, sp: NodeSpan) -> SyntaxDiag {
-    SyntaxDiag.new(code, msg, sp.line, sp.col, sp.start, sp.end)
-}
+/// A diagnostic at the next token.
+fn Parser.err(p: Parser, code: SyntaxCode, message: str) -> SyntaxDiag { SyntaxDiag.at(code, message, p.peek(0).span()) }
 
 @inline(never)
-pub fn p_expect(mut p: Parser, kind: TokenKind, desc: view str) -> Token fails { SyntaxDiag } {
-    let tok: Token = p_peek(p, 0i64)
-    if tok.kind == kind {
-        return p_advance(mut p)
-    }
-    fail p_err_at(SyntaxCode.ExpectedToken, "Expected ${desc}", tok)
+fn Parser.expect(mut p: Parser, kind: TokenKind, desc: view str) -> Token fails { SyntaxDiag } {
+    if !p.at(kind) { fail p.err(.ExpectedToken, "Expected ${desc}") }
+    p.next()
 }
 
-pub fn p_expect_ctx(mut p: Parser, word: view str) -> Token fails { SyntaxDiag } {
-    let tok: Token = p_peek(p, 0i64)
-    if tok.kind == TokenKind.Ident && p_text(p, tok) == word {
-        return p_advance(mut p)
-    }
-    fail p_err_at(SyntaxCode.ExpectedToken, "Expected '${word}'", tok)
+fn Parser.expect_word(mut p: Parser, word: view str) fails { SyntaxDiag } {
+    if !p.eat_word(word) { fail p.err(.ExpectedToken, "Expected '${word}'") }
 }
 
-pub fn p_add_ident(mut p: Parser, tok: Token) -> u32 {
-    let id: u32 = p.ast.idents.len().to_u32()
-    let name: str = p_text(p, tok).to_owned()
-    p.ast.idents.push(Ident { name, span: NodeSpan.from_tok(tok) })
-    id
+fn Parser.new_ident(mut p: Parser, name: str, span: NodeSpan) -> u32 {
+    p.ast.idents.push(Ident { name: name.clone(), span })
+    p.ast.idents.len().to_u32() - 1
 }
 
-pub fn p_expect_ident(mut p: Parser, desc: view str) -> u32 fails { SyntaxDiag } {
-    let tok: Token = p_expect(mut p, TokenKind.Ident, desc)?
-    p_add_ident(mut p, tok)
+fn Parser.add_ident(mut p: Parser, tok: Token) -> u32 {
+    let name: str = p.text(tok).to_owned()
+    p.new_ident(name, tok.span())
 }
 
-pub fn p_expect_param_ident(mut p: Parser, desc: view str) -> u32 fails { SyntaxDiag } {
-    let tok: Token = p_peek(p, 0i64)
-    if tok.kind == TokenKind.Ident || tok.kind == TokenKind.Underscore {
-        let t: Token = p_advance(mut p)
-        return p_add_ident(mut p, t)
-    }
-    fail p_err_at(SyntaxCode.ExpectedToken, "Expected ${desc}", tok)
+fn Parser.expect_ident(mut p: Parser, desc: view str) -> u32 fails { SyntaxDiag } {
+    let tok: Token = p.expect(.Ident, desc)?
+    p.add_ident(tok)
 }
 
-pub fn p_expect_upper(mut p: Parser, desc: view str) -> u32 fails { SyntaxDiag } {
-    let tok: Token = p_expect(mut p, TokenKind.UpperIdent, desc)?
-    p_add_ident(mut p, tok)
+fn Parser.expect_binder(mut p: Parser, desc: view str) -> u32 fails { SyntaxDiag } {
+    let tok: Token = if p.at(.Underscore) { p.next() } else { p.expect(.Ident, desc)? }
+    p.add_ident(tok)
 }
 
-pub fn p_same_line(prev_end_line: u32, next_tok: Token) -> bool {
-    next_tok.line == prev_end_line
+fn Parser.expect_upper(mut p: Parser, desc: view str) -> u32 fails { SyntaxDiag } {
+    let tok: Token = p.expect(.UpperIdent, desc)?
+    p.add_ident(tok)
 }
 
-pub fn p_add_expr(mut p: Parser, move kind: ExprKind, span: NodeSpan) -> u32 {
-    let id: u32 = p.ast.exprs.len().to_u32()
+fn Parser.ident(p: Parser, id: u32) -> view str { p.ast.idents[id.to_u64()].name }
+
+fn Parser.ident_span(p: Parser, id: u32) -> NodeSpan { p.ast.idents[id.to_u64()].span }
+
+fn Parser.path_span(p: Parser, id: u32) -> NodeSpan { p.ast.paths[id.to_u64()].span }
+
+fn Parser.expr_span(p: Parser, id: u32) -> NodeSpan { p.ast.exprs[id.to_u64()].span }
+
+fn Parser.type_span(p: Parser, id: u32) -> NodeSpan { p.ast.types[id.to_u64()].span }
+
+fn Parser.pat_span(p: Parser, id: u32) -> NodeSpan { p.ast.pats[id.to_u64()].span }
+
+/// From `start` through the last consumed token.
+fn Parser.since(p: Parser, start: NodeSpan) -> NodeSpan { start.to(p.prev().span()) }
+
+fn Parser.add_expr(mut p: Parser, move kind: ExprKind, span: NodeSpan) -> u32 {
     p.ast.exprs.push(ExprNode { kind, span })
-    id
+    p.ast.exprs.len().to_u32() - 1
 }
 
-pub fn p_add_type(mut p: Parser, move kind: TypeKind, span: NodeSpan) -> u32 {
-    let id: u32 = p.ast.types.len().to_u32()
+fn Parser.add_type(mut p: Parser, move kind: TypeKind, span: NodeSpan) -> u32 {
     p.ast.types.push(TypeNode { kind, span })
-    id
+    p.ast.types.len().to_u32() - 1
 }
 
-pub fn p_add_pat(mut p: Parser, move kind: PatKind, span: NodeSpan) -> u32 {
-    let id: u32 = p.ast.pats.len().to_u32()
+fn Parser.add_pat(mut p: Parser, move kind: PatKind, span: NodeSpan) -> u32 {
     p.ast.pats.push(PatNode { kind, span })
-    id
+    p.ast.pats.len().to_u32() - 1
 }
 
-pub fn p_push_path(mut p: Parser, seg_start: u32, seg_len: u32, span: NodeSpan) -> u32 {
-    let id: u32 = p.ast.paths.len().to_u32()
-    p.ast.paths.push(Path { segs: SliceRange { start: seg_start, len: seg_len }, span })
-    id
+/// A path over the identifiers pushed since `first_ident`.
+fn Parser.add_path(mut p: Parser, first_ident: u64, span: NodeSpan) -> u32 {
+    p.ast.paths.push(Path { segs: range_since(first_ident, p.ast.idents), span })
+    p.ast.paths.len().to_u32() - 1
 }
 
-pub fn p_push_id_slice(mut p: Parser, ids: Vec<u32>) -> SliceRange {
-    let start: u32 = p.ast.id_pool.len().to_u32()
-    let len: u32 = ids.len().to_u32()
-    for x in ids {
-        p.ast.id_pool.push(x)
-    }
-    SliceRange { start, len }
+/// A one-segment path whose text encodes something no source path can spell.
+fn Parser.add_text_path(mut p: Parser, text: str, span: NodeSpan) -> u32 {
+    let first: u64 = p.ast.idents.len()
+    let _ = p.new_ident(text, span)
+    p.add_path(first, span)
 }
 
-pub fn p_check_trailing_comma(
-    mut p: Parser,
-    context: view str,
-    open_tok: Token,
-    close_tok: Token,
+fn Parser.add_ids(mut p: Parser, move ids: Vec<u32>) -> SliceRange { append_items(mut p.ast.id_pool, move ids) }
+
+/// The pool entries pushed since `first`, for lists whose items never nest in themselves.
+fn range_since<T>(first: u64, pool: Vec<T>) -> SliceRange {
+    SliceRange { start: first.to_u32(), len: (pool.len() - first).to_u32() }
+}
+
+/// Moves a finished list into its pool, for lists whose items may nest in themselves.
+fn append_items<T>(mut pool: Vec<T>, move items: Vec<T>) -> SliceRange {
+    let first: u64 = pool.len()
+    pool.append_move(move items)
+    range_since(first, pool)
+}
+
+/// One bracketed comma list. A multiline list must end in a trailing comma, so the cursor remembers where its
+/// first and last items sit.
+struct ListCursor {
+    open: Token,
+    close: TokenKind,
+    close_desc: str,
     count: u64,
-    first_span: NodeSpan,
-    last_span: NodeSpan,
-    has_trailing_comma: bool,
-    last_is_ml_comma: bool,
-) fails { SyntaxDiag } {
-    if count == 0u64 || has_trailing_comma {
-        return ()
+    first: NodeSpan,
+    last: NodeSpan,
+    trailing_comma: bool,
+    last_expr: u32, // set when a string item may hide the comma the author meant for the list
+}
+
+fn Parser.open_list(mut p: Parser, open: TokenKind) -> ListCursor fails { SyntaxDiag } {
+    let (open_desc, close, close_desc): (str, TokenKind, str) = match open {
+        .LParen => ("'('", .RParen, "')'"),
+        .LBracket => ("'['", .RBracket, "']'"),
+        _ => ("'{'", .RBrace, "'}'"),
     }
-    let is_multiline: bool = first_span.line > open_tok.end_line
-        || close_tok.line > last_span.end_line
-        || (count >= 2u64 && last_span.line > first_span.line)
-    if !is_multiline {
-        return ()
-    }
-    let hint: str = if last_is_ml_comma {
+    let tok: Token = p.expect(open, open_desc)?
+    let span = tok.span()
+    ListCursor { open: tok, close, close_desc, count: 0, first: span, last: span, trailing_comma: false, last_expr: NO_ID }
+}
+
+fn ListCursor.more(list: ListCursor, p: Parser) -> bool {
+    (list.count == 0 || list.trailing_comma) && !p.at(list.close) && !p.at(.Eof)
+}
+
+/// Records an item that starts at `start` and ends with `last`, then takes the comma after it.
+fn ListCursor.labeled_item(mut list: ListCursor, mut p: Parser, start: NodeSpan, last: NodeSpan) {
+    if list.count == 0 { list.first = start }
+    list.last = last
+    list.last_expr = NO_ID
+    list.count += 1
+    list.trailing_comma = p.eat(.Comma)
+}
+
+fn ListCursor.item(mut list: ListCursor, mut p: Parser, span: NodeSpan) { list.labeled_item(mut p, span, span) }
+
+fn ListCursor.expr_item(mut list: ListCursor, mut p: Parser, span: NodeSpan, expr: u32) {
+    list.item(mut p, span)
+    list.last_expr = expr
+}
+
+/// A single item without a comma: `(x)` groups instead of building a tuple.
+fn ListCursor.is_group(list: ListCursor) -> bool { list.count == 1 && !list.trailing_comma }
+
+fn ListCursor.close(list: ListCursor, mut p: Parser) -> NodeSpan fails { SyntaxDiag } {
+    let _ = p.expect(list.close, list.close_desc)?
+    p.since(list.open.span())
+}
+
+fn ListCursor.finish(list: ListCursor, mut p: Parser, what: view str) -> NodeSpan fails { SyntaxDiag } {
+    let span: NodeSpan = list.close(mut p)?
+    let multiline: bool = list.first.line > list.open.end_line || p.prev().line > list.last.end_line
+        || (list.count > 1 && list.last.line > list.first.line)
+    if list.count == 0 || list.trailing_comma || !multiline { return span }
+    let hint: str = if ends_in_multiline_comma(p.ast, list.last_expr) {
         "The trailing comma inside the `\\\\` line is literal string content; place the list's trailing comma on the following line."
     } else {
-        "Add a trailing comma after the last item in this multiline ${context}."
+        "Add a trailing comma after the last item in this multiline ${what}."
     }
-    let diag = SyntaxDiag.with_hint(
-        SyntaxCode.MissingTrailingComma,
-        "Missing mandatory trailing comma in multiline ${context}",
-        last_span.line,
-        last_span.col,
-        last_span.start,
-        last_span.end,
-        hint,
-    )
-    if p.collect_lints {
-        p.ast.lints.push(diag)
-    } else {
-        fail diag
-    }
+    let diag = SyntaxDiag.hinted(.MissingTrailingComma, "Missing mandatory trailing comma in multiline ${what}", list.last, hint)
+    if !p.collect_lints { fail diag }
+    p.ast.lints.push(diag)
+    span
 }
 
-pub fn p_last_is_ml_comma(p: Parser, expr_id: u32) -> bool {
-    if expr_id == NO_ID {
-        return false
-    }
-    let node: view ExprNode = p.ast.exprs[expr_id.to_u64()]
-    match node.kind {
-        ExprKind.MultilineStrLit { val: _, lines } => {
-            if lines.len == 0u32 {
-                return false
-            }
-            let last_line: view str = p.ast.ml_lines[(lines.start + lines.len - 1u32).to_u64()]
-            let trimmed: str = last_line.trim()
-            trimmed.ends_with(",")
-        },
+fn ends_in_multiline_comma(ast: Ast, expr: u32) -> bool {
+    if expr == NO_ID { return false }
+    match ast.exprs[expr.to_u64()].kind {
+        .MultilineStrLit { lines, .. } => ast.ml_lines[(lines.start + lines.len - 1).to_u64()].trim_view().ends_with(","),
         _ => false,
     }
 }
 
-pub fn p_reject_angle_generics(p: Parser) fails { SyntaxDiag } {
-    let tok: Token = p_peek(p, 0i64)
-    if tok.kind == TokenKind.Lt && p_same_line(p_prev(p).end_line, tok) {
-        fail p_err_hint(
-            SyntaxCode.AngleBracketGenericsForbidden,
-            "Angle-bracket generics `<T>` are forbidden in Taut",
-            tok,
+fn Parser.reject_duplicate(p: Parser, seen: bool, what: view str) fails { SyntaxDiag } {
+    if seen { fail p.err(.DuplicateClause, "Duplicate ${what}") }
+}
+
+fn Parser.reject_angle_generics(p: Parser) fails { SyntaxDiag } {
+    if p.at_glued(.Lt) {
+        fail SyntaxDiag.hinted(
+            .AngleBracketGenericsForbidden, "Angle-bracket generics `<T>` are forbidden in Taut", p.peek(0).span(),
             "Use parentheses for parametric types, e.g. `Array(a)` or `Option(a)`.",
         )
     }
 }
 
-pub fn p_parse_upper_path(mut p: Parser) -> u32 fails { SyntaxDiag } {
-    let first_tok: Token = p_expect(mut p, TokenKind.UpperIdent, "type or module name")?
-    let seg_start: u32 = p.ast.idents.len().to_u32()
-    let _ = p_add_ident(mut p, first_tok)
-    let seg_len: u32 = 1u32
-    let end_sp: NodeSpan = NodeSpan.from_tok(first_tok)
-    while p_check(p, TokenKind.Dot, 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
-        let _ = p_advance(mut p)
-        let seg_tok: Token = p_expect(mut p, TokenKind.UpperIdent, "type or module name")?
-        let _ = p_add_ident(mut p, seg_tok)
-        seg_len = seg_len + 1u32
-        end_sp = NodeSpan.from_tok(seg_tok)
+fn Parser.enter_depth(mut p: Parser) fails { SyntaxDiag } {
+    if p.depth >= MAX_PARSE_DEPTH { fail p.err(.UnexpectedToken, "Maximum syntax nesting depth exceeded (128)") }
+    p.depth += 1
+}
+
+fn parse_upper_path(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let first: u64 = p.ast.idents.len()
+    let start: NodeSpan = p.peek(0).span()
+    let _ = p.expect_upper("type or module name")?
+    while p.at(.Dot) && p.kind(1) == .UpperIdent {
+        let _ = p.next()
+        let _ = p.expect_upper("type or module name")?
     }
-    p_push_path(mut p, seg_start, seg_len, NodeSpan.merge(NodeSpan.from_tok(first_tok), end_sp))
+    p.add_path(first, p.since(start))
+}
+
+fn parse_realm(mut p: Parser, owner: view str, owner_title: view str) -> Realm fails { SyntaxDiag } {
+    let tok: Token = p.expect(.Ident, "realm ('shared', 'server', or 'client')")?
+    let name: view str = p.text(tok)
+    Realm.from_name(name) ?? fail SyntaxDiag.hinted(
+        .InvalidRealm, "Invalid ${owner} realm '${name}'", tok.span(),
+        "${owner_title} realm must be `shared`, `server`, or `client`.",
+    )
 }
 
 fn parse_module_header(mut p: Parser) -> ModuleHeader fails { SyntaxDiag } {
-    let mod_kw: Token = p_expect(mut p, TokenKind.KwModule, "'module'")?
-    let name: u32 = p_parse_upper_path(mut p)?
-    let lvl_tok = p_prev(p)
-    if p_is_ctx(p, "level", 0i64) {
-        fail p_err_at(SyntaxCode.InvalidAssuranceLevel, "Modules have no level declaration", p_peek(p, 0i64))
-    }
-    let has_realm: bool = false
-    let realm: Realm = Realm.Shared
-    let end_sp: NodeSpan = NodeSpan.from_tok(lvl_tok)
-    if p_is_ctx(p, "realm", 0i64) {
-        let _ = p_advance(mut p)
-        let r_tok: Token = p_expect(mut p, TokenKind.Ident, "realm ('shared', 'server', or 'client')")?
-        let r_s: view str = p_text(p, r_tok)
-        realm = if r_s == "shared" {
-            Realm.Shared
-        } else if r_s == "server" {
-            Realm.Server
-        } else if r_s == "client" {
-            Realm.Client
-        } else {
-            fail p_err_hint(
-                SyntaxCode.InvalidRealm,
-                "Invalid module realm '${r_s}'",
-                r_tok,
-                "Module realm must be `shared`, `server`, or `client`.",
-            )
-        }
-        has_realm = true
-        end_sp = NodeSpan.from_tok(r_tok)
-    }
-    ModuleHeader {
-        name,
-        has_realm,
-        realm,
-        span: NodeSpan.merge(NodeSpan.from_tok(mod_kw), end_sp),
-    }
+    let start: NodeSpan = p.expect(.KwModule, "'module'")?.span()
+    let name: u32 = parse_upper_path(mut p)?
+    if p.at_word(0, "level") { fail p.err(.InvalidAssuranceLevel, "Modules have no level declaration") }
+    let has_realm: bool = p.eat_word("realm")
+    let realm: Realm = if has_realm { parse_realm(mut p, "module", "Module")? } else { .Shared }
+    ModuleHeader { name, has_realm, realm, span: p.since(start) }
 }
 
 fn parse_import_decl(mut p: Parser) -> ImportDecl fails { SyntaxDiag } {
-    let kw: Token = p_expect(mut p, TokenKind.KwImport, "'import'")?
-    let first_tok: Token = p_expect(mut p, TokenKind.UpperIdent, "module path segment")?
-    let seg_start: u32 = p.ast.idents.len().to_u32()
-    let _ = p_add_ident(mut p, first_tok)
-    let seg_len: u32 = 1u32
-    let last_tok: Token = first_tok
-    while p_check(p, TokenKind.Dot, 0i64) {
-        let dot_tok: Token = p_advance(mut p)
-        if p_check(p, TokenKind.Star, 0i64) {
-            let star: Token = p_advance(mut p)
-            fail p_err_hint(
-                SyntaxCode.WildcardImportForbidden,
-                "Wildcard imports (`.*`) are forbidden in Taut",
-                dot_tok,
+    let start: NodeSpan = p.next().span()
+    let first: u64 = p.ast.idents.len()
+    let path_start: NodeSpan = p.peek(0).span()
+    let _ = p.expect_upper("module path segment")?
+    while p.eat(.Dot) {
+        if p.at(.Star) {
+            fail SyntaxDiag.hinted(
+                .WildcardImportForbidden, "Wildcard imports (`.*`) are forbidden in Taut", p.prev().span(),
                 "Import the module cleanly (`import Core.Text`) and qualify usages.",
             )
         }
-        if p_check(p, TokenKind.LParen, 0i64) && p_check(p, TokenKind.Star, 1i64) {
-            let open: Token = p_advance(mut p)
-            let _ = p_advance(mut p)
-            fail p_err_at(SyntaxCode.WildcardImportForbidden, "Wildcard imports (`(*)`) are forbidden in Taut", open)
+        if p.at(.LParen) && p.kind(1) == .Star {
+            fail p.err(.WildcardImportForbidden, "Wildcard imports (`(*)`) are forbidden in Taut")
         }
-        let seg_tok: Token = p_expect(mut p, TokenKind.UpperIdent, "module path segment")?
-        let _ = p_add_ident(mut p, seg_tok)
-        seg_len = seg_len + 1u32
-        last_tok = seg_tok
+        let _ = p.expect_upper("module path segment")?
     }
-    if p_check(p, TokenKind.LParen, 0i64) && p_check(p, TokenKind.Star, 1i64) && p_same_line(last_tok.end_line, p_peek(p, 0i64)) {
-        let open: Token = p_advance(mut p)
-        let _ = p_advance(mut p)
-        fail p_err_at(SyntaxCode.WildcardImportForbidden, "Wildcard imports are forbidden in Taut", open)
+    if p.at_glued(.LParen) && p.kind(1) == .Star {
+        fail p.err(.WildcardImportForbidden, "Wildcard imports are forbidden in Taut")
     }
-    if p_check(p, TokenKind.KwAs, 0i64) && p_same_line(last_tok.end_line, p_peek(p, 0i64)) {
-        let as_tok: Token = p_advance(mut p)
-        fail p_err_hint(
-            SyntaxCode.ImportAliasForbidden,
-            "Module import aliasing (`as`) is forbidden in Taut",
-            as_tok,
+    if p.at_glued(.KwAs) {
+        fail SyntaxDiag.hinted(
+            .ImportAliasForbidden, "Module import aliasing (`as`) is forbidden in Taut", p.peek(0).span(),
             "Disambiguate leaf-name collisions with the full module path instead.",
         )
     }
-    let path_sp: NodeSpan = NodeSpan.merge(NodeSpan.from_tok(first_tok), NodeSpan.from_tok(last_tok))
-    let path_id: u32 = p_push_path(mut p, seg_start, seg_len, path_sp)
-    ImportDecl { path: path_id, span: NodeSpan.merge(NodeSpan.from_tok(kw), path_sp) }
+    ImportDecl { path: p.add_path(first, p.since(path_start)), span: p.since(start) }
 }
 
-fn parse_attrs(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
-    let items: Vec<Attr> = Vec.new()
-    while p_check(p, TokenKind.At, 0i64) {
-        let at_tok: Token = p_advance(mut p)
-        let name: u32 = p_expect_ident(mut p, "attribute name")?
-        if p.ast.idents[name.to_u64()].name == "complete" {
-            fail p_err_at(SyntaxCode.ExpectedToken, "Unknown attribute @complete. State the property in a rule", at_tok)
-        }
-        let end_sp: NodeSpan = p.ast.idents[name.to_u64()].span
-        let arg_ids: Vec<u32> = Vec.new()
-        if p_check(p, TokenKind.LParen, 0i64) && p_same_line(end_sp.end_line, p_peek(p, 0i64)) {
-            let open: Token = p_advance(mut p)
-            let has_tc: bool = false
-            let first_sp: NodeSpan = NodeSpan.from_tok(open)
-            let last_sp: NodeSpan = first_sp
-            let last_e: u32 = NO_ID
-            while !p_check(p, TokenKind.RParen, 0i64) && !p_is_end(p) {
-                has_tc = false
-                let e: u32 = p_parse_expr(mut p)?
-                let sp: NodeSpan = p.ast.exprs[e.to_u64()].span
-                if arg_ids.len() == 0u64 { first_sp = sp }
-                last_sp = sp
-                last_e = e
-                arg_ids.push(e)
-                if p_match(mut p, TokenKind.Comma) {
-                    has_tc = true
-                } else {
-                    break
-                }
-            }
-            let close: Token = p_expect(mut p, TokenKind.RParen, "')'")?
-            p_check_trailing_comma(mut p, "attribute argument list", open, close, arg_ids.len(), first_sp, last_sp, has_tc, p_last_is_ml_comma(p, last_e))?
-            end_sp = NodeSpan.from_tok(close)
-        }
-        // Pack args into `id_pool`? Wait: `Attr.args` references `id_pool` via slice!
-        // Note: `p.ast.attrs` holds contiguous Attrs; store args via `id_pool` safely in `parse_top_decl`.
-        let arg_start: u32 = p.ast.id_pool.len().to_u32()
-        let arg_len: u32 = arg_ids.len().to_u32()
-        for x in arg_ids {
-            p.ast.id_pool.push(x)
-        }
-        items.push(Attr { name, args: SliceRange { start: arg_start, len: arg_len }, span: NodeSpan.merge(NodeSpan.from_tok(at_tok), end_sp) })
-    }
-    let start: u32 = p.ast.attrs.len().to_u32()
-    let len: u32 = items.len().to_u32()
-    for a in move items {
-        p.ast.attrs.push(a)
-    }
-    SliceRange { start, len }
-}
-
-fn parse_field_decls(mut p: Parser, ctx: view str) -> (SliceRange, NodeSpan) fails { SyntaxDiag } {
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let items: Vec<FieldDecl> = Vec.new()
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let fname: u32 = p_expect_ident(mut p, "field name")?
-        let _ = p_expect(mut p, TokenKind.Colon, "':'")?
-        let fty: u32 = p_parse_type(mut p)?
-        let sp: NodeSpan = NodeSpan.merge(p.ast.idents[fname.to_u64()].span, p.ast.types[fty.to_u64()].span)
-        if items.len() == 0u64 { first_sp = sp }
-        last_sp = sp
-        items.push(FieldDecl { name: fname, ty: fty, span: sp })
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, ctx, open, close, items.len(), first_sp, last_sp, has_tc, false)?
-    let start: u32 = p.ast.field_decls.len().to_u32()
-    let len: u32 = items.len().to_u32()
-    for f in move items {
-        p.ast.field_decls.push(f)
-    }
-    (SliceRange { start, len }, NodeSpan.merge(NodeSpan.from_tok(open), NodeSpan.from_tok(close)))
-}
-
-fn parse_opt_type_params(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
-    if !p_check(p, TokenKind.LParen, 0i64) || !p_same_line(p_prev(p).end_line, p_peek(p, 0i64)) {
-        return SliceRange.empty()
-    }
-    let open: Token = p_advance(mut p)
-    let start: u32 = p.ast.idents.len().to_u32()
-    let count: u64 = 0u64
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RParen, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let id: u32 = p_expect_ident(mut p, "type parameter")?
-        let sp: NodeSpan = p.ast.idents[id.to_u64()].span
-        if count == 0u64 { first_sp = sp }
-        last_sp = sp
-        count = count + 1u64
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RParen, "')'")?
-    p_check_trailing_comma(mut p, "type parameter list", open, close, count, first_sp, last_sp, has_tc, false)?
-    SliceRange { start, len: count.to_u32() }
-}
-
-fn parse_invariants(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
-    let ids: Vec<u32> = Vec.new()
-    while p_match(mut p, TokenKind.KwInvariant) {
-        let e: u32 = p_parse_contract_expr(mut p)?
-        ids.push(e)
-    }
-    p_push_id_slice(mut p, ids)
-}
-
-fn parse_variant_list(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
-    let items: Vec<VariantDecl> = Vec.new()
-    let _ = p_match(mut p, TokenKind.Pipe)
-    loop {
-        let name: u32 = p_expect_upper(mut p, "variant name")?
-        let name_sp: NodeSpan = p.ast.idents[name.to_u64()].span
-        let end_sp: NodeSpan = name_sp
-        let is_tuple: bool = false
-        let is_record: bool = false
-        let tuple_types: SliceRange = SliceRange.empty()
-        let record_fields: SliceRange = SliceRange.empty()
-        if p_check(p, TokenKind.LParen, 0i64) && p_same_line(name_sp.end_line, p_peek(p, 0i64)) {
-            let open: Token = p_advance(mut p)
-            let tids: Vec<u32> = Vec.new()
-            let has_tc: bool = false
-            let first_sp: NodeSpan = NodeSpan.from_tok(open)
-            let last_sp: NodeSpan = first_sp
-            while !p_check(p, TokenKind.RParen, 0i64) && !p_is_end(p) {
-                has_tc = false
-                let t: u32 = p_parse_type(mut p)?
-                let sp: NodeSpan = p.ast.types[t.to_u64()].span
-                if tids.len() == 0u64 { first_sp = sp }
-                last_sp = sp
-                tids.push(t)
-                if p_match(mut p, TokenKind.Comma) {
-                    has_tc = true
-                } else {
-                    break
-                }
-            }
-            let close: Token = p_expect(mut p, TokenKind.RParen, "')'")?
-            p_check_trailing_comma(mut p, "variant tuple payload", open, close, tids.len(), first_sp, last_sp, has_tc, false)?
-            tuple_types = p_push_id_slice(mut p, tids)
-            is_tuple = true
-            end_sp = NodeSpan.from_tok(close)
-        } else if p_check(p, TokenKind.LBrace, 0i64) && p_same_line(name_sp.end_line, p_peek(p, 0i64)) {
-            let (fr, fsp) = parse_field_decls(mut p, "variant record payload")?
-            record_fields = fr
-            is_record = true
-            end_sp = fsp
-        }
-        items.push(VariantDecl {
-            name, is_tuple, is_record, tuple_types, record_fields,
-            span: NodeSpan.merge(name_sp, end_sp),
-        })
-        if !p_match(mut p, TokenKind.Pipe) {
-            break
-        }
-    }
-    let start: u32 = p.ast.variants.len().to_u32()
-    let len: u32 = items.len().to_u32()
-    for v in move items {
-        p.ast.variants.push(v)
-    }
-    SliceRange { start, len }
-}
-
-fn parse_range_bound(mut p: Parser) -> u32 fails { SyntaxDiag } {
-    if p_check(p, TokenKind.Minus, 0i64) {
-        let m: Token = p_advance(mut p)
-        let atom: u32 = parse_range_atom(mut p)?
-        let asp: NodeSpan = p.ast.exprs[atom.to_u64()].span
-        return p_add_expr(mut p, move ExprKind.Unary { op: UnOp.Neg, operand: atom }, NodeSpan.merge(NodeSpan.from_tok(m), asp))
-    }
-    parse_range_atom(mut p)?
-}
-
-fn parse_range_atom(mut p: Parser) -> u32 fails { SyntaxDiag } {
-    let tok: Token = p_peek(p, 0i64)
-    if tok.kind == TokenKind.IntLit {
-        let _ = p_advance(mut p)
-        let raw: str = p_text(p, tok).to_owned()
-        return p_add_expr(mut p, move ExprKind.IntLit { raw }, NodeSpan.from_tok(tok))
-    }
-    if tok.kind == TokenKind.DecimalLit {
-        let _ = p_advance(mut p)
-        let raw: str = p_text(p, tok).to_owned()
-        return p_add_expr(mut p, move ExprKind.DecLit { raw }, NodeSpan.from_tok(tok))
-    }
-    fail p_err_at(SyntaxCode.InvalidDomainRange, "Expected integer or decimal literal for domain bound", tok)
-}
-
-fn p_push_row_path(mut p: Parser, encoded: str, sp: NodeSpan) -> u32 {
-    let seg_start: u32 = p.ast.idents.len().to_u32()
-    p.ast.idents.push(Ident { name: encoded.clone(), span: sp })
-    p_push_path(mut p, seg_start, 1u32, sp)
-}
-
-pub fn p_parse_fails_clause(mut p: Parser) -> (bool, SliceRange, NodeSpan) fails { SyntaxDiag } {
-    let kw: Token = p_expect(mut p, TokenKind.KwFails, "'fails'")?
-    if p_check(p, TokenKind.LBrace, 0i64) {
-        let open: Token = p_advance(mut p)
-        let pids: Vec<u32> = Vec.new()
-        let has_tc: bool = false
-        let first_sp: NodeSpan = NodeSpan.from_tok(open)
-        let last_sp: NodeSpan = first_sp
-        while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-            has_tc = false
-            if p_check(p, TokenKind.DotDot, 0i64) {
-                let dd: Token = p_advance(mut p)
-                let rv_tok: Token = p_expect(mut p, TokenKind.Ident, "failure row variable")?
-                let rv_name: view str = p_text(p, rv_tok)
-                let sp: NodeSpan = NodeSpan.merge(NodeSpan.from_tok(dd), NodeSpan.from_tok(rv_tok))
-                let pid: u32 = p_push_row_path(mut p, "..${rv_name}", sp)
-                if pids.len() == 0u64 { first_sp = sp }
-                last_sp = sp
-                pids.push(pid)
-                if p_match(mut p, TokenKind.Comma) {
-                    has_tc = true
-                }
-                break
-            }
-            let pid: u32 = p_parse_upper_path(mut p)?
-            let sp: NodeSpan = p.ast.paths[pid.to_u64()].span
-            if pids.len() == 0u64 { first_sp = sp }
-            last_sp = sp
-            pids.push(pid)
-            if p_match(mut p, TokenKind.Comma) {
-                has_tc = true
-            } else {
-                break
-            }
-        }
-        let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-        p_check_trailing_comma(mut p, "fails error set", open, close, pids.len(), first_sp, last_sp, has_tc, false)?
-        let r: SliceRange = p_push_id_slice(mut p, pids)
-        return (true, r, NodeSpan.merge(NodeSpan.from_tok(kw), NodeSpan.from_tok(close)))
-    }
-    if p_check(p, TokenKind.Ident, 0i64) {
-        let rv_tok: Token = p_advance(mut p)
-        let rv_name: view str = p_text(p, rv_tok)
-        let sp: NodeSpan = NodeSpan.from_tok(rv_tok)
-        let pid: u32 = p_push_row_path(mut p, rv_name.to_owned(), sp)
-        let pids: Vec<u32> = Vec.new()
-        pids.push(pid)
-        let r: SliceRange = p_push_id_slice(mut p, pids)
-        return (false, r, NodeSpan.merge(NodeSpan.from_tok(kw), sp))
-    }
-    let single: u32 = p_parse_upper_path(mut p)?
-    let sp: NodeSpan = p.ast.paths[single.to_u64()].span
-    let pids: Vec<u32> = Vec.new()
-    pids.push(single)
-    let r: SliceRange = p_push_id_slice(mut p, pids)
-    (false, r, NodeSpan.merge(NodeSpan.from_tok(kw), sp))
-}
-
+/// The text of ` without { C1, C2 }` after an effect row variable, or `""`.
 @inline(never)
-fn p_parse_opt_without_clause(mut p: Parser, base_sp: NodeSpan) -> (bool, str, NodeSpan) fails { SyntaxDiag } {
-    if !p_is_ctx(p, "without", 0i64) {
-        return (false, "", base_sp)
+fn parse_row_exclusions(mut p: Parser) -> str fails { SyntaxDiag } {
+    if !p.eat_word("without") { return "" }
+    if !p.at(.LBrace) { fail p.err(.ExpectedToken, "Expected '{' after 'without'") }
+    let list = p.open_list(.LBrace)?
+    let names: Vec<str> = []
+    while list.more(p) {
+        let path: u32 = parse_upper_path(mut p)?
+        names.push(p.ast.path_str(path))
+        list.item(mut p, p.path_span(path))
     }
-    let _ = p_advance(mut p)
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{' after 'without'")?
-    let ex_strs: Vec<str> = Vec.new()
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let pid: u32 = p_parse_upper_path(mut p)?
-        let sp: NodeSpan = p.ast.paths[pid.to_u64()].span
-        if ex_strs.len() == 0u64 { first_sp = sp }
-        last_sp = sp
-        ex_strs.push(Ast.path_str(p.ast, pid))
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, "uses without capability set", open, close, ex_strs.len(), first_sp, last_sp, has_tc, false)?
-    let out = std.bytes.Bytes.new()
-    out.push_str(" without {")
-    if ex_strs.len() > 0u64 {
-        out.push_byte(32u8)
-        let i: u64 = 0u64
-        while i < ex_strs.len() {
-            if i > 0u64 { out.push_str(", ") }
-            out.push_str(ex_strs[i])
-            i = i + 1u64
-        }
-        out.push_byte(32u8)
-    }
-    out.push_byte(125u8)
-    let s: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => " without {}" }
-    (true, s, NodeSpan.merge(base_sp, NodeSpan.from_tok(close)))
+    let _ = list.finish(mut p, "uses without capability set")?
+    if names.is_empty() { " without {}" } else { " without { ${std.text.join(names, ", ")} }" }
 }
 
-pub fn p_parse_uses_clause(mut p: Parser) -> (SliceRange, NodeSpan) fails { SyntaxDiag } {
-    let kw: Token = p_expect(mut p, TokenKind.KwUses, "'uses'")?
-    if p_is_ctx(p, "sync", 0i64) && p_check(p, TokenKind.Ident, 1i64) {
-        let sync_tok: Token = p_advance(mut p)
-        let rv_tok: Token = p_advance(mut p)
-        let rv_name: str = p_text(p, rv_tok).to_owned()
-        let base_sp: NodeSpan = NodeSpan.merge(NodeSpan.from_tok(sync_tok), NodeSpan.from_tok(rv_tok))
-        let (has_w, w_suf, sp) = p_parse_opt_without_clause(mut p, base_sp)?
-        let enc: str = if has_w { "sync ${rv_name}${w_suf}" } else { "sync ${rv_name}" }
-        let pid: u32 = p_push_row_path(mut p, enc, sp)
-        let pids: Vec<u32> = Vec.new()
-        pids.push(pid)
-        return (p_push_id_slice(mut p, pids), NodeSpan.merge(NodeSpan.from_tok(kw), sp))
-    }
-    if p_check(p, TokenKind.Ident, 0i64) {
-        let rv_tok: Token = p_advance(mut p)
-        let rv_name: str = p_text(p, rv_tok).to_owned()
-        let base_sp: NodeSpan = NodeSpan.from_tok(rv_tok)
-        let (has_w, w_suf, sp) = p_parse_opt_without_clause(mut p, base_sp)?
-        let enc: str = if has_w { "${rv_name}${w_suf}" } else { rv_name }
-        let pid: u32 = p_push_row_path(mut p, enc, sp)
-        let pids: Vec<u32> = Vec.new()
-        pids.push(pid)
-        return (p_push_id_slice(mut p, pids), NodeSpan.merge(NodeSpan.from_tok(kw), sp))
-    }
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let pids: Vec<u32> = Vec.new()
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        if p_check(p, TokenKind.DotDot, 0i64) {
-            let dd: Token = p_advance(mut p)
-            let is_sync: bool = p_is_ctx(p, "sync", 0i64) && p_check(p, TokenKind.Ident, 1i64)
-            if is_sync {
-                let _ = p_advance(mut p)
-            }
-            let rv_tok: Token = p_expect(mut p, TokenKind.Ident, "effect row variable")?
-            let rv_name: str = p_text(p, rv_tok).to_owned()
-            let base_sp: NodeSpan = NodeSpan.merge(NodeSpan.from_tok(dd), NodeSpan.from_tok(rv_tok))
-            let (has_w, w_suf, sp) = p_parse_opt_without_clause(mut p, base_sp)?
-            let enc: str = if is_sync {
-                if has_w { "..sync ${rv_name}${w_suf}" } else { "..sync ${rv_name}" }
-            } else {
-                if has_w { "..${rv_name}${w_suf}" } else { "..${rv_name}" }
-            }
-            let pid: u32 = p_push_row_path(mut p, enc, sp)
-            if pids.len() == 0u64 { first_sp = sp }
-            last_sp = sp
-            pids.push(pid)
-            if p_match(mut p, TokenKind.Comma) {
-                has_tc = true
-            }
-            break
-        }
-        let pid: u32 = p_parse_upper_path(mut p)?
-        let sp: NodeSpan = p.ast.paths[pid.to_u64()].span
-        if pids.len() == 0u64 { first_sp = sp }
-        last_sp = sp
-        pids.push(pid)
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, "uses capability set", open, close, pids.len(), first_sp, last_sp, has_tc, false)?
-    (p_push_id_slice(mut p, pids), NodeSpan.merge(NodeSpan.from_tok(kw), NodeSpan.from_tok(close)))
+/// A failure or effect row variable, encoded as the text `Ast.parse_row_item_str` decodes.
+fn parse_row_var(mut p: Parser, is_uses: bool, spread: view str, start: NodeSpan) -> u32 fails { SyntaxDiag } {
+    let sync: str = if is_uses && p.kind(1) == .Ident && p.eat_word("sync") { "sync " } else { "" }
+    let tok: Token = p.expect(.Ident, if is_uses { "effect row variable" } else { "failure row variable" })?
+    let name: str = p.text(tok).to_owned()
+    let except: str = if is_uses { parse_row_exclusions(mut p)? } else { "" }
+    p.add_text_path("$spread$sync$name$except", p.since(start))
 }
 
-fn parse_fn_params(mut p: Parser, require_types: bool) -> SliceRange fails { SyntaxDiag } {
-    let open: Token = p_expect(mut p, TokenKind.LParen, "'('")?
-    let items: Vec<FnParam> = Vec.new()
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RParen, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let positional: bool = false
-        let start_sp: NodeSpan = NodeSpan.from_tok(p_peek(p, 0i64))
-        if p_check(p, TokenKind.Underscore, 0i64) {
-            let ut: Token = p_advance(mut p)
-            start_sp = NodeSpan.from_tok(ut)
-            positional = true
-        }
-        let pname: u32 = p_expect_ident(mut p, "parameter name")?
-        if !positional {
-            start_sp = p.ast.idents[pname.to_u64()].span
-        }
-        let end_sp: NodeSpan = p.ast.idents[pname.to_u64()].span
-        let pty: u32 = NO_ID
-        if p_match(mut p, TokenKind.Colon) {
-            pty = p_parse_type(mut p)?
-            end_sp = p.ast.types[pty.to_u64()].span
-        } else if require_types {
-            fail p_err_at(SyntaxCode.MissingTypeAnnotation, "Parameter in public declaration requires an explicit type annotation", p_peek(p, 0i64))
-        }
-        let sp: NodeSpan = NodeSpan.merge(start_sp, end_sp)
-        if items.len() == 0u64 { first_sp = sp }
-        last_sp = sp
-        items.push(FnParam { name: pname, positional, ty: pty, span: sp })
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RParen, "')'")?
-    p_check_trailing_comma(mut p, "parameter list", open, close, items.len(), first_sp, last_sp, has_tc, false)?
-    let start: u32 = p.ast.fn_params.len().to_u32()
-    let len: u32 = items.len().to_u32()
-    for fp in move items {
-        p.ast.fn_params.push(fp)
-    }
-    SliceRange { start, len }
+/// The `fails` and `uses` clauses of one signature, in either order and at most once each.
+@derive(Copy)
+struct EffectRows {
+    has_fails: bool = false,
+    fails_set: bool = false,
+    fails: SliceRange,
+    has_uses: bool = false,
+    uses: SliceRange,
 }
 
-fn is_foreign_clause_word(word: view str) -> bool {
-    word == "via" || word == "access" || word == "idempotent" || word == "cancel"
-        || word == "retains" || word == "encode" || word == "decode" || word == "timeout"
-        || word == "from" || word == "props" || word == "events" || word == "status"
-        || word == "content" || word == "memo" || word == "ssr" || word == "trusted"
-        || word == "owner" || word == "reason"
-}
+fn EffectRows.none() -> EffectRows { EffectRows { fails: SliceRange.empty(), uses: SliceRange.empty() } }
 
-fn parse_content_label_set_expr(mut p: Parser) -> u32 fails { SyntaxDiag } {
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let stmts: Vec<StmtNode> = Vec.new()
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let path: u32 = p_parse_upper_path(mut p)?
-        let sp: NodeSpan = p.ast.paths[path.to_u64()].span
-        let e: u32 = p_add_expr(mut p, move ExprKind.PathExpr { path }, sp)
-        if stmts.len() == 0u64 { first_sp = sp }
-        last_sp = sp
-        stmts.push(StmtNode { kind: StmtKind.Expr { expr: e }, span: sp })
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
+/// Parses a `fails` or `uses` clause into `rows`; false when neither comes next.
+fn EffectRows.parse_clause(mut rows: EffectRows, mut p: Parser, owner: view str) -> bool fails { SyntaxDiag } {
+    let is_uses: bool = p.at(.KwUses)
+    if !is_uses && !p.at(.KwFails) { return false }
+    let clause: str = if is_uses { "uses" } else { "fails" }
+    p.reject_duplicate(if is_uses { rows.has_uses } else { rows.has_fails }, "`$clause` clause $owner")?
+    let _ = p.next()
+    let is_set: bool = p.at(.LBrace) || (is_uses && !p.at(.Ident))
+    let paths: Vec<u32> = []
+    if is_set {
+        let list = p.open_list(.LBrace)?
+        while list.more(p) {
+            let start: NodeSpan = p.peek(0).span()
+            let is_rest: bool = p.eat(.DotDot)
+            paths.push(if is_rest { parse_row_var(mut p, is_uses, "..", start)? } else { parse_upper_path(mut p)? })
+            list.item(mut p, p.since(start))
+            if is_rest { break }
         }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, "content label set", open, close, stmts.len(), first_sp, last_sp, has_tc, false)?
-    let tail: u32 = NO_ID
-    if stmts.len() > 0u64 {
-        try {
-            let last_stmt: StmtNode = stmts.pop()?
-            match last_stmt.kind {
-                StmtKind.Expr { expr } => { tail = expr },
-                StmtKind.Let { .. } => {},
-            }
-        } catch {
-            std.NotFound => {},
-        }
-    }
-    let s_start: u32 = p.ast.stmts.len().to_u32()
-    let s_len: u32 = stmts.len().to_u32()
-    for s in move stmts {
-        p.ast.stmts.push(s)
-    }
-    p_add_expr(
-        mut p,
-        move ExprKind.Block { stmts: SliceRange { start: s_start, len: s_len }, tail, is_view: false },
-        NodeSpan.merge(NodeSpan.from_tok(open), NodeSpan.from_tok(close)),
-    )
-}
-
-fn parse_foreign_clauses(mut p: Parser) -> (SliceRange, NodeSpan, bool) fails { SyntaxDiag } {
-    let items: Vec<ForeignClause> = Vec.new()
-    let last_sp: NodeSpan = NodeSpan.from_tok(p_prev(p))
-    while p_peek(p, 0i64).kind == TokenKind.Ident && is_foreign_clause_word(p_text(p, p_peek(p, 0i64))) {
-        let name: u32 = p_expect_ident(mut p, "foreign clause name")?
-        let val: u32 = if p.ast.idents[name.to_u64()].name == "content" && p_check(p, TokenKind.LBrace, 0i64) {
-            parse_content_label_set_expr(mut p)?
-        } else {
-            p_parse_expr(mut p)?
-        }
-        let sp: NodeSpan = NodeSpan.merge(p.ast.idents[name.to_u64()].span, p.ast.exprs[val.to_u64()].span)
-        last_sp = sp
-        items.push(ForeignClause { name, value: val, span: sp })
-    }
-    let any: bool = items.len() > 0u64
-    let start: u32 = p.ast.foreign_clauses.len().to_u32()
-    let len: u32 = items.len().to_u32()
-    for fc in move items {
-        p.ast.foreign_clauses.push(fc)
-    }
-    (SliceRange { start, len }, last_sp, any)
-}
-
-fn parse_http_status_code(raw: view str, tok: Token) -> u32 fails { SyntaxDiag } {
-    let bytes: [u8] = raw
-    if bytes.len() == 0u64 || bytes.len() > 3u64 {
-        fail p_err_hint(
-            SyntaxCode.UnexpectedToken,
-            "Invalid HTTP status code '${raw}'",
-            tok,
-            "HTTP status codes must be 3-digit integers in 100..=599 (e.g. `200`, `201`, `204`, `404`).",
-        )
-    }
-    let val: u32 = 0u32
-    let i: u64 = 0u64
-    while i < bytes.len() {
-        let b: u8 = bytes[i]
-        if b < 48u8 || b > 57u8 {
-            fail p_err_hint(
-                SyntaxCode.InvalidNumberLiteral,
-                "Invalid HTTP status code '${raw}'",
-                tok,
-                "HTTP status codes must be plain decimal integers without underscores or suffixes (e.g. `404`).",
-            )
-        }
-        val = val * 10u32 + (b - 48u8).to_u32()
-        i = i + 1u64
-    }
-    if val < 100u32 || val > 599u32 {
-        fail p_err_hint(
-            SyntaxCode.UnexpectedToken,
-            "HTTP status code '${raw}' is out of range (must be 100..=599)",
-            tok,
-            "Use a standard 3-digit HTTP status code such as `200`, `201`, `204`, `400`, `401`, `403`, `404`, `409`, or `500`.",
-        )
-    }
-    val
-}
-
-fn parse_http_method(p: Parser, tok: Token) -> HttpMethod fails { SyntaxDiag } {
-    if tok.kind == TokenKind.UpperIdent {
-        let m: view str = p_text(p, tok)
-        if m == "GET" { return HttpMethod.Get }
-        if m == "POST" { return HttpMethod.Post }
-        if m == "PUT" { return HttpMethod.Put }
-        if m == "PATCH" { return HttpMethod.Patch }
-        if m == "DELETE" { return HttpMethod.Delete }
-        if m == "HEAD" { return HttpMethod.Head }
-    }
-    let got: view str = p_text(p, tok)
-    fail p_err_hint(
-        SyntaxCode.UnexpectedToken,
-        "Invalid HTTP method '${got}'",
-        tok,
-        "HTTP method must be one of `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `HEAD`.",
-    )
-}
-
-fn is_next_top_level_auth_decl(p: Parser, prev_end_line: u32, has_auth: bool, has_fails: bool) -> bool {
-    let t0: Token = p_peek(p, 0i64)
-    let t1: Token = p_peek(p, 1i64)
-    let t2: Token = p_peek(p, 2i64)
-    if t1.kind != TokenKind.UpperIdent {
-        return false
-    }
-    if t2.kind == TokenKind.Arrow {
-        return true
-    }
-    if t2.kind == TokenKind.KwFails {
-        if has_auth || has_fails {
-            return true
-        }
-        if t0.line > prev_end_line && t0.col == 1u32 && t2.line == t0.line {
-            return true
-        }
-    }
-    false
-}
-
-fn parse_remote_status_clause(mut p: Parser) -> (SliceRange, NodeSpan) fails { SyntaxDiag } {
-    let kw: Token = p_expect_ctx(mut p, "status")?
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let entries: Vec<RemoteStatusEntry> = Vec.new()
-    let seen_ok: bool = false
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let is_ok: bool = false
-        let error_path: u32 = NO_ID
-        let key_sp: NodeSpan = NodeSpan.from_tok(p_peek(p, 0i64))
-        if p_is_ctx(p, "ok", 0i64) {
-            let ok_tok: Token = p_advance(mut p)
-            if seen_ok {
-                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'ok' entry in 'status' clause", ok_tok)
-            }
-            seen_ok = true
-            is_ok = true
-            key_sp = NodeSpan.from_tok(ok_tok)
-        } else if p_check(p, TokenKind.UpperIdent, 0i64) {
-            error_path = p_parse_upper_path(mut p)?
-            key_sp = p.ast.paths[error_path.to_u64()].span
-        } else {
-            fail p_err_hint(
-                SyntaxCode.ExpectedToken,
-                "Expected 'ok' or error path in 'status' clause",
-                p_peek(p, 0i64),
-                "Status entries map `ok` or an uppercase error/variant path to an HTTP status code, e.g. `ok: 201, NotFound: 404,`.",
-            )
-        }
-        let _ = p_expect(mut p, TokenKind.Colon, "':'")?
-        let code_tok: Token = p_expect(mut p, TokenKind.IntLit, "HTTP status code integer literal")?
-        let raw_code: str = p_text(p, code_tok).to_owned()
-        let code: u32 = parse_http_status_code(raw_code, code_tok)?
-        let esp: NodeSpan = NodeSpan.merge(key_sp, NodeSpan.from_tok(code_tok))
-        if entries.len() == 0u64 { first_sp = esp }
-        last_sp = esp
-        entries.push(RemoteStatusEntry { is_ok, error_path, code, raw_code, span: esp })
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, "remote status map", open, close, entries.len(), first_sp, last_sp, has_tc, false)?
-    let start: u32 = p.ast.remote_status_entries.len().to_u32()
-    let len: u32 = entries.len().to_u32()
-    for se in move entries {
-        p.ast.remote_status_entries.push(se)
-    }
-    (SliceRange { start, len }, NodeSpan.merge(NodeSpan.from_tok(kw), NodeSpan.from_tok(close)))
-}
-
-fn parse_fn_decl(
-    mut p: Parser,
-    attrs: SliceRange,
-    is_pub: bool,
-    is_export: bool,
-    modifier: FnModifier,
-    start_sp: NodeSpan,
-) -> TopDecl fails { SyntaxDiag } {
-    if modifier != FnModifier.ProofLaw {
-        let _ = p_expect(mut p, TokenKind.KwFn, "'fn'")?
-    }
-    let name: u32 = p_expect_ident(mut p, if modifier == FnModifier.ProofLaw { "law name" } else { "function name" })?
-    let params: SliceRange = parse_fn_params(mut p, is_pub || is_export)?
-    let ret_type: u32 = NO_ID
-    let end_sp: NodeSpan = NodeSpan.from_tok(p_prev(p))
-    if p_match(mut p, TokenKind.Arrow) {
-        ret_type = p_parse_type(mut p)?
-        end_sp = p.ast.types[ret_type.to_u64()].span
-    } else if (is_pub || is_export) && modifier != FnModifier.ProofLaw {
-        fail p_err_at(SyntaxCode.MissingTypeAnnotation, "Public function requires an explicit '-> ReturnType' signature", p_peek(p, 0i64))
-    }
-
-    let w_items: Vec<WhereBound> = Vec.new()
-    if p_match(mut p, TokenKind.KwWhere) {
-        loop {
-            let tv: u32 = p_expect_ident(mut p, "type variable")?
-            let _ = p_expect(mut p, TokenKind.Colon, "':'")?
-            let t_ids: Vec<u32> = Vec.new()
-            let first_t: u32 = p_expect_upper(mut p, "trait name")?
-            t_ids.push(first_t)
-            let last_t: u32 = first_t
-            while p_match(mut p, TokenKind.Plus) {
-                last_t = p_expect_upper(mut p, "trait name")?
-                t_ids.push(last_t)
-            }
-            let bsp: NodeSpan = NodeSpan.merge(p.ast.idents[tv.to_u64()].span, p.ast.idents[last_t.to_u64()].span)
-            w_items.push(WhereBound { type_var: tv, traits: p_push_id_slice(mut p, t_ids), span: bsp })
-            end_sp = bsp
-            if !p_match(mut p, TokenKind.Comma) {
-                break
-            }
-        }
-    }
-    let w_start: u32 = p.ast.where_bounds.len().to_u32()
-    let w_len: u32 = w_items.len().to_u32()
-    for wb in move w_items {
-        p.ast.where_bounds.push(wb)
-    }
-
-    let has_fails: bool = false
-    let fails_set: bool = false
-    let fails_sr: SliceRange = SliceRange.empty()
-    let has_uses: bool = false
-    let uses_sr: SliceRange = SliceRange.empty()
-    let req_ids: Vec<u32> = Vec.new()
-    let ens_ids: Vec<u32> = Vec.new()
-    let decreases: u32 = NO_ID
-    let empty_sp: NodeSpan = NodeSpan { start: 0u32, end: 0u32, line: 1u32, col: 1u32, end_line: 1u32, end_col: 1u32 }
-    let has_http: bool = false
-    let http_method: HttpMethod = HttpMethod.Get
-    let http_path: str = ""
-    let http_span: NodeSpan = empty_sp
-    let has_auth: bool = false
-    let auth_is_public: bool = false
-    let auth_policy: u32 = NO_ID
-    let auth_span: NodeSpan = empty_sp
-    let has_status: bool = false
-    let status_entries: SliceRange = SliceRange.empty()
-    let status_span: NodeSpan = empty_sp
-    let has_idempotent: bool = false
-    let idempotent: bool = false
-    let idempotent_span: NodeSpan = empty_sp
-
-    loop {
-        if p_check(p, TokenKind.KwFails, 0i64) {
-            if has_fails {
-                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `fails` clause in function signature", p_peek(p, 0i64))
-            }
-            let (is_set, sr, fsp) = p_parse_fails_clause(mut p)?
-            has_fails = true
-            fails_set = is_set
-            fails_sr = sr
-            end_sp = fsp
-        } else if p_check(p, TokenKind.KwUses, 0i64) {
-            if has_uses {
-                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `uses` clause in function signature", p_peek(p, 0i64))
-            }
-            let (sr, usp) = p_parse_uses_clause(mut p)?
-            has_uses = true
-            uses_sr = sr
-            end_sp = usp
-        } else if p_match(mut p, TokenKind.KwRequires) {
-            let e: u32 = p_parse_contract_expr(mut p)?
-            req_ids.push(e)
-            end_sp = p.ast.exprs[e.to_u64()].span
-        } else if p_match(mut p, TokenKind.KwEnsures) {
-            let e: u32 = p_parse_contract_expr(mut p)?
-            ens_ids.push(e)
-            end_sp = p.ast.exprs[e.to_u64()].span
-        } else if p_check(p, TokenKind.KwDecreases, 0i64) {
-            if decreases != NO_ID {
-                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `decreases` clause in function signature", p_peek(p, 0i64))
-            }
-            let _ = p_advance(mut p)
-            decreases = p_parse_contract_expr(mut p)?
-            end_sp = p.ast.exprs[decreases.to_u64()].span
-        } else if modifier == FnModifier.Remote && p_is_ctx(p, "http", 0i64) {
-            let http_kw: Token = p_peek(p, 0i64)
-            if has_http {
-                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `http` clause in remote function signature", http_kw)
-            }
-            let _ = p_advance(mut p)
-            let m_tok: Token = p_peek(p, 0i64)
-            http_method = parse_http_method(p, m_tok)?
-            let _ = p_advance(mut p)
-            let path_tok: Token = p_expect(mut p, TokenKind.StringLit, "HTTP route path string literal")?
-            http_path = p.ts.strings[path_tok.aux.to_u64()].clone()
-            http_span = NodeSpan.merge(NodeSpan.from_tok(http_kw), NodeSpan.from_tok(path_tok))
-            has_http = true
-            end_sp = http_span
-        } else if modifier == FnModifier.Remote && p_is_ctx(p, "auth", 0i64) {
-            if is_next_top_level_auth_decl(p, end_sp.end_line, has_auth, has_fails) {
-                break
-            }
-            let auth_kw: Token = p_peek(p, 0i64)
-            if has_auth {
-                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `auth` clause in remote function signature", auth_kw)
-            }
-            let _ = p_advance(mut p)
-            if p_is_ctx(p, "public", 0i64) {
-                let pub_t: Token = p_advance(mut p)
-                auth_is_public = true
-                auth_policy = NO_ID
-                auth_span = NodeSpan.merge(NodeSpan.from_tok(auth_kw), NodeSpan.from_tok(pub_t))
-            } else if p_check(p, TokenKind.UpperIdent, 0i64) {
-                let pid: u32 = p_parse_upper_path(mut p)?
-                auth_is_public = false
-                auth_policy = pid
-                auth_span = NodeSpan.merge(NodeSpan.from_tok(auth_kw), p.ast.paths[pid.to_u64()].span)
-            } else {
-                fail p_err_hint(
-                    SyntaxCode.ExpectedToken,
-                    "Expected 'public' or auth policy name after 'auth'",
-                    p_peek(p, 0i64),
-                    "Use `auth public` or an uppercase auth policy path such as `auth Facilitator`.",
-                )
-            }
-            has_auth = true
-            end_sp = auth_span
-        } else if modifier == FnModifier.Remote && p_is_ctx(p, "status", 0i64) {
-            let st_kw: Token = p_peek(p, 0i64)
-            if has_status {
-                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `status` clause in remote function signature", st_kw)
-            }
-            let (sr, ssp) = parse_remote_status_clause(mut p)?
-            has_status = true
-            status_entries = sr
-            status_span = ssp
-            end_sp = ssp
-        } else if modifier == FnModifier.Remote && p_is_ctx(p, "idempotent", 0i64) {
-            let id_kw: Token = p_peek(p, 0i64)
-            if has_idempotent {
-                fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `idempotent` clause in remote function signature", id_kw)
-            }
-            let _ = p_advance(mut p)
-            let val_tok: Token = p_peek(p, 0i64)
-            if val_tok.kind == TokenKind.KwTrue {
-                let _ = p_advance(mut p)
-                idempotent = true
-            } else if val_tok.kind == TokenKind.KwFalse {
-                let _ = p_advance(mut p)
-                idempotent = false
-            } else {
-                fail p_err_hint(
-                    SyntaxCode.ExpectedToken,
-                    "Expected 'true' or 'false' after 'idempotent'",
-                    val_tok,
-                    "Write `idempotent true` or `idempotent false`.",
-                )
-            }
-            has_idempotent = true
-            idempotent_span = NodeSpan.merge(NodeSpan.from_tok(id_kw), NodeSpan.from_tok(val_tok))
-            end_sp = idempotent_span
-        } else {
-            break
-        }
-    }
-
-    let remote_meta: u32 = if has_http || has_auth || has_status || has_idempotent {
-        let rm_id: u32 = p.ast.remote_metas.len().to_u32()
-        p.ast.remote_metas.push(RemoteFnMeta {
-            has_http,
-            http_method,
-            http_path,
-            http_span,
-            has_auth,
-            auth_is_public,
-            auth_policy,
-            auth_span,
-            has_status,
-            status_entries,
-            status_span,
-            has_idempotent,
-            idempotent,
-            idempotent_span,
-        })
-        rm_id
+        let _ = list.finish(mut p, if is_uses { "uses capability set" } else { "fails error set" })?
+    } else if p.at(.Ident) {
+        paths.push(parse_row_var(mut p, is_uses, "", p.peek(0).span())?)
     } else {
-        NO_ID
+        paths.push(parse_upper_path(mut p)?)
     }
-
-    let body: u32 = NO_ID
-    if p_match(mut p, TokenKind.Eq) {
-        body = p_parse_expr(mut p)?
-        end_sp = p.ast.exprs[body.to_u64()].span
-    } else if modifier != FnModifier.Remote && modifier != FnModifier.ProofLaw {
-        fail p_err_at(SyntaxCode.ExpectedToken, "Expected '=' and function body", p_peek(p, 0i64))
-    }
-
-    TopDecl.Fn(FnDecl {
-        attrs, is_pub, is_export, modifier, name, params, ret_type,
-        where_bounds: SliceRange { start: w_start, len: w_len },
-        fails_set, fails: fails_sr,
-        has_uses, uses: uses_sr,
-        req_clauses: p_push_id_slice(mut p, req_ids),
-        ens_clauses: p_push_id_slice(mut p, ens_ids),
-        decreases,
-        remote_meta,
-        body,
-        span: NodeSpan.merge(start_sp, end_sp),
-    })
-}
-
-fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
-    let attrs: SliceRange = parse_attrs(mut p)?
-    let start_sp: NodeSpan = if attrs.len > 0u32 {
-        p.ast.attrs[attrs.start.to_u64()].span
+    let range: SliceRange = p.add_ids(move paths)
+    rows = if is_uses {
+        EffectRows { has_uses: true, uses: range, ..rows }
     } else {
-        NodeSpan.from_tok(p_peek(p, 0i64))
+        EffectRows { has_fails: true, fails_set: is_set, fails: range, ..rows }
     }
-    let pub_tok: Token = p_peek(p, 0i64)
-    let is_pub: bool = p_match(mut p, TokenKind.KwPub)
-
-    if is_pub && (p_check(p, TokenKind.KwImport, 0i64) || p_is_ctx(p, "use", 0i64)) {
-        let _ = p_advance(mut p)
-        fail p_err_hint(
-            SyntaxCode.BarrelReexportForbidden,
-            "Barrel re-exports are forbidden in Taut",
-            pub_tok,
-            "Import symbols directly from the module that declares them.",
-        )
-    }
-
-    if p_check(p, TokenKind.KwForeign, 0i64) {
-        let _ = p_advance(mut p)
-        if p_is_ctx(p, "npm", 0i64) {
-            let npm_tok: Token = p_advance(mut p)
-            if is_pub {
-                fail p_err_hint(
-                    SyntaxCode.UnexpectedToken,
-                    "`foreign npm` declarations cannot be marked `pub`",
-                    npm_tok,
-                    "Remove `pub`; npm package bindings are module-local.",
-                )
-            }
-            let pkg_tok: Token = p_expect(mut p, TokenKind.StringLit, "npm package string literal")?
-            let _ = p_expect(mut p, TokenKind.KwAs, "'as'")?
-            let bind_id: u32 = p_expect_upper(mut p, "package binding name")?
-            let pkg_name: str = p.ts.strings[pkg_tok.aux.to_u64()].clone()
-            let end_sp: NodeSpan = p.ast.idents[bind_id.to_u64()].span
-            return TopDecl.ForeignNpm(ForeignNpmDecl { attrs, pkg_name, binding: bind_id, span: NodeSpan.merge(start_sp, end_sp) })
-        }
-        if p_is_ctx(p, "component", 0i64) {
-            let _ = p_advance(mut p)
-            let name: u32 = p_expect_upper(mut p, "foreign component name")?
-            let params: SliceRange = parse_fn_params(mut p, true)?
-            let ret_type: u32 = NO_ID
-            let end_sp: NodeSpan = NodeSpan.from_tok(p_prev(p))
-            if p_match(mut p, TokenKind.Arrow) {
-                ret_type = p_parse_type(mut p)?
-                end_sp = p.ast.types[ret_type.to_u64()].span
-            }
-            let (clauses, csp, any) = parse_foreign_clauses(mut p)?
-            if any { end_sp = csp }
-            return TopDecl.ForeignComponent(ForeignComponentDecl { attrs, is_pub, name, params, ret_type, clauses, span: NodeSpan.merge(start_sp, end_sp) })
-        }
-        if p_is_ctx(p, "element", 0i64) {
-            return parse_foreign_element_decl(mut p, attrs, is_pub, start_sp)?
-        }
-        if p_is_ctx(p, "surface", 0i64) {
-            return parse_foreign_surface_decl(mut p, attrs, is_pub, start_sp)?
-        }
-        if p_match(mut p, TokenKind.KwFn) {
-            let seg_start: u32 = p.ast.idents.len().to_u32()
-            let seg_len: u32 = 0u32
-            let first_sp: NodeSpan = NodeSpan.from_tok(p_peek(p, 0i64))
-            let last_sp: NodeSpan = first_sp
-            if p_check(p, TokenKind.UpperIdent, 0i64) {
-                let t0: Token = p_advance(mut p)
-                let _ = p_add_ident(mut p, t0)
-                first_sp = NodeSpan.from_tok(t0)
-                last_sp = first_sp
-                seg_len = 1u32
-                while p_match(mut p, TokenKind.Dot) {
-                    if p_check(p, TokenKind.UpperIdent, 0i64) {
-                        let t: Token = p_advance(mut p)
-                        let _ = p_add_ident(mut p, t)
-                        last_sp = NodeSpan.from_tok(t)
-                        seg_len = seg_len + 1u32
-                    } else {
-                        let t: Token = p_expect(mut p, TokenKind.Ident, "foreign function name")?
-                        let _ = p_add_ident(mut p, t)
-                        last_sp = NodeSpan.from_tok(t)
-                        seg_len = seg_len + 1u32
-                        break
-                    }
-                }
-            } else {
-                let t: Token = p_expect(mut p, TokenKind.Ident, "foreign function name")?
-                let _ = p_add_ident(mut p, t)
-                first_sp = NodeSpan.from_tok(t)
-                last_sp = first_sp
-                seg_len = 1u32
-            }
-            let target: u32 = p_push_path(mut p, seg_start, seg_len, NodeSpan.merge(first_sp, last_sp))
-            let params: SliceRange = parse_fn_params(mut p, true)?
-            let _ = p_expect(mut p, TokenKind.Arrow, "'->'")?
-            let ret_type: u32 = p_parse_type(mut p)?
-            let end_sp: NodeSpan = p.ast.types[ret_type.to_u64()].span
-            let has_fails: bool = false
-            let fails_set: bool = false
-            let fails_sr: SliceRange = SliceRange.empty()
-            let has_uses: bool = false
-            let uses_sr: SliceRange = SliceRange.empty()
-            let f_items: Vec<ForeignClause> = Vec.new()
-            loop {
-                if p_check(p, TokenKind.KwFails, 0i64) {
-                    if has_fails {
-                        fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `fails` clause in foreign function signature", p_peek(p, 0i64))
-                    }
-                    let (is_set, sr, fsp) = p_parse_fails_clause(mut p)?
-                    has_fails = true
-                    fails_set = is_set
-                    fails_sr = sr
-                    end_sp = fsp
-                } else if p_check(p, TokenKind.KwUses, 0i64) {
-                    if has_uses {
-                        fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `uses` clause in foreign function signature", p_peek(p, 0i64))
-                    }
-                    let (sr, usp) = p_parse_uses_clause(mut p)?
-                    has_uses = true
-                    uses_sr = sr
-                    end_sp = usp
-                } else if p_peek(p, 0i64).kind == TokenKind.Ident && is_foreign_clause_word(p_text(p, p_peek(p, 0i64))) {
-                    let cn: u32 = p_expect_ident(mut p, "foreign clause name")?
-                    let cv: u32 = p_parse_expr(mut p)?
-                    let csp: NodeSpan = NodeSpan.merge(p.ast.idents[cn.to_u64()].span, p.ast.exprs[cv.to_u64()].span)
-                    f_items.push(ForeignClause { name: cn, value: cv, span: csp })
-                    end_sp = csp
-                } else {
-                    break
-                }
-            }
-            let fc_start: u32 = p.ast.foreign_clauses.len().to_u32()
-            let fc_len: u32 = f_items.len().to_u32()
-            for fc in move f_items {
-                p.ast.foreign_clauses.push(fc)
-            }
-            return TopDecl.ForeignFn(ForeignFnDecl {
-                attrs, is_pub, target, params, ret_type,
-                fails_set, fails: fails_sr,
-                has_uses, uses: uses_sr,
-                clauses: SliceRange { start: fc_start, len: fc_len },
-                span: NodeSpan.merge(start_sp, end_sp),
-            })
-        }
-        fail p_err_at(SyntaxCode.ExpectedToken, "Expected 'npm', 'fn', 'component', 'element', or 'surface' after 'foreign'", p_peek(p, 0i64))
-    }
-
-    if p_match(mut p, TokenKind.KwExport) {
-        if p_is_ctx(p, "remote", 0i64) && p_check(p, TokenKind.KwFn, 1i64) {
-            let _ = p_advance(mut p)
-            return parse_fn_decl(mut p, attrs, is_pub, true, FnModifier.Remote, start_sp)?
-        }
-        if p_is_ctx(p, "machine", 0i64) {
-            return parse_machine_decl(mut p, attrs, is_pub, true, start_sp)?
-        }
-        if p_is_ctx(p, "app", 0i64) {
-            return parse_app_decl(mut p, attrs, is_pub, true, start_sp)?
-        }
-        if p_is_ctx(p, "widget", 0i64) {
-            return parse_widget_decl(mut p, attrs, is_pub, true, start_sp)?
-        }
-        if p_check(p, TokenKind.KwFn, 0i64) {
-            return parse_fn_decl(mut p, attrs, is_pub, true, FnModifier.Fn, start_sp)?
-        }
-        fail p_err_at(SyntaxCode.ExpectedToken, "Expected 'fn', 'remote fn', 'machine', 'app', or 'widget' after 'export'", p_peek(p, 0i64))
-    }
-
-    if p_is_ctx(p, "machine", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
-        return parse_machine_decl(mut p, attrs, is_pub, false, start_sp)?
-    }
-    if p_is_ctx(p, "app", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
-        return parse_app_decl(mut p, attrs, is_pub, false, start_sp)?
-    }
-    if p_is_ctx(p, "widget", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
-        return parse_widget_decl(mut p, attrs, is_pub, false, start_sp)?
-    }
-
-    if p_is_ctx(p, "remote", 0i64) && p_check(p, TokenKind.KwFn, 1i64) {
-        let _ = p_advance(mut p)
-        return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.Remote, start_sp)?
-    }
-    if p_is_ctx(p, "spec", 0i64) && p_check(p, TokenKind.KwFn, 1i64) {
-        let _ = p_advance(mut p)
-        return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.Spec, start_sp)?
-    }
-    if p_is_ctx(p, "proof", 0i64) && p_is_ctx(p, "law", 1i64) {
-        let _ = p_advance(mut p)
-        let _ = p_advance(mut p)
-        return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.ProofLaw, start_sp)?
-    }
-    if p_is_ctx(p, "proof", 0i64) && p_check(p, TokenKind.KwFn, 1i64) {
-        let _ = p_advance(mut p)
-        return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.Proof, start_sp)?
-    }
-    if p_is_ctx(p, "assume", 0i64) && (p_check(p, TokenKind.Ident, 1i64) || p_check(p, TokenKind.UpperIdent, 1i64)) {
-        let _ = p_advance(mut p)
-        let name: u32 = p_expect_ident(mut p, "assume declaration name")?
-        let params: SliceRange = if p_check(p, TokenKind.LParen, 0i64) {
-            parse_fn_params(mut p, false)?
-        } else {
-            SliceRange.empty()
-        }
-        let ret_type: u32 = NO_ID
-        if p_match(mut p, TokenKind.Arrow) {
-            ret_type = p_parse_type(mut p)?
-        }
-        let req_ids: Vec<u32> = Vec.new()
-        let ens_ids: Vec<u32> = Vec.new()
-        loop {
-            if p_match(mut p, TokenKind.KwRequires) {
-                let e: u32 = p_parse_contract_expr(mut p)?
-                req_ids.push(e)
-            } else if p_match(mut p, TokenKind.KwEnsures) {
-                let e: u32 = p_parse_contract_expr(mut p)?
-                ens_ids.push(e)
-            } else {
-                break
-            }
-        }
-        if !p_match(mut p, TokenKind.Eq) && !p_match(mut p, TokenKind.Colon) {
-            fail p_err_at(SyntaxCode.ExpectedToken, "Expected '=' or ':' and assumption expression", p_peek(p, 0i64))
-        }
-        let body: u32 = p_parse_contract_expr(mut p)?
-        let end_sp: NodeSpan = p.ast.exprs[body.to_u64()].span
-        return TopDecl.Assume(AssumeDecl {
-            attrs, is_pub, name, params, ret_type,
-            req_clauses: p_push_id_slice(mut p, req_ids),
-            ens_clauses: p_push_id_slice(mut p, ens_ids),
-            body,
-            span: NodeSpan.merge(start_sp, end_sp),
-        })
-    }
-    if p_check(p, TokenKind.KwFn, 0i64) {
-        return parse_fn_decl(mut p, attrs, is_pub, false, FnModifier.Fn, start_sp)?
-    }
-
-    // Phase 3A/6A + RFC-0002 Stage 1a contextual `layer Name [(params...)] [provides { Cap, ... }] [uses { ... }] [fails ...] = ...`
-    if p_is_ctx(p, "layer", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
-        let _ = p_advance(mut p)
-        let name: u32 = p_expect_upper(mut p, "layer name")?
-        let layer_params: SliceRange = SliceRange.empty()
-        let has_scope_param: bool = false
-        let scope_param_name: u32 = NO_ID
-        let scope_region_name: u32 = NO_ID
-        if p_check(p, TokenKind.LParen, 0i64) {
-            layer_params = parse_fn_params(mut p, true)?
-            let lpi: u32 = 0u32
-            while lpi < layer_params.len {
-                let fp: view FnParam = p.ast.fn_params[(layer_params.start + lpi).to_u64()]
-                if fp.ty != NO_ID {
-                    match p.ast.types[fp.ty.to_u64()].kind {
-                        TypeKind.Named { path: tpath, args: targs } => {
-                            let tp_str: str = p.ast.path_str(tpath)
-                            if tp_str == "Scope" || tp_str == "Core.Scope" {
-                                if has_scope_param {
-                                    fail p_err_at(SyntaxCode.DuplicateClause, "Layer declaration can declare at most one `Scope(r)` parameter", p_peek(p, 0i64))
-                                }
-                                has_scope_param = true
-                                scope_param_name = fp.name
-                                if targs.len == 1u32 {
-                                    let ta0: view TypeArg = p.ast.type_args[targs.start.to_u64()]
-                                    if !ta0.is_int && ta0.ty != NO_ID {
-                                        match p.ast.types[ta0.ty.to_u64()].kind {
-                                            TypeKind.Var { name: rn } => { scope_region_name = rn },
-                                            _ => {},
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-                lpi = lpi + 1u32
-            }
-        }
-        let provides_ids: Vec<u32> = Vec.new()
-        let has_uses: bool = false
-        let uses_sr: SliceRange = SliceRange.empty()
-        let has_fails: bool = false
-        let fails_set: bool = false
-        let fails_sr: SliceRange = SliceRange.empty()
-        if p_is_ctx(p, "provides", 0i64) {
-            let _ = p_advance(mut p)
-            let popen: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-            let p_has_tc: bool = false
-            let p_first_sp: NodeSpan = NodeSpan.from_tok(popen)
-            let p_last_sp: NodeSpan = p_first_sp
-            while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-                p_has_tc = false
-                let pid: u32 = p_parse_upper_path(mut p)?
-                let psp: NodeSpan = p.ast.paths[pid.to_u64()].span
-                if provides_ids.len() == 0u64 { p_first_sp = psp }
-                p_last_sp = psp
-                provides_ids.push(pid)
-                if p_match(mut p, TokenKind.Comma) {
-                    p_has_tc = true
-                } else {
-                    break
-                }
-            }
-            let pclose: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-            p_check_trailing_comma(mut p, "layer provides list", popen, pclose, provides_ids.len(), p_first_sp, p_last_sp, p_has_tc, false)?
-        }
-        loop {
-            if p_check(p, TokenKind.KwUses, 0i64) {
-                if has_uses {
-                    fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `uses` clause in layer declaration", p_peek(p, 0i64))
-                }
-                let (sr, _usp) = p_parse_uses_clause(mut p)?
-                has_uses = true
-                uses_sr = sr
-            } else if p_check(p, TokenKind.KwFails, 0i64) {
-                if has_fails {
-                    fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `fails` clause in layer declaration", p_peek(p, 0i64))
-                }
-                let (is_set, sr, _fsp) = p_parse_fails_clause(mut p)?
-                has_fails = true
-                fails_set = is_set
-                fails_sr = sr
-            } else {
-                break
-            }
-        }
-        let _ = p_expect(mut p, TokenKind.Eq, "'='")?
-        let b_start: u32 = p.ast.layer_bindings.len().to_u32()
-        let b_count: u64 = 0u64
-        let has_body_expr: bool = false
-        let body_expr: u32 = NO_ID
-        let end_sp: NodeSpan = start_sp
-        let is_legacy_binding_brace: bool = p_check(p, TokenKind.LBrace, 0i64)
-            && (p_check(p, TokenKind.RBrace, 1i64)
-                || (p_check(p, TokenKind.UpperIdent, 1i64) && p_check(p, TokenKind.Colon, 2i64)))
-        if is_legacy_binding_brace {
-            let open: Token = p_advance(mut p)
-            let has_tc: bool = false
-            let first_sp: NodeSpan = NodeSpan.from_tok(open)
-            let last_sp: NodeSpan = first_sp
-            while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-                has_tc = false
-                let cap_id: u32 = p_expect_upper(mut p, "capability name")?
-                let csp: NodeSpan = p.ast.idents[cap_id.to_u64()].span
-                if b_count == 0u64 { first_sp = csp }
-                let _ = p_expect(mut p, TokenKind.Colon, "':'")?
-                let val_id: u32 = p_parse_expr(mut p)?
-                let vsp: NodeSpan = p.ast.exprs[val_id.to_u64()].span
-                last_sp = vsp
-                p.ast.layer_bindings.push(LayerBinding { cap: cap_id, value: val_id, span: NodeSpan.merge(csp, vsp) })
-                b_count = b_count + 1u64
-                if p_match(mut p, TokenKind.Comma) {
-                    has_tc = true
-                } else {
-                    break
-                }
-            }
-            let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-            p_check_trailing_comma(mut p, "layer binding list", open, close, b_count, first_sp, last_sp, has_tc, false)?
-            end_sp = NodeSpan.from_tok(close)
-        } else {
-            has_body_expr = true
-            body_expr = p_parse_expr(mut p)?
-            end_sp = p.ast.exprs[body_expr.to_u64()].span
-        }
-        let b_sr = SliceRange { start: b_start, len: b_count.to_u32() }
-        return TopDecl.Layer(LayerDecl {
-            attrs, is_pub, name,
-            params: layer_params,
-            has_scope_param, scope_param_name, scope_region_name,
-            provides: p_push_id_slice(mut p, provides_ids),
-            has_uses, uses_clause: uses_sr,
-            has_fails, fails_set, fails_clause: fails_sr,
-            bindings: b_sr,
-            has_body_expr, body_expr,
-            span: NodeSpan.merge(start_sp, end_sp),
-        })
-    }
-
-    // Phase 3A contextual `test "name" [uses { ... }] [fails ...] = <expr>`
-    // and `simulate "name" [uses { ... }] [fails ...] = <expr>`
-    if (p_is_ctx(p, "test", 0i64) || p_is_ctx(p, "simulate", 0i64)) && p_check(p, TokenKind.StringLit, 1i64) {
-        let kw_tok: Token = p_advance(mut p)
-        let is_sim: bool = p_text(p, kw_tok) == "simulate"
-        let nm_tok: Token = p_expect(mut p, TokenKind.StringLit, "test/simulate name string")?
-        let tname: str = p.ts.strings[nm_tok.aux.to_u64()].clone()
-        let has_uses: bool = false
-        let uses_sr: SliceRange = SliceRange.empty()
-        let has_fails: bool = false
-        let fails_set: bool = false
-        let fails_sr: SliceRange = SliceRange.empty()
-        loop {
-            if p_check(p, TokenKind.KwUses, 0i64) {
-                if has_uses {
-                    fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `uses` clause in test/simulate declaration", p_peek(p, 0i64))
-                }
-                let (sr, _usp) = p_parse_uses_clause(mut p)?
-                has_uses = true
-                uses_sr = sr
-            } else if p_check(p, TokenKind.KwFails, 0i64) {
-                if has_fails {
-                    fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `fails` clause in test/simulate declaration", p_peek(p, 0i64))
-                }
-                let (is_set, sr, _fsp) = p_parse_fails_clause(mut p)?
-                has_fails = true
-                fails_set = is_set
-                fails_sr = sr
-            } else {
-                break
-            }
-        }
-        let _ = p_expect(mut p, TokenKind.Eq, "'='")?
-        let body: u32 = p_parse_expr(mut p)?
-        let end_sp: NodeSpan = p.ast.exprs[body.to_u64()].span
-        if is_sim {
-            return TopDecl.Simulate(SimulateDecl {
-                attrs, name: tname,
-                has_uses, uses_clause: uses_sr,
-                has_fails, fails_set, fails_clause: fails_sr,
-                body,
-                span: NodeSpan.merge(start_sp, end_sp),
-            })
-        }
-        return TopDecl.Test(TestDecl {
-            attrs, name: tname,
-            has_uses, uses_clause: uses_sr,
-            has_fails, fails_set, fails_clause: fails_sr,
-            body,
-            span: NodeSpan.merge(start_sp, end_sp),
-        })
-    }
-
-    // Phase 6E v3.4 §C contextual `auth PolicyName [-> PrincipalType] fails ErrorPath | { E1, E2 }`
-    if p_is_ctx(p, "auth", 0i64) {
-        let _ = p_advance(mut p)
-        let name: u32 = p_expect_upper(mut p, "auth policy name")?
-        let principal_type: u32 = NO_ID
-        if p_match(mut p, TokenKind.Arrow) {
-            principal_type = p_parse_type(mut p)?
-        }
-        let fails_tok: Token = p_peek(p, 0i64)
-        let (fails_set, fails_sr, fsp) = p_parse_fails_clause(mut p)?
-        if fails_sr.len == 0u32 {
-            fail p_err_hint(
-                SyntaxCode.ExpectedToken,
-                "Auth policy 'fails' clause must specify at least one error type",
-                fails_tok,
-                "Write e.g. `pub auth Facilitator fails Unauthorized`.",
-            )
-        }
-        let fi: u32 = 0u32
-        while fi < fails_sr.len {
-            let pid: u32 = p.ast.id_pool[(fails_sr.start + fi).to_u64()]
-            let (rinfo, _) = Ast.path_row_info(p.ast, pid)
-            if rinfo.is_row {
-                let psp: NodeSpan = p.ast.paths[pid.to_u64()].span
-                fail p_err_span(
-                    SyntaxCode.UnexpectedToken,
-                    "Failure row variables are not allowed in 'auth' policy declarations",
-                    psp,
-                )
-            }
-            fi = fi + 1u32
-        }
-        return TopDecl.Auth(AuthDecl {
-            attrs,
-            is_pub,
-            name,
-            principal_type,
-            fails_set,
-            fails: fails_sr,
-            span: NodeSpan.merge(start_sp, fsp),
-        })
-    }
-
-    // Phase 1 / Phase 6A v3.4 / RFC-0002 contextual `[propagating] cap Name [in realm server | client | shared] [{ CapOpDecl* }]`
-    let is_prop_cap: bool = p_is_ctx(p, "propagating", 0i64) && p_is_ctx(p, "cap", 1i64) && p_check(p, TokenKind.UpperIdent, 2i64)
-    if is_prop_cap || (p_is_ctx(p, "cap", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64)) {
-        if is_prop_cap { let _ = p_advance(mut p) }
-        let _ = p_advance(mut p)
-        let name: u32 = p_expect_upper(mut p, "capability name")?
-        let end_sp: NodeSpan = p.ast.idents[name.to_u64()].span
-        let has_realm: bool = false
-        let realm: Realm = Realm.Shared
-        let realm_mask: u8 = 0u8
-        if p_match(mut p, TokenKind.KwIn) {
-            let _ = p_expect_ctx(mut p, "realm")?
-            let first_r: bool = true
-            loop {
-                let r_tok: Token = p_expect(mut p, TokenKind.Ident, "realm ('shared', 'server', or 'client')")?
-                let r_s: view str = p_text(p, r_tok)
-                let parsed_r: Realm = if r_s == "shared" {
-                    Realm.Shared
-                } else if r_s == "server" {
-                    Realm.Server
-                } else if r_s == "client" {
-                    Realm.Client
-                } else {
-                    fail p_err_hint(SyntaxCode.InvalidRealm, "Invalid capability realm '${r_s}'", r_tok, "Capability realm must be `shared`, `server`, or `client`.")
-                }
-                if first_r {
-                    realm = parsed_r
-                    first_r = false
-                }
-                realm_mask = realm_mask | Realm.bit(parsed_r)
-                has_realm = true
-                end_sp = NodeSpan.from_tok(r_tok)
-                if !p_match(mut p, TokenKind.Pipe) {
-                    break
-                }
-            }
-        }
-        let ops_start: u32 = p.ast.cap_ops.len().to_u32()
-        let ops_items: Vec<CapOpDecl> = Vec.new()
-        if p_match(mut p, TokenKind.LBrace) {
-            while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-                let op_start_sp: NodeSpan = NodeSpan.from_tok(p_peek(p, 0i64))
-                let explicit_pub: bool = p_match(mut p, TokenKind.KwPub)
-                let op_is_pub: bool = if explicit_pub { true } else { is_pub }
-                let _ = p_expect(mut p, TokenKind.KwFn, "'fn' in capability body")?
-                let op_name: u32 = p_expect_ident(mut p, "capability operation name")?
-                let op_params: SliceRange = parse_fn_params(mut p, true)?
-                let _ = p_expect(mut p, TokenKind.Arrow, "'->'")?
-                let op_ret: u32 = p_parse_type(mut p)?
-                let op_end_sp: NodeSpan = p.ast.types[op_ret.to_u64()].span
-                let op_fails_set: bool = false
-                let op_fails: SliceRange = SliceRange.empty()
-                let op_has_fails: bool = false
-                let op_has_uses: bool = false
-                let op_uses: SliceRange = SliceRange.empty()
-                loop {
-                    if p_check(p, TokenKind.KwWhere, 0i64) {
-                        fail p_err_at(SyntaxCode.UnexpectedToken, "Capability operations must be monomorphic (`where` bounds are forbidden)", p_peek(p, 0i64))
-                    } else if p_check(p, TokenKind.KwFails, 0i64) {
-                        if op_has_fails {
-                            fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `fails` clause on capability operation", p_peek(p, 0i64))
-                        }
-                        let (is_set, sr, fsp) = p_parse_fails_clause(mut p)?
-                        op_has_fails = true
-                        op_fails_set = is_set
-                        op_fails = sr
-                        op_end_sp = fsp
-                    } else if p_check(p, TokenKind.KwUses, 0i64) {
-                        if op_has_uses {
-                            fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `uses` clause on capability operation", p_peek(p, 0i64))
-                        }
-                        let (sr, usp) = p_parse_uses_clause(mut p)?
-                        op_has_uses = true
-                        op_uses = sr
-                        op_end_sp = usp
-                    } else {
-                        break
-                    }
-                }
-                ops_items.push(CapOpDecl {
-                    is_pub: op_is_pub,
-                    explicit_pub,
-                    name: op_name,
-                    params: op_params,
-                    ret_type: op_ret,
-                    fails_set: op_fails_set,
-                    fails: op_fails,
-                    has_uses: op_has_uses,
-                    uses: op_uses,
-                    span: NodeSpan.merge(op_start_sp, op_end_sp),
-                })
-            }
-            let close_tok: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-            end_sp = NodeSpan.from_tok(close_tok)
-        }
-        let ops_len: u32 = ops_items.len().to_u32()
-        for op_d in move ops_items {
-            p.ast.cap_ops.push(op_d)
-        }
-        let ops_sr = SliceRange { start: ops_start, len: ops_len }
-        return TopDecl.Cap(CapDecl { attrs, is_pub, is_propagating: is_prop_cap, name, has_realm, realm, realm_mask, ops: ops_sr, span: NodeSpan.merge(start_sp, end_sp) })
-    }
-
-    if p_is_ctx(p, "view", 0i64) {
-        let _ = p_advance(mut p)
-        let name: u32 = p_expect_ident(mut p, "view name")?
-        let params: SliceRange = parse_fn_params(mut p, true)?
-        let _ = p_expect(mut p, TokenKind.Arrow, "'->'")?
-        let ret_type: u32 = p_parse_type(mut p)?
-        let label_ids: Vec<u32> = Vec.new()
-        if p_is_ctx(p, "content", 0i64) {
-            let _ = p_advance(mut p)
-            let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-            let has_tc: bool = false
-            let first_sp: NodeSpan = NodeSpan.from_tok(open)
-            let last_sp: NodeSpan = first_sp
-            while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-                has_tc = false
-                let lid: u32 = p_expect_upper(mut p, "content model label")?
-                let sp: NodeSpan = p.ast.idents[lid.to_u64()].span
-                if label_ids.len() == 0u64 { first_sp = sp }
-                last_sp = sp
-                label_ids.push(lid)
-                if p_match(mut p, TokenKind.Comma) {
-                    has_tc = true
-                } else {
-                    break
-                }
-            }
-            let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-            p_check_trailing_comma(mut p, "content label set", open, close, label_ids.len(), first_sp, last_sp, has_tc, false)?
-        }
-        let _ = p_expect(mut p, TokenKind.Eq, "'='")?
-        let saved_view: bool = p.in_view_block
-        p.in_view_block = true
-        let body: u32 = p_parse_block_expr(mut p, true)?
-        p.in_view_block = saved_view
-        let end_sp: NodeSpan = p.ast.exprs[body.to_u64()].span
-        return TopDecl.View(ViewDecl {
-            attrs, is_pub, name, params, ret_type,
-            content_labels: p_push_id_slice(mut p, label_ids),
-            body, span: NodeSpan.merge(start_sp, end_sp),
-        })
-    }
-
-    if p_match(mut p, TokenKind.KwDomain) {
-        let name: u32 = p_expect_upper(mut p, "domain name")?
-        let _ = p_expect(mut p, TokenKind.Eq, "'='")?
-        let base_type: u32 = p_parse_type(mut p)?
-        let has_range: bool = false
-        let range_min: u32 = NO_ID
-        let range_max: u32 = NO_ID
-        let end_sp: NodeSpan = p.ast.types[base_type.to_u64()].span
-        if p_match(mut p, TokenKind.KwIn) {
-            range_min = parse_range_bound(mut p)?
-            if p_check(p, TokenKind.DotDot, 0i64) {
-                let dd: Token = p_advance(mut p)
-                fail p_err_at(SyntaxCode.InvalidDomainRange, "Domain range bounds must be inclusive (`..=`), not exclusive (`..`)", dd)
-            }
-            let _ = p_expect(mut p, TokenKind.DotDotEq, "'..='")?
-            range_max = parse_range_bound(mut p)?
-            has_range = true
-            end_sp = p.ast.exprs[range_max.to_u64()].span
-        }
-        let invs: SliceRange = parse_invariants(mut p)?
-        if invs.len > 0u32 {
-            let last_inv: u32 = p.ast.id_pool[(invs.start + invs.len - 1u32).to_u64()]
-            end_sp = p.ast.exprs[last_inv.to_u64()].span
-        }
-        return TopDecl.Domain(DomainDecl { attrs, is_pub, name, base_type, has_range, range_min, range_max, invariants: invs, span: NodeSpan.merge(start_sp, end_sp) })
-    }
-
-    if p_match(mut p, TokenKind.KwOpaque) {
-        let is_foreign: bool = p_match(mut p, TokenKind.KwForeign)
-        let _ = p_expect(mut p, TokenKind.KwType, "'type'")?
-        let name: u32 = p_expect_upper(mut p, "opaque type name")?
-        p_reject_angle_generics(p)?
-        let type_params: SliceRange = parse_opt_type_params(mut p)?
-        let base_type: u32 = NO_ID
-        let end_sp: NodeSpan = p.ast.idents[name.to_u64()].span
-        if p_match(mut p, TokenKind.Eq) {
-            base_type = p_parse_type(mut p)?
-            end_sp = p.ast.types[base_type.to_u64()].span
-        } else if !is_foreign {
-            fail p_err_at(SyntaxCode.ExpectedToken, "Expected '=' and representation type for opaque type", p_peek(p, 0i64))
-        }
-        let invs: SliceRange = parse_invariants(mut p)?
-        if invs.len > 0u32 {
-            let last_inv: u32 = p.ast.id_pool[(invs.start + invs.len - 1u32).to_u64()]
-            end_sp = p.ast.exprs[last_inv.to_u64()].span
-        }
-        return TopDecl.Opaque(OpaqueDecl { attrs, is_pub, is_foreign, name, type_params, base_type, invariants: invs, span: NodeSpan.merge(start_sp, end_sp) })
-    }
-
-    if p_match(mut p, TokenKind.KwStruct) {
-        let name: u32 = p_expect_upper(mut p, "struct name")?
-        p_reject_angle_generics(p)?
-        let type_params: SliceRange = parse_opt_type_params(mut p)?
-        let (fields, body_sp) = parse_field_decls(mut p, "struct field list")?
-        let invs: SliceRange = parse_invariants(mut p)?
-        let end_sp: NodeSpan = if invs.len > 0u32 {
-            let last_inv: u32 = p.ast.id_pool[(invs.start + invs.len - 1u32).to_u64()]
-            p.ast.exprs[last_inv.to_u64()].span
-        } else {
-            body_sp
-        }
-        return TopDecl.Struct(StructDecl { attrs, is_pub, name, type_params, fields, invariants: invs, span: NodeSpan.merge(start_sp, end_sp) })
-    }
-
-    let is_open: bool = false
-    if p_is_ctx(p, "open", 0i64) && p_check(p, TokenKind.KwType, 1i64) {
-        let _ = p_advance(mut p)
-        is_open = true
-    }
-    if p_match(mut p, TokenKind.KwType) {
-        let name: u32 = p_expect_upper(mut p, "type name")?
-        p_reject_angle_generics(p)?
-        let type_params: SliceRange = parse_opt_type_params(mut p)?
-        let _ = p_expect(mut p, TokenKind.Eq, "'='")?
-        let variants: SliceRange = parse_variant_list(mut p)?
-        let end_sp: NodeSpan = p.ast.variants[(variants.start + variants.len - 1u32).to_u64()].span
-        return TopDecl.Adt(AdtDecl { attrs, is_pub, is_open, name, type_params, variants, span: NodeSpan.merge(start_sp, end_sp) })
-    }
-
-    if p_match(mut p, TokenKind.KwError) {
-        let name: u32 = p_expect_upper(mut p, "error type name")?
-        let _ = p_expect(mut p, TokenKind.Eq, "'='")?
-        let variants: SliceRange = parse_variant_list(mut p)?
-        let end_sp: NodeSpan = p.ast.variants[(variants.start + variants.len - 1u32).to_u64()].span
-        return TopDecl.Error(ErrorDecl { attrs, is_pub, name, variants, span: NodeSpan.merge(start_sp, end_sp) })
-    }
-
-    if p_match(mut p, TokenKind.KwLet) {
-        let name: u32 = p_expect_ident(mut p, "value name")?
-        let ty: u32 = NO_ID
-        if p_match(mut p, TokenKind.Colon) {
-            ty = p_parse_type(mut p)?
-        } else if is_pub {
-            fail p_err_at(SyntaxCode.MissingTypeAnnotation, "Public value requires an explicit type annotation", p_peek(p, 0i64))
-        }
-        let _ = p_expect(mut p, TokenKind.Eq, "'='")?
-        let value: u32 = p_parse_expr(mut p)?
-        let end_sp: NodeSpan = p.ast.exprs[value.to_u64()].span
-        return TopDecl.Let(LetDecl { attrs, is_pub, name, ty, value, span: NodeSpan.merge(start_sp, end_sp) })
-    }
-
-    fail p_err_at(SyntaxCode.UnexpectedToken, "Expected top-level declaration", p_peek(p, 0i64))
+    true
 }
 
-pub fn p_parse_type(mut p: Parser) -> u32 fails { SyntaxDiag } {
-    p_enter_depth(mut p, p_peek(p, 0i64))?
-    let ty: u32 = parse_type_inner(mut p)?
-    p_leave_depth(mut p)
+fn parse_field_decls(mut p: Parser, what: view str) -> (SliceRange, NodeSpan) fails { SyntaxDiag } {
+    let list = p.open_list(.LBrace)?
+    let fields: Vec<FieldDecl> = []
+    while list.more(p) {
+        let name: u32 = p.expect_ident("field name")?
+        let _ = p.expect(.Colon, "':'")?
+        let ty: u32 = parse_type(mut p)?
+        let span: NodeSpan = p.ident_span(name).to(p.type_span(ty))
+        fields.push(FieldDecl { name, ty, span })
+        list.item(mut p, span)
+    }
+    let span: NodeSpan = list.finish(mut p, what)?
+    (append_items(mut p.ast.field_decls, move fields), span)
+}
+
+/// A bracketed list of types, as pooled ids.
+fn parse_type_list(mut p: Parser, what: view str) -> SliceRange fails { SyntaxDiag } {
+    let list = p.open_list(.LParen)?
+    let types: Vec<u32> = []
+    while list.more(p) {
+        let ty: u32 = parse_type(mut p)?
+        types.push(ty)
+        list.item(mut p, p.type_span(ty))
+    }
+    let _ = list.finish(mut p, what)?
+    p.add_ids(move types)
+}
+
+fn parse_type(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    p.enter_depth()?
+    let start: NodeSpan = p.peek(0).span()
+    let ty: u32 = match p.kind(0) {
+        .KwFn => {
+            let _ = p.next()
+            let params: SliceRange = parse_type_list(mut p, "function type parameter list")?
+            let _ = p.expect(.Arrow, "'->'")?
+            let ret: u32 = parse_type(mut p)?
+            let end: NodeSpan = p.type_span(ret)
+            let rows = EffectRows.none()
+            while rows.parse_clause(mut p, "in function type")? { end = p.prev().span() }
+            p.add_type(.FnTy { params, ret, fails: rows.fails, uses: rows.uses }, start.to(end))
+        },
+        .LParen => parse_tuple_type(mut p)?,
+        .LBrace => {
+            let (fields, span) = parse_field_decls(mut p, "record type")?
+            p.add_type(.Record { fields }, span)
+        },
+        .UpperIdent => parse_named_type(mut p)?,
+        .Ident => {
+            let name: u32 = p.expect_ident("type variable")?
+            p.add_type(.Var { name }, start)
+        },
+        _ => fail p.err(.ExpectedToken, "Expected type expression"),
+    }
+    p.depth -= 1
     ty
 }
 
-fn parse_type_inner(mut p: Parser) -> u32 fails { SyntaxDiag } {
-    let tok: Token = p_peek(p, 0i64)
-    if tok.kind == TokenKind.KwFn {
-        let kw: Token = p_advance(mut p)
-        let open: Token = p_expect(mut p, TokenKind.LParen, "'('")?
-        let pids: Vec<u32> = Vec.new()
-        let has_tc: bool = false
-        let first_sp: NodeSpan = NodeSpan.from_tok(open)
-        let last_sp: NodeSpan = first_sp
-        while !p_check(p, TokenKind.RParen, 0i64) && !p_is_end(p) {
-            has_tc = false
-            let pt: u32 = p_parse_type(mut p)?
-            let sp: NodeSpan = p.ast.types[pt.to_u64()].span
-            if pids.len() == 0u64 { first_sp = sp }
-            last_sp = sp
-            pids.push(pt)
-            if p_match(mut p, TokenKind.Comma) {
-                has_tc = true
-            } else {
-                break
-            }
-        }
-        let close: Token = p_expect(mut p, TokenKind.RParen, "')'")?
-        p_check_trailing_comma(mut p, "function type parameter list", open, close, pids.len(), first_sp, last_sp, has_tc, false)?
-        let _ = p_expect(mut p, TokenKind.Arrow, "'->'")?
-        let ret: u32 = p_parse_type(mut p)?
-        let end_sp: NodeSpan = p.ast.types[ret.to_u64()].span
-        let has_f: bool = false
-        let has_u: bool = false
-        let fails_sr: SliceRange = SliceRange.empty()
-        let uses_sr: SliceRange = SliceRange.empty()
-        loop {
-            if p_check(p, TokenKind.KwFails, 0i64) {
-                if has_f { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `fails` clause in function type", p_peek(p, 0i64)) }
-                let (_, sr, fsp) = p_parse_fails_clause(mut p)?
-                has_f = true
-                fails_sr = sr
-                end_sp = fsp
-            } else if p_check(p, TokenKind.KwUses, 0i64) {
-                if has_u { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate `uses` clause in function type", p_peek(p, 0i64)) }
-                let (sr, usp) = p_parse_uses_clause(mut p)?
-                has_u = true
-                uses_sr = sr
-                end_sp = usp
-            } else {
-                break
-            }
-        }
-        return p_add_type(
-            mut p,
-            TypeKind.FnTy { params: p_push_id_slice(mut p, pids), ret, fails: fails_sr, uses: uses_sr },
-            NodeSpan.merge(NodeSpan.from_tok(kw), end_sp),
-        )
+fn parse_tuple_type(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let list = p.open_list(.LParen)?
+    let elems: Vec<u32> = []
+    while list.more(p) {
+        let ty: u32 = parse_type(mut p)?
+        elems.push(ty)
+        list.item(mut p, p.type_span(ty))
     }
-    if tok.kind == TokenKind.LParen {
-        let open: Token = p_advance(mut p)
-        let eids: Vec<u32> = Vec.new()
-        let has_tc: bool = false
-        let saw_comma: bool = false
-        let first_sp: NodeSpan = NodeSpan.from_tok(open)
-        let last_sp: NodeSpan = first_sp
-        while !p_check(p, TokenKind.RParen, 0i64) && !p_is_end(p) {
-            has_tc = false
-            let et: u32 = p_parse_type(mut p)?
-            let sp: NodeSpan = p.ast.types[et.to_u64()].span
-            if eids.len() == 0u64 { first_sp = sp }
-            last_sp = sp
-            eids.push(et)
-            if p_match(mut p, TokenKind.Comma) {
-                saw_comma = true
-                has_tc = true
-            } else {
-                break
-            }
-        }
-        let close: Token = p_expect(mut p, TokenKind.RParen, "')'")?
-        if saw_comma {
-            p_check_trailing_comma(mut p, "tuple type", open, close, eids.len(), first_sp, last_sp, has_tc, false)?
-        }
-        if eids.len() == 1u64 && !saw_comma {
-            return eids[0u64]
-        }
-        return p_add_type(mut p, move TypeKind.Tuple { elems: p_push_id_slice(mut p, eids) }, NodeSpan.merge(NodeSpan.from_tok(open), NodeSpan.from_tok(close)))
+    if list.is_group() {
+        let _ = list.close(mut p)?
+        return elems[0]
     }
-    if tok.kind == TokenKind.LBrace {
-        let (fr, sp) = parse_field_decls(mut p, "record type")?
-        return p_add_type(mut p, move TypeKind.Record { fields: fr }, sp)
-    }
-    if tok.kind == TokenKind.UpperIdent {
-        let path: u32 = p_parse_upper_path(mut p)?
-        p_reject_angle_generics(p)?
-        let p_sp: NodeSpan = p.ast.paths[path.to_u64()].span
-        let end_sp: NodeSpan = p_sp
-        let t_args: Vec<TypeArg> = Vec.new()
-        if p_check(p, TokenKind.LParen, 0i64) && p_same_line(p_sp.end_line, p_peek(p, 0i64)) {
-            let open: Token = p_advance(mut p)
-            let has_tc: bool = false
-            let first_sp: NodeSpan = NodeSpan.from_tok(open)
-            let last_sp: NodeSpan = first_sp
-            while !p_check(p, TokenKind.RParen, 0i64) && !p_is_end(p) {
-                has_tc = false
-                let ta: TypeArg = if p_check(p, TokenKind.IntLit, 0i64) {
-                    let it: Token = p_advance(mut p)
-                    TypeArg { is_int: true, int_raw: p_text(p, it).to_owned(), ty: NO_ID, span: NodeSpan.from_tok(it) }
-                } else {
-                    let ty: u32 = if p.ast.path_str(path) == "Snapshot" && p_peek(p, 0i64).kind == TokenKind.UpperIdent {
-                        let target = p_parse_upper_path(mut p)?
-                        if p_check(p, TokenKind.Dot, 0i64) && p_check(p, TokenKind.Ident, 1i64) {
-                            let _ = p_advance(mut p)
-                            let id = p_expect_ident(mut p, "entry function")?
-                            let sp = p.ast.idents[id.to_u64()].span
-                            let last = p.ast.paths[target.to_u64()].segs.len
-                            p.ast.paths[target.to_u64()].segs.len = last + 1u32
-                            p.ast.paths[target.to_u64()].span = NodeSpan.merge(p.ast.paths[target.to_u64()].span, sp)
-                        }
-                        let sp = p.ast.paths[target.to_u64()].span
-                        p_add_type(mut p, TypeKind.Named { path: target, args: SliceRange { start: 0u32, len: 0u32 } }, sp)
-                    } else { p_parse_type(mut p)? }
-                    TypeArg { is_int: false, int_raw: "", ty, span: p.ast.types[ty.to_u64()].span }
-                }
-                if t_args.len() == 0u64 { first_sp = ta.span }
-                last_sp = ta.span
-                t_args.push(ta)
-                if p_match(mut p, TokenKind.Comma) {
-                    has_tc = true
-                } else {
-                    break
-                }
-            }
-            let close: Token = p_expect(mut p, TokenKind.RParen, "')'")?
-            p_check_trailing_comma(mut p, "type argument list", open, close, t_args.len(), first_sp, last_sp, has_tc, false)?
-            end_sp = NodeSpan.from_tok(close)
-        }
-        let a_start: u32 = p.ast.type_args.len().to_u32()
-        let a_len: u32 = t_args.len().to_u32()
-        for a in move t_args {
-            p.ast.type_args.push(a)
-        }
-        return p_add_type(mut p, move TypeKind.Named { path, args: SliceRange { start: a_start, len: a_len } }, NodeSpan.merge(p_sp, end_sp))
-    }
-    if tok.kind == TokenKind.Ident {
-        let id: u32 = p_expect_ident(mut p, "type variable")?
-        let sp: NodeSpan = p.ast.idents[id.to_u64()].span
-        return p_add_type(mut p, move TypeKind.Var { name: id }, sp)
-    }
-    fail p_err_at(SyntaxCode.ExpectedToken, "Expected type expression", tok)
+    let span: NodeSpan = list.finish(mut p, "tuple type")?
+    let ids: SliceRange = p.add_ids(move elems)
+    p.add_type(.Tuple { elems: ids }, span)
 }
 
-pub fn p_parse_pattern(mut p: Parser) -> u32 fails { SyntaxDiag } {
-    p_enter_depth(mut p, p_peek(p, 0i64))?
-    let pat: u32 = parse_pattern_inner(mut p)?
-    p_leave_depth(mut p)
+fn parse_named_type(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let path: u32 = parse_upper_path(mut p)?
+    p.reject_angle_generics()?
+    let start: NodeSpan = p.path_span(path)
+    let args: Vec<TypeArg> = []
+    if p.at_glued(.LParen) {
+        let is_snapshot: bool = p.ast.path_str(path) == "Snapshot"
+        let list = p.open_list(.LParen)?
+        while list.more(p) {
+            let arg: TypeArg = if p.at(.IntLit) {
+                let tok: Token = p.next()
+                TypeArg { is_int: true, int_raw: p.text(tok).to_owned(), ty: NO_ID, span: tok.span() }
+            } else {
+                let ty: u32 = if is_snapshot && p.at(.UpperIdent) { parse_snapshot_entry(mut p)? } else { parse_type(mut p)? }
+                TypeArg { is_int: false, int_raw: "", ty, span: p.type_span(ty) }
+            }
+            list.item(mut p, arg.span)
+            args.push(arg)
+        }
+        let _ = list.finish(mut p, "type argument list")?
+    }
+    let range: SliceRange = append_items(mut p.ast.type_args, move args)
+    p.add_type(.Named { path, args: range }, p.since(start))
+}
+
+/// `Snapshot(Module.entry)` may name an entry function, which no other type path can.
+fn parse_snapshot_entry(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let target: u32 = parse_upper_path(mut p)?
+    if p.at(.Dot) && p.kind(1) == .Ident {
+        let _ = p.next()
+        let _ = p.expect_ident("entry function")?
+        let path: view Path = p.ast.paths[target.to_u64()]
+        let whole = Path { segs: SliceRange { len: path.segs.len + 1, ..path.segs }, span: p.since(path.span) }
+        p.ast.paths[target.to_u64()] = whole
+    }
+    p.add_type(.Named { path: target, args: SliceRange.empty() }, p.path_span(target))
+}
+
+fn parse_pattern(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    p.enter_depth()?
+    let pat: u32 = parse_atomic_pattern(mut p)?
+    if p.at(.Pipe) {
+        let alts: Vec<u32> = [pat]
+        while p.eat(.Pipe) { alts.push(parse_atomic_pattern(mut p)?) }
+        let span: NodeSpan = p.pat_span(pat).to(p.pat_span(alts[alts.len() - 1]))
+        let ids: SliceRange = p.add_ids(move alts)
+        pat = p.add_pat(.Or { alts: ids }, span)
+    }
+    p.depth -= 1
     pat
 }
 
-fn parse_pattern_inner(mut p: Parser) -> u32 fails { SyntaxDiag } {
-    let first: u32 = parse_atomic_pattern(mut p)?
-    if !p_check(p, TokenKind.Pipe, 0i64) {
-        return first
-    }
-    let alts: Vec<u32> = Vec.new()
-    alts.push(first)
-    let first_sp: NodeSpan = p.ast.pats[first.to_u64()].span
-    let last_sp: NodeSpan = first_sp
-    while p_match(mut p, TokenKind.Pipe) {
-        let next: u32 = parse_atomic_pattern(mut p)?
-        last_sp = p.ast.pats[next.to_u64()].span
-        alts.push(next)
-    }
-    p_add_pat(mut p, move PatKind.Or { alts: p_push_id_slice(mut p, alts) }, NodeSpan.merge(first_sp, last_sp))
-}
-
-fn parse_record_pat_body(mut p: Parser, ctx: view str) -> (SliceRange, bool, NodeSpan) fails { SyntaxDiag } {
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let items: Vec<FieldPat> = Vec.new()
-    let has_rest: bool = false
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        if p_check(p, TokenKind.DotDot, 0i64) {
-            let dd: Token = p_advance(mut p)
-            has_rest = true
-            if p_check(p, TokenKind.Comma, 0i64) {
-                let cm: Token = p_advance(mut p)
-                if !p_check(p, TokenKind.RBrace, 0i64) {
-                    fail p_err_hint(SyntaxCode.RestPatternNotLast, "Rest pattern `..` must appear last in a record pattern", dd, "Move `..` to the end with no trailing comma.")
-                }
-                fail p_err_hint(SyntaxCode.RestPatternTrailingComma, "Rest pattern `..` must not be followed by a comma", cm, "Remove the comma after `..`.")
-            }
-            if !p_check(p, TokenKind.RBrace, 0i64) {
-                fail p_err_at(SyntaxCode.RestPatternNotLast, "Rest pattern `..` must appear last in a record pattern", dd)
-            }
-            break
-        }
-        let fname: u32 = p_expect_ident(mut p, "pattern field name")?
-        let fsp: NodeSpan = p.ast.idents[fname.to_u64()].span
-        let pat_id: u32 = NO_ID
-        let shorthand: bool = false
-        let end_sp: NodeSpan = fsp
-        if p_match(mut p, TokenKind.Colon) {
-            pat_id = p_parse_pattern(mut p)?
-            end_sp = p.ast.pats[pat_id.to_u64()].span
-        } else {
-            pat_id = p_add_pat(mut p, move PatKind.Var { name: fname }, fsp)
-            shorthand = true
-        }
-        let sp: NodeSpan = NodeSpan.merge(fsp, end_sp)
-        if items.len() == 0u64 { first_sp = sp }
-        last_sp = sp
-        items.push(FieldPat { name: fname, pat: pat_id, shorthand, span: sp })
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    if !has_rest {
-        p_check_trailing_comma(mut p, ctx, open, close, items.len(), first_sp, last_sp, has_tc, false)?
-    }
-    let start: u32 = p.ast.field_pats.len().to_u32()
-    let len: u32 = items.len().to_u32()
-    for fp in move items {
-        p.ast.field_pats.push(fp)
-    }
-    (SliceRange { start, len }, has_rest, NodeSpan.merge(NodeSpan.from_tok(open), NodeSpan.from_tok(close)))
-}
-
 fn parse_atomic_pattern(mut p: Parser) -> u32 fails { SyntaxDiag } {
-    let tok: Token = p_peek(p, 0i64)
-    if tok.kind == TokenKind.Underscore {
-        let _ = p_advance(mut p)
-        return p_add_pat(mut p, move PatKind.Wildcard, NodeSpan.from_tok(tok))
+    let tok: Token = p.peek(0)
+    match tok.kind {
+        .LParen => parse_tuple_pattern(mut p)?,
+        .LBrace => {
+            let (fields, has_rest, span) = parse_record_pattern_body(mut p, "record pattern")?
+            p.add_pat(.Record { fields, has_rest }, span)
+        },
+        .UpperIdent => parse_ctor_pattern(mut p)?,
+        _ => {
+            let kind: PatKind = parse_leaf_pattern(mut p)?
+            p.add_pat(move kind, p.since(tok.span()))
+        },
     }
-    if tok.kind == TokenKind.KwTrue || tok.kind == TokenKind.KwFalse {
-        let _ = p_advance(mut p)
-        return p_add_pat(mut p, move PatKind.BoolLit { val: tok.kind == TokenKind.KwTrue }, NodeSpan.from_tok(tok))
-    }
-    if tok.kind == TokenKind.StringLit {
-        let _ = p_advance(mut p)
-        let val: str = p.ts.strings[tok.aux.to_u64()].clone()
-        return p_add_pat(mut p, move PatKind.StrLit { val }, NodeSpan.from_tok(tok))
-    }
-    if tok.kind == TokenKind.IntLit {
-        let _ = p_advance(mut p)
-        return p_add_pat(mut p, move PatKind.IntLit { raw: p_text(p, tok).to_owned(), neg: false }, NodeSpan.from_tok(tok))
-    }
-    if tok.kind == TokenKind.DecimalLit {
-        let _ = p_advance(mut p)
-        return p_add_pat(mut p, move PatKind.DecLit { raw: p_text(p, tok).to_owned(), neg: false }, NodeSpan.from_tok(tok))
-    }
-    if tok.kind == TokenKind.Minus {
-        let m: Token = p_advance(mut p)
-        let nt: Token = p_peek(p, 0i64)
-        if nt.kind == TokenKind.IntLit {
-            let _ = p_advance(mut p)
-            return p_add_pat(mut p, move PatKind.IntLit { raw: p_text(p, nt).to_owned(), neg: true }, NodeSpan.merge(NodeSpan.from_tok(m), NodeSpan.from_tok(nt)))
-        }
-        if nt.kind == TokenKind.DecimalLit {
-            let _ = p_advance(mut p)
-            return p_add_pat(mut p, move PatKind.DecLit { raw: p_text(p, nt).to_owned(), neg: true }, NodeSpan.merge(NodeSpan.from_tok(m), NodeSpan.from_tok(nt)))
-        }
-        fail p_err_at(SyntaxCode.ExpectedToken, "Expected numeric literal after '-' in pattern", nt)
-    }
-    if tok.kind == TokenKind.LParen {
-        let open: Token = p_advance(mut p)
-        let eids: Vec<u32> = Vec.new()
-        let has_tc: bool = false
-        let saw_comma: bool = false
-        let first_sp: NodeSpan = NodeSpan.from_tok(open)
-        let last_sp: NodeSpan = first_sp
-        while !p_check(p, TokenKind.RParen, 0i64) && !p_is_end(p) {
-            has_tc = false
-            let ep: u32 = p_parse_pattern(mut p)?
-            let sp: NodeSpan = p.ast.pats[ep.to_u64()].span
-            if eids.len() == 0u64 { first_sp = sp }
-            last_sp = sp
-            eids.push(ep)
-            if p_match(mut p, TokenKind.Comma) {
-                saw_comma = true
-                has_tc = true
-            } else {
-                break
-            }
-        }
-        let close: Token = p_expect(mut p, TokenKind.RParen, "')'")?
-        if saw_comma {
-            p_check_trailing_comma(mut p, "tuple pattern", open, close, eids.len(), first_sp, last_sp, has_tc, false)?
-        }
-        if eids.len() == 1u64 && !saw_comma {
-            return eids[0u64]
-        }
-        return p_add_pat(mut p, move PatKind.Tuple { elems: p_push_id_slice(mut p, eids) }, NodeSpan.merge(NodeSpan.from_tok(open), NodeSpan.from_tok(close)))
-    }
-    if tok.kind == TokenKind.LBrace {
-        let (fields, has_rest, sp) = parse_record_pat_body(mut p, "record pattern")?
-        return p_add_pat(mut p, move PatKind.Record { fields, has_rest }, sp)
-    }
-    if tok.kind == TokenKind.UpperIdent {
-        let path: u32 = p_parse_upper_path(mut p)?
-        let p_sp: NodeSpan = p.ast.paths[path.to_u64()].span
-        if p_check(p, TokenKind.LParen, 0i64) && p_same_line(p_sp.end_line, p_peek(p, 0i64)) {
-            let open: Token = p_advance(mut p)
-            let aids: Vec<u32> = Vec.new()
-            let has_tc: bool = false
-            let first_sp: NodeSpan = NodeSpan.from_tok(open)
-            let last_sp: NodeSpan = first_sp
-            while !p_check(p, TokenKind.RParen, 0i64) && !p_is_end(p) {
-                has_tc = false
-                let ap: u32 = p_parse_pattern(mut p)?
-                let sp: NodeSpan = p.ast.pats[ap.to_u64()].span
-                if aids.len() == 0u64 { first_sp = sp }
-                last_sp = sp
-                aids.push(ap)
-                if p_match(mut p, TokenKind.Comma) {
-                    has_tc = true
-                } else {
-                    break
-                }
-            }
-            let close: Token = p_expect(mut p, TokenKind.RParen, "')'")?
-            p_check_trailing_comma(mut p, "constructor pattern arguments", open, close, aids.len(), first_sp, last_sp, has_tc, false)?
-            return p_add_pat(
-                mut p,
-                PatKind.Ctor { path, is_tuple: true, is_record: false, args: p_push_id_slice(mut p, aids), fields: SliceRange.empty(), has_rest: false },
-                NodeSpan.merge(p_sp, NodeSpan.from_tok(close)),
-            )
-        }
-        if p_check(p, TokenKind.LBrace, 0i64) && p_same_line(p_sp.end_line, p_peek(p, 0i64)) {
-            let (fields, has_rest, fsp) = parse_record_pat_body(mut p, "constructor record pattern")?
-            return p_add_pat(
-                mut p,
-                PatKind.Ctor { path, is_tuple: false, is_record: true, args: SliceRange.empty(), fields, has_rest },
-                NodeSpan.merge(p_sp, fsp),
-            )
-        }
-        return p_add_pat(
-            mut p,
-            PatKind.Ctor { path, is_tuple: false, is_record: false, args: SliceRange.empty(), fields: SliceRange.empty(), has_rest: false },
-            p_sp,
-        )
-    }
-    if tok.kind == TokenKind.Ident {
-        let id: u32 = p_expect_ident(mut p, "pattern variable")?
-        let sp: NodeSpan = p.ast.idents[id.to_u64()].span
-        return p_add_pat(mut p, move PatKind.Var { name: id }, sp)
-    }
-    fail p_err_at(SyntaxCode.ExpectedToken, "Expected pattern", tok)
 }
 
-fn parse_machine_decl(
-    mut p: Parser,
-    attrs: SliceRange,
-    is_pub: bool,
-    is_export: bool,
-    start_sp: NodeSpan,
-) -> TopDecl fails { SyntaxDiag } {
-    let _ = p_advance(mut p)
-    let name: u32 = p_expect_upper(mut p, "machine name")?
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let state_ty: u32 = NO_ID
-    let flags_ty: u32 = NO_ID
-    let legacy_msg_ty: u32 = NO_ID
-    let ui_msg_ty: u32 = NO_ID
-    let server_msg_ty: u32 = NO_ID
-    let cmd_ty: u32 = NO_ID
-    let init_expr: u32 = NO_ID
-    let legacy_update_expr: u32 = NO_ID
-    let on_ui_expr: u32 = NO_ID
-    let on_server_expr: u32 = NO_ID
-    let has_legacy: bool = false
-    let has_split: bool = false
-    let field_count: u64 = 0u64
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let ftok: Token = p_expect(mut p, TokenKind.Ident, "machine field ('state', 'flags', 'ui_msg', 'server_msg', 'cmd', 'init', 'on_ui', 'on_server')")?
-        let fname: str = p_text(p, ftok).to_owned()
-        let fsp: NodeSpan = NodeSpan.from_tok(ftok)
-        if field_count == 0u64 { first_sp = fsp }
-        let _ = p_expect(mut p, TokenKind.Colon, "':'")?
-        let vsp: NodeSpan = fsp
-        if fname == "state" {
-            if state_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'state' field in machine declaration", ftok) }
-            state_ty = p_parse_type(mut p)?
-            vsp = p.ast.types[state_ty.to_u64()].span
-        } else if fname == "flags" {
-            if flags_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'flags' field in machine declaration", ftok) }
-            flags_ty = p_parse_type(mut p)?
-            vsp = p.ast.types[flags_ty.to_u64()].span
-        } else if fname == "msg" {
-            if legacy_msg_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'msg' field in machine declaration", ftok) }
-            has_legacy = true
-            legacy_msg_ty = p_parse_type(mut p)?
-            vsp = p.ast.types[legacy_msg_ty.to_u64()].span
-        } else if fname == "ui_msg" {
-            if ui_msg_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'ui_msg' field in machine declaration", ftok) }
-            has_split = true
-            ui_msg_ty = p_parse_type(mut p)?
-            vsp = p.ast.types[ui_msg_ty.to_u64()].span
-        } else if fname == "server_msg" {
-            if server_msg_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'server_msg' field in machine declaration", ftok) }
-            has_split = true
-            server_msg_ty = p_parse_type(mut p)?
-            vsp = p.ast.types[server_msg_ty.to_u64()].span
-        } else if fname == "cmd" {
-            if cmd_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'cmd' field in machine declaration", ftok) }
-            cmd_ty = p_parse_type(mut p)?
-            vsp = p.ast.types[cmd_ty.to_u64()].span
-        } else if fname == "init" {
-            if init_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'init' field in machine declaration", ftok) }
-            init_expr = p_parse_expr(mut p)?
-            vsp = p.ast.exprs[init_expr.to_u64()].span
-        } else if fname == "update" {
-            if legacy_update_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'update' field in machine declaration", ftok) }
-            has_legacy = true
-            legacy_update_expr = p_parse_expr(mut p)?
-            vsp = p.ast.exprs[legacy_update_expr.to_u64()].span
-        } else if fname == "on_ui" {
-            if on_ui_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'on_ui' field in machine declaration", ftok) }
-            has_split = true
-            on_ui_expr = p_parse_expr(mut p)?
-            vsp = p.ast.exprs[on_ui_expr.to_u64()].span
-        } else if fname == "on_server" {
-            if on_server_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'on_server' field in machine declaration", ftok) }
-            has_split = true
-            on_server_expr = p_parse_expr(mut p)?
-            vsp = p.ast.exprs[on_server_expr.to_u64()].span
-        } else {
-            fail p_err_at(SyntaxCode.UnexpectedToken, "Unknown machine field '${fname}' (expected 'state', 'flags', 'ui_msg', 'server_msg', 'cmd', 'init', 'on_ui', or 'on_server')", ftok)
-        }
-        if has_legacy && has_split {
-            fail p_err_at(SyntaxCode.UnexpectedToken, "Cannot mix legacy 'msg'/'update' fields with split-channel 'ui_msg'/'server_msg'/'on_ui'/'on_server' fields in machine declaration", ftok)
-        }
-        last_sp = vsp
-        field_count = field_count + 1u64
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
+fn parse_leaf_pattern(mut p: Parser) -> PatKind fails { SyntaxDiag } {
+    let neg: bool = p.eat(.Minus)
+    let tok: Token = p.peek(0)
+    if neg && !(tok.kind is .IntLit | .DecimalLit) {
+        fail p.err(.ExpectedToken, "Expected numeric literal after '-' in pattern")
+    }
+    let kind: PatKind = match tok.kind {
+        .IntLit => .IntLit { raw: p.text(tok).to_owned(), neg },
+        .DecimalLit => .DecLit { raw: p.text(tok).to_owned(), neg },
+        .Underscore => .Wildcard,
+        .KwTrue => .BoolLit { val: true },
+        .KwFalse => .BoolLit { val: false },
+        .StringLit => .StrLit { val: p.string(tok) },
+        .Ident => .Var { name: p.add_ident(tok) },
+        _ => fail p.err(.ExpectedToken, "Expected pattern"),
+    }
+    let _ = p.next()
+    kind
+}
+
+fn parse_tuple_pattern(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let list = p.open_list(.LParen)?
+    let elems: Vec<u32> = parse_pattern_items(mut p, mut list)?
+    if list.is_group() {
+        let _ = list.close(mut p)?
+        return elems[0]
+    }
+    let span: NodeSpan = list.finish(mut p, "tuple pattern")?
+    let ids: SliceRange = p.add_ids(move elems)
+    p.add_pat(.Tuple { elems: ids }, span)
+}
+
+fn parse_pattern_items(mut p: Parser, mut list: ListCursor) -> Vec<u32> fails { SyntaxDiag } {
+    let pats: Vec<u32> = []
+    while list.more(p) {
+        let pat: u32 = parse_pattern(mut p)?
+        pats.push(pat)
+        list.item(mut p, p.pat_span(pat))
+    }
+    pats
+}
+
+fn parse_ctor_pattern(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let path: u32 = parse_upper_path(mut p)?
+    let is_tuple: bool = p.at_glued(.LParen)
+    let is_record: bool = p.at_glued(.LBrace)
+    let args: SliceRange = SliceRange.empty()
+    let (fields, has_rest): (SliceRange, bool) = (SliceRange.empty(), false)
+    if is_tuple {
+        let list = p.open_list(.LParen)?
+        let pats: Vec<u32> = parse_pattern_items(mut p, mut list)?
+        let _ = list.finish(mut p, "constructor pattern arguments")?
+        args = p.add_ids(move pats)
+    } else if is_record {
+        let body = parse_record_pattern_body(mut p, "constructor record pattern")?
+        fields = body.0
+        has_rest = body.1
+    }
+    p.add_pat(.Ctor { path, is_tuple, is_record, args, fields, has_rest }, p.since(p.path_span(path)))
+}
+
+fn parse_record_pattern_body(mut p: Parser, what: view str) -> (SliceRange, bool, NodeSpan) fails { SyntaxDiag } {
+    let list = p.open_list(.LBrace)?
+    let fields: Vec<FieldPat> = []
+    let has_rest: bool = false
+    while list.more(p) {
+        if p.at(.DotDot) {
+            has_rest = true
+            parse_rest_pattern(mut p)?
             break
         }
+        let name: u32 = p.expect_ident("pattern field name")?
+        let start: NodeSpan = p.ident_span(name)
+        let shorthand: bool = !p.eat(.Colon)
+        let pat: u32 = if shorthand { p.add_pat(.Var { name }, start) } else { parse_pattern(mut p)? }
+        let span: NodeSpan = start.to(p.pat_span(pat))
+        fields.push(FieldPat { name, pat, shorthand, span })
+        list.item(mut p, span)
     }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, "machine declaration", open, close, field_count, first_sp, last_sp, has_tc, false)?
-    let eff_msg_ty: u32 = if has_split { ui_msg_ty } else { legacy_msg_ty }
-    let eff_update_expr: u32 = if has_split { on_ui_expr } else { legacy_update_expr }
-    TopDecl.Machine(MachineDecl {
-        attrs,
-        is_pub,
-        is_export,
-        is_split: has_split,
-        name,
-        state_ty,
-        flags_ty,
-        msg_ty: eff_msg_ty,
-        server_msg_ty,
-        cmd_ty,
-        init_expr,
-        update_expr: eff_update_expr,
-        on_server_expr,
-        span: NodeSpan.merge(start_sp, NodeSpan.from_tok(close)),
-    })
+    let span: NodeSpan = if has_rest { list.close(mut p)? } else { list.finish(mut p, what)? }
+    (append_items(mut p.ast.field_pats, move fields), has_rest, span)
 }
 
-fn parse_app_decl(
-    mut p: Parser,
-    attrs: SliceRange,
-    is_pub: bool,
-    is_export: bool,
-    start_sp: NodeSpan,
-) -> TopDecl fails { SyntaxDiag } {
-    let _ = p_advance(mut p)
-    let name: u32 = p_expect_upper(mut p, "app name")?
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let machine_expr: u32 = NO_ID
-    let view_expr: u32 = NO_ID
-    let needs_expr: u32 = NO_ID
-    let load_expr: u32 = NO_ID
-    let perform_expr: u32 = NO_ID
-    let subscriptions_expr: u32 = NO_ID
-    let on_defect_expr: u32 = NO_ID
-    let route_expr: u32 = NO_ID
-    let field_count: u64 = 0u64
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let ftok: Token = p_expect(mut p, TokenKind.Ident, "app field ('machine', 'view', 'needs', 'load', 'perform', 'subscriptions', 'on_defect', 'route')")?
-        let fname: str = p_text(p, ftok).to_owned()
-        let fsp: NodeSpan = NodeSpan.from_tok(ftok)
-        if field_count == 0u64 { first_sp = fsp }
-        let _ = p_expect(mut p, TokenKind.Colon, "':'")?
-        let val: u32 = p_parse_expr(mut p)?
-        let vsp: NodeSpan = p.ast.exprs[val.to_u64()].span
-        if fname == "machine" {
-            if machine_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'machine' field in app declaration", ftok) }
-            machine_expr = val
-        } else if fname == "view" {
-            if view_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'view' field in app declaration", ftok) }
-            view_expr = val
-        } else if fname == "needs" {
-            if needs_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'needs' field in app declaration", ftok) }
-            needs_expr = val
-        } else if fname == "load" {
-            if load_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'load' field in app declaration", ftok) }
-            load_expr = val
-        } else if fname == "perform" {
-            if perform_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'perform' field in app declaration", ftok) }
-            perform_expr = val
-        } else if fname == "subscriptions" {
-            if subscriptions_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'subscriptions' field in app declaration", ftok) }
-            subscriptions_expr = val
-        } else if fname == "on_defect" {
-            if on_defect_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'on_defect' field in app declaration", ftok) }
-            on_defect_expr = val
-        } else if fname == "route" {
-            if route_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'route' field in app declaration", ftok) }
-            route_expr = val
-        } else {
-            fail p_err_at(SyntaxCode.UnexpectedToken, "Unknown app field '${fname}' (expected 'machine', 'view', 'needs', 'load', 'perform', 'subscriptions', 'on_defect', or 'route')", ftok)
-        }
-        last_sp = vsp
-        field_count = field_count + 1u64
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, "app declaration", open, close, field_count, first_sp, last_sp, has_tc, false)?
-    TopDecl.App(AppDecl {
-        attrs,
-        is_pub,
-        is_export,
-        name,
-        machine_expr,
-        view_expr,
-        needs_expr,
-        load_expr,
-        perform_expr,
-        subscriptions_expr,
-        on_defect_expr,
-        route_expr,
-        span: NodeSpan.merge(start_sp, NodeSpan.from_tok(close)),
-    })
+fn parse_rest_pattern(mut p: Parser) fails { SyntaxDiag } {
+    let rest: NodeSpan = p.next().span()
+    if p.at(.RBrace) { return }
+    let not_last = SyntaxDiag.at(.RestPatternNotLast, "Rest pattern `..` must appear last in a record pattern", rest)
+    if !p.at(.Comma) { fail not_last }
+    if p.kind(1) != .RBrace { fail SyntaxDiag { hint: .Some("Move `..` to the end with no trailing comma."), ..not_last } }
+    fail SyntaxDiag.hinted(
+        .RestPatternTrailingComma, "Rest pattern `..` must not be followed by a comma", p.peek(0).span(),
+        "Remove the comma after `..`.",
+    )
 }
 
-fn parse_foreign_element_decl(
-    mut p: Parser,
-    attrs: SliceRange,
-    is_pub: bool,
-    start_sp: NodeSpan,
-) -> TopDecl fails { SyntaxDiag } {
-    let _ = p_advance(mut p) // consume `element`
-    let tag_tok: Token = p_expect(mut p, TokenKind.StringLit, "custom element tag string literal (e.g. \"sl-dialog\")")?
-    let tag_name: str = p.ts.strings[tag_tok.aux.to_u64()].clone()
-    let tag_span: NodeSpan = NodeSpan.from_tok(tag_tok)
-    let _ = p_expect(mut p, TokenKind.KwAs, "'as'")?
-    let name: u32 = p_expect_upper(mut p, "foreign element binding name")?
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let items: Vec<ForeignElemMember> = Vec.new()
-    let field_count: u64 = 0u64
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let ktok: Token = p_expect(mut p, TokenKind.Ident, "foreign element member kind ('attr', 'prop', or 'event')")?
-        let kstr: str = p_text(p, ktok).to_owned()
-        let ksp: NodeSpan = NodeSpan.from_tok(ktok)
-        if field_count == 0u64 { first_sp = ksp }
-        let kind: u8 = if kstr == "attr" {
-            0u8
-        } else if kstr == "prop" {
-            1u8
-        } else if kstr == "event" {
-            2u8
-        } else {
-            fail p_err_at(SyntaxCode.UnexpectedToken, "Unknown foreign element member '${kstr}' (expected 'attr', 'prop', or 'event')", ktok)
-        }
-        let mname: str = ""
-        let is_str_name: bool = false
-        if p_check(p, TokenKind.StringLit, 0i64) {
-            let ntok: Token = p_advance(mut p)
-            mname = p.ts.strings[ntok.aux.to_u64()].clone()
-            is_str_name = true
-        } else {
-            let ntok: Token = p_expect(mut p, TokenKind.Ident, "member name identifier or string literal")?
-            mname = p_text(p, ntok).to_owned()
-            is_str_name = false
-        }
-        let _ = p_expect(mut p, TokenKind.Colon, "':'")?
-        let mty: u32 = p_parse_type(mut p)?
-        let tsp: NodeSpan = p.ast.types[mty.to_u64()].span
-        items.push(ForeignElemMember {
-            kind,
-            name: mname,
-            is_str_name,
-            ty: mty,
-            span: NodeSpan.merge(ksp, tsp),
-        })
-        last_sp = tsp
-        field_count = field_count + 1u64
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, "foreign element declaration", open, close, field_count, first_sp, last_sp, has_tc, false)?
-    let m_start: u32 = p.ast.foreign_elem_members.len().to_u32()
-    let m_len: u32 = items.len().to_u32()
-    for it in move items {
-        p.ast.foreign_elem_members.push(it)
-    }
-    TopDecl.ForeignElement(ForeignElementDecl {
-        attrs,
-        is_pub,
-        tag_name,
-        tag_span,
-        name,
-        members: SliceRange { start: m_start, len: m_len },
-        span: NodeSpan.merge(start_sp, NodeSpan.from_tok(close)),
-    })
-}
-
-fn parse_foreign_surface_decl(
-    mut p: Parser,
-    attrs: SliceRange,
-    is_pub: bool,
-    start_sp: NodeSpan,
-) -> TopDecl fails { SyntaxDiag } {
-    let _ = p_advance(mut p) // consume `surface`
-    let name: u32 = p_expect_upper(mut p, "foreign surface name")?
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let snapshot_ty: u32 = NO_ID
-    let msg_ty: u32 = NO_ID
-    let field_count: u64 = 0u64
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let ftok: Token = p_expect(mut p, TokenKind.Ident, "foreign surface field ('snapshot' or 'msg')")?
-        let fname: str = p_text(p, ftok).to_owned()
-        let fsp: NodeSpan = NodeSpan.from_tok(ftok)
-        if field_count == 0u64 { first_sp = fsp }
-        let _ = p_expect(mut p, TokenKind.Colon, "':'")?
-        let fty: u32 = p_parse_type(mut p)?
-        let tsp: NodeSpan = p.ast.types[fty.to_u64()].span
-        if fname == "snapshot" {
-            if snapshot_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'snapshot' field in foreign surface declaration", ftok) }
-            snapshot_ty = fty
-        } else if fname == "msg" {
-            if msg_ty != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'msg' field in foreign surface declaration", ftok) }
-            msg_ty = fty
-        } else {
-            fail p_err_at(SyntaxCode.UnexpectedToken, "Unknown foreign surface field '${fname}' (expected 'snapshot' or 'msg')", ftok)
-        }
-        last_sp = tsp
-        field_count = field_count + 1u64
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, "foreign surface declaration", open, close, field_count, first_sp, last_sp, has_tc, false)?
-    TopDecl.ForeignSurface(ForeignSurfaceDecl {
-        attrs,
-        is_pub,
-        name,
-        snapshot_ty,
-        msg_ty,
-        span: NodeSpan.merge(start_sp, NodeSpan.from_tok(close)),
-    })
-}
-
-fn parse_widget_decl(
-    mut p: Parser,
-    attrs: SliceRange,
-    is_pub: bool,
-    is_export: bool,
-    start_sp: NodeSpan,
-) -> TopDecl fails { SyntaxDiag } {
-    let _ = p_advance(mut p) // consume `widget`
-    let name: u32 = p_expect_upper(mut p, "widget name")?
-    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    let has_tag: bool = false
-    let tag_name: str = ""
-    let tag_span: NodeSpan = NodeSpan.from_tok(open)
-    let app_expr: u32 = NO_ID
-    let field_count: u64 = 0u64
-    let has_tc: bool = false
-    let first_sp: NodeSpan = NodeSpan.from_tok(open)
-    let last_sp: NodeSpan = first_sp
-    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
-        has_tc = false
-        let ftok: Token = p_expect(mut p, TokenKind.Ident, "widget field ('tag' or 'app')")?
-        let fname: str = p_text(p, ftok).to_owned()
-        let fsp: NodeSpan = NodeSpan.from_tok(ftok)
-        if field_count == 0u64 { first_sp = fsp }
-        let _ = p_expect(mut p, TokenKind.Colon, "':'")?
-        let vsp: NodeSpan = fsp
-        if fname == "tag" {
-            if has_tag { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'tag' field in widget declaration", ftok) }
-            let ttok: Token = p_expect(mut p, TokenKind.StringLit, "custom element tag string literal (e.g. \"taut-checkout\")")?
-            tag_name = p.ts.strings[ttok.aux.to_u64()].clone()
-            tag_span = NodeSpan.from_tok(ttok)
-            has_tag = true
-            vsp = tag_span
-        } else if fname == "app" {
-            if app_expr != NO_ID { fail p_err_at(SyntaxCode.DuplicateClause, "Duplicate 'app' field in widget declaration", ftok) }
-            app_expr = p_parse_expr(mut p)?
-            vsp = p.ast.exprs[app_expr.to_u64()].span
-        } else {
-            fail p_err_at(SyntaxCode.UnexpectedToken, "Unknown widget field '${fname}' (expected 'tag' or 'app')", ftok)
-        }
-        last_sp = vsp
-        field_count = field_count + 1u64
-        if p_match(mut p, TokenKind.Comma) {
-            has_tc = true
-        } else {
-            break
-        }
-    }
-    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
-    p_check_trailing_comma(mut p, "widget declaration", open, close, field_count, first_sp, last_sp, has_tc, false)?
-    TopDecl.Widget(WidgetDecl {
-        attrs,
-        is_pub,
-        is_export,
-        name,
-        has_tag,
-        tag_name,
-        tag_span,
-        app_expr,
-        span: NodeSpan.merge(start_sp, NodeSpan.from_tok(close)),
-    })
-}
-
-/// Parses a complete Taut v3.3 module source string into an arena-indexed `Ast`.
+/// Parses a complete Taut module source string into an arena-indexed `Ast`.
 pub fn parse_module(src: view str, collect_lints: bool) -> Ast fails { SyntaxDiag } {
-    parse_module_inner(src, collect_lints, RuleMode.Rules)?
+    parse_package_module(src, collect_lints, .Rules, [])?
 }
 
-fn parse_module_inner(src: view str, collect_lints: bool, mode: RuleMode) -> Ast fails { SyntaxDiag } {
-    let sources: Vec<str> = Vec.new()
-    parse_package_module(src, collect_lints, mode, sources.view_of())?
-}
+pub fn parse_rule_preview(src: view str) -> Ast fails { SyntaxDiag } { parse_package_module(src, false, .Preview, [])? }
 
+/// `sources` are the package's other modules, read only when a snapshot names an entry in one of them.
 pub fn parse_package_module(src: view str, collect_lints: bool, mode: RuleMode, sources: [str]) -> Ast fails { SyntaxDiag } {
     let p = parse_module_decls(src, collect_lints, mode)?
     resolve_snapshots(mut p, sources)?
@@ -2743,67 +650,48 @@ pub fn parse_package_module(src: view str, collect_lints: bool, mode: RuleMode, 
 
 // A document outline only needs declarations. Imported snapshot types
 // are resolved by the workspace pass with all open overlays available.
-pub fn parse_outline(src: view str, mode: RuleMode) -> Ast fails { SyntaxDiag } {
-    let p = parse_module_decls(src, false, mode)?
-    p.ast
-}
+pub fn parse_outline(src: view str, mode: RuleMode) -> Ast fails { SyntaxDiag } { parse_module_decls(src, false, mode)?.ast }
 
 fn parse_module_decls(src: view str, collect_lints: bool, mode: RuleMode) -> Parser fails { SyntaxDiag } {
-    let layout = SourceLayout { rule_slots: Vec.new() }
-    let p = parse_source_decls(src, collect_lints, mode, false, mut layout)?
-    if p.ast.rules.len() > 0u64 { resolve_summaries(mut p)?; resolve_rule_instances(mut p)? }
-    if mode == RuleMode.Preview && p.ast.rules.len() == 0u64 {
-        fail p_err_at(SyntaxCode.ExpectedToken, "Expected at least one input rule", p_peek(p, 0i64))
+    let p = parse_source_decls(src, collect_lints, false)?
+    if p.ast.rules.len() > 0 {
+        resolve_summaries(mut p)?
+        resolve_rule_instances(mut p)?
+    } else if mode == .Preview {
+        fail p.err(.ExpectedToken, "Expected at least one input rule")
     }
     p
 }
 
-// The formatter needs source order before summary resolution attaches
-// contracts to functions and input rules become synthetic proof laws.
-struct SourceLayout {
-    rule_slots: Vec<u64>,
-}
-
-fn parse_source_decls(src: view str, collect_lints: bool, mode: RuleMode, formatting: bool, mut layout: SourceLayout) -> Parser fails { SyntaxDiag } {
-    let ts: TokenStream = tokenize(src)?
-    let p = Parser.new(src, move ts, collect_lints)
+/// Parses declarations in source order, before summaries attach contracts to functions. The formatter copies each
+/// rule's own text at its `rule_slots` position, so it leaves out the proof laws that input rules become.
+fn parse_source_decls(src: view str, collect_lints: bool, formatting: bool) -> Parser fails { SyntaxDiag } {
+    let p = Parser.new(src, tokenize(src)?, collect_lints)
     p.ast.header = parse_module_header(mut p)?
-    while p_check(p, TokenKind.KwImport, 0i64)
-        || (p_check(p, TokenKind.KwPub, 0i64) && (p_check(p, TokenKind.KwImport, 1i64) || p_is_ctx(p, "use", 1i64)))
-    {
-        if p_check(p, TokenKind.KwPub, 0i64) {
-            let pub_tok: Token = p_advance(mut p)
-            let _ = p_advance(mut p)
-            fail p_err_hint(SyntaxCode.BarrelReexportForbidden, "Barrel re-exports are forbidden in Taut", pub_tok, "Import symbols directly from the module that declares them.")
-        }
-        let imp: ImportDecl = parse_import_decl(mut p)?
-        p.ast.imports.push(imp)
+    while p.at(.KwImport) {
+        p.item_starts.push(p.pos)
+        p.ast.imports.push(parse_import_decl(mut p)?)
     }
-    while !p_is_end(p) {
-        let prefix = if p_check(p, TokenKind.KwPub, 0i64) { 1i64 } else { 0i64 }
-        let summary = p_is_ctx(p, "summary", prefix)
-        let is_rule = p_is_ctx(p, "rule", prefix) || (p_is_ctx(p, "check", prefix) && p_is_ctx(p, "rule", prefix + 1i64))
-        if formatting && (summary || is_rule) {
-            layout.rule_slots.push(p.ast.decls.len())
-            if summary { parse_summary(mut p)? } else { let _ = parse_rule(mut p)? }
+    while !p.at(.Eof) {
+        p.item_starts.push(p.pos)
+        let first: u64 = if p.at(.KwPub) { 1 } else { 0 }
+        let is_summary: bool = p.at_word(first, "summary")
+        if is_summary || p.at_word(first, "rule") || (p.at_word(first, "check") && p.at_word(first + 1, "rule")) {
+            p.rule_slots.push(p.ast.decls.len())
+            if is_summary {
+                parse_summary(mut p)?
+            } else if parse_rule(mut p)? is .Some(law) && !formatting {
+                p.ast.decls.push(law)
+            }
             continue
         }
-        if summary {
-            parse_summary(mut p)?
-            continue
-        }
-        let decl = if is_rule {
-            match parse_rule(mut p)? { .Some(d) => d, .None => continue }
-        } else {
-            parse_top_decl(mut p)?
-        }
-        match decl {
-                TopDecl.Fn(fd) => {
-                    if fd.modifier == FnModifier.Fn && fd.ens_clauses.len > 0u32 {
-                        fail p_err_at(SyntaxCode.ExpectedToken, "Ordinary functions have no `ensures`; write `summary rule \"name\" for ${p.ast.idents[fd.name.to_u64()].name} { ... }` instead", p_prev(p))
-                    }
-                },
-                _ => {},
+        let decl = parse_top_decl(mut p)?
+        if decl is .Fn(f) && f.modifier == .Fn && f.ens_clauses.len > 0 {
+            let name: view str = p.ident(f.name)
+            fail SyntaxDiag.at(
+                .ExpectedToken,
+                "Ordinary functions have no `ensures`; write `summary rule \"name\" for ${name} { ... }` instead", p.prev().span(),
+            )
         }
         p.ast.decls.push(decl)
     }

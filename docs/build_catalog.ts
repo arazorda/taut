@@ -556,18 +556,19 @@ function parseIntrinsics(): ParsedIntrinsic[] {
     join(REPO_ROOT, "compiler/pkg/taut_core/src/intrinsics.blood"),
     "utf8",
   );
-  const countMatch = src.match(/pub const INTRINSIC_COUNT:\s*u64\s*=\s*(\d+)u64/);
+  const countMatch = src.match(/(?:pub const INTRINSIC_COUNT:\s*u64\s*=\s*(\d+)u64|const INTRINSICS:[^;]+;\s*(\d+)\])/);
   if (!countMatch) {
-    throw new Error("Could not find INTRINSIC_COUNT in intrinsics.blood");
+    throw new Error("Could not find INTRINSIC_COUNT or INTRINSICS table in intrinsics.blood");
   }
-  const expectedCount = Number(countMatch[1]);
+  const expectedCount = Number(countMatch[1] ?? countMatch[2]);
 
   const rows: ParsedIntrinsic[] = [];
-  const re =
-    /IntrinsicId\.([A-Za-z0-9_]+)\s*=>\s*mk_entry\(\s*id,\s*"([^"]*)",\s*"([^"]*)",\s*IntrinsicKind\.([A-Za-z]+),\s*(\d+)u32,\s*([^,]+),\s*(true|false),\s*TrustModel\.([A-Za-z]+),\s*(TrustTier\.[A-Za-z]+(?:\("[^"]*"\))?),\s*(true|false),\s*"([^"]*)",\s*"((?:[^"\\]|\\.)*)"\s*\)/g;
+  const contractOnlySet = new Set(["ArraySumBy", "ArrayPrefixSumBy", "SpecialUseLemma"]);
+  const tableRe =
+    /\(\.([A-Za-z0-9_]+),\s*"([^"]*)",\s*"([^"]*)",\s*\.([A-Za-z]+),\s*(\d+),\s*([^,]+),\s*(\.[A-Za-z]+(?:\("[^"]*"\))?),\s*(true|false),\s*"((?:[^"\\]|\\.)*)"\)/g;
 
   let m: RegExpExecArray | null;
-  while ((m = re.exec(src)) !== null) {
+  while ((m = tableRe.exec(src)) !== null) {
     rows.push({
       variant: m[1],
       module: m[2],
@@ -575,16 +576,16 @@ function parseIntrinsics(): ParsedIntrinsic[] {
       kind: m[4],
       arity: Number(m[5]),
       uses_flags: m[6].trim(),
-      contract_only: m[7] === "true",
-      trust_tier: m[9],
-      c99_supported: m[10] === "true",
-      doc: m[12].replace(/\\"/g, '"').replace(/\\\\/g, "\\"),
+      contract_only: contractOnlySet.has(m[1]),
+      trust_tier: `TrustTier${m[7]}`,
+      c99_supported: m[8] === "true",
+      doc: m[9].replace(/\\"/g, '"').replace(/\\\\/g, "\\"),
     });
   }
 
   if (rows.length !== expectedCount) {
     throw new Error(
-      `Intrinsic count mismatch: parsed ${rows.length}, expected INTRINSIC_COUNT=${expectedCount}`,
+      `Intrinsic count mismatch: parsed ${rows.length}, expected ${expectedCount}`,
     );
   }
   return rows;

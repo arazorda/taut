@@ -22,46 +22,16 @@
  *   node compiler/tests/diff_phase6b_c99.ts --bin <path-to-tautc>
  */
 
+import { check, flag, mkTmp, writeProjFile } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
-
-function parseArg(flag: string): string | null {
-  const idx = process.argv.indexOf(flag);
-  if (idx >= 0 && idx + 1 < process.argv.length) return process.argv[idx + 1];
-  return null;
-}
-
-const BIN = parseArg("--bin") ?? process.env.TAUTC_BIN ?? "";
+const BIN = flag("--bin") ?? process.env.TAUTC_BIN ?? "";
 if (!BIN || !existsSync(BIN)) {
   console.error("Usage: diff_phase6b_c99.ts --bin <path-to-tautc>");
   process.exit(2);
-}
-
-const runtimeLabel = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "bun" : "node";
-let checks = 0;
-function check(cond: unknown, msg: string): void {
-  checks++;
-  if (!cond) throw new Error(`ASSERT FAIL [${checks}]: ${msg}`);
-}
-
-const tempDirs: string[] = [];
-function makeTmp(prefix: string): string {
-  const d = mkdtempSync(join(tmpdir(), prefix));
-  tempDirs.push(d);
-  return d;
-}
-
-function writeProjFile(root: string, rel: string, content: string): string {
-  const full = join(root, rel);
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, content, "utf8");
-  return full;
 }
 
 function runBin(bin: string, args: string[], input?: string) {
@@ -212,19 +182,15 @@ async function importJsMod(projDir: string, jsOut: string, relMjs: string): Prom
   return await import(pathToFileURL(join(jsOut, relMjs)).href + `?t=${Date.now()}`);
 }
 
-async function runSuite(): Promise<void> {
-  try {
-    const tmp = makeTmp("taut_diff6b_c99_");
+const tmp = mkTmp("taut_diff6b_c99_");
 
-    // =========================================================================
-    // §1. Generic Structs + Generic Struct Invariants + Nested Generics
-    // =========================================================================
-    {
-      const dir = join(tmp, "gen_structs");
-      writeProjFile(
-        dir,
-        "src/GenStructs.tt",
-        `module GenStructs
+// §1. Generic Structs + Generic Struct Invariants + Nested Generics
+{
+  const dir = join(tmp, "gen_structs");
+  writeProjFile(
+    dir,
+    "src/GenStructs.tt",
+    `module GenStructs
 realm shared
 import Core.Array
 
@@ -249,71 +215,68 @@ pub export fn pair_spread(p: Pair(Int, Text), s: Text) -> Pair(Int, Text) = Pair
 pub export fn check_nonempty_int(b: NonEmptyBox(Int)) -> Int = Array.len(b.items)
 pub export fn check_nonempty_text(b: NonEmptyBox(Text)) -> Int = Array.len(b.items)
 `,
-      );
-      const outC = join(tmp, "gen_structs_c");
-      const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
-      check(bC.status === 0, `§1 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
-      const bins = compileSan(outC, "gen_structs");
-      const jsMod = await importJsMod(dir, join(tmp, "gen_structs_js"), "GenStructs.mjs");
+  );
+  const outC = join(tmp, "gen_structs_c");
+  const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
+  check(bC.status === 0, `§1 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
+  const bins = compileSan(outC, "gen_structs");
+  const jsMod = await importJsMod(dir, join(tmp, "gen_structs_js"), "GenStructs.mjs");
 
-      // Differential checks vs JS & taut_interp
-      const r1 = runNativeJson(bins.san, "GenStructs.swap_it", '[{"first":42,"second":"hello"}]');
-      check(r1.exit === 0 && r1.out?.ok === true, `§1 swap_it failed: ${r1.rawOut} ${r1.stderr}`);
-      assertNoLeak(r1, "§1 swap_it");
-      const j1 = unwrapJs(jsMod.swap_it({ first: 42, second: "hello" }), "§1 swap_it JS");
-      const i1 = runInterpJson(dir, "GenStructs.swap_it", [toTagged({ first: 42, second: "hello" }, { kind: "Struct", def: "GenStructs.Pair" })]);
-      check(JSON.stringify(normVal(r1.out.value)) === JSON.stringify(normVal(j1)), `§1 swap_it C99!=JS: c99=${JSON.stringify(r1.out.value)} js=${JSON.stringify(j1)}`);
-      check(JSON.stringify(normVal(r1.out.value)) === JSON.stringify(normVal(i1)), `§1 swap_it C99!=interp: c99=${JSON.stringify(r1.out.value)} interp=${JSON.stringify(i1)}`);
+  // Differential checks vs JS & taut_interp
+  const r1 = runNativeJson(bins.san, "GenStructs.swap_it", '[{"first":42,"second":"hello"}]');
+  check(r1.exit === 0 && r1.out?.ok === true, `§1 swap_it failed: ${r1.rawOut} ${r1.stderr}`);
+  assertNoLeak(r1, "§1 swap_it");
+  const j1 = unwrapJs(jsMod.swap_it({ first: 42, second: "hello" }), "§1 swap_it JS");
+  const i1 = runInterpJson(dir, "GenStructs.swap_it", [toTagged({ first: 42, second: "hello" }, { kind: "Struct", def: "GenStructs.Pair" })]);
+  check(JSON.stringify(normVal(r1.out.value)) === JSON.stringify(normVal(j1)), `§1 swap_it C99!=JS: c99=${JSON.stringify(r1.out.value)} js=${JSON.stringify(j1)}`);
+  check(JSON.stringify(normVal(r1.out.value)) === JSON.stringify(normVal(i1)), `§1 swap_it C99!=interp: c99=${JSON.stringify(r1.out.value)} interp=${JSON.stringify(i1)}`);
 
-      const r2 = runNativeJson(bins.san, "GenStructs.box_arr_sum", '[{"value":[10,20,30,40]}]');
-      check(r2.exit === 0 && r2.out?.value === 100, `§1 box_arr_sum expected 100: ${r2.rawOut}`);
-      assertNoLeak(r2, "§1 box_arr_sum");
-      check(unwrapJs(jsMod.box_arr_sum({ value: [10, 20, 30, 40] }), "§1 box_arr_sum JS") === 100, "§1 box_arr_sum JS");
-      check(runInterpJson(dir, "GenStructs.box_arr_sum", [toTagged({ value: [10, 20, 30, 40] }, { kind: "Struct", def: "GenStructs.Box" })]) === 100, "§1 box_arr_sum interp");
+  const r2 = runNativeJson(bins.san, "GenStructs.box_arr_sum", '[{"value":[10,20,30,40]}]');
+  check(r2.exit === 0 && r2.out?.value === 100, `§1 box_arr_sum expected 100: ${r2.rawOut}`);
+  assertNoLeak(r2, "§1 box_arr_sum");
+  check(unwrapJs(jsMod.box_arr_sum({ value: [10, 20, 30, 40] }), "§1 box_arr_sum JS") === 100, "§1 box_arr_sum JS");
+  check(runInterpJson(dir, "GenStructs.box_arr_sum", [toTagged({ value: [10, 20, 30, 40] }, { kind: "Struct", def: "GenStructs.Box" })]) === 100, "§1 box_arr_sum interp");
 
-      const r3 = runNativeJson(bins.san, "GenStructs.nested_make", '[5,"taut"]');
-      check(r3.exit === 0 && r3.out?.ok === true, `§1 nested_make failed: ${r3.rawOut}`);
-      assertNoLeak(r3, "§1 nested_make");
-      const j3 = unwrapJs(jsMod.nested_make(5, "taut"), "§1 nested_make JS");
-      const i3 = runInterpJson(dir, "GenStructs.nested_make", [toTagged(5), toTagged("taut")]);
-      check(JSON.stringify(normVal(r3.out.value)) === JSON.stringify(normVal(j3)), `§1 nested_make C99!=JS`);
-      check(JSON.stringify(normVal(r3.out.value)) === JSON.stringify(normVal(i3)), `§1 nested_make C99!=interp`);
+  const r3 = runNativeJson(bins.san, "GenStructs.nested_make", '[5,"taut"]');
+  check(r3.exit === 0 && r3.out?.ok === true, `§1 nested_make failed: ${r3.rawOut}`);
+  assertNoLeak(r3, "§1 nested_make");
+  const j3 = unwrapJs(jsMod.nested_make(5, "taut"), "§1 nested_make JS");
+  const i3 = runInterpJson(dir, "GenStructs.nested_make", [toTagged(5), toTagged("taut")]);
+  check(JSON.stringify(normVal(r3.out.value)) === JSON.stringify(normVal(j3)), `§1 nested_make C99!=JS`);
+  check(JSON.stringify(normVal(r3.out.value)) === JSON.stringify(normVal(i3)), `§1 nested_make C99!=interp`);
 
-      const r4a = runNativeJson(bins.san, "GenStructs.pair_eq", '[{"first":7,"second":"a"},{"first":7,"second":"a"}]');
-      const r4b = runNativeJson(bins.san, "GenStructs.pair_eq", '[{"first":7,"second":"a"},{"first":7,"second":"b"}]');
-      check(r4a.out?.value === true && r4b.out?.value === false, `§1 pair_eq mismatch`);
-      assertNoLeak(r4a, "§1 pair_eq true");
-      assertNoLeak(r4b, "§1 pair_eq false");
+  const r4a = runNativeJson(bins.san, "GenStructs.pair_eq", '[{"first":7,"second":"a"},{"first":7,"second":"a"}]');
+  const r4b = runNativeJson(bins.san, "GenStructs.pair_eq", '[{"first":7,"second":"a"},{"first":7,"second":"b"}]');
+  check(r4a.out?.value === true && r4b.out?.value === false, `§1 pair_eq mismatch`);
+  assertNoLeak(r4a, "§1 pair_eq true");
+  assertNoLeak(r4b, "§1 pair_eq false");
 
-      const r5 = runNativeJson(bins.san, "GenStructs.pair_spread", '[{"first":3,"second":"old"},"new"]');
-      check(r5.exit === 0 && r5.out?.value?.first === 3 && r5.out?.value?.second === "new", `§1 pair_spread mismatch: ${r5.rawOut}`);
-      assertNoLeak(r5, "§1 pair_spread");
+  const r5 = runNativeJson(bins.san, "GenStructs.pair_spread", '[{"first":3,"second":"old"},"new"]');
+  check(r5.exit === 0 && r5.out?.value?.first === 3 && r5.out?.value?.second === "new", `§1 pair_spread mismatch: ${r5.rawOut}`);
+  assertNoLeak(r5, "§1 pair_spread");
 
-      // Generic struct invariants on TWO distinct instantiations: NonEmptyBox(Int) & NonEmptyBox(Text)!
-      const r6ok = runNativeJson(bins.san, "GenStructs.check_nonempty_int", '[{"label":"nums","items":[1,2]}]');
-      check(r6ok.exit === 0 && r6ok.out?.value === 2, `§1 check_nonempty_int ok failed: ${r6ok.rawOut}`);
-      assertNoLeak(r6ok, "§1 check_nonempty_int ok");
-      const r6bad = runNativeJson(bins.w2, "GenStructs.check_nonempty_int", '[{"label":"nums","items":[]}]');
-      check(r6bad.exit !== 0 && r6bad.stderr.includes("StructInvariant"), `§1 check_nonempty_int empty must trap StructInvariant: ${r6bad.stderr}`);
+  // Generic struct invariants on TWO distinct instantiations: NonEmptyBox(Int) & NonEmptyBox(Text)!
+  const r6ok = runNativeJson(bins.san, "GenStructs.check_nonempty_int", '[{"label":"nums","items":[1,2]}]');
+  check(r6ok.exit === 0 && r6ok.out?.value === 2, `§1 check_nonempty_int ok failed: ${r6ok.rawOut}`);
+  assertNoLeak(r6ok, "§1 check_nonempty_int ok");
+  const r6bad = runNativeJson(bins.w2, "GenStructs.check_nonempty_int", '[{"label":"nums","items":[]}]');
+  check(r6bad.exit !== 0 && r6bad.stderr.includes("StructInvariant"), `§1 check_nonempty_int empty must trap StructInvariant: ${r6bad.stderr}`);
 
-      const r7ok = runNativeJson(bins.san, "GenStructs.check_nonempty_text", '[{"label":"strs","items":["a","b","c"]}]');
-      check(r7ok.exit === 0 && r7ok.out?.value === 3, `§1 check_nonempty_text ok failed: ${r7ok.rawOut}`);
-      assertNoLeak(r7ok, "§1 check_nonempty_text ok");
-      const r7bad = runNativeJson(bins.w2, "GenStructs.check_nonempty_text", '[{"label":"strs","items":[]}]');
-      check(r7bad.exit !== 0 && r7bad.stderr.includes("StructInvariant"), `§1 check_nonempty_text empty must trap StructInvariant: ${r7bad.stderr}`);
+  const r7ok = runNativeJson(bins.san, "GenStructs.check_nonempty_text", '[{"label":"strs","items":["a","b","c"]}]');
+  check(r7ok.exit === 0 && r7ok.out?.value === 3, `§1 check_nonempty_text ok failed: ${r7ok.rawOut}`);
+  assertNoLeak(r7ok, "§1 check_nonempty_text ok");
+  const r7bad = runNativeJson(bins.w2, "GenStructs.check_nonempty_text", '[{"label":"strs","items":[]}]');
+  check(r7bad.exit !== 0 && r7bad.stderr.includes("StructInvariant"), `§1 check_nonempty_text empty must trap StructInvariant: ${r7bad.stderr}`);
 
-      console.log(`  [§1] Generic structs, nested generics, invariants, spread, ==, JS/interp parity (${runtimeLabel}): OK`);
-    }
+}
 
-    // =========================================================================
-    // §2. Generic ADTs (`Opt(Int)`, `Opt(Opt(Int))`, `Either(Int, Text)`)
-    // =========================================================================
-    {
-      const dir = join(tmp, "gen_adts");
-      writeProjFile(
-        dir,
-        "src/GenAdts.tt",
-        `module GenAdts
+// §2. Generic ADTs (`Opt(Int)`, `Opt(Opt(Int))`, `Either(Int, Text)`)
+{
+  const dir = join(tmp, "gen_adts");
+  writeProjFile(
+    dir,
+    "src/GenAdts.tt",
+    `module GenAdts
 realm shared
 
 pub type Opt(a) = | None | Some(a)
@@ -343,63 +306,60 @@ pub export fn nested_opt_make(mode: Int, n: Int) -> Opt(Opt(Int)) =
 pub export fn flip_it(e: Either(Int, Text)) -> Either(Text, Int) = either_flip(e: e)
 pub export fn opt_eq(a: Opt(Opt(Text)), b: Opt(Opt(Text))) -> Bool = a == b
 `,
-      );
-      const outC = join(tmp, "gen_adts_c");
-      const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
-      check(bC.status === 0, `§2 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
-      const bins = compileSan(outC, "gen_adts");
-      const jsMod = await importJsMod(dir, join(tmp, "gen_adts_js"), "GenAdts.mjs");
+  );
+  const outC = join(tmp, "gen_adts_c");
+  const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
+  check(bC.status === 0, `§2 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
+  const bins = compileSan(outC, "gen_adts");
+  const jsMod = await importJsMod(dir, join(tmp, "gen_adts_js"), "GenAdts.mjs");
 
-      // Both {"tag":"Some","values":[42]} AND {"value":42,"tag":"Some"} (key-order independent!)
-      const o1 = runNativeJson(bins.san, "GenAdts.opt_int_or", '[{"tag":"Some","values":[42]},9]');
-      const o2 = runNativeJson(bins.san, "GenAdts.opt_int_or", '[{"value":42,"tag":"Some"},9]');
-      const o3 = runNativeJson(bins.san, "GenAdts.opt_int_or", '[{"tag":"None"},9]');
-      check(o1.out?.value === 42 && o2.out?.value === 42 && o3.out?.value === 9, `§2 opt_int_or mismatch`);
-      assertNoLeak(o1, "§2 opt_int_or some");
-      assertNoLeak(o2, "§2 opt_int_or key-order");
-      assertNoLeak(o3, "§2 opt_int_or none");
+  // Both {"tag":"Some","values":[42]} AND {"value":42,"tag":"Some"} (key-order independent!)
+  const o1 = runNativeJson(bins.san, "GenAdts.opt_int_or", '[{"tag":"Some","values":[42]},9]');
+  const o2 = runNativeJson(bins.san, "GenAdts.opt_int_or", '[{"value":42,"tag":"Some"},9]');
+  const o3 = runNativeJson(bins.san, "GenAdts.opt_int_or", '[{"tag":"None"},9]');
+  check(o1.out?.value === 42 && o2.out?.value === 42 && o3.out?.value === 9, `§2 opt_int_or mismatch`);
+  assertNoLeak(o1, "§2 opt_int_or some");
+  assertNoLeak(o2, "§2 opt_int_or key-order");
+  assertNoLeak(o3, "§2 opt_int_or none");
 
-      const ot1 = runNativeJson(bins.san, "GenAdts.opt_text_or", '[{"tag":"Some","values":["hi"]},"def"]');
-      const ot2 = runNativeJson(bins.san, "GenAdts.opt_text_or", '[{"tag":"None"},"def"]');
-      check(ot1.out?.value === "hi" && ot2.out?.value === "def", `§2 opt_text_or mismatch`);
-      assertNoLeak(ot1, "§2 opt_text_or some");
-      assertNoLeak(ot2, "§2 opt_text_or none");
+  const ot1 = runNativeJson(bins.san, "GenAdts.opt_text_or", '[{"tag":"Some","values":["hi"]},"def"]');
+  const ot2 = runNativeJson(bins.san, "GenAdts.opt_text_or", '[{"tag":"None"},"def"]');
+  check(ot1.out?.value === "hi" && ot2.out?.value === "def", `§2 opt_text_or mismatch`);
+  assertNoLeak(ot1, "§2 opt_text_or some");
+  assertNoLeak(ot2, "§2 opt_text_or none");
 
-      for (const [mode, n, want] of [[0, 7, -1], [1, 7, 0], [2, 99, 99]] as const) {
-        const mk = runNativeJson(bins.san, "GenAdts.nested_opt_make", `[${mode},${n}]`);
-        assertNoLeak(mk, `§2 nested_opt_make(${mode})`);
-        const jMk = unwrapJs(jsMod.nested_opt_make(mode, n), `§2 nested_opt_make(${mode}) JS`);
-        check(JSON.stringify(normVal(mk.out.value)) === JSON.stringify(normVal(jMk)), `§2 nested_opt_make(${mode}) C99!=JS`);
-        const rd = runNativeJson(bins.san, "GenAdts.nested_opt_read", `[${JSON.stringify(mk.out.value)}]`);
-        check(rd.out?.value === want, `§2 nested_opt_read(${mode}) expected ${want}: ${rd.rawOut}`);
-        assertNoLeak(rd, `§2 nested_opt_read(${mode})`);
-      }
+  for (const [mode, n, want] of [[0, 7, -1], [1, 7, 0], [2, 99, 99]] as const) {
+    const mk = runNativeJson(bins.san, "GenAdts.nested_opt_make", `[${mode},${n}]`);
+    assertNoLeak(mk, `§2 nested_opt_make(${mode})`);
+    const jMk = unwrapJs(jsMod.nested_opt_make(mode, n), `§2 nested_opt_make(${mode}) JS`);
+    check(JSON.stringify(normVal(mk.out.value)) === JSON.stringify(normVal(jMk)), `§2 nested_opt_make(${mode}) C99!=JS`);
+    const rd = runNativeJson(bins.san, "GenAdts.nested_opt_read", `[${JSON.stringify(mk.out.value)}]`);
+    check(rd.out?.value === want, `§2 nested_opt_read(${mode}) expected ${want}: ${rd.rawOut}`);
+    assertNoLeak(rd, `§2 nested_opt_read(${mode})`);
+  }
 
-      const fl1 = runNativeJson(bins.san, "GenAdts.flip_it", '[{"tag":"Left","values":[7]}]');
-      const fl2 = runNativeJson(bins.san, "GenAdts.flip_it", '[{"tag":"Right","values":["ok"]}]');
-      check(JSON.stringify(normVal(fl1.out.value)) === JSON.stringify(normVal(unwrapJs(jsMod.flip_it({ tag: "Left", value: 7 }), "§2 flip_it Left JS"))), `§2 flip_it Left C99!=JS`);
-      check(JSON.stringify(normVal(fl2.out.value)) === JSON.stringify(normVal(unwrapJs(jsMod.flip_it({ tag: "Right", value: "ok" }), "§2 flip_it Right JS"))), `§2 flip_it Right C99!=JS`);
-      assertNoLeak(fl1, "§2 flip_it Left");
-      assertNoLeak(fl2, "§2 flip_it Right");
+  const fl1 = runNativeJson(bins.san, "GenAdts.flip_it", '[{"tag":"Left","values":[7]}]');
+  const fl2 = runNativeJson(bins.san, "GenAdts.flip_it", '[{"tag":"Right","values":["ok"]}]');
+  check(JSON.stringify(normVal(fl1.out.value)) === JSON.stringify(normVal(unwrapJs(jsMod.flip_it({ tag: "Left", value: 7 }), "§2 flip_it Left JS"))), `§2 flip_it Left C99!=JS`);
+  check(JSON.stringify(normVal(fl2.out.value)) === JSON.stringify(normVal(unwrapJs(jsMod.flip_it({ tag: "Right", value: "ok" }), "§2 flip_it Right JS"))), `§2 flip_it Right C99!=JS`);
+  assertNoLeak(fl1, "§2 flip_it Left");
+  assertNoLeak(fl2, "§2 flip_it Right");
 
-      const oeq1 = runNativeJson(bins.san, "GenAdts.opt_eq", '[{"tag":"Some","values":[{"tag":"Some","values":["x"]}]},{"tag":"Some","values":[{"tag":"Some","values":["x"]}]}]');
-      const oeq2 = runNativeJson(bins.san, "GenAdts.opt_eq", '[{"tag":"Some","values":[{"tag":"Some","values":["x"]}]},{"tag":"Some","values":[{"tag":"None"}]}]');
-      check(oeq1.out?.value === true && oeq2.out?.value === false, `§2 opt_eq mismatch`);
-      assertNoLeak(oeq1, "§2 opt_eq true");
-      assertNoLeak(oeq2, "§2 opt_eq false");
+  const oeq1 = runNativeJson(bins.san, "GenAdts.opt_eq", '[{"tag":"Some","values":[{"tag":"Some","values":["x"]}]},{"tag":"Some","values":[{"tag":"Some","values":["x"]}]}]');
+  const oeq2 = runNativeJson(bins.san, "GenAdts.opt_eq", '[{"tag":"Some","values":[{"tag":"Some","values":["x"]}]},{"tag":"Some","values":[{"tag":"None"}]}]');
+  check(oeq1.out?.value === true && oeq2.out?.value === false, `§2 opt_eq mismatch`);
+  assertNoLeak(oeq1, "§2 opt_eq true");
+  assertNoLeak(oeq2, "§2 opt_eq false");
 
-      console.log(`  [§2] Generic ADTs (Opt, Opt(Opt), Either), generic fns, JSON round-trip, == (${runtimeLabel}): OK`);
-    }
+}
 
-    // =========================================================================
-    // §3. Recursive ADTs (`List(Int)` & `List(Text)`) — sum, map, length, reverse, ==
-    // =========================================================================
-    {
-      const dir = join(tmp, "rec_list");
-      writeProjFile(
-        dir,
-        "src/RecList.tt",
-        `module RecList
+// §3. Recursive ADTs (`List(Int)` & `List(Text)`) — sum, map, length, reverse, ==
+{
+  const dir = join(tmp, "rec_list");
+  writeProjFile(
+    dir,
+    "src/RecList.tt",
+    `module RecList
 realm shared
 
 pub type List(a) =
@@ -456,76 +416,69 @@ pub export fn shared_tail_sum(n: Int) -> Int = {
   sum_acc(xs: a, acc: 0) + sum_acc(xs: b, acc: 0)
 }
 `,
-      );
-      const outC = join(tmp, "rec_list_c");
-      const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
-      check(bC.status === 0, `§3 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
-      const bins = compileSan(outC, "rec_list");
-      const jsMod = await importJsMod(dir, join(tmp, "rec_list_js"), "RecList.mjs");
+  );
+  const outC = join(tmp, "rec_list_c");
+  const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
+  check(bC.status === 0, `§3 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
+  const bins = compileSan(outC, "rec_list");
+  const jsMod = await importJsMod(dir, join(tmp, "rec_list_js"), "RecList.mjs");
 
-      const list123 = '{"tag":"Cons","head":1,"tail":{"tag":"Cons","head":2,"tail":{"tag":"Cons","head":3,"tail":{"tag":"Nil"}}}}';
-      const listStr = '{"tag":"Cons","head":"a","tail":{"tag":"Cons","head":"bc","tail":{"tag":"Nil"}}}';
+  const list123 = '{"tag":"Cons","head":1,"tail":{"tag":"Cons","head":2,"tail":{"tag":"Cons","head":3,"tail":{"tag":"Nil"}}}}';
+  const listStr = '{"tag":"Cons","head":"a","tail":{"tag":"Cons","head":"bc","tail":{"tag":"Nil"}}}';
 
-      const rLen = runNativeJson(bins.san, "RecList.list_len_int", `[${list123}]`);
-      const rLenT = runNativeJson(bins.san, "RecList.list_len_text", `[${listStr}]`);
-      const rSum = runNativeJson(bins.san, "RecList.list_sum", `[${list123}]`);
-      const rMap = runNativeJson(bins.san, "RecList.list_map_add", `[${list123},10]`);
-      check(rLen.out?.value === 3 && rLenT.out?.value === 2 && rSum.out?.value === 6, `§3 list ops mismatch`);
-      assertNoLeak(rLen, "§3 list_len_int");
-      assertNoLeak(rLenT, "§3 list_len_text");
-      assertNoLeak(rSum, "§3 list_sum");
-      assertNoLeak(rMap, "§3 list_map_add");
+  const rLen = runNativeJson(bins.san, "RecList.list_len_int", `[${list123}]`);
+  const rLenT = runNativeJson(bins.san, "RecList.list_len_text", `[${listStr}]`);
+  const rSum = runNativeJson(bins.san, "RecList.list_sum", `[${list123}]`);
+  const rMap = runNativeJson(bins.san, "RecList.list_map_add", `[${list123},10]`);
+  check(rLen.out?.value === 3 && rLenT.out?.value === 2 && rSum.out?.value === 6, `§3 list ops mismatch`);
+  assertNoLeak(rLen, "§3 list_len_int");
+  assertNoLeak(rLenT, "§3 list_len_text");
+  assertNoLeak(rSum, "§3 list_sum");
+  assertNoLeak(rMap, "§3 list_map_add");
 
-      // Differential parity vs JS and interp!
-      const jsList123 = JSON.parse(list123);
-      check(JSON.stringify(normVal(rMap.out.value)) === JSON.stringify(normVal(unwrapJs(jsMod.list_map_add(jsList123, 10), "§3 list_map_add JS"))), `§3 list_map_add C99!=JS`);
-      check(JSON.stringify(normVal(rMap.out.value)) === JSON.stringify(normVal(runInterpJson(dir, "RecList.list_map_add", [toTagged(jsList123, { kind: "Variant", owner: "RecList.List" }), toTagged(10)]))), `§3 list_map_add C99!=interp`);
+  // Differential parity vs JS and interp!
+  const jsList123 = JSON.parse(list123);
+  check(JSON.stringify(normVal(rMap.out.value)) === JSON.stringify(normVal(unwrapJs(jsMod.list_map_add(jsList123, 10), "§3 list_map_add JS"))), `§3 list_map_add C99!=JS`);
+  check(JSON.stringify(normVal(rMap.out.value)) === JSON.stringify(normVal(runInterpJson(dir, "RecList.list_map_add", [toTagged(jsList123, { kind: "Variant", owner: "RecList.List" }), toTagged(10)]))), `§3 list_map_add C99!=interp`);
 
-      const rEq1 = runNativeJson(bins.san, "RecList.list_eq_int", `[${list123},${list123}]`);
-      const rEq2 = runNativeJson(bins.san, "RecList.list_eq_int", `[${list123},{"tag":"Nil"}]`);
-      const rEqT = runNativeJson(bins.san, "RecList.list_eq_text", `[${listStr},${listStr}]`);
-      check(rEq1.out?.value === true && rEq2.out?.value === false && rEqT.out?.value === true, `§3 list_eq mismatch`);
-      assertNoLeak(rEq1, "§3 list_eq_int true");
-      assertNoLeak(rEq2, "§3 list_eq_int false");
-      assertNoLeak(rEqT, "§3 list_eq_text true");
+  const rEq1 = runNativeJson(bins.san, "RecList.list_eq_int", `[${list123},${list123}]`);
+  const rEq2 = runNativeJson(bins.san, "RecList.list_eq_int", `[${list123},{"tag":"Nil"}]`);
+  const rEqT = runNativeJson(bins.san, "RecList.list_eq_text", `[${listStr},${listStr}]`);
+  check(rEq1.out?.value === true && rEq2.out?.value === false && rEqT.out?.value === true, `§3 list_eq mismatch`);
+  assertNoLeak(rEq1, "§3 list_eq_int true");
+  assertNoLeak(rEq2, "§3 list_eq_int false");
+  assertNoLeak(rEqT, "§3 list_eq_text true");
 
-      const rSh = runNativeJson(bins.san, "RecList.shared_tail_sum", "[10]");
-      // 2 * (1..10 = 55) + 100 + 200 = 410
-      check(rSh.out?.value === 410 && unwrapJs(jsMod.shared_tail_sum(10), "§3 shared_tail_sum JS") === 410, `§3 shared_tail_sum expected 410: ${rSh.rawOut}`);
-      assertNoLeak(rSh, "§3 shared_tail_sum");
+  const rSh = runNativeJson(bins.san, "RecList.shared_tail_sum", "[10]");
+  // 2 * (1..10 = 55) + 100 + 200 = 410
+  check(rSh.out?.value === 410 && unwrapJs(jsMod.shared_tail_sum(10), "§3 shared_tail_sum JS") === 410, `§3 shared_tail_sum expected 410: ${rSh.rawOut}`);
+  assertNoLeak(rSh, "§3 shared_tail_sum");
 
-      console.log(`  [§3] Recursive ADTs (List(Int) & List(Text), generic fns, shared DAG, ==, JS/interp parity, ${runtimeLabel}): OK`);
+  // §5a. DEEP DROP STRESS TEST: 250,000-element List(Int) + 100,000-element List(Text)!
+  // 250,000 elements built, iteratively compared with ==, summed, and iteratively dropped under ASan/UBSan!
+  const r250kSan = runNativeJson(bins.san, "RecList.build_and_sum", "[250000]");
+  const expectedSum250k = (250000 * 250001) / 2; // 31250125000
+  check(r250kSan.exit === 0 && r250kSan.out?.ok === true && r250kSan.out.value === expectedSum250k, `§5a 250k List(Int) ASan/UBSan failed: exit=${r250kSan.exit} sig=${r250kSan.signal} out=${r250kSan.rawOut} err=${r250kSan.stderr}`);
+  assertNoLeak(r250kSan, "§5a 250k List(Int)");
+  check(r250kSan.rc!.allocs === 500000 && r250kSan.rc!.frees === 500000, `§5a expected 500,000 allocs/frees for 2x250k lists: ${JSON.stringify(r250kSan.rc)}`);
 
-      // =======================================================================
-      // §5a. DEEP DROP STRESS TEST: 250,000-element List(Int) + 100,000-element List(Text)!
-      // =======================================================================
-      // 250,000 elements built, iteratively compared with ==, summed, and iteratively dropped under ASan/UBSan!
-      const r250kSan = runNativeJson(bins.san, "RecList.build_and_sum", "[250000]");
-      const expectedSum250k = (250000 * 250001) / 2; // 31250125000
-      check(r250kSan.exit === 0 && r250kSan.out?.ok === true && r250kSan.out.value === expectedSum250k, `§5a 250k List(Int) ASan/UBSan failed: exit=${r250kSan.exit} sig=${r250kSan.signal} out=${r250kSan.rawOut} err=${r250kSan.stderr}`);
-      assertNoLeak(r250kSan, "§5a 250k List(Int)");
-      check(r250kSan.rc!.allocs === 500000 && r250kSan.rc!.frees === 500000, `§5a expected 500,000 allocs/frees for 2x250k lists: ${JSON.stringify(r250kSan.rc)}`);
+  const r250kO2 = runNativeJson(bins.w2, "RecList.build_and_sum", "[300000]");
+  check(r250kO2.exit === 0 && r250kO2.out?.value === (300000 * 300001) / 2, `§5a 300k List(Int) -O2 failed: ${r250kO2.rawOut} ${r250kO2.stderr}`);
 
-      const r250kO2 = runNativeJson(bins.w2, "RecList.build_and_sum", "[300000]");
-      check(r250kO2.exit === 0 && r250kO2.out?.value === (300000 * 300001) / 2, `§5a 300k List(Int) -O2 failed: ${r250kO2.rawOut} ${r250kO2.stderr}`);
+  const r100kTxt = runNativeJson(bins.san, "RecList.build_text_and_len", '[100000,"item"]');
+  check(r100kTxt.exit === 0 && r100kTxt.out?.value === 100000, `§5a 100k List(Text) ASan/UBSan failed: ${r100kTxt.rawOut} ${r100kTxt.stderr}`);
+  assertNoLeak(r100kTxt, "§5a 100k List(Text)");
 
-      const r100kTxt = runNativeJson(bins.san, "RecList.build_text_and_len", '[100000,"item"]');
-      check(r100kTxt.exit === 0 && r100kTxt.out?.value === 100000, `§5a 100k List(Text) ASan/UBSan failed: ${r100kTxt.rawOut} ${r100kTxt.stderr}`);
-      assertNoLeak(r100kTxt, "§5a 100k List(Text)");
+}
 
-      console.log(`  [§5a] Deep drop stress (250k List(Int) ASan/UBSan + 300k -O2 + 100k List(Text) ASan/UBSan, 0 stack overflow, 0 leaks, ${runtimeLabel}): OK`);
-    }
-
-    // =========================================================================
-    // §4 + §5b. Balanced `Tree(k, v)` (`where k: Ord`) at (Int, Text) & (Text, Int)
-    //           + Deep Multi-Child Tree Iterative Drop Stress (worklist spill > 64!)
-    // =========================================================================
-    {
-      const dir = join(tmp, "rec_tree");
-      writeProjFile(
-        dir,
-        "src/RecTree.tt",
-        `module RecTree
+// §4 + §5b. Balanced `Tree(k, v)` (`where k: Ord`) at (Int, Text) & (Text, Int)
+//           + Deep Multi-Child Tree Iterative Drop Stress (worklist spill > 64!)
+{
+  const dir = join(tmp, "rec_tree");
+  writeProjFile(
+    dir,
+    "src/RecTree.tt",
+    `module RecTree
 realm shared
 
 pub type Opt(a) = | None | Some(a)
@@ -647,58 +600,55 @@ pub export fn stress_zigzag_tree(n: Int) -> Int = {
   if same { t_size(t: t1) } else { -1 }
 }
 `,
-      );
-      const outC = join(tmp, "rec_tree_c");
-      const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
-      check(bC.status === 0, `§4 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
-      const bins = compileSan(outC, "rec_tree");
-      const jsMod = await importJsMod(dir, join(tmp, "rec_tree_js"), "RecTree.mjs");
+  );
+  const outC = join(tmp, "rec_tree_c");
+  const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
+  check(bC.status === 0, `§4 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
+  const bins = compileSan(outC, "rec_tree");
+  const jsMod = await importJsMod(dir, join(tmp, "rec_tree_js"), "RecTree.mjs");
 
-      for (const q of [2, 8, 99]) {
-        const r = runNativeJson(bins.san, "RecTree.int_tree_demo", `[${q}]`);
-        assertNoLeak(r, `§4 int_tree_demo(${q})`);
-        const j = unwrapJs(jsMod.int_tree_demo(q), `§4 int_tree_demo(${q}) JS`);
-        const i = runInterpJson(dir, "RecTree.int_tree_demo", [toTagged(q)]);
-        check(JSON.stringify(normVal(r.out.value)) === JSON.stringify(normVal(j)), `§4 int_tree_demo(${q}) C99!=JS`);
-        check(JSON.stringify(normVal(r.out.value)) === JSON.stringify(normVal(i)), `§4 int_tree_demo(${q}) C99!=interp`);
-      }
+  for (const q of [2, 8, 99]) {
+    const r = runNativeJson(bins.san, "RecTree.int_tree_demo", `[${q}]`);
+    assertNoLeak(r, `§4 int_tree_demo(${q})`);
+    const j = unwrapJs(jsMod.int_tree_demo(q), `§4 int_tree_demo(${q}) JS`);
+    const i = runInterpJson(dir, "RecTree.int_tree_demo", [toTagged(q)]);
+    check(JSON.stringify(normVal(r.out.value)) === JSON.stringify(normVal(j)), `§4 int_tree_demo(${q}) C99!=JS`);
+    check(JSON.stringify(normVal(r.out.value)) === JSON.stringify(normVal(i)), `§4 int_tree_demo(${q}) C99!=interp`);
+  }
 
-      for (const q of ["alpha", "gamma", "omega"]) {
-        const r = runNativeJson(bins.san, "RecTree.text_tree_demo", `[${JSON.stringify(q)}]`);
-        assertNoLeak(r, `§4 text_tree_demo(${q})`);
-        const j = unwrapJs(jsMod.text_tree_demo(q), `§4 text_tree_demo(${q}) JS`);
-        const i = runInterpJson(dir, "RecTree.text_tree_demo", [toTagged(q)]);
-        check(JSON.stringify(normVal(r.out.value)) === JSON.stringify(normVal(j)), `§4 text_tree_demo(${q}) C99!=JS`);
-        check(JSON.stringify(normVal(r.out.value)) === JSON.stringify(normVal(i)), `§4 text_tree_demo(${q}) C99!=interp`);
-      }
+  for (const q of ["alpha", "gamma", "omega"]) {
+    const r = runNativeJson(bins.san, "RecTree.text_tree_demo", `[${JSON.stringify(q)}]`);
+    assertNoLeak(r, `§4 text_tree_demo(${q})`);
+    const j = unwrapJs(jsMod.text_tree_demo(q), `§4 text_tree_demo(${q}) JS`);
+    const i = runInterpJson(dir, "RecTree.text_tree_demo", [toTagged(q)]);
+    check(JSON.stringify(normVal(r.out.value)) === JSON.stringify(normVal(j)), `§4 text_tree_demo(${q}) C99!=JS`);
+    check(JSON.stringify(normVal(r.out.value)) === JSON.stringify(normVal(i)), `§4 text_tree_demo(${q}) C99!=interp`);
+  }
 
-      const eqT = runNativeJson(bins.san, "RecTree.tree_eq_demo", "[true]");
-      const eqF = runNativeJson(bins.san, "RecTree.tree_eq_demo", "[false]");
-      check(eqT.out?.value === true && eqF.out?.value === false, `§4 tree_eq_demo mismatch`);
-      assertNoLeak(eqT, "§4 tree_eq_demo true");
-      assertNoLeak(eqF, "§4 tree_eq_demo false");
+  const eqT = runNativeJson(bins.san, "RecTree.tree_eq_demo", "[true]");
+  const eqF = runNativeJson(bins.san, "RecTree.tree_eq_demo", "[false]");
+  check(eqT.out?.value === true && eqF.out?.value === false, `§4 tree_eq_demo mismatch`);
+  assertNoLeak(eqT, "§4 tree_eq_demo true");
+  assertNoLeak(eqF, "§4 tree_eq_demo false");
 
-      // §5b Stress balanced tree (2,000 inserts) + deep 50,000-level zig-zag tree (100,000 nodes -> spills worklist beyond 64!)
-      const rBal = runNativeJson(bins.san, "RecTree.stress_balanced_tree", "[2000]");
-      check(rBal.exit === 0 && rBal.out?.value === 2000, `§5b stress_balanced_tree(2000) failed: ${rBal.rawOut} ${rBal.stderr}`);
-      assertNoLeak(rBal, "§5b stress_balanced_tree(2000)");
+  // §5b Stress balanced tree (2,000 inserts) + deep 50,000-level zig-zag tree (100,000 nodes -> spills worklist beyond 64!)
+  const rBal = runNativeJson(bins.san, "RecTree.stress_balanced_tree", "[2000]");
+  check(rBal.exit === 0 && rBal.out?.value === 2000, `§5b stress_balanced_tree(2000) failed: ${rBal.rawOut} ${rBal.stderr}`);
+  assertNoLeak(rBal, "§5b stress_balanced_tree(2000)");
 
-      const rZig = runNativeJson(bins.san, "RecTree.stress_zigzag_tree", "[50000]");
-      check(rZig.exit === 0 && rZig.out?.value === 100000, `§5b stress_zigzag_tree(50000) failed: exit=${rZig.exit} sig=${rZig.signal} out=${rZig.rawOut} err=${rZig.stderr}`);
-      assertNoLeak(rZig, "§5b stress_zigzag_tree(50000)");
+  const rZig = runNativeJson(bins.san, "RecTree.stress_zigzag_tree", "[50000]");
+  check(rZig.exit === 0 && rZig.out?.value === 100000, `§5b stress_zigzag_tree(50000) failed: exit=${rZig.exit} sig=${rZig.signal} out=${rZig.rawOut} err=${rZig.stderr}`);
+  assertNoLeak(rZig, "§5b stress_zigzag_tree(50000)");
 
-      console.log(`  [§4+§5b] Balanced Tree(Int,Text) & Tree(Text,Int) + 100k-node zig-zag tree iterative drop/eq worklist spill (0 leaks, ${runtimeLabel}): OK`);
-    }
+}
 
-    // =========================================================================
-    // §6. `Array.set` Parity + Shared COW vs Unique Perceus Reuse + OOB Trap
-    // =========================================================================
-    {
-      const dir = join(tmp, "arr_set");
-      writeProjFile(
-        dir,
-        "src/ArrSet.tt",
-        `module ArrSet
+// §6. `Array.set` Parity + Shared COW vs Unique Perceus Reuse + OOB Trap
+{
+  const dir = join(tmp, "arr_set");
+  writeProjFile(
+    dir,
+    "src/ArrSet.tt",
+    `module ArrSet
 realm shared
 import Core.Array
 
@@ -728,57 +678,54 @@ pub export fn set_generic_struct(xs: Array(Pair(Int, Text)), idx: Int, v: Pair(I
 pub export fn set_rec_list(xs: Array(List(Int)), idx: Int, h: Int) -> Array(List(Int)) =
   Array.set(xs, idx, value: List.Cons { head: h, tail: List.Nil })
 `,
-      );
-      const outC = join(tmp, "arr_set_c");
-      const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
-      check(bC.status === 0, `§6 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
-      const bins = compileSan(outC, "arr_set");
-      const jsMod = await importJsMod(dir, join(tmp, "arr_set_js"), "ArrSet.mjs");
+  );
+  const outC = join(tmp, "arr_set_c");
+  const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
+  check(bC.status === 0, `§6 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
+  const bins = compileSan(outC, "arr_set");
+  const jsMod = await importJsMod(dir, join(tmp, "arr_set_js"), "ArrSet.mjs");
 
-      const s1 = runNativeJson(bins.san, "ArrSet.set_int", "[[10,20,30],1,99]");
-      check(JSON.stringify(s1.out?.value) === "[10,99,30]", `§6 set_int mismatch: ${s1.rawOut}`);
-      check(JSON.stringify(unwrapJs(jsMod.set_int([10, 20, 30], 1, 99), "§6 set_int JS")) === "[10,99,30]", "§6 set_int JS");
-      check(JSON.stringify(runInterpJson(dir, "ArrSet.set_int", [toTagged([10, 20, 30]), toTagged(1), toTagged(99)])) === "[10,99,30]", "§6 set_int interp");
-      assertNoLeak(s1, "§6 set_int");
+  const s1 = runNativeJson(bins.san, "ArrSet.set_int", "[[10,20,30],1,99]");
+  check(JSON.stringify(s1.out?.value) === "[10,99,30]", `§6 set_int mismatch: ${s1.rawOut}`);
+  check(JSON.stringify(unwrapJs(jsMod.set_int([10, 20, 30], 1, 99), "§6 set_int JS")) === "[10,99,30]", "§6 set_int JS");
+  check(JSON.stringify(runInterpJson(dir, "ArrSet.set_int", [toTagged([10, 20, 30]), toTagged(1), toTagged(99)])) === "[10,99,30]", "§6 set_int interp");
+  assertNoLeak(s1, "§6 set_int");
 
-      const s2 = runNativeJson(bins.san, "ArrSet.set_text_pipe", '[["a","b","c"],2,"z"]');
-      check(JSON.stringify(s2.out?.value) === '["a","b","z!"]', `§6 set_text_pipe mismatch: ${s2.rawOut}`);
-      check(JSON.stringify(unwrapJs(jsMod.set_text_pipe(["a", "b", "c"], 2, "z"), "§6 set_text_pipe JS")) === '["a","b","z!"]', "§6 set_text_pipe JS");
-      assertNoLeak(s2, "§6 set_text_pipe");
+  const s2 = runNativeJson(bins.san, "ArrSet.set_text_pipe", '[["a","b","c"],2,"z"]');
+  check(JSON.stringify(s2.out?.value) === '["a","b","z!"]', `§6 set_text_pipe mismatch: ${s2.rawOut}`);
+  check(JSON.stringify(unwrapJs(jsMod.set_text_pipe(["a", "b", "c"], 2, "z"), "§6 set_text_pipe JS")) === '["a","b","z!"]', "§6 set_text_pipe JS");
+  assertNoLeak(s2, "§6 set_text_pipe");
 
-      const s3 = runNativeJson(bins.san, "ArrSet.set_cow_preserves_orig", '[["a","b"],0,"X"]');
-      check(JSON.stringify(s3.out?.value) === '[["a","b"],["X","b"]]', `§6 set_cow_preserves_orig mismatch: ${s3.rawOut}`);
-      assertNoLeak(s3, "§6 set_cow_preserves_orig");
+  const s3 = runNativeJson(bins.san, "ArrSet.set_cow_preserves_orig", '[["a","b"],0,"X"]');
+  check(JSON.stringify(s3.out?.value) === '[["a","b"],["X","b"]]', `§6 set_cow_preserves_orig mismatch: ${s3.rawOut}`);
+  assertNoLeak(s3, "§6 set_cow_preserves_orig");
 
-      const s4 = runNativeJson(bins.san, "ArrSet.set_unique_reuse", "[50]");
-      check(JSON.stringify(s4.out?.value) === "[1,50,51]", `§6 set_unique_reuse mismatch: ${s4.rawOut}`);
-      assertNoLeak(s4, "§6 set_unique_reuse");
-      check(s4.rc!.reuses > 0, `§6 set_unique_reuse expected Perceus reuses > 0: ${JSON.stringify(s4.rc)}`);
+  const s4 = runNativeJson(bins.san, "ArrSet.set_unique_reuse", "[50]");
+  check(JSON.stringify(s4.out?.value) === "[1,50,51]", `§6 set_unique_reuse mismatch: ${s4.rawOut}`);
+  assertNoLeak(s4, "§6 set_unique_reuse");
+  check(s4.rc!.reuses > 0, `§6 set_unique_reuse expected Perceus reuses > 0: ${JSON.stringify(s4.rc)}`);
 
-      const s5 = runNativeJson(bins.san, "ArrSet.set_generic_struct", '[[{"first":1,"second":"a"},{"first":2,"second":"b"}],0,{"first":9,"second":"z"}]');
-      check(s5.exit === 0 && s5.out?.value?.[0]?.first === 9 && s5.out?.value?.[1]?.second === "b", `§6 set_generic_struct mismatch: ${s5.rawOut}`);
-      assertNoLeak(s5, "§6 set_generic_struct");
+  const s5 = runNativeJson(bins.san, "ArrSet.set_generic_struct", '[[{"first":1,"second":"a"},{"first":2,"second":"b"}],0,{"first":9,"second":"z"}]');
+  check(s5.exit === 0 && s5.out?.value?.[0]?.first === 9 && s5.out?.value?.[1]?.second === "b", `§6 set_generic_struct mismatch: ${s5.rawOut}`);
+  assertNoLeak(s5, "§6 set_generic_struct");
 
-      const s6 = runNativeJson(bins.san, "ArrSet.set_rec_list", '[[{"tag":"Nil"}],0,77]');
-      check(s6.exit === 0 && s6.out?.value?.[0]?.head === 77, `§6 set_rec_list mismatch: ${s6.rawOut}`);
-      assertNoLeak(s6, "§6 set_rec_list");
+  const s6 = runNativeJson(bins.san, "ArrSet.set_rec_list", '[[{"tag":"Nil"}],0,77]');
+  check(s6.exit === 0 && s6.out?.value?.[0]?.head === 77, `§6 set_rec_list mismatch: ${s6.rawOut}`);
+  assertNoLeak(s6, "§6 set_rec_list");
 
-      // Out-of-bounds traps ArrayBounds
-      const sOob = runNativeJson(bins.w2, "ArrSet.set_int", "[[1,2],5,9]");
-      check(sOob.exit !== 0 && sOob.stderr.includes("ArrayBounds"), `§6 set_int OOB must trap ArrayBounds: ${sOob.stderr}`);
+  // Out-of-bounds traps ArrayBounds
+  const sOob = runNativeJson(bins.w2, "ArrSet.set_int", "[[1,2],5,9]");
+  check(sOob.exit !== 0 && sOob.stderr.includes("ArrayBounds"), `§6 set_int OOB must trap ArrayBounds: ${sOob.stderr}`);
 
-      console.log(`  [§6] Array.set parity (Int, Text pipe, COW, Perceus reuse, generic struct, rec list, OOB trap, ${runtimeLabel}): OK`);
-    }
+}
 
-    // =========================================================================
-    // §7. Mutually Recursive ADTs + Recursive Struct w/ Invariant + Deep List(Pos) Domain Check
-    // =========================================================================
-    {
-      const dir = join(tmp, "mut_rec");
-      writeProjFile(
-        dir,
-        "src/MutRec.tt",
-        `module MutRec
+// §7. Mutually Recursive ADTs + Recursive Struct w/ Invariant + Deep List(Pos) Domain Check
+{
+  const dir = join(tmp, "mut_rec");
+  writeProjFile(
+    dir,
+    "src/MutRec.tt",
+    `module MutRec
 realm shared
 import Core.Array
 
@@ -807,55 +754,52 @@ pub export fn sum_pos_list(xs: List(Pos)) -> Int = match xs {
   Cons { head: _, tail } => 1 + sum_pos_list(xs: tail),
 }
 `,
-      );
-      const outC = join(tmp, "mut_rec_c");
-      const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
-      check(bC.status === 0, `§7 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
-      const bins = compileSan(outC, "mut_rec");
+  );
+  const outC = join(tmp, "mut_rec_c");
+  const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
+  check(bC.status === 0, `§7 build --native failed:\n${bC.stdout}\n${bC.stderr}`);
+  const bins = compileSan(outC, "mut_rec");
 
-      const r4 = runNativeJson(bins.san, "MutRec.mk_four", "[]");
-      assertNoLeak(r4, "§7 mk_four");
-      const ev4 = runNativeJson(bins.san, "MutRec.eval_even", `[${JSON.stringify(r4.out.value)}]`);
-      check(ev4.exit === 0 && ev4.out?.value === 4, `§7 eval_even(mk_four()) expected 4: ${ev4.rawOut}`);
-      assertNoLeak(ev4, "§7 eval_even");
+  const r4 = runNativeJson(bins.san, "MutRec.mk_four", "[]");
+  assertNoLeak(r4, "§7 mk_four");
+  const ev4 = runNativeJson(bins.san, "MutRec.eval_even", `[${JSON.stringify(r4.out.value)}]`);
+  check(ev4.exit === 0 && ev4.out?.value === 4, `§7 eval_even(mk_four()) expected 4: ${ev4.rawOut}`);
+  assertNoLeak(ev4, "§7 eval_even");
 
-      const rcOk = runNativeJson(bins.san, "MutRec.rose_count", '[{"label":"r","kids":[{"label":"a","kids":[]},{"label":"b","kids":[{"label":"c","kids":[]}]}]}]');
-      check(rcOk.exit === 0 && rcOk.out?.value === 4, `§7 rose_count expected 4: ${rcOk.rawOut}`);
-      assertNoLeak(rcOk, "§7 rose_count");
+  const rcOk = runNativeJson(bins.san, "MutRec.rose_count", '[{"label":"r","kids":[{"label":"a","kids":[]},{"label":"b","kids":[{"label":"c","kids":[]}]}]}]');
+  check(rcOk.exit === 0 && rcOk.out?.value === 4, `§7 rose_count expected 4: ${rcOk.rawOut}`);
+  assertNoLeak(rcOk, "§7 rose_count");
 
-      // Hostile Rose invariant violation (5 kids > 4) must trap StructInvariant!
-      const rcBad = runNativeJson(bins.w2, "MutRec.rose_count", '[{"label":"r","kids":[{"label":"1","kids":[]},{"label":"2","kids":[]},{"label":"3","kids":[]},{"label":"4","kids":[]},{"label":"5","kids":[]}]}]');
-      check(rcBad.exit !== 0 && rcBad.stderr.includes("StructInvariant"), `§7 rose_count 5 kids must trap StructInvariant: ${rcBad.stderr}`);
+  // Hostile Rose invariant violation (5 kids > 4) must trap StructInvariant!
+  const rcBad = runNativeJson(bins.w2, "MutRec.rose_count", '[{"label":"r","kids":[{"label":"1","kids":[]},{"label":"2","kids":[]},{"label":"3","kids":[]},{"label":"4","kids":[]},{"label":"5","kids":[]}]}]');
+  check(rcBad.exit !== 0 && rcBad.stderr.includes("StructInvariant"), `§7 rose_count 5 kids must trap StructInvariant: ${rcBad.stderr}`);
 
-      // Deep List(Pos) with bad element at depth 25 (> 16!) must STILL trap DomainBound via iterative taut_bc_!
-      let deepGood: any = { tag: "Nil" };
-      let deepBad: any = { tag: "Cons", head: 0, tail: { tag: "Nil" } };
-      for (let i = 0; i < 25; i++) {
-        deepGood = { tag: "Cons", head: 2, tail: deepGood };
-        deepBad = { tag: "Cons", head: 2, tail: deepBad };
-      }
-      const lpOk = runNativeJson(bins.san, "MutRec.sum_pos_list", `[${JSON.stringify(deepGood)}]`);
-      check(lpOk.exit === 0 && lpOk.out?.value === 25, `§7 sum_pos_list deep good expected 25: ${lpOk.rawOut}`);
-      assertNoLeak(lpOk, "§7 sum_pos_list deep good");
+  // Deep List(Pos) with bad element at depth 25 (> 16!) must STILL trap DomainBound via iterative taut_bc_!
+  let deepGood: any = { tag: "Nil" };
+  let deepBad: any = { tag: "Cons", head: 0, tail: { tag: "Nil" } };
+  for (let i = 0; i < 25; i++) {
+    deepGood = { tag: "Cons", head: 2, tail: deepGood };
+    deepBad = { tag: "Cons", head: 2, tail: deepBad };
+  }
+  const lpOk = runNativeJson(bins.san, "MutRec.sum_pos_list", `[${JSON.stringify(deepGood)}]`);
+  check(lpOk.exit === 0 && lpOk.out?.value === 25, `§7 sum_pos_list deep good expected 25: ${lpOk.rawOut}`);
+  assertNoLeak(lpOk, "§7 sum_pos_list deep good");
 
-      const lpBad = runNativeJson(bins.w2, "MutRec.sum_pos_list", `[${JSON.stringify(deepBad)}]`);
-      check(lpBad.exit !== 0 && lpBad.stderr.includes("DomainBound"), `§7 sum_pos_list bad element at depth 25 must trap DomainBound: ${lpBad.stderr}`);
+  const lpBad = runNativeJson(bins.w2, "MutRec.sum_pos_list", `[${JSON.stringify(deepBad)}]`);
+  check(lpBad.exit !== 0 && lpBad.stderr.includes("DomainBound"), `§7 sum_pos_list bad element at depth 25 must trap DomainBound: ${lpBad.stderr}`);
 
-      console.log(`  [§7] Mutually recursive ADTs (Even/Odd), recursive struct invariant, deep List(Pos) domain check (${runtimeLabel}): OK`);
-    }
+}
 
-    // =========================================================================
-    // §7b. Deep Indirect/Mutual/Container-Mediated Recursive Drop Stress (ASan/UBSan)
-    //      1. Mutually recursive Even <-> Odd (>= 100,000 nodes)
-    //      2. Option-mediated recursive struct Node { v: Int, next: Opt(Node) } (>= 200,000 nodes)
-    //      3. Array-mediated recursive ADT T = | L(Int) | N(Array(T)) (>= 50,000 depth)
-    // =========================================================================
-    {
-      const dir = join(tmp, "deep_indirect_drop");
-      writeProjFile(
-        dir,
-        "src/DeepIndirect.tt",
-        `module DeepIndirect
+// §7b. Deep Indirect/Mutual/Container-Mediated Recursive Drop Stress (ASan/UBSan)
+//      1. Mutually recursive Even <-> Odd (>= 100,000 nodes)
+//      2. Option-mediated recursive struct Node { v: Int, next: Opt(Node) } (>= 200,000 nodes)
+//      3. Array-mediated recursive ADT T = | L(Int) | N(Array(T)) (>= 50,000 depth)
+{
+  const dir = join(tmp, "deep_indirect_drop");
+  writeProjFile(
+    dir,
+    "src/DeepIndirect.tt",
+    `module DeepIndirect
 realm shared
 
 pub type Opt(a) = | None | Some(a)
@@ -912,66 +856,52 @@ pub export fn drop_arr_tree(n: Int) -> Int = {
   }
 }
 `,
-      );
-      const outC = join(tmp, "deep_indirect_c");
-      const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
-      check(bC.status === 0, `§7b build --native failed:\n${bC.stdout}\n${bC.stderr}`);
-      const bins = compileSan(outC, "deep_indirect");
+  );
+  const outC = join(tmp, "deep_indirect_c");
+  const bC = runBin(BIN, ["build", "--native", "--no-cache", dir, "--out", outC, "--json"]);
+  check(bC.status === 0, `§7b build --native failed:\n${bC.stdout}\n${bC.stderr}`);
+  const bins = compileSan(outC, "deep_indirect");
 
-      // 1. 60,000 Even/Odd pairs = 120,000 mutually recursive heap nodes under ASan/UBSan!
-      const rMut = runNativeJson(bins.san, "DeepIndirect.drop_mutual_even_odd", "[60000]");
-      check(rMut.exit === 0 && rMut.out?.value === 2, `§7b 120k mutual Even/Odd drop failed: exit=${rMut.exit} sig=${rMut.signal} out=${rMut.rawOut} err=${rMut.stderr}`);
-      assertNoLeak(rMut, "§7b 120k mutual Even/Odd");
-      check(rMut.rc!.allocs === 120000 && rMut.rc!.frees === 120000, `§7b expected 120k allocs/frees: ${JSON.stringify(rMut.rc)}`);
+  // 1. 60,000 Even/Odd pairs = 120,000 mutually recursive heap nodes under ASan/UBSan!
+  const rMut = runNativeJson(bins.san, "DeepIndirect.drop_mutual_even_odd", "[60000]");
+  check(rMut.exit === 0 && rMut.out?.value === 2, `§7b 120k mutual Even/Odd drop failed: exit=${rMut.exit} sig=${rMut.signal} out=${rMut.rawOut} err=${rMut.stderr}`);
+  assertNoLeak(rMut, "§7b 120k mutual Even/Odd");
+  check(rMut.rc!.allocs === 120000 && rMut.rc!.frees === 120000, `§7b expected 120k allocs/frees: ${JSON.stringify(rMut.rc)}`);
 
-      // 2. 250,000 Option-mediated recursive struct nodes under ASan/UBSan!
-      const rOpt = runNativeJson(bins.san, "DeepIndirect.drop_opt_node", "[250000]");
-      check(rOpt.exit === 0 && rOpt.out?.value === 1, `§7b 250k OptNode drop failed: exit=${rOpt.exit} sig=${rOpt.signal} out=${rOpt.rawOut} err=${rOpt.stderr}`);
-      assertNoLeak(rOpt, "§7b 250k OptNode");
-      check(rOpt.rc!.allocs === 250000 && rOpt.rc!.frees === 250000, `§7b expected 250k allocs/frees: ${JSON.stringify(rOpt.rc)}`);
+  // 2. 250,000 Option-mediated recursive struct nodes under ASan/UBSan!
+  const rOpt = runNativeJson(bins.san, "DeepIndirect.drop_opt_node", "[250000]");
+  check(rOpt.exit === 0 && rOpt.out?.value === 1, `§7b 250k OptNode drop failed: exit=${rOpt.exit} sig=${rOpt.signal} out=${rOpt.rawOut} err=${rOpt.stderr}`);
+  assertNoLeak(rOpt, "§7b 250k OptNode");
+  check(rOpt.rc!.allocs === 250000 && rOpt.rc!.frees === 250000, `§7b expected 250k allocs/frees: ${JSON.stringify(rOpt.rc)}`);
 
-      // 3. 60,000-deep Array-mediated recursive ADT N([N([...])]) under ASan/UBSan!
-      const rArr = runNativeJson(bins.san, "DeepIndirect.drop_arr_tree", "[60000]");
-      check(rArr.exit === 0 && rArr.out?.value === 60000, `§7b 60k ArrTree drop failed: exit=${rArr.exit} sig=${rArr.signal} out=${rArr.rawOut} err=${rArr.stderr}`);
-      assertNoLeak(rArr, "§7b 60k ArrTree");
+  // 3. 60,000-deep Array-mediated recursive ADT N([N([...])]) under ASan/UBSan!
+  const rArr = runNativeJson(bins.san, "DeepIndirect.drop_arr_tree", "[60000]");
+  check(rArr.exit === 0 && rArr.out?.value === 60000, `§7b 60k ArrTree drop failed: exit=${rArr.exit} sig=${rArr.signal} out=${rArr.rawOut} err=${rArr.stderr}`);
+  assertNoLeak(rArr, "§7b 60k ArrTree");
 
-      console.log(`  [§7b] Deep indirect/mutual/container-mediated drop (120k Even/Odd + 250k OptNode + 60k ArrTree, ASan/UBSan 0 stack overflow, 0 leaks, ${runtimeLabel}): OK`);
-    }
+}
 
-    // =========================================================================
-    // §8. Preserved `UnsupportedTargetFeature` Refusals
-    // =========================================================================
-    {
-      const refusals = [
-        { name: "async", src: `module RefAsync\nrealm server\npub fn f() -> Int uses { Async } = 1\n` },
-        { name: "secret", src: `module RefSec\nrealm shared\npub export fn f(s: Secret(Text)) -> Int = 0\n` },
-        { name: "bigint", src: `module RefBig\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n` },
-        { name: "decbig", src: `module RefDecB\nrealm shared\npub export fn f(x: DecimalBig(2)) -> DecimalBig(2) = x\n` },
-        { name: "view", src: `module RefView\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow } = { div() { "hi" } }\n` },
-        { name: "foreign", src: `module RefFor\nrealm server\npub foreign fn Ext.ping() -> Int\n  via Sync\n` },
-        { name: "remote", src: `module RefRem\nrealm server\npub remote fn ping() -> Int = 1\n` },
-        { name: "machine", src: `module RefMac\nrealm client\npub fn init() -> (Int, Array(Int)) = (0, [])\npub fn update(s: Int, m: Int) -> (Int, Array(Int)) = (s, [])\npub export machine M { state: Int, msg: Int, cmd: Int, init: init, update: update }\n` },
-      ];
-      for (const rf of refusals) {
-        const rd = join(tmp, `ref_${rf.name}`);
-        const modName = /^module\s+(\S+)/m.exec(rf.src)![1]!;
-        writeProjFile(rd, `src/${modName}.tt`, rf.src);
-        const r = runBin(BIN, ["build", "--c", "--no-cache", rd, "--out", join(tmp, `ref_${rf.name}_out`), "--json"]);
-        check(
-          r.status !== 0 && r.signal === null && r.stdout.includes("UnsupportedTargetFeature"),
-          `§8 ${rf.name} must refuse with UnsupportedTargetFeature: status=${r.status} sig=${r.signal} out=${r.stdout}`,
-        );
-      }
-      console.log(`  [§8] Preserved UnsupportedTargetFeature refusals (${refusals.length} cases, ${runtimeLabel}): OK`);
-    }
-
-    console.log(`\nPASS: diff_phase6b_c99 (${runtimeLabel}, ${checks} checks)`);
-  } finally {
-    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+// §8. Preserved `UnsupportedTargetFeature` Refusals
+{
+  const refusals = [
+    { name: "async", src: `module RefAsync\nrealm server\npub fn f() -> Int uses { Async } = 1\n` },
+    { name: "secret", src: `module RefSec\nrealm shared\npub export fn f(s: Secret(Text)) -> Int = 0\n` },
+    { name: "bigint", src: `module RefBig\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n` },
+    { name: "decbig", src: `module RefDecB\nrealm shared\npub export fn f(x: DecimalBig(2)) -> DecimalBig(2) = x\n` },
+    { name: "view", src: `module RefView\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow } = { div() { "hi" } }\n` },
+    { name: "foreign", src: `module RefFor\nrealm server\npub foreign fn Ext.ping() -> Int\n  via Sync\n` },
+    { name: "remote", src: `module RefRem\nrealm server\npub remote fn ping() -> Int = 1\n` },
+    { name: "machine", src: `module RefMac\nrealm client\npub fn init() -> (Int, Array(Int)) = (0, [])\npub fn update(s: Int, m: Int) -> (Int, Array(Int)) = (s, [])\npub export machine M { state: Int, msg: Int, cmd: Int, init: init, update: update }\n` },
+  ];
+  for (const rf of refusals) {
+    const rd = join(tmp, `ref_${rf.name}`);
+    const modName = /^module\s+(\S+)/m.exec(rf.src)![1]!;
+    writeProjFile(rd, `src/${modName}.tt`, rf.src);
+    const r = runBin(BIN, ["build", "--c", "--no-cache", rd, "--out", join(tmp, `ref_${rf.name}_out`), "--json"]);
+    check(
+      r.status !== 0 && r.signal === null && r.stdout.includes("UnsupportedTargetFeature"),
+      `§8 ${rf.name} must refuse with UnsupportedTargetFeature: status=${r.status} sig=${r.signal} out=${r.stdout}`,
+    );
   }
 }
 
-runSuite().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});

@@ -1,250 +1,264 @@
 namespace taut_typecheck
 
-// Unified Bidirectional Schemas (`Schema(a, rd, re)`), concrete default ingress
-// safety caps, `@version(n)` validation, and OpenAPI 3.1 + `x-taut-invariant` JSON emitter (SPEC §5.3).
+// `Schema(a, rd, re)` annotations, `@version(n)`, and the OpenAPI 3.1 document of a program (SPEC §5.3).
 
-/// Concrete default ingress safety caps (SPEC §5.3).
+/// Default limits for decoding untrusted input.
 pub const SCHEMA_MAX_DEPTH: u32 = 32u32
 pub const SCHEMA_MAX_NODES: u32 = 250000u32
 pub const SCHEMA_MAX_BYTES: u32 = 33554432u32
 pub const SCHEMA_MAX_ARRAY_LEN: u32 = 1000000u32
 pub const SCHEMA_MAX_STR_UTF16: u32 = 16777216u32
 
-/// Validates `@version(n)` attributes: must have exactly 1 positive integer literal (>= 1).
-pub fn validate_version_attr(
-    mut env: TypeEnv,
-    ast: taut_syntax.Ast,
-    attrs: taut_syntax.SliceRange,
-    file: view str,
-) {
-    let i: u32 = 0u32
-    while i < attrs.len {
-        let a: view taut_syntax.Attr = ast.attrs[(attrs.start + i).to_u64()]
-        let nm: view str = ast.idents[a.name.to_u64()].name
-        if nm == "version" {
-            if a.args.len != 1u32 {
-                env.push_diag("InvalidSchema", file, a.span.line, a.span.col, "@version expects exactly 1 positive integer argument")
-            } else {
-                let eid: u32 = ast.id_pool[a.args.start.to_u64()]
-                let en: view taut_syntax.ExprNode = ast.exprs[eid.to_u64()]
-                match en.kind {
-                    taut_syntax.ExprKind.IntLit { raw } => {
-                        let clean: str = strip_underscores(raw)
-                        let big: taut_base.BigInt = parse_big_or_zero(clean)
-                        if big.cmp(taut_base.BigInt.one()) < 0i32 {
-                            env.push_diag("InvalidSchema", file, en.span.line, en.span.col, "@version must be a positive integer (>= 1), got '${raw}'")
-                        }
-                    },
-                    _ => {
-                        env.push_diag("InvalidSchema", file, en.span.line, en.span.col, "@version argument must be a positive integer literal")
-                    },
-                }
-            }
+/// Checks that every `@version(n)` has one positive integer.
+fn validate_version_attr(mut env: TypeEnv, at: DeclSite, attrs: taut_syntax.SliceRange) {
+    for a in slice_of(at.ast.attrs, attrs) {
+        if at.name(a.name) != "version" { continue }
+        if a.args.len != 1u32 {
+            at.diag(mut env, "InvalidSchema", a.span, "@version expects exactly 1 positive integer argument")
+            continue
         }
-        i = i + 1u32
+        let arg: view taut_syntax.ExprNode = at.ast.exprs[at.ast.id_pool[a.args.start.to_u64()].to_u64()]
+        if arg.kind is taut_syntax.ExprKind.IntLit { raw } {
+            if parse_big_or_zero(strip_underscores(raw)).cmp(taut_base.BigInt.one()) < 0i32 {
+                at.diag(mut env, "InvalidSchema", arg.span, "@version must be a positive integer (>= 1), got '${raw}'")
+            }
+        } else {
+            at.diag(mut env, "InvalidSchema", arg.span, "@version argument must be a positive integer literal")
+        }
     }
 }
 
-/// Validates a `Schema(a, rd, re)` type annotation:
-/// - Requires 3 type arguments (rejecting invalid arity with `InvalidSchema`).
-/// - Rejects `Secret` inside `rd` or `re` (unredacted error/decode report payloads -> `SecretInSchema`).
-pub fn resolve_schema_type_node(
-    mut env: TypeEnv,
-    ast: taut_syntax.Ast,
-    cur_mod_idx: u32,
-    file: view str,
-    args: taut_syntax.SliceRange,
-    sp: taut_syntax.NodeSpan,
-    mut type_params: Vec<str>,
-    mut param_var_ids: Vec<TypeId>,
-    allow_implicit_vars: bool,
+/// Resolves `Schema(a)` or `Schema(a, rd, re)`.
+fn resolve_schema_type_node(
+    mut env: TypeEnv, at: DeclSite, args: taut_syntax.SliceRange, sp: taut_syntax.NodeSpan, mut vars: TypeVars,
 ) -> TypeId {
-    if args.len == 1u32 {
-        let a0: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
-        if a0.is_int {
-            env.push_diag("InvalidSchema", file, sp.line, sp.col, "'Schema' argument must be a type, not an integer literal")
-            return TY_NEVER
-        }
-        let inner: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a0.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
-        match contains_forbidden_schema_ty(env, inner) {
-            Option.Some(bad_nm) => {
-                env.push_diag("InvalidSchema", file, a0.span.line, a0.span.col, "Schema inner type must not contain '${bad_nm}'")
-            },
-            Option.None => {},
-        }
-        return synth_schema_type(mut env, inner)
-    }
-    if args.len != 3u32 {
-        env.push_diag("InvalidSchema", file, sp.line, sp.col, "'Schema' expects 1 or 3 type arguments (a [, rd, re]), got ${args.len}")
+    let nodes: [taut_syntax.TypeArg] = slice_of(at.ast.type_args, args)
+    if !(nodes.len() is 1u64 | 3u64) {
+        at.diag(mut env, "InvalidSchema", sp, "'Schema' expects 1 or 3 type arguments (a [, rd, re]), got ${args.len}")
         return TY_NEVER
     }
-    let a0: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
-    let a1: view taut_syntax.TypeArg = ast.type_args[(args.start + 1u32).to_u64()]
-    let a2: view taut_syntax.TypeArg = ast.type_args[(args.start + 2u32).to_u64()]
-    if a0.is_int || a1.is_int || a2.is_int {
-        env.push_diag("InvalidSchema", file, sp.line, sp.col, "'Schema' arguments must be types, not integer literals")
+    if (nodes.any({ a => a.is_int })) {
+        at.diag(mut env, "InvalidSchema", sp, if nodes.len() == 1u64 {
+            "'Schema' argument must be a type, not an integer literal"
+        } else {
+            "'Schema' arguments must be types, not integer literals"
+        })
         return TY_NEVER
     }
-    let inner: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a0.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
-    let rd: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a1.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
-    let re: TypeId = resolve_type_node(mut env, ast, cur_mod_idx, file, a2.ty, mut type_params, mut param_var_ids, allow_implicit_vars)
-    match contains_forbidden_schema_ty(env, inner) {
-        Option.Some(bad_nm) => {
-            env.push_diag("InvalidSchema", file, a0.span.line, a0.span.col, "Schema inner type must not contain '${bad_nm}'")
-        },
-        Option.None => {},
+    let tys: Vec<TypeId> = []
+    for a in nodes { tys.push(resolve_type(mut env, at, a.ty, mut vars)) }
+    if contains_forbidden_schema_ty(env, tys[0u64]) is Option.Some(name) {
+        at.diag(mut env, "InvalidSchema", nodes[0u64].span, "Schema inner type must not contain '${name}'")
     }
-    if contains_secret(env.pool, env.payloads, rd) {
-        env.push_diag("SecretInSchema", file, a1.span.line, a1.span.col, "Schema decode-error payload 'rd' must not contain Secret values")
+    if tys.len() == 1u64 { return synth_schema_type(mut env, tys[0u64]) }
+    if contains_secret(env.pool, env.payloads, tys[1u64]) {
+        at.diag(mut env, "SecretInSchema", nodes[1u64].span, "Schema decode-error payload 'rd' must not contain Secret values")
     }
-    if contains_secret(env.pool, env.payloads, re) {
-        env.push_diag("SecretInSchema", file, a2.span.line, a2.span.col, "Schema encode-error payload 're' must not contain Secret values")
+    if contains_secret(env.pool, env.payloads, tys[2u64]) {
+        at.diag(mut env, "SecretInSchema", nodes[2u64].span, "Schema encode-error payload 're' must not contain Secret values")
     }
-    env.pool.mk_schema(inner, rd, re)
+    env.pool.mk_schema(tys[0u64], tys[1u64], tys[2u64])
 }
 
-/// Rejects trusted/capability/non-wire types (`StaticText`, `Url`, `ClassList`, `Html`, `ShellArg`,
-/// `Fn`, `Ref`, `Scope`, `Task`, `View`, `ArrayBuilder`, `Schema`) anywhere inside a `Schema`.
-@inline(never)
+/// Returns the name of a type that `ty` contains and that cannot be sent: trusted text, functions,
+/// scoped values and schemas.
 pub fn contains_forbidden_schema_ty(env: TypeEnv, ty: TypeId) -> Option<str> {
-    let seen_tys: std.Set<u32> = std.Set.new()
-    let seen_defs: std.Set<u64> = std.Set.new()
-    contains_forbidden_schema_ty_rec(env, ty, mut seen_tys, mut seen_defs, 0u32)
+    let found: Option<str> = Option.None
+    let _ = type_contains(env.pool, env.payloads, ty) { kind =>
+        found = forbidden_schema_name(env, kind)
+        match kind {
+            _ if found is Option.Some(_) => Search.Found,
+            TypeKind.Array { .. }
+            | TypeKind.Secret { .. }
+            | TypeKind.Tuple { .. }
+            | TypeKind.Record { .. }
+            | TypeKind.Struct { .. }
+            | TypeKind.Adt { .. }
+            | TypeKind.Opaque { .. } => Search.Enter,
+            _ => Search.Skip,
+        }
+    }
+    found
 }
 
-@inline(never)
-fn contains_forbidden_schema_ty_rec(
-    env: TypeEnv,
-    ty: TypeId,
-    mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-    depth: u32,
-) -> Option<str> {
-    if depth > 48u32 || ty.raw == NO_TYPE { return Option.None }
-    if seen_tys.contains(ty.raw) { return Option.None }
-    seen_tys.insert(ty.raw)
+fn forbidden_schema_name(env: TypeEnv, kind: TypeKind) -> Option<str> {
+    Option.Some(match kind {
+        TypeKind.StaticText => "StaticText",
+        TypeKind.Fn { .. } => "Fn",
+        TypeKind.Ref { .. } => "Ref",
+        TypeKind.Scope { .. } => "Scope",
+        TypeKind.Task { .. } => "Task",
+        TypeKind.View { .. } => "View",
+        TypeKind.ArrayBuilder { .. } => "ArrayBuilder",
+        TypeKind.Schema { .. } => "Schema",
+        TypeKind.Opaque { def, .. } => {
+            let name: view str = env.pool.def_name(def)
+            if def == env.url_def {
+                "Url"
+            } else if def == env.class_list_def {
+                "ClassList"
+            } else if name == "Html" || name.ends_with(".Html") {
+                "Html"
+            } else if name == "ShellArg" || name.ends_with(".ShellArg") {
+                "ShellArg"
+            } else {
+                return Option.None
+            }
+        },
+        _ => return Option.None,
+    })
+}
+
+// --- OpenAPI ---
+
+fn quoted(text: view str) -> str {
+    std.json.encode(text.to_owned())
+}
+
+fn json_list(items: Vec<str>) -> str {
+    "[${std.text.join(items, ",")}]"
+}
+
+fn json_object(members: Vec<(str, str)>) -> str {
+    "{${std.text.join(["${quoted(m.0)}:${m.1}" for m in members], ",")}}"
+}
+
+/// The schema of an object that has exactly the members `props`. `extra` follows the other keywords.
+fn object_schema(props: Vec<(str, str)>, extra: view str) -> str {
+    let required: str = json_list([quoted(p.0) for p in props])
+    "{\"type\":\"object\",\"properties\":${json_object(props)},\"required\":${required},\"additionalProperties\":false${extra}}"
+}
+
+fn one_of_schema(schemas: Vec<str>) -> str {
+    "{\"oneOf\":${json_list(schemas)}}"
+}
+
+fn component_ref(env: TypeEnv, mod_idx: u32, name: view str) -> str {
+    let path: str = quoted("#/components/schemas/${env.modules[mod_idx.to_u64()].name}.${name}")
+    "{\"$$ref\":${path}}"
+}
+
+fn invariants_keyword(invariants: Vec<str>) -> str {
+    if invariants.is_empty() { "" } else { ",\"x-taut-invariant\":${std.json.encode(invariants)}" }
+}
+
+fn decimal_pattern(scale: u32) -> str {
+    quoted(if scale == 0u32 { "^-?\\d+$" } else { "^-?\\d+(\\.\\d{1,${scale}})?$" })
+}
+
+fn domain_schema(d: view DomainInfo) -> str {
+    let invariants: str = invariants_keyword(d.invariants_desc)
+    if d.has_scale {
+        let bounds: str = "\"x-taut-minimum\":${quoted(d.min_str)},\"x-taut-maximum\":${quoted(d.max_str)}"
+        return "{\"type\":\"string\",\"pattern\":${decimal_pattern(d.scale)},\"x-taut-decimal-scale\":${d.scale},${bounds}${invariants}}"
+    }
+    "{\"type\":\"integer\",\"minimum\":${d.min_str},\"maximum\":${d.max_str}${invariants}}"
+}
+
+fn opaque_schema(o: view OpaqueInfo) -> str {
+    let base: view str = match o.base_str {
+        "Text" | "StaticText" => ",\"type\":\"string\"",
+        "Int" | "Int32" | "WrapInt32" | "BigInt" => ",\"type\":\"integer\"",
+        "Bool" => ",\"type\":\"boolean\"",
+        _ => "",
+    }
+    "{\"x-taut-opaque\":true${base}${invariants_keyword(o.invariants_desc)}}"
+}
+
+fn struct_schema(env: TypeEnv, s: view StructInfo) -> str {
+    object_schema(field_schemas(env, s.field_names, s.field_types), invariants_keyword(s.invariants_desc))
+}
+
+fn field_schemas(env: TypeEnv, names: Vec<str>, types: Vec<TypeId>) -> Vec<(str, str)> {
+    [(names[i].clone(), type_schema(env, types[i], 0u32)) for i in 0..names.len()]
+}
+
+/// The schema of a tagged value, or `None` when the variant has no payload.
+fn payload_schema(env: TypeEnv, v: view VariantInfo) -> Option<str> {
+    let props: Vec<(str, str)> = [("tag", "{\"const\":${quoted(v.name)}}")]
+    if v.is_tuple && !v.tuple_types.is_empty() {
+        props.push(("value", if v.tuple_types.len() == 1u64 {
+            type_schema(env, v.tuple_types[0u64], 0u32)
+        } else {
+            tuple_schema(env, v.tuple_types, 0u32)
+        }))
+    } else if v.is_record && !v.field_names.is_empty() {
+        for field in field_schemas(env, v.field_names, v.field_types) { props.push(field.clone()) }
+    } else {
+        return Option.None
+    }
+    Option.Some(object_schema(props, ""))
+}
+
+fn adt_schema(env: TypeEnv, a: view AdtInfo) -> str {
+    one_of_schema([payload_schema(env, v) ?? "{\"const\":${quoted(v.name)}}" for v in a.variants])
+}
+
+fn error_variant_schema(env: TypeEnv, v: view VariantInfo) -> str {
+    payload_schema(env, v) ?? object_schema([("tag", "{\"const\":${quoted(v.name)}}")], "")
+}
+
+fn error_schema(env: TypeEnv, e: view ErrorInfo) -> str {
+    if e.variants.len() == 1u64 { return error_variant_schema(env, e.variants[0u64]) }
+    one_of_schema([error_variant_schema(env, v) for v in e.variants])
+}
+
+fn tuple_schema(env: TypeEnv, elems: Vec<TypeId>, depth: u32) -> str {
+    "{\"type\":\"array\",\"prefixItems\":${json_list([type_schema(env, t, depth) for t in elems])}}"
+}
+
+/// `depth` counts the types around `ty`. Below 16 of them the schema accepts any value.
+fn type_schema(env: TypeEnv, ty: TypeId, depth: u32) -> str {
+    if depth > 16u32 { return "{}" }
     match env.pool.kind(ty) {
-        TypeKind.StaticText => Option.Some("StaticText"),
-        TypeKind.Fn { .. } => Option.Some("Fn"),
-        TypeKind.Ref { .. } => Option.Some("Ref"),
-        TypeKind.Scope { .. } => Option.Some("Scope"),
-        TypeKind.Task { .. } => Option.Some("Task"),
-        TypeKind.View { .. } => Option.Some("View"),
-        TypeKind.ArrayBuilder { .. } => Option.Some("ArrayBuilder"),
-        TypeKind.Schema { .. } => Option.Some("Schema"),
-        TypeKind.Array { elem } => contains_forbidden_schema_ty_rec(env, elem, mut seen_tys, mut seen_defs, depth + 1u32),
-        TypeKind.Secret { inner } => contains_forbidden_schema_ty_rec(env, inner, mut seen_tys, mut seen_defs, depth + 1u32),
-        TypeKind.Tuple { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                match contains_forbidden_schema_ty_rec(env, env.pool.id_at(elems, i), mut seen_tys, mut seen_defs, depth + 1u32) {
-                    Option.Some(s) => return Option.Some(s),
-                    Option.None => {},
-                }
-                i = i + 1u32
-            }
-            Option.None
-        }
+        TypeKind.Int => "{\"type\":\"integer\"}",
+        TypeKind.Int32 | TypeKind.WrapInt32 => "{\"type\":\"integer\",\"minimum\":-2147483648,\"maximum\":2147483647}",
+        TypeKind.BigInt => "{\"type\":\"string\",\"pattern\":${decimal_pattern(0u32)}}",
+        TypeKind.Decimal53 { scale } => "{\"type\":\"string\",\"pattern\":${decimal_pattern(scale.to_u32())}}",
+        TypeKind.DecimalBig { scale } => "{\"type\":\"string\",\"pattern\":${decimal_pattern(scale)}}",
+        TypeKind.Float64 | TypeKind.FiniteFloat => "{\"type\":\"number\"}",
+        TypeKind.Bool => "{\"type\":\"boolean\"}",
+        TypeKind.Text | TypeKind.StaticText => "{\"type\":\"string\"}",
+        TypeKind.Unit => "{\"type\":\"null\"}",
+        TypeKind.Secret { inner } => {
+            "{\"writeOnly\":true,\"x-taut-secret\":true,\"x-taut-inner\":${type_schema(env, inner, depth + 1u32)}}"
+        },
+        TypeKind.Array { elem } => "{\"type\":\"array\",\"items\":${type_schema(env, elem, depth + 1u32)}}",
+        TypeKind.Tuple { .. } => tuple_schema(env, env.pool.parts(ty), depth + 1u32),
         TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                match contains_forbidden_schema_ty_rec(env, env.pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs, depth + 1u32) {
-                    Option.Some(s) => return Option.Some(s),
-                    Option.None => {},
-                }
-                i = i + 1u32
+            let props: Vec<(str, str)> = []
+            for i in 0..fields.len {
+                let field: FieldEntry = env.pool.field_at(fields, i)
+                props.push((env.interner.resolve(field.name).to_owned(), type_schema(env, field.ty, depth + 1u32)))
             }
-            Option.None
-        }
-        TypeKind.Struct { def, args } => {
-            let ai: u32 = 0u32
-            while ai < args.len {
-                match contains_forbidden_schema_ty_rec(env, env.pool.id_at(args, ai), mut seen_tys, mut seen_defs, depth + 1u32) {
-                    Option.Some(s) => return Option.Some(s),
-                    Option.None => {},
-                }
-                ai = ai + 1u32
-            }
-            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return Option.None }
-            seen_defs.insert(dk)
-            match env.payloads.struct_fields.get_view(def.raw) {
-                .Some(fs) => {
-                    let i: u64 = 0u64
-                    while i < fs.len() {
-                        match contains_forbidden_schema_ty_rec(env, fs[i], mut seen_tys, mut seen_defs, depth + 1u32) {
-                            Option.Some(s) => return Option.Some(s),
-                            Option.None => {},
-                        }
-                        i = i + 1u64
-                    }
-                }
-                .None => {}
-            }
-            Option.None
-        }
-        TypeKind.Adt { def, args, .. } => {
-            let ai: u32 = 0u32
-            while ai < args.len {
-                match contains_forbidden_schema_ty_rec(env, env.pool.id_at(args, ai), mut seen_tys, mut seen_defs, depth + 1u32) {
-                    Option.Some(s) => return Option.Some(s),
-                    Option.None => {},
-                }
-                ai = ai + 1u32
-            }
-            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return Option.None }
-            seen_defs.insert(dk)
-            match env.payloads.adt_payloads.get_view(def.raw) {
-                .Some(ps) => {
-                    let i: u64 = 0u64
-                    while i < ps.len() {
-                        match contains_forbidden_schema_ty_rec(env, ps[i], mut seen_tys, mut seen_defs, depth + 1u32) {
-                            Option.Some(s) => return Option.Some(s),
-                            Option.None => {},
-                        }
-                        i = i + 1u64
-                    }
-                }
-                .None => {}
-            }
-            Option.None
-        }
-        TypeKind.Opaque { def, args } => {
-            if def.raw == env.url_def.raw { return Option.Some("Url") }
-            if def.raw == env.class_list_def.raw { return Option.Some("ClassList") }
-            let dnm: view str = env.pool.def_name(def)
-            if dnm == "Html" || dnm.ends_with(".Html") { return Option.Some("Html") }
-            if dnm == "ShellArg" || dnm.ends_with(".ShellArg") { return Option.Some("ShellArg") }
-            let ai: u32 = 0u32
-            while ai < args.len {
-                match contains_forbidden_schema_ty_rec(env, env.pool.id_at(args, ai), mut seen_tys, mut seen_defs, depth + 1u32) {
-                    Option.Some(s) => return Option.Some(s),
-                    Option.None => {},
-                }
-                ai = ai + 1u32
-            }
-            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return Option.None }
-            seen_defs.insert(dk)
-            match env.payloads.opaque_bases.get_view(def.raw) {
-                .Some(base) => contains_forbidden_schema_ty_rec(env, base.to_owned(), mut seen_tys, mut seen_defs, depth + 1u32),
-                .None => Option.None,
-            }
-        }
-        _ => Option.None,
+            "{\"type\":\"object\",\"properties\":${json_object(props)},\"additionalProperties\":false}"
+        },
+        TypeKind.Schema { inner, .. } => type_schema(env, inner, depth + 1u32),
+        TypeKind.Domain { def, .. } => {
+            let Option.Some(idx) = env.domain_by_def.get_view(def.raw) else { return "{}" }
+            let d: view DomainInfo = env.domains[idx.to_u64()]
+            if d.is_pub { component_ref(env, d.mod_idx, d.name) } else { domain_schema(d) }
+        },
+        TypeKind.Opaque { def, .. } => {
+            let Option.Some(idx) = env.opaque_by_def.get_view(def.raw) else { return "{}" }
+            let o: view OpaqueInfo = env.opaques[idx.to_u64()]
+            if o.is_pub { component_ref(env, o.mod_idx, o.name) } else { opaque_schema(o) }
+        },
+        TypeKind.Struct { def, .. } => {
+            let Option.Some(idx) = env.struct_by_def.get_view(def.raw) else { return "{}" }
+            let s: view StructInfo = env.structs[idx.to_u64()]
+            if s.is_pub { component_ref(env, s.mod_idx, s.name) } else { struct_schema(env, s) }
+        },
+        TypeKind.Adt { def, .. } => {
+            let Option.Some(idx) = env.adt_by_def.get_view(def.raw) else { return "{}" }
+            let a: view AdtInfo = env.adts[idx.to_u64()]
+            if a.is_pub { component_ref(env, a.mod_idx, a.name) } else { adt_schema(env, a) }
+        },
+        _ => "{}",
     }
 }
 
-/// Checks if `ty` is a `Schema(inner, rd, re)` type.
-pub fn is_schema_ty(pool: TypePool, ty: TypeId) -> bool {
-    match pool.kind(ty) {
-        TypeKind.Schema { .. } => true,
-        _ => false,
-    }
-}
-
-fn http_method_lower(m: taut_syntax.HttpMethod) -> view str {
+fn http_method_name(m: taut_syntax.HttpMethod) -> str {
     match m {
         taut_syntax.HttpMethod.Get => "get",
         taut_syntax.HttpMethod.Post => "post",
@@ -255,806 +269,180 @@ fn http_method_lower(m: taut_syntax.HttpMethod) -> view str {
     }
 }
 
-fn is_struct_or_record_ty(env: TypeEnv, ty: TypeId) -> bool {
-    match env.pool.kind(ty) {
-        TypeKind.Struct { .. } => true,
-        TypeKind.Record { .. } => true,
-        _ => false,
+/// Returns `t` when `ty` is `Option(t)`.
+fn option_inner_type(env: TypeEnv, ty: TypeId) -> Option<TypeId> {
+    if env.pool.kind(ty) is TypeKind.Adt { def, args, .. } && args.len == 1u32 {
+        let name: view str = env.pool.def_name(def)
+        if name == "Option" || name.ends_with(".Option") { return Option.Some(env.pool.id_at(args, 0u32)) }
     }
+    Option.None
 }
 
-fn unwrap_option_inner_ty(env: TypeEnv, ty: TypeId) -> Option<TypeId> {
-    match env.pool.kind(ty) {
-        TypeKind.Adt { def, args, .. } => {
-            if args.len == 1u32 {
-                let dnm: view str = env.pool.def_name(def)
-                if dnm == "Core.Option.Option" || dnm == "Option" || dnm.ends_with(".Option") {
-                    return Option.Some(env.pool.id_at(args, 0u32))
-                }
-            }
-            Option.None
-        },
-        _ => Option.None,
-    }
+fn json_content(media: view str, schema: view str) -> str {
+    "\"content\":{\"${media}\":{\"schema\":${schema}}}"
 }
 
-fn emit_error_variant_openapi_schema(mut out: std.bytes.Bytes, env: TypeEnv, v: view VariantInfo) {
-    if v.is_tuple && v.tuple_types.len() > 0u64 {
-        out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
-        push_json_str(mut out, v.name)
-        out.push_str("},\"value\":")
-        if v.tuple_types.len() == 1u64 {
-            emit_openapi_type_ref(mut out, env, v.tuple_types[0u64], 0u32)
+/// The `parameters` and `requestBody` keywords of an HTTP operation.
+fn http_inputs(env: TypeEnv, f: view FnInfo) -> str {
+    let is_named_auth: bool = f.has_remote_auth && !f.remote_auth_is_public && f.remote_auth_policy_idx != NO_DEF
+    let has_body: bool = !(f.remote_http_method is taut_syntax.HttpMethod.Get | taut_syntax.HttpMethod.Head | taut_syntax.HttpMethod.Delete)
+    let params: Vec<str> = []
+    let body: Vec<u64> = []
+    for i in 0..f.param_names.len() {
+        // The server receives the principal first. A client does not send it.
+        if (i == 0u64 && is_named_auth && !f.is_remote_stub) || i.to_i32() == f.remote_scope_param_idx { continue }
+        let name: str = quoted(f.param_names[i])
+        let ty: TypeId = f.param_types[i]
+        if f.remote_path_params.contains(f.param_names[i]) {
+            params.push("{\"name\":${name},\"in\":\"path\",\"required\":true,\"schema\":${type_schema(env, ty, 0u32)}}")
+        } else if has_body {
+            body.push(i)
         } else {
-            out.push_str("{\"type\":\"array\",\"prefixItems\":[")
-            let ti: u64 = 0u64
-            while ti < v.tuple_types.len() {
-                if ti > 0u64 { out.push_byte(44u8) }
-                emit_openapi_type_ref(mut out, env, v.tuple_types[ti], 0u32)
-                ti = ti + 1u64
-            }
-            out.push_str("]}")
+            let inner: Option<TypeId> = option_inner_type(env, ty)
+            let schema: str = type_schema(env, inner ?? ty, 0u32)
+            params.push("{\"name\":${name},\"in\":\"query\",\"required\":${inner is Option.None},\"schema\":${schema}}")
         }
-        out.push_str("},\"required\":[\"tag\",\"value\"],\"additionalProperties\":false}")
-    } else if v.is_record && v.field_names.len() > 0u64 {
-        out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
-        push_json_str(mut out, v.name)
-        out.push_byte(125u8)
-        let fi: u64 = 0u64
-        while fi < v.field_names.len() {
-            out.push_byte(44u8)
-            push_json_str(mut out, v.field_names[fi])
-            out.push_byte(58u8)
-            emit_openapi_type_ref(mut out, env, v.field_types[fi], 0u32)
-            fi = fi + 1u64
-        }
-        out.push_str("},\"required\":[\"tag\"")
-        let rfi: u64 = 0u64
-        while rfi < v.field_names.len() {
-            out.push_byte(44u8)
-            push_json_str(mut out, v.field_names[rfi])
-            rfi = rfi + 1u64
-        }
-        out.push_str("],\"additionalProperties\":false}")
+    }
+    let out: str = if params.is_empty() { "" } else { ",\"parameters\":${json_list(params)}" }
+    if body.is_empty() { return out }
+    let is_whole_body: bool = body.len() == 1u64 && env.pool.kind(f.param_types[body[0u64]]) is TypeKind.Struct { .. } | TypeKind.Record { .. }
+    let schema: str = if is_whole_body {
+        type_schema(env, f.param_types[body[0u64]], 0u32)
     } else {
-        out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
-        push_json_str(mut out, v.name)
-        out.push_str("}},\"required\":[\"tag\"],\"additionalProperties\":false}")
+        object_schema([(f.param_names[i].clone(), type_schema(env, f.param_types[i], 0u32)) for i in body], "")
     }
+    "${out},\"requestBody\":{\"required\":true,${json_content("application/json", schema)}}"
 }
 
-fn emit_error_openapi_schema(mut out: std.bytes.Bytes, env: TypeEnv, e: view ErrorInfo) {
-    if e.variants.len() == 1u64 {
-        emit_error_variant_openapi_schema(mut out, env, e.variants[0u64])
-        return
+fn status_schema(env: TypeEnv, status: view RemoteStatusInfo) -> str {
+    let Option.Some(idx) = env.error_by_def.get_view(status.error_def.raw) else { return "{\"type\":\"object\"}" }
+    let e: view ErrorInfo = env.errors[idx.to_u64()]
+    if status.variant_name.is_empty() && e.is_pub { return component_ref(env, e.mod_idx, e.name) }
+    for v in e.variants {
+        if v.name == status.variant_name { return error_variant_schema(env, v) }
     }
-    out.push_str("{\"oneOf\":[")
-    let vi: u64 = 0u64
-    while vi < e.variants.len() {
-        if vi > 0u64 { out.push_byte(44u8) }
-        emit_error_variant_openapi_schema(mut out, env, e.variants[vi])
-        vi = vi + 1u64
-    }
-    out.push_str("]}")
+    error_schema(env, e)
 }
 
-@inline(never)
-fn emit_http_remote_operation_openapi(mut out: std.bytes.Bytes, env: TypeEnv, fidx: u32) {
-    let f: view FnInfo = env.fns[fidx.to_u64()]
-    let m: view ModuleEnv = env.modules[f.mod_idx.to_u64()]
-    let op_id: str = "${m.name}.${f.name}"
-    let principal_skip: i32 = if !f.is_remote_stub && f.has_remote_auth && !f.remote_auth_is_public && f.remote_auth_policy_idx != NO_DEF {
-        0i32
-    } else {
-        -1i32
-    }
-    let scope_skip: i32 = f.remote_scope_param_idx
-    let path_set: std.Set<str> = std.Set.new()
-    let ppi: u64 = 0u64
-    while ppi < f.remote_path_params.len() {
-        let _ = path_set.insert(f.remote_path_params[ppi].clone())
-        ppi = ppi + 1u64
-    }
-    let is_query_method: bool = f.remote_http_method == taut_syntax.HttpMethod.Get
-        || f.remote_http_method == taut_syntax.HttpMethod.Head
-        || f.remote_http_method == taut_syntax.HttpMethod.Delete
-
-    out.push_str("{\"operationId\":")
-    push_json_str(mut out, op_id)
-    out.push_str(",\"x-taut-idempotent\":")
-    out.push_str(if f.remote_idempotent { "true" } else { "false" })
-    if f.remote_is_stream {
-        out.push_str(",\"x-taut-stream\":true")
-    }
-    if f.has_remote_auth {
-        out.push_str(",\"security\":")
-        if f.remote_auth_is_public {
-            out.push_str("[]")
-        } else if f.remote_auth_policy_idx != NO_DEF {
-            let pname: view str = env.auths[f.remote_auth_policy_idx.to_u64()].name
-            out.push_str("[{")
-            push_json_str(mut out, pname)
-            out.push_str(":[]}]")
-        } else {
-            out.push_str("[]")
-        }
-    }
-
-    // Collect path, query, and body parameter indices.
-    let param_entries: Vec<(u64, bool)> = Vec.new() // (param_idx, is_path)
-    let body_indices: Vec<u64> = Vec.new()
-    let pi: u64 = 0u64
-    while pi < f.param_names.len() {
-        if pi.to_i32() != principal_skip && pi.to_i32() != scope_skip {
-            if path_set.contains(f.param_names[pi].clone()) {
-                param_entries.push((pi, true))
-            } else if is_query_method {
-                param_entries.push((pi, false))
-            } else {
-                body_indices.push(pi)
-            }
-        }
-        pi = pi + 1u64
-    }
-    if param_entries.len() > 0u64 {
-        out.push_str(",\"parameters\":[")
-        let ei: u64 = 0u64
-        while ei < param_entries.len() {
-            if ei > 0u64 { out.push_byte(44u8) }
-            let (pidx, is_p) = param_entries[ei]
-            let pnm: view str = f.param_names[pidx]
-            let pty: TypeId = if pidx < f.param_types.len() { f.param_types[pidx] } else { TY_TEXT }
-            out.push_str("{\"name\":")
-            push_json_str(mut out, pnm)
-            if is_p {
-                out.push_str(",\"in\":\"path\",\"required\":true,\"schema\":")
-                emit_openapi_type_ref(mut out, env, pty, 0u32)
-            } else {
-                match unwrap_option_inner_ty(env, pty) {
-                    Option.Some(inner_t) => {
-                        out.push_str(",\"in\":\"query\",\"required\":false,\"schema\":")
-                        emit_openapi_type_ref(mut out, env, inner_t, 0u32)
-                    },
-                    Option.None => {
-                        out.push_str(",\"in\":\"query\",\"required\":true,\"schema\":")
-                        emit_openapi_type_ref(mut out, env, pty, 0u32)
-                    },
-                }
-            }
-            out.push_byte(125u8)
-            ei = ei + 1u64
-        }
-        out.push_byte(93u8)
-    }
-
-    if body_indices.len() > 0u64 {
-        out.push_str(",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":")
-        if body_indices.len() == 1u64 && is_struct_or_record_ty(env, f.param_types[body_indices[0u64]]) {
-            emit_openapi_type_ref(mut out, env, f.param_types[body_indices[0u64]], 0u32)
-        } else {
-            out.push_str("{\"type\":\"object\",\"properties\":{")
-            let bi: u64 = 0u64
-            while bi < body_indices.len() {
-                if bi > 0u64 { out.push_byte(44u8) }
-                let pidx: u64 = body_indices[bi]
-                push_json_str(mut out, f.param_names[pidx])
-                out.push_byte(58u8)
-                emit_openapi_type_ref(mut out, env, f.param_types[pidx], 0u32)
-                bi = bi + 1u64
-            }
-            out.push_str("},\"required\":[")
-            let bi2: u64 = 0u64
-            while bi2 < body_indices.len() {
-                if bi2 > 0u64 { out.push_byte(44u8) }
-                push_json_str(mut out, f.param_names[body_indices[bi2]])
-                bi2 = bi2 + 1u64
-            }
-            out.push_str("],\"additionalProperties\":false}")
-        }
-        out.push_str("}}}")
-    }
-
-    // Responses: success status + sorted distinct error statuses.
-    out.push_str(",\"responses\":{")
-    let ok_s: str = "${f.remote_ok_status}"
-    push_json_str(mut out, ok_s)
-    if f.remote_ok_status == 204u32 {
-        out.push_str(":{\"description\":\"No Content\"}")
+fn http_responses(env: TypeEnv, f: view FnInfo) -> str {
+    let ok: str = if f.remote_ok_status == 204u32 {
+        "\"description\":\"No Content\""
     } else if f.remote_is_stream {
-        out.push_str(":{\"description\":\"SSE stream\",\"content\":{\"text/event-stream\":{\"schema\":")
-        emit_openapi_type_ref(mut out, env, f.remote_stream_elem_ty, 0u32)
-        out.push_str("}}}")
+        "\"description\":\"SSE stream\",${json_content("text/event-stream", type_schema(env, f.remote_stream_elem_ty, 0u32))}"
     } else {
-        out.push_str(":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":")
-        emit_openapi_type_ref(mut out, env, f.ret_type, 0u32)
-        out.push_str("}}}")
+        "\"description\":\"ok\",${json_content("application/json", type_schema(env, f.ret_type, 0u32))}"
     }
-
-    // Collect distinct sorted error codes from `remote_status_entries`.
-    let err_codes: Vec<u32> = Vec.new()
-    let si: u64 = 0u64
-    while si < f.remote_status_entries.len() {
-        let se: view RemoteStatusInfo = f.remote_status_entries[si]
-        if !se.is_ok {
-            let found_c: bool = false
-            let ci: u64 = 0u64
-            while ci < err_codes.len() {
-                if err_codes[ci] == se.code { found_c = true; break }
-                ci = ci + 1u64
-            }
-            if !found_c { err_codes.push(se.code) }
-        }
-        si = si + 1u64
+    let out: Vec<str> = ["\"${f.remote_ok_status}\":{${ok}}"]
+    let codes: Vec<u32> = [e.code for e in f.remote_status_entries if !e.is_ok]
+    codes.sort()
+    codes.dedup()
+    for code in codes {
+        let paths: Vec<str> = [e.error_path.clone() for e in f.remote_status_entries if !e.is_ok && e.code == code]
+        let schemas: Vec<str> = [status_schema(env, e) for e in f.remote_status_entries if !e.is_ok && e.code == code]
+        let schema: str = if schemas.len() == 1u64 { schemas[0u64].clone() } else { one_of_schema(schemas) }
+        out.push("\"${code}\":{\"description\":${quoted(std.text.join(paths, " | "))},${json_content("application/json", schema)}}")
     }
-    // Sort `err_codes` ascending.
-    let s1: u64 = 0u64
-    while s1 < err_codes.len() {
-        let s2: u64 = s1 + 1u64
-        while s2 < err_codes.len() {
-            if err_codes[s2] < err_codes[s1] {
-                let tmp: u32 = err_codes[s1]
-                err_codes[s1] = err_codes[s2]
-                err_codes[s2] = tmp
-            }
-            s2 = s2 + 1u64
-        }
-        s1 = s1 + 1u64
-    }
-    let eci: u64 = 0u64
-    while eci < err_codes.len() {
-        let code: u32 = err_codes[eci]
-        let desc_b = std.bytes.Bytes.new()
-        let entry_idxs: Vec<u64> = Vec.new()
-        let sj: u64 = 0u64
-        while sj < f.remote_status_entries.len() {
-            if !f.remote_status_entries[sj].is_ok && f.remote_status_entries[sj].code == code {
-                if entry_idxs.len() > 0u64 { desc_b.push_str(" | ") }
-                desc_b.push_str(f.remote_status_entries[sj].error_path)
-                entry_idxs.push(sj)
-            }
-            sj = sj + 1u64
-        }
-        let desc_s: str = try { std.bytes.Bytes.into_str(move desc_b)? } catch { _ => "error" }
-        out.push_byte(44u8)
-        push_json_str(mut out, "${code}")
-        out.push_str(":{\"description\":")
-        push_json_str(mut out, desc_s)
-        out.push_str(",\"content\":{\"application/json\":{\"schema\":")
-        if entry_idxs.len() > 1u64 { out.push_str("{\"oneOf\":[") }
-        let ek: u64 = 0u64
-        while ek < entry_idxs.len() {
-            if ek > 0u64 { out.push_byte(44u8) }
-            let se: view RemoteStatusInfo = f.remote_status_entries[entry_idxs[ek]]
-            if se.error_def.raw != NO_DEF {
-                match env.error_by_def.get_view(se.error_def.raw) {
-                    Option.Some(eidx_v) => {
-                        let einfo: view ErrorInfo = env.errors[eidx_v.to_u64()]
-                        if se.variant_name.len() > 0u64 {
-                            let matched_v: bool = false
-                            let vi: u64 = 0u64
-                            while vi < einfo.variants.len() {
-                                if einfo.variants[vi].name == se.variant_name {
-                                    emit_error_variant_openapi_schema(mut out, env, einfo.variants[vi])
-                                    matched_v = true
-                                    break
-                                }
-                                vi = vi + 1u64
-                            }
-                            if !matched_v { emit_error_openapi_schema(mut out, env, einfo) }
-                        } else if einfo.is_pub {
-                            let em: view ModuleEnv = env.modules[einfo.mod_idx.to_u64()]
-                            out.push_str("{\"$$ref\":")
-                            push_json_str(mut out, "#/components/schemas/${em.name}.${einfo.name}")
-                            out.push_byte(125u8)
-                        } else {
-                            emit_error_openapi_schema(mut out, env, einfo)
-                        }
-                    },
-                    Option.None => out.push_str("{\"type\":\"object\"}"),
-                }
-            } else {
-                out.push_str("{\"type\":\"object\"}")
-            }
-            ek = ek + 1u64
-        }
-        if entry_idxs.len() > 1u64 { out.push_str("]}") }
-        out.push_str("}}}")
-        eci = eci + 1u64
-    }
-    out.push_str("}}")
+    "{${std.text.join(out, ",")}}"
 }
 
-/// Emits OpenAPI 3.1 JSON + `x-taut-invariant` + `Secret` redaction (`writeOnly: true` / `x-taut-secret: true`)
-/// + SPEC v3.4 §C HTTP/SSE `remote fn` routes, `securitySchemes`, `security`, status `responses`, and `text/event-stream`.
+/// The OpenAPI operation of a `remote fn` with an HTTP route.
+fn http_operation(env: TypeEnv, f: view FnInfo) -> str {
+    let id: str = quoted("${env.modules[f.mod_idx.to_u64()].name}.${f.name}")
+    let stream: view str = if f.remote_is_stream { ",\"x-taut-stream\":true" } else { "" }
+    let security: str = if !f.has_remote_auth {
+        ""
+    } else if f.remote_auth_is_public || f.remote_auth_policy_idx == NO_DEF {
+        ",\"security\":[]"
+    } else {
+        ",\"security\":[{${quoted(env.auths[f.remote_auth_policy_idx.to_u64()].name)}:[]}]"
+    }
+    let head: str = "\"operationId\":${id},\"x-taut-idempotent\":${f.remote_idempotent}${stream}${security}"
+    "{${head}${http_inputs(env, f)},\"responses\":${http_responses(env, f)}}"
+}
+
+const FAILURE_SCHEMA_PROPS: str = "\"kind\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"suggestions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
+
+/// The operation of a public function without an HTTP route: its arguments are posted as one object.
+fn rpc_operation(env: TypeEnv, m: view ModuleEnv, f: view FnInfo) -> str {
+    let has_secret: bool = contains_secret(env.pool, env.payloads, f.ret_type)
+        || (f.param_types.any({ ty => contains_secret(env.pool, env.payloads, ty) }))
+    let args: str = object_schema(field_schemas(env, f.param_names, f.param_types), "")
+    let redacted: view str = if has_secret { ",\"x-taut-redacted\":true" } else { "" }
+    let failure: str = "{\"type\":\"object\",\"properties\":{${FAILURE_SCHEMA_PROPS}},\"required\":[\"kind\",\"message\",\"path\"],\"additionalProperties\":false${redacted}}"
+    let ok: str = "{\"description\":\"ok\",${json_content("application/json", type_schema(env, f.ret_type, 0u32))}}"
+    let failed: str = "{\"description\":\"error\",${json_content("application/json", failure)}}"
+    let id: str = quoted("${m.name}.${f.name}")
+    let request: str = "{${json_content("application/json", args)}}"
+    "{\"post\":{\"operationId\":${id},\"requestBody\":${request},\"responses\":{\"200\":${ok},\"400\":${failed}}}}"
+}
+
+fn api_paths(env: TypeEnv) -> Vec<(str, str)> {
+    let routes: std.Map<str, Vec<(str, str)>> = std.Map.new()
+    let seen: std.Set<str> = std.Set.new()
+    let rpcs: Vec<(str, str)> = []
+    for m in env.modules {
+        for idx in m.fn_ids {
+            let f: view FnInfo = env.fns[idx.to_u64()]
+            if !f.is_pub && !f.is_export { continue }
+            if !f.is_remote || !f.has_remote_http {
+                rpcs.push(("/${m.name}/${f.name}", rpc_operation(env, m, f)))
+                continue
+            }
+            // The shared contract already describes this server implementation.
+            if !f.is_remote_stub && env.remote_contract_bindings.contains("${m.name}.${f.name}") { continue }
+            let method: str = http_method_name(f.remote_http_method)
+            if seen.insert("${method} ${f.remote_http_path}") {
+                routes.push_entry(f.remote_http_path.clone(), (method, http_operation(env, f)))
+            }
+        }
+    }
+    let out: Vec<(str, str)> = [(route.0.clone(), json_object(route.1)) for route in routes.entries()]
+    out.append_move(move rpcs)
+    out
+}
+
+fn api_components(env: TypeEnv) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in env.modules {
+        for i in m.domain_ids {
+            let d: view DomainInfo = env.domains[i.to_u64()]
+            if d.is_pub { out.push(("${m.name}.${d.name}", domain_schema(d))) }
+        }
+        for i in m.opaque_ids {
+            let o: view OpaqueInfo = env.opaques[i.to_u64()]
+            if o.is_pub { out.push(("${m.name}.${o.name}", opaque_schema(o))) }
+        }
+        for i in m.struct_ids {
+            let s: view StructInfo = env.structs[i.to_u64()]
+            if s.is_pub { out.push(("${m.name}.${s.name}", struct_schema(env, s))) }
+        }
+        for i in m.adt_ids {
+            let a: view AdtInfo = env.adts[i.to_u64()]
+            if a.is_pub { out.push(("${m.name}.${a.name}", adt_schema(env, a))) }
+        }
+        for i in m.error_ids {
+            let e: view ErrorInfo = env.errors[i.to_u64()]
+            if e.is_pub { out.push(("${m.name}.${e.name}", error_schema(env, e))) }
+        }
+    }
+    out
+}
+
+fn auth_scheme(env: TypeEnv, a: view AuthInfo) -> str {
+    let policy: str = quoted("${env.modules[a.mod_idx.to_u64()].name}.${a.name}")
+    let errors: str = std.json.encode(a.fails_names)
+    "{\"type\":\"http\",\"scheme\":\"bearer\",\"x-taut-auth-policy\":${policy},\"x-taut-auth-errors\":${errors}}"
+}
+
+/// Returns the OpenAPI document of every public function and type in the program.
 pub fn dump_openapi_json(res: TypecheckResult) -> str {
-    let out = std.bytes.Bytes.new()
     let env: view TypeEnv = res.env
-    let title: str = if env.modules.len() > 0u64 { env.modules[0u64].name.clone() } else { "taut-api" }
-    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":")
-    push_json_str(mut out, title)
-    out.push_str(",\"version\":\"0.1.0\"},\"x-taut-caps\":{\"maxDepth\":")
-    out.push_u64(SCHEMA_MAX_DEPTH.to_u64())
-    out.push_str(",\"maxNodes\":")
-    out.push_u64(SCHEMA_MAX_NODES.to_u64())
-    out.push_str(",\"maxBytes\":")
-    out.push_u64(SCHEMA_MAX_BYTES.to_u64())
-    out.push_str(",\"maxArrayLen\":")
-    out.push_u64(SCHEMA_MAX_ARRAY_LEN.to_u64())
-    out.push_str(",\"maxStrUtf16\":")
-    out.push_u64(SCHEMA_MAX_STR_UTF16.to_u64())
-    out.push_str("},\"paths\":{")
-
-    // Collect HTTP `remote fn`s grouped by exact `remote_http_path` (preferring shared contract over bound server impl).
-    let http_paths: Vec<str> = Vec.new()
-    let http_path_ops: Vec<Vec<u32>> = Vec.new()
-    let seen_method_path: std.Set<str> = std.Set.new()
-    let mi_h: u64 = 0u64
-    while mi_h < env.modules.len() {
-        let m: view ModuleEnv = env.modules[mi_h]
-        let fi_h: u64 = 0u64
-        while fi_h < m.fn_ids.len() {
-            let fidx: u32 = m.fn_ids[fi_h]
-            let f: view FnInfo = env.fns[fidx.to_u64()]
-            if f.is_remote && f.has_remote_http && (f.is_pub || f.is_export) {
-                let srv_key: str = "${m.name}.${f.name}"
-                // Skip server impl if its shared contract is already present in this program.
-                let skip_bound_srv: bool = !f.is_remote_stub && env.remote_contract_bindings.contains(srv_key)
-                if !skip_bound_srv {
-                    let mp_key: str = "${http_method_lower(f.remote_http_method)} ${f.remote_http_path}"
-                    if !seen_method_path.contains(mp_key.clone()) {
-                        let _ = seen_method_path.insert(mp_key)
-                        let found_p: i64 = -1i64
-                        let pi_p: u64 = 0u64
-                        while pi_p < http_paths.len() {
-                            if http_paths[pi_p] == f.remote_http_path { found_p = pi_p.to_i64(); break }
-                            pi_p = pi_p + 1u64
-                        }
-                        if found_p >= 0i64 {
-                            http_path_ops[found_p.to_u64()].push(fidx)
-                        } else {
-                            http_paths.push(f.remote_http_path.clone())
-                            let ops_v: Vec<u32> = Vec.new()
-                            ops_v.push(fidx)
-                            http_path_ops.push(ops_v)
-                        }
-                    }
-                }
-            }
-            fi_h = fi_h + 1u64
-        }
-        mi_h = mi_h + 1u64
-    }
-
-    let first_path: bool = true
-    let hpi: u64 = 0u64
-    while hpi < http_paths.len() {
-        if !first_path { out.push_byte(44u8) }
-        first_path = false
-        push_json_str(mut out, http_paths[hpi])
-        out.push_str(":{")
-        let oi: u64 = 0u64
-        while oi < http_path_ops[hpi].len() {
-            if oi > 0u64 { out.push_byte(44u8) }
-            let fidx: u32 = http_path_ops[hpi][oi]
-            let mstr: view str = http_method_lower(env.fns[fidx.to_u64()].remote_http_method)
-            push_json_str(mut out, mstr)
-            out.push_byte(58u8)
-            emit_http_remote_operation_openapi(mut out, env, fidx)
-            oi = oi + 1u64
-        }
-        out.push_byte(125u8)
-        hpi = hpi + 1u64
-    }
-
-    // Legacy / non-HTTP `pub` / `export` functions retain `/<Mod>/<fn>` POST emission.
-    let mi: u64 = 0u64
-    while mi < env.modules.len() {
-        let m: view ModuleEnv = env.modules[mi]
-        let fi: u64 = 0u64
-        while fi < m.fn_ids.len() {
-            let f: view FnInfo = env.fns[m.fn_ids[fi].to_u64()]
-            if (f.is_export || f.is_pub) && !(f.is_remote && f.has_remote_http) {
-                if !first_path { out.push_byte(44u8) }
-                first_path = false
-                let path_key: str = "/${m.name}/${f.name}"
-                let op_id: str = "${m.name}.${f.name}"
-                push_json_str(mut out, path_key)
-                out.push_str(":{\"post\":{\"operationId\":")
-                push_json_str(mut out, op_id)
-                out.push_str(",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{")
-                let has_secret_any: bool = contains_secret(env.pool, env.payloads, f.ret_type)
-                let pi: u64 = 0u64
-                while pi < f.param_names.len() {
-                    if pi > 0u64 { out.push_byte(44u8) }
-                    push_json_str(mut out, f.param_names[pi])
-                    out.push_byte(58u8)
-                    let pty: TypeId = if pi < f.param_types.len() { f.param_types[pi] } else { TY_UNIT }
-                    if contains_secret(env.pool, env.payloads, pty) { has_secret_any = true }
-                    emit_openapi_type_ref(mut out, env, pty, 0u32)
-                    pi = pi + 1u64
-                }
-                out.push_str("},\"required\":[")
-                let ri: u64 = 0u64
-                while ri < f.param_names.len() {
-                    if ri > 0u64 { out.push_byte(44u8) }
-                    push_json_str(mut out, f.param_names[ri])
-                    ri = ri + 1u64
-                }
-                out.push_str("],\"additionalProperties\":false}}}},\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":")
-                emit_openapi_type_ref(mut out, env, f.ret_type, 0u32)
-                out.push_str("}}},\"400\":{\"description\":\"error\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"suggestions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"kind\",\"message\",\"path\"],\"additionalProperties\":false")
-                if has_secret_any {
-                    out.push_str(",\"x-taut-redacted\":true")
-                }
-                out.push_str("}}}}}}}")
-            }
-            fi = fi + 1u64
-        }
-        mi = mi + 1u64
-    }
-
-    out.push_str("},\"components\":{")
-    if env.auths.len() > 0u64 {
-        out.push_str("\"securitySchemes\":{")
-        let first_sec: bool = true
-        let ai_s: u64 = 0u64
-        while ai_s < env.auths.len() {
-            let ainfo: view AuthInfo = env.auths[ai_s]
-            let am: view ModuleEnv = env.modules[ainfo.mod_idx.to_u64()]
-            if !first_sec { out.push_byte(44u8) }
-            first_sec = false
-            push_json_str(mut out, ainfo.name)
-            out.push_str(":{\"type\":\"http\",\"scheme\":\"bearer\",\"x-taut-auth-policy\":")
-            push_json_str(mut out, "${am.name}.${ainfo.name}")
-            out.push_str(",\"x-taut-auth-errors\":")
-            push_str_array(mut out, ainfo.fails_names)
-            out.push_byte(125u8)
-            ai_s = ai_s + 1u64
-        }
-        out.push_str("},")
-    }
-    out.push_str("\"schemas\":{")
-    let first_schema: bool = true
-    let smi: u64 = 0u64
-    while smi < env.modules.len() {
-        let m: view ModuleEnv = env.modules[smi]
-        // Domains
-        let di: u64 = 0u64
-        while di < m.domain_ids.len() {
-            let d: view DomainInfo = env.domains[m.domain_ids[di].to_u64()]
-            if d.is_pub {
-                if !first_schema { out.push_byte(44u8) }
-                first_schema = false
-                push_json_str(mut out, "${m.name}.${d.name}")
-                out.push_byte(58u8)
-                emit_domain_schema(mut out, d)
-            }
-            di = di + 1u64
-        }
-        // Opaques
-        let oi: u64 = 0u64
-        while oi < m.opaque_ids.len() {
-            let o: view OpaqueInfo = env.opaques[m.opaque_ids[oi].to_u64()]
-            if o.is_pub {
-                if !first_schema { out.push_byte(44u8) }
-                first_schema = false
-                push_json_str(mut out, "${m.name}.${o.name}")
-                out.push_byte(58u8)
-                emit_opaque_schema(mut out, env, o)
-            }
-            oi = oi + 1u64
-        }
-        // Structs
-        let si: u64 = 0u64
-        while si < m.struct_ids.len() {
-            let s: view StructInfo = env.structs[m.struct_ids[si].to_u64()]
-            if s.is_pub {
-                if !first_schema { out.push_byte(44u8) }
-                first_schema = false
-                push_json_str(mut out, "${m.name}.${s.name}")
-                out.push_byte(58u8)
-                emit_struct_schema(mut out, env, s)
-            }
-            si = si + 1u64
-        }
-        // ADTs
-        let ai: u64 = 0u64
-        while ai < m.adt_ids.len() {
-            let a: view AdtInfo = env.adts[m.adt_ids[ai].to_u64()]
-            if a.is_pub {
-                if !first_schema { out.push_byte(44u8) }
-                first_schema = false
-                push_json_str(mut out, "${m.name}.${a.name}")
-                out.push_byte(58u8)
-                emit_adt_schema(mut out, env, a)
-            }
-            ai = ai + 1u64
-        }
-        // Errors
-        let eri: u64 = 0u64
-        while eri < m.error_ids.len() {
-            let e: view ErrorInfo = env.errors[m.error_ids[eri].to_u64()]
-            if e.is_pub {
-                if !first_schema { out.push_byte(44u8) }
-                first_schema = false
-                push_json_str(mut out, "${m.name}.${e.name}")
-                out.push_byte(58u8)
-                emit_error_openapi_schema(mut out, env, e)
-            }
-            eri = eri + 1u64
-        }
-        smi = smi + 1u64
-    }
-    out.push_str("}}}")
-    try { out.to_str()? } catch { std.Malformed { .. } => "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"error\",\"version\":\"0.1.0\"},\"paths\":{},\"components\":{\"schemas\":{}}}" }
-}
-
-fn emit_invariants_ext(mut out: std.bytes.Bytes, invs: Vec<str>) {
-    if invs.len() > 0u64 {
-        out.push_str(",\"x-taut-invariant\":")
-        push_str_array(mut out, invs)
-    }
-}
-
-fn is_plain_json_int_str(s: view str) -> bool {
-    if s.len() == 0u64 { return false }
-    let i: u64 = if s.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
-    if i >= s.len() { return false }
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        if b < 48u8 || b > 57u8 { return false }
-        i = i + 1u64
-    }
-    true
-}
-
-fn emit_domain_schema(mut out: std.bytes.Bytes, d: view DomainInfo) {
-    if d.has_scale {
-        let sc: u64 = d.scale.to_u64()
-        let pat: str = if sc == 0u64 { "^-?\\d+$" } else { "^-?\\d+(\\.\\d{1,${sc}})?$" }
-        out.push_str("{\"type\":\"string\",\"pattern\":")
-        push_json_str(mut out, pat)
-        out.push_str(",\"x-taut-decimal-scale\":")
-        out.push_u64(sc)
-        if d.min_str.len() > 0u64 {
-            out.push_str(",\"x-taut-minimum\":")
-            push_json_str(mut out, d.min_str)
-        }
-        if d.max_str.len() > 0u64 {
-            out.push_str(",\"x-taut-maximum\":")
-            push_json_str(mut out, d.max_str)
-        }
-        emit_invariants_ext(mut out, d.invariants_desc)
-        out.push_byte(125u8)
-    } else {
-        out.push_str("{\"type\":\"integer\"")
-        if is_plain_json_int_str(d.min_str) {
-            out.push_str(",\"minimum\":")
-            out.push_str(d.min_str)
-        }
-        if is_plain_json_int_str(d.max_str) {
-            out.push_str(",\"maximum\":")
-            out.push_str(d.max_str)
-        }
-        emit_invariants_ext(mut out, d.invariants_desc)
-        out.push_byte(125u8)
-    }
-}
-
-fn emit_opaque_schema(mut out: std.bytes.Bytes, env: TypeEnv, o: view OpaqueInfo) {
-    out.push_str("{\"x-taut-opaque\":true")
-    if o.base_str == "Text" || o.base_str == "StaticText" {
-        out.push_str(",\"type\":\"string\"")
-    } else if o.base_str == "Int" || o.base_str == "Int32" || o.base_str == "WrapInt32" || o.base_str == "BigInt" {
-        out.push_str(",\"type\":\"integer\"")
-    } else if o.base_str == "Bool" {
-        out.push_str(",\"type\":\"boolean\"")
-    }
-    emit_invariants_ext(mut out, o.invariants_desc)
-    out.push_byte(125u8)
-}
-
-fn emit_struct_schema(mut out: std.bytes.Bytes, env: TypeEnv, s: view StructInfo) {
-    out.push_str("{\"type\":\"object\",\"properties\":{")
-    let i: u64 = 0u64
-    while i < s.field_names.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        push_json_str(mut out, s.field_names[i])
-        out.push_byte(58u8)
-        let fty: TypeId = if i < s.field_types.len() { s.field_types[i] } else { TY_UNIT }
-        emit_openapi_type_ref(mut out, env, fty, 0u32)
-        i = i + 1u64
-    }
-    out.push_str("},\"required\":")
-    push_str_array(mut out, s.field_names)
-    out.push_str(",\"additionalProperties\":false")
-    emit_invariants_ext(mut out, s.invariants_desc)
-    out.push_byte(125u8)
-}
-
-fn emit_adt_schema(mut out: std.bytes.Bytes, env: TypeEnv, a: view AdtInfo) {
-    out.push_str("{\"oneOf\":[")
-    let vi: u64 = 0u64
-    while vi < a.variants.len() {
-        if vi > 0u64 { out.push_byte(44u8) }
-        let v: view VariantInfo = a.variants[vi]
-        if v.is_tuple && v.tuple_types.len() > 0u64 {
-            out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
-            push_json_str(mut out, v.name)
-            out.push_str("},\"value\":")
-            if v.tuple_types.len() == 1u64 {
-                emit_openapi_type_ref(mut out, env, v.tuple_types[0u64], 0u32)
-            } else {
-                out.push_str("{\"type\":\"array\",\"prefixItems\":[")
-                let ti: u64 = 0u64
-                while ti < v.tuple_types.len() {
-                    if ti > 0u64 { out.push_byte(44u8) }
-                    emit_openapi_type_ref(mut out, env, v.tuple_types[ti], 0u32)
-                    ti = ti + 1u64
-                }
-                out.push_str("]}")
-            }
-            out.push_str("},\"required\":[\"tag\",\"value\"],\"additionalProperties\":false}")
-        } else if v.is_record && v.field_names.len() > 0u64 {
-            out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
-            push_json_str(mut out, v.name)
-            out.push_byte(125u8)
-            let fi: u64 = 0u64
-            while fi < v.field_names.len() {
-                out.push_byte(44u8)
-                push_json_str(mut out, v.field_names[fi])
-                out.push_byte(58u8)
-                emit_openapi_type_ref(mut out, env, v.field_types[fi], 0u32)
-                fi = fi + 1u64
-            }
-            out.push_str("},\"required\":[\"tag\"")
-            let rfi: u64 = 0u64
-            while rfi < v.field_names.len() {
-                out.push_byte(44u8)
-                push_json_str(mut out, v.field_names[rfi])
-                rfi = rfi + 1u64
-            }
-            out.push_str("],\"additionalProperties\":false}")
-        } else {
-            out.push_str("{\"const\":")
-            push_json_str(mut out, v.name)
-            out.push_byte(125u8)
-        }
-        vi = vi + 1u64
-    }
-    out.push_str("]}")
-}
-
-fn emit_openapi_type_ref(mut out: std.bytes.Bytes, env: TypeEnv, ty: TypeId, depth: u32) {
-    if depth > 16u32 {
-        out.push_str("{}")
-        return
-    }
-    match env.pool.kind(ty) {
-        TypeKind.Int => out.push_str("{\"type\":\"integer\"}"),
-        TypeKind.Int32 => out.push_str("{\"type\":\"integer\",\"minimum\":-2147483648,\"maximum\":2147483647}"),
-        TypeKind.WrapInt32 => out.push_str("{\"type\":\"integer\",\"minimum\":-2147483648,\"maximum\":2147483647}"),
-        TypeKind.BigInt => out.push_str("{\"type\":\"string\",\"pattern\":\"^-?\\\\d+$\"}"),
-        TypeKind.Float64 => out.push_str("{\"type\":\"number\"}"),
-        TypeKind.FiniteFloat => out.push_str("{\"type\":\"number\"}"),
-        TypeKind.Bool => out.push_str("{\"type\":\"boolean\"}"),
-        TypeKind.Text => out.push_str("{\"type\":\"string\"}"),
-        TypeKind.StaticText => out.push_str("{\"type\":\"string\"}"),
-        TypeKind.Unit => out.push_str("{\"type\":\"null\"}"),
-        TypeKind.Decimal53 { scale } => {
-            let sc: u64 = scale.to_u64()
-            let pat: str = if sc == 0u64 { "^-?\\d+$" } else { "^-?\\d+(\\.\\d{1,${sc}})?$" }
-            out.push_str("{\"type\":\"string\",\"pattern\":")
-            push_json_str(mut out, pat)
-            out.push_byte(125u8)
-        },
-        TypeKind.DecimalBig { scale } => {
-            let sc: u64 = scale.to_u64()
-            let pat: str = if sc == 0u64 { "^-?\\d+$" } else { "^-?\\d+(\\.\\d{1,${sc}})?$" }
-            out.push_str("{\"type\":\"string\",\"pattern\":")
-            push_json_str(mut out, pat)
-            out.push_byte(125u8)
-        },
-        TypeKind.Secret { inner } => {
-            out.push_str("{\"writeOnly\":true,\"x-taut-secret\":true,\"x-taut-inner\":")
-            emit_openapi_type_ref(mut out, env, inner, depth + 1u32)
-            out.push_byte(125u8)
-        },
-        TypeKind.Array { elem } => {
-            out.push_str("{\"type\":\"array\",\"items\":")
-            emit_openapi_type_ref(mut out, env, elem, depth + 1u32)
-            out.push_byte(125u8)
-        },
-        TypeKind.Tuple { elems } => {
-            out.push_str("{\"type\":\"array\",\"prefixItems\":[")
-            let i: u32 = 0u32
-            while i < elems.len {
-                if i > 0u32 { out.push_byte(44u8) }
-                emit_openapi_type_ref(mut out, env, env.pool.id_at(elems, i), depth + 1u32)
-                i = i + 1u32
-            }
-            out.push_str("]}")
-        },
-        TypeKind.Record { fields } => {
-            out.push_str("{\"type\":\"object\",\"properties\":{")
-            let i: u32 = 0u32
-            while i < fields.len {
-                if i > 0u32 { out.push_byte(44u8) }
-                let fld: FieldEntry = env.pool.field_at(fields, i)
-                push_json_str(mut out, env.interner.resolve(fld.name))
-                out.push_byte(58u8)
-                emit_openapi_type_ref(mut out, env, fld.ty, depth + 1u32)
-                i = i + 1u32
-            }
-            out.push_str("},\"additionalProperties\":false}")
-        },
-        TypeKind.Domain { def, .. } => {
-            match env.domain_by_def.get_view(def.raw) {
-                Option.Some(idx_v) => {
-                    let d: view DomainInfo = env.domains[idx_v.to_u64()]
-                    let m: view ModuleEnv = env.modules[d.mod_idx.to_u64()]
-                    if d.is_pub {
-                        out.push_str("{\"$$ref\":")
-                        push_json_str(mut out, "#/components/schemas/${m.name}.${d.name}")
-                        out.push_byte(125u8)
-                    } else {
-                        emit_domain_schema(mut out, d)
-                    }
-                },
-                Option.None => out.push_str("{}"),
-            }
-        },
-        TypeKind.Opaque { def, .. } => {
-            match env.opaque_by_def.get_view(def.raw) {
-                Option.Some(idx_v) => {
-                    let o: view OpaqueInfo = env.opaques[idx_v.to_u64()]
-                    let m: view ModuleEnv = env.modules[o.mod_idx.to_u64()]
-                    if o.is_pub {
-                        out.push_str("{\"$$ref\":")
-                        push_json_str(mut out, "#/components/schemas/${m.name}.${o.name}")
-                        out.push_byte(125u8)
-                    } else {
-                        emit_opaque_schema(mut out, env, o)
-                    }
-                },
-                Option.None => out.push_str("{}"),
-            }
-        },
-        TypeKind.Struct { def, .. } => {
-            match env.struct_by_def.get_view(def.raw) {
-                Option.Some(idx_v) => {
-                    let s: view StructInfo = env.structs[idx_v.to_u64()]
-                    let m: view ModuleEnv = env.modules[s.mod_idx.to_u64()]
-                    if s.is_pub {
-                        out.push_str("{\"$$ref\":")
-                        push_json_str(mut out, "#/components/schemas/${m.name}.${s.name}")
-                        out.push_byte(125u8)
-                    } else {
-                        emit_struct_schema(mut out, env, s)
-                    }
-                },
-                Option.None => out.push_str("{}"),
-            }
-        },
-        TypeKind.Adt { def, .. } => {
-            match env.adt_by_def.get_view(def.raw) {
-                Option.Some(idx_v) => {
-                    let a: view AdtInfo = env.adts[idx_v.to_u64()]
-                    let m: view ModuleEnv = env.modules[a.mod_idx.to_u64()]
-                    if a.is_pub {
-                        out.push_str("{\"$$ref\":")
-                        push_json_str(mut out, "#/components/schemas/${m.name}.${a.name}")
-                        out.push_byte(125u8)
-                    } else {
-                        emit_adt_schema(mut out, env, a)
-                    }
-                },
-                Option.None => out.push_str("{}"),
-            }
-        },
-        TypeKind.Schema { inner, .. } => {
-            emit_openapi_type_ref(mut out, env, inner, depth + 1u32)
-        },
-        _ => out.push_str("{}"),
-    }
+    let title: str = quoted(if env.modules.is_empty() { "taut-api" } else { env.modules[0u64].name })
+    let sizes: str = "\"maxDepth\":${SCHEMA_MAX_DEPTH},\"maxNodes\":${SCHEMA_MAX_NODES},\"maxBytes\":${SCHEMA_MAX_BYTES}"
+    let lengths: str = "\"maxArrayLen\":${SCHEMA_MAX_ARRAY_LEN},\"maxStrUtf16\":${SCHEMA_MAX_STR_UTF16}"
+    let head: str = "\"openapi\":\"3.1.0\",\"info\":{\"title\":${title},\"version\":\"0.1.0\"},\"x-taut-caps\":{${sizes},${lengths}}"
+    let schemes: Vec<(str, str)> = [(a.name.clone(), auth_scheme(env, a)) for a in env.auths]
+    let security: str = if schemes.is_empty() { "" } else { "\"securitySchemes\":${json_object(schemes)}," }
+    let schemas: str = json_object(api_components(env))
+    "{${head},\"paths\":${json_object(api_paths(env))},\"components\":{${security}\"schemas\":${schemas}}}"
 }

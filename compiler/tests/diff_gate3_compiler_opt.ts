@@ -18,96 +18,14 @@
  *   node compiler/tests/diff_gate3_compiler_opt.ts [--bin <path-to-tautc>]
  */
 
-import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
-import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { check, mkTmp, parseBin, REPO_ROOT, run, writeFiles } from "./helpers/harness.ts";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-
-let passed = 0;
-let failed = 0;
 const temps: string[] = [];
 
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`FAIL: ${msg}`);
-  }
-}
-
-function mkTmp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  temps.push(dir);
-  return dir;
-}
-
-function writeFiles(root: string, files: Record<string, string>): void {
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(root, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, "utf8");
-  }
-}
-
-function resolveBin(): string {
-  const args = process.argv.slice(2);
-  let bin = "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("--") && !bin) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (bin && existsSync(bin)) return bin;
-  const cached = resolve(COMPILER_DIR, ".blood/bin/tautc_g3_opt");
-  if (existsSync(cached)) return cached;
-  const fallback = resolve(COMPILER_DIR, "tautc");
-  if (existsSync(fallback)) return fallback;
-  const out = join(mkTmp("tautc_g3_opt_bin_"), "tautc");
-  const br = spawnSync(
-    "blood",
-    ["build", "--release", "--opt", "3", "--lto", "thin", "-o", out, "taut_driver.main"],
-    { cwd: COMPILER_DIR, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
-  );
-  if (br.status !== 0) {
-    throw new Error(`blood build failed: ${br.stdout}\n${br.stderr}`);
-  }
-  return out;
-}
-
-function runBin(
-  bin: string,
-  args: string[],
-  cwd?: string,
-): { status: number | null; stdout: string; stderr: string } {
-  const r = spawnSync(bin, args, {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 32 * 1024 * 1024,
-    timeout: 60_000,
-  });
-  if (r.error) throw r.error;
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-// =============================================================================
 // Minimal Zero-Dependency DOM Harness (faithful HTML <template> text-merging!)
-// =============================================================================
 class MiniNode {
   nodeType: number;
   parentNode: MiniNode | null = null;
@@ -512,7 +430,7 @@ function buildJsProject(
     "taut.toml": `[package]\nname = "g3_opt_test"\nversion = "0.1.0"\n`,
     ...files,
   });
-  const bld = runBin(bin, ["build", "--js", "--out", distDir, dir]);
+  const bld = run(bin, ["build", "--js", "--out", distDir, dir]);
   if (bld.status !== 0) {
     throw new Error(`tautc build --js failed:\n${bld.stdout}\n${bld.stderr}`);
   }
@@ -522,21 +440,18 @@ function buildJsProject(
   return { dir, distDir };
 }
 
-async function main(): Promise<void> {
-  const bin = resolveBin();
-  const oracleMod: any = await import(
-    pathToFileURL(resolve(REPO_ROOT, "compiler/tests/helpers/vnode_oracle.mjs")).href
-  );
-  const { renderVNodeToDom } = oracleMod;
-  const restoreGlobals = installMiniDomGlobals();
+const bin = parseBin();
+const oracleMod: any = await import(
+  pathToFileURL(resolve(REPO_ROOT, "compiler/tests/helpers/vnode_oracle.mjs")).href
+);
+const { renderVNodeToDom } = oracleMod;
+const restoreGlobals = installMiniDomGlobals();
 
-  try {
-    // =========================================================================
-    // Suite 1, 2, 3: Regressions for Gate-2 Dogfooded Bugs (a), (b), (c)
-    // =========================================================================
-    {
-      const { distDir } = buildJsProject(bin, {
-        "src/BugRepro.tt": `module BugRepro
+try {
+  // Suite 1, 2, 3: Regressions for Gate-2 Dogfooded Bugs (a), (b), (c)
+  {
+    const { distDir } = buildJsProject(bin, {
+      "src/BugRepro.tt": `module BugRepro
 realm client
 
 pub type Phase =
@@ -669,86 +584,84 @@ pub export app BugApp {
   on_defect: on_def,
 }
 `,
-      });
+    });
 
-      const mod: any = await import(pathToFileURL(join(distDir, "BugRepro.mjs")).href);
-      const rootEl = new MiniElement("div");
-      const oracleEl = new MiniElement("div");
-      const mounted = mod.BugApp.mount(rootEl);
-      const initialState = mounted.controller.getSnapshot();
+    const mod: any = await import(pathToFileURL(join(distDir, "BugRepro.mjs")).href);
+    const rootEl = new MiniElement("div");
+    const oracleEl = new MiniElement("div");
+    const mounted = mod.BugApp.mount(rootEl);
+    const initialState = mounted.controller.getSnapshot();
 
-      const assertOracleParity = (label: string) => {
-        renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
-        const got = serializeMiniDom(rootEl);
-        const want = serializeMiniDom(oracleEl);
-        check(got === want, `BugRepro parity (${label}):\n  got:  ${got}\n  want: ${want}`);
-      };
+    const assertOracleParity = (label: string) => {
+      renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
+      const got = serializeMiniDom(rootEl);
+      const want = serializeMiniDom(oracleEl);
+      check(got === want, `BugRepro parity (${label}):\n  got:  ${got}\n  want: ${want}`);
+    };
 
-      // Render 1 (Bug a: no TDZ, Bug b: adjacent text slots exact, Bug c: initial active)
-      check(findById(rootEl, "bug-a")?.textContent === "Count#1 (Alice)", `Bug(a) initial: ${findById(rootEl, "bug-a")?.textContent}`);
-      check(findById(rootEl, "bug-b-mixed")?.textContent === "Order #1 (v7)", `Bug(b) mixed initial: ${findById(rootEl, "bug-b-mixed")?.textContent}`);
-      check(findById(rootEl, "bug-b-dyn-dyn")?.textContent === "Alice1", `Bug(b) dyn-dyn initial: ${findById(rootEl, "bug-b-dyn-dyn")?.textContent}`);
-      check(findById(rootEl, "bug-b-empty")?.textContent === "Alice7", `Bug(b) empty initial: ${findById(rootEl, "bug-b-empty")?.textContent}`);
-      check(findById(rootEl, "nested-if-text")?.textContent === "Val=first-val / Count#1 (Alice)", `Bug(c) initial: ${findById(rootEl, "nested-if-text")?.textContent}`);
-      assertOracleParity("initial");
+    // Render 1 (Bug a: no TDZ, Bug b: adjacent text slots exact, Bug c: initial active)
+    check(findById(rootEl, "bug-a")?.textContent === "Count#1 (Alice)", `Bug(a) initial: ${findById(rootEl, "bug-a")?.textContent}`);
+    check(findById(rootEl, "bug-b-mixed")?.textContent === "Order #1 (v7)", `Bug(b) mixed initial: ${findById(rootEl, "bug-b-mixed")?.textContent}`);
+    check(findById(rootEl, "bug-b-dyn-dyn")?.textContent === "Alice1", `Bug(b) dyn-dyn initial: ${findById(rootEl, "bug-b-dyn-dyn")?.textContent}`);
+    check(findById(rootEl, "bug-b-empty")?.textContent === "Alice7", `Bug(b) empty initial: ${findById(rootEl, "bug-b-empty")?.textContent}`);
+    check(findById(rootEl, "nested-if-text")?.textContent === "Val=first-val / Count#1 (Alice)", `Bug(c) initial: ${findById(rootEl, "nested-if-text")?.textContent}`);
+    assertOracleParity("initial");
 
-      // Render 2: Bug (c) CRITICAL — update match payload while SAME match arm & SAME nested `if` stay active!
-      mounted.controller.dispatch({ tag: "SetPhase", value: "second-val" });
-      check(
-        findById(rootEl, "nested-if-text")?.textContent === "Val=second-val / Count#1 (Alice)",
-        `Bug(c) live update inside match->if failed (stale closure!): got "${findById(rootEl, "nested-if-text")?.textContent}"`,
-      );
-      assertOracleParity("after SetPhase(second-val)");
+    // Render 2: Bug (c) CRITICAL — update match payload while SAME match arm & SAME nested `if` stay active!
+    mounted.controller.dispatch({ tag: "SetPhase", value: "second-val" });
+    check(
+      findById(rootEl, "nested-if-text")?.textContent === "Val=second-val / Count#1 (Alice)",
+      `Bug(c) live update inside match->if failed (stale closure!): got "${findById(rootEl, "nested-if-text")?.textContent}"`,
+    );
+    assertOracleParity("after SetPhase(second-val)");
 
-      // Render 3: Update top-level `let` (Bug a) + adjacent text (Bug b) + live `let` inside match->if (Bug c)
-      mounted.controller.dispatch({ tag: "Step" });
-      check(findById(rootEl, "bug-a")?.textContent === "Count#2 (Bob)", `Bug(a) after Step: ${findById(rootEl, "bug-a")?.textContent}`);
-      check(findById(rootEl, "bug-b-mixed")?.textContent === "Order #2 (v8)", `Bug(b) mixed after Step: ${findById(rootEl, "bug-b-mixed")?.textContent}`);
-      check(findById(rootEl, "bug-b-dyn-dyn")?.textContent === "Bob2", `Bug(b) dyn-dyn after Step: ${findById(rootEl, "bug-b-dyn-dyn")?.textContent}`);
-      check(findById(rootEl, "bug-b-empty")?.textContent === "Bob8", `Bug(b) empty after Step: ${findById(rootEl, "bug-b-empty")?.textContent}`);
-      check(
-        findById(rootEl, "nested-if-text")?.textContent === "Val=second-val / Count#2 (Bob)",
-        `Bug(a+c) live top-level let inside match->if failed: got "${findById(rootEl, "nested-if-text")?.textContent}"`,
-      );
-      assertOracleParity("after Step");
+    // Render 3: Update top-level `let` (Bug a) + adjacent text (Bug b) + live `let` inside match->if (Bug c)
+    mounted.controller.dispatch({ tag: "Step" });
+    check(findById(rootEl, "bug-a")?.textContent === "Count#2 (Bob)", `Bug(a) after Step: ${findById(rootEl, "bug-a")?.textContent}`);
+    check(findById(rootEl, "bug-b-mixed")?.textContent === "Order #2 (v8)", `Bug(b) mixed after Step: ${findById(rootEl, "bug-b-mixed")?.textContent}`);
+    check(findById(rootEl, "bug-b-dyn-dyn")?.textContent === "Bob2", `Bug(b) dyn-dyn after Step: ${findById(rootEl, "bug-b-dyn-dyn")?.textContent}`);
+    check(findById(rootEl, "bug-b-empty")?.textContent === "Bob8", `Bug(b) empty after Step: ${findById(rootEl, "bug-b-empty")?.textContent}`);
+    check(
+      findById(rootEl, "nested-if-text")?.textContent === "Val=second-val / Count#2 (Bob)",
+      `Bug(a+c) live top-level let inside match->if failed: got "${findById(rootEl, "nested-if-text")?.textContent}"`,
+    );
+    assertOracleParity("after Step");
 
-      // Render 4: Toggle nested `if` off -> update match payload -> toggle nested `if` back on!
-      mounted.controller.dispatch({ tag: "ToggleExpand" });
-      check(findById(rootEl, "nested-if-collapsed")?.textContent === "collapsed", "Bug(c) collapsed");
-      assertOracleParity("after collapse");
-      mounted.controller.dispatch({ tag: "SetPhase", value: "third-val" });
-      mounted.controller.dispatch({ tag: "ToggleExpand" });
-      check(
-        findById(rootEl, "nested-if-text")?.textContent === "Val=third-val / Count#2 (Bob)",
-        `Bug(c) re-expanded live value: got "${findById(rootEl, "nested-if-text")?.textContent}"`,
-      );
-      assertOracleParity("after re-expand");
+    // Render 4: Toggle nested `if` off -> update match payload -> toggle nested `if` back on!
+    mounted.controller.dispatch({ tag: "ToggleExpand" });
+    check(findById(rootEl, "nested-if-collapsed")?.textContent === "collapsed", "Bug(c) collapsed");
+    assertOracleParity("after collapse");
+    mounted.controller.dispatch({ tag: "SetPhase", value: "third-val" });
+    mounted.controller.dispatch({ tag: "ToggleExpand" });
+    check(
+      findById(rootEl, "nested-if-text")?.textContent === "Val=third-val / Count#2 (Bob)",
+      `Bug(c) re-expanded live value: got "${findById(rootEl, "nested-if-text")?.textContent}"`,
+    );
+    assertOracleParity("after re-expand");
 
-      // Render 5: Nested `if` inside keyed `for` row updates live row field!
-      mounted.controller.dispatch({ tag: "UpdateRow", value: "row-v2" });
-      const rowUl = findById(rootEl, "row-if-list");
-      check(rowUl?.textContent === "row-v2", `Bug(c) for->if live row update: got "${rowUl?.textContent}"`);
-      assertOracleParity("after UpdateRow");
+    // Render 5: Nested `if` inside keyed `for` row updates live row field!
+    mounted.controller.dispatch({ tag: "UpdateRow", value: "row-v2" });
+    const rowUl = findById(rootEl, "row-if-list");
+    check(rowUl?.textContent === "row-v2", `Bug(c) for->if live row update: got "${rowUl?.textContent}"`);
+    assertOracleParity("after UpdateRow");
 
-      // Also verify direct Block-DOM inline `Debug.show` inside `let` AND `text(...)` (Bug a+b)!
-      const ib = mod.inline_show_viewBlock();
-      const iRoot = new MiniElement("div");
-      ib.create(iRoot, () => {});
-      ib.patch(initialState);
-      check(findById(iRoot, "inline-show")?.textContent === "Inline: 1 / 7", `Bug(a+b) inline Debug.show render 1: ${findById(iRoot, "inline-show")?.textContent}`);
-      ib.patch({ ...initialState, count: 9, ver: 12 });
-      check(findById(iRoot, "inline-show")?.textContent === "Inline: 9 / 12", `Bug(a+b) inline Debug.show render 2: ${findById(iRoot, "inline-show")?.textContent}`);
-      ib.destroy();
+    // Also verify direct Block-DOM inline `Debug.show` inside `let` AND `text(...)` (Bug a+b)!
+    const ib = mod.inline_show_viewBlock();
+    const iRoot = new MiniElement("div");
+    ib.create(iRoot, () => {});
+    ib.patch(initialState);
+    check(findById(iRoot, "inline-show")?.textContent === "Inline: 1 / 7", `Bug(a+b) inline Debug.show render 1: ${findById(iRoot, "inline-show")?.textContent}`);
+    ib.patch({ ...initialState, count: 9, ver: 12 });
+    check(findById(iRoot, "inline-show")?.textContent === "Inline: 9 / 12", `Bug(a+b) inline Debug.show render 2: ${findById(iRoot, "inline-show")?.textContent}`);
+    ib.destroy();
 
-      mounted.unmount();
-    }
+    mounted.unmount();
+  }
 
-    // =========================================================================
-    // Suite 4: Bug (d) — `pub export app` with `flags` + async `perform` (`_ctx.step`)
-    // =========================================================================
-    {
-      const { distDir } = buildJsProject(bin, {
-        "src/FlagsAsyncApp.tt": `module FlagsAsyncApp
+  // Suite 4: Bug (d) — `pub export app` with `flags` + async `perform` (`_ctx.step`)
+  {
+    const { distDir } = buildJsProject(bin, {
+      "src/FlagsAsyncApp.tt": `module FlagsAsyncApp
 realm client
 
 import Std.Clock
@@ -830,56 +743,54 @@ pub export app AsyncApp {
   on_defect: on_def,
 }
 `,
-      });
+    });
 
-      const mod: any = await import(pathToFileURL(join(distDir, "FlagsAsyncApp.mjs")).href);
-      const rootEl = new MiniElement("div");
-      const mounted = mod.AsyncApp.mount(rootEl, { order_id: 42, prefix: "ORD" });
-      check(
-        findById(rootEl, "async-status")?.textContent === "loading",
-        `Bug(d) initial loading text: ${findById(rootEl, "async-status")?.textContent}`,
-      );
-      await new Promise((r) => setTimeout(r, 40));
-      check(
-        findById(rootEl, "async-status")?.textContent === "ORD#42",
-        `Bug(d) initCmd async perform with flags failed (e.g. _ctx.step defect!): got "${findById(rootEl, "async-status")?.textContent}"`,
-      );
-      check(mounted.controller.getSnapshot().runs === 1, "Bug(d) initCmd completed runs===1");
+    const mod: any = await import(pathToFileURL(join(distDir, "FlagsAsyncApp.mjs")).href);
+    const rootEl = new MiniElement("div");
+    const mounted = mod.AsyncApp.mount(rootEl, { order_id: 42, prefix: "ORD" });
+    check(
+      findById(rootEl, "async-status")?.textContent === "loading",
+      `Bug(d) initial loading text: ${findById(rootEl, "async-status")?.textContent}`,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    check(
+      findById(rootEl, "async-status")?.textContent === "ORD#42",
+      `Bug(d) initCmd async perform with flags failed (e.g. _ctx.step defect!): got "${findById(rootEl, "async-status")?.textContent}"`,
+    );
+    check(mounted.controller.getSnapshot().runs === 1, "Bug(d) initCmd completed runs===1");
 
-      // Trigger second async command via UiMsg dispatch! (all-nullary enum -> string wire tag "Reload")
-      const dr = mounted.controller.dispatch("Reload");
-      check(dr && dr.ok === true, `Bug(d) dispatch("Reload") accepted: ${JSON.stringify(dr)}`);
-      check(
-        findById(rootEl, "async-status")?.textContent === "reloading",
-        `Bug(d) reloading text: ${findById(rootEl, "async-status")?.textContent}`,
-      );
-      await new Promise((r) => setTimeout(r, 40));
-      check(
-        findById(rootEl, "async-status")?.textContent === "ORD#43",
-        `Bug(d) dispatched async perform failed: got "${findById(rootEl, "async-status")?.textContent}"`,
-      );
-      check(mounted.controller.getSnapshot().runs === 2, "Bug(d) second async cmd completed runs===2");
-      mounted.unmount();
+    // Trigger second async command via UiMsg dispatch! (all-nullary enum -> string wire tag "Reload")
+    const dr = mounted.controller.dispatch("Reload");
+    check(dr && dr.ok === true, `Bug(d) dispatch("Reload") accepted: ${JSON.stringify(dr)}`);
+    check(
+      findById(rootEl, "async-status")?.textContent === "reloading",
+      `Bug(d) reloading text: ${findById(rootEl, "async-status")?.textContent}`,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    check(
+      findById(rootEl, "async-status")?.textContent === "ORD#43",
+      `Bug(d) dispatched async perform failed: got "${findById(rootEl, "async-status")?.textContent}"`,
+    );
+    check(mounted.controller.getSnapshot().runs === 2, "Bug(d) second async cmd completed runs===2");
+    mounted.unmount();
 
-      // Also test createController(flags) directly!
-      const ctrl = mod.createAsyncAppController({ order_id: 99, prefix: "CTRL" });
-      ctrl.start();
-      await new Promise((r) => setTimeout(r, 40));
-      check(
-        ctrl.getSnapshot().status === "CTRL#99",
-        `Bug(d) createController(flags) async perform failed: got "${ctrl.getSnapshot().status}"`,
-      );
-      ctrl.destroy();
-    }
+    // Also test createController(flags) directly!
+    const ctrl = mod.createAsyncAppController({ order_id: 99, prefix: "CTRL" });
+    ctrl.start();
+    await new Promise((r) => setTimeout(r, 40));
+    check(
+      ctrl.getSnapshot().status === "CTRL#99",
+      `Bug(d) createController(flags) async perform failed: got "${ctrl.getSnapshot().status}"`,
+    );
+    ctrl.destroy();
+  }
 
-    // =========================================================================
-    // Suite 5: Static Field Read/Write Bitmasks & O(1) `===` Cutoffs
-    // =========================================================================
-    {
-      const { distDir } = buildJsProject(
-        bin,
-        {
-          "src/BitmaskCutoff.tt": `module BitmaskCutoff
+  // Suite 5: Static Field Read/Write Bitmasks & O(1) `===` Cutoffs
+  {
+    const { distDir } = buildJsProject(
+      bin,
+      {
+        "src/BitmaskCutoff.tt": `module BitmaskCutoff
 realm client
 
 pub struct Item {
@@ -952,98 +863,96 @@ pub export app CutoffApp {
   on_defect: on_def,
 }
 `,
-        },
-        true,
-      );
+      },
+      true,
+    );
 
-      const intSrc = readFileSync(join(distDir, "_internal/BitmaskCutoff.mjs"), "utf8");
-      check(intSrc.includes("if(_va0===_prev)return;"), "Bitmask: O(1) === cutoff emitted");
-      check(intSrc.includes("if(_dm&"), "Bitmask: per-slot dirty-mask guards emitted");
-      check(intSrc.includes("_uwm:"), "Bitmask: static machine write-mask table emitted");
+    const intSrc = readFileSync(join(distDir, "_internal/BitmaskCutoff.mjs"), "utf8");
+    check(intSrc.includes("if(_va0===_prev)return;"), "Bitmask: O(1) === cutoff emitted");
+    check(intSrc.includes("if(_dm&"), "Bitmask: per-slot dirty-mask guards emitted");
+    check(intSrc.includes("_uwm:"), "Bitmask: static machine write-mask table emitted");
 
-      const domRt: any = await import(pathToFileURL(join(distDir, "_taut_dom.mjs")).href);
-      const mod: any = await import(pathToFileURL(join(distDir, "BitmaskCutoff.mjs")).href);
-      const rootEl = new MiniElement("div");
-      const oracleEl = new MiniElement("div");
+    const domRt: any = await import(pathToFileURL(join(distDir, "_taut_dom.mjs")).href);
+    const mod: any = await import(pathToFileURL(join(distDir, "BitmaskCutoff.mjs")).href);
+    const rootEl = new MiniElement("div");
+    const oracleEl = new MiniElement("div");
 
-      domRt.__metrics.reset();
-      const mounted = mod.CutoffApp.mount(rootEl);
-      check(domRt.__metrics.patchText === 5, `Bitmask initial render patchText count (3 top + 2 rows): got ${domRt.__metrics.patchText}`);
-      check(domRt.__metrics.patchKeyed === 1, `Bitmask initial render patchKeyed === 1: got ${domRt.__metrics.patchKeyed}`);
+    domRt.__metrics.reset();
+    const mounted = mod.CutoffApp.mount(rootEl);
+    check(domRt.__metrics.patchText === 5, `Bitmask initial render patchText count (3 top + 2 rows): got ${domRt.__metrics.patchText}`);
+    check(domRt.__metrics.patchKeyed === 1, `Bitmask initial render patchKeyed === 1: got ${domRt.__metrics.patchKeyed}`);
 
-      // 1) Mutate ONLY `counter` -> MUST patch ONLY `counter` (1 patchText, 0 patchKeyed, 0 title/badge!)
-      domRt.__metrics.reset();
-      mounted.controller.dispatch({ tag: "Inc" });
-      check(findById(rootEl, "cnt")?.textContent === "1", "Bitmask Inc updated counter DOM");
-      check(
-        domRt.__metrics.patchText === 1,
-        `Bitmask Inc must call patchText ONLY 1 time (skipping title & badge!), got ${domRt.__metrics.patchText}`,
-      );
-      check(
-        domRt.__metrics.patchKeyed === 0,
-        `Bitmask Inc must NOT touch items loop (patchKeyed===0), got ${domRt.__metrics.patchKeyed}`,
-      );
+    // 1) Mutate ONLY `counter` -> MUST patch ONLY `counter` (1 patchText, 0 patchKeyed, 0 title/badge!)
+    domRt.__metrics.reset();
+    mounted.controller.dispatch({ tag: "Inc" });
+    check(findById(rootEl, "cnt")?.textContent === "1", "Bitmask Inc updated counter DOM");
+    check(
+      domRt.__metrics.patchText === 1,
+      `Bitmask Inc must call patchText ONLY 1 time (skipping title & badge!), got ${domRt.__metrics.patchText}`,
+    );
+    check(
+      domRt.__metrics.patchKeyed === 0,
+      `Bitmask Inc must NOT touch items loop (patchKeyed===0), got ${domRt.__metrics.patchKeyed}`,
+    );
 
-      // 2) Mutate ONLY `title` -> MUST patch ONLY `title` (1 patchText, 0 patchKeyed!)
-      domRt.__metrics.reset();
-      mounted.controller.dispatch({ tag: "SetTitle", value: "Updated Title" });
-      check(findById(rootEl, "ttl")?.textContent === "Updated Title", "Bitmask SetTitle updated title DOM");
-      check(
-        domRt.__metrics.patchText === 1,
-        `Bitmask SetTitle must call patchText ONLY 1 time, got ${domRt.__metrics.patchText}`,
-      );
-      check(
-        domRt.__metrics.patchKeyed === 0,
-        `Bitmask SetTitle must NOT touch items loop, got ${domRt.__metrics.patchKeyed}`,
-      );
+    // 2) Mutate ONLY `title` -> MUST patch ONLY `title` (1 patchText, 0 patchKeyed!)
+    domRt.__metrics.reset();
+    mounted.controller.dispatch({ tag: "SetTitle", value: "Updated Title" });
+    check(findById(rootEl, "ttl")?.textContent === "Updated Title", "Bitmask SetTitle updated title DOM");
+    check(
+      domRt.__metrics.patchText === 1,
+      `Bitmask SetTitle must call patchText ONLY 1 time, got ${domRt.__metrics.patchText}`,
+    );
+    check(
+      domRt.__metrics.patchKeyed === 0,
+      `Bitmask SetTitle must NOT touch items loop, got ${domRt.__metrics.patchKeyed}`,
+    );
 
-      // 3) NoOp -> 0 DOM work
-      domRt.__metrics.reset();
-      mounted.controller.dispatch({ tag: "NoOp" });
-      check(domRt.__metrics.patchText === 0 && domRt.__metrics.patchKeyed === 0, "Bitmask NoOp does 0 DOM work");
+    // 3) NoOp -> 0 DOM work
+    domRt.__metrics.reset();
+    mounted.controller.dispatch({ tag: "NoOp" });
+    check(domRt.__metrics.patchText === 0 && domRt.__metrics.patchKeyed === 0, "Bitmask NoOp does 0 DOM work");
 
-      // 4) Mutate ONLY `items` -> MUST patch ONLY `items` (patchKeyed===1, 1 row text, 0 top-level texts!)
-      domRt.__metrics.reset();
-      mounted.controller.dispatch({ tag: "AddItem", values: [3, "Gamma"] });
-      check(domRt.__metrics.patchKeyed === 1, `Bitmask AddItem runs patchKeyed once: got ${domRt.__metrics.patchKeyed}`);
-      check(domRt.__metrics.patchText === 1, `Bitmask AddItem only patches new row text (1), got ${domRt.__metrics.patchText}`);
+    // 4) Mutate ONLY `items` -> MUST patch ONLY `items` (patchKeyed===1, 1 row text, 0 top-level texts!)
+    domRt.__metrics.reset();
+    mounted.controller.dispatch({ tag: "AddItem", values: [3, "Gamma"] });
+    check(domRt.__metrics.patchKeyed === 1, `Bitmask AddItem runs patchKeyed once: got ${domRt.__metrics.patchKeyed}`);
+    check(domRt.__metrics.patchText === 1, `Bitmask AddItem only patches new row text (1), got ${domRt.__metrics.patchText}`);
 
-      renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
-      check(serializeMiniDom(rootEl) === serializeMiniDom(oracleEl), "Bitmask final DOM matches VNode oracle");
+    renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
+    check(serializeMiniDom(rootEl) === serializeMiniDom(oracleEl), "Bitmask final DOM matches VNode oracle");
 
-      // 5) Direct Block-DOM `patch(state)` WITHOUT `_dirtyMask` still enforces O(1) `===` cutoff + per-field `===`!
-      const intMod: any = await import(pathToFileURL(join(distDir, "_internal/BitmaskCutoff.mjs")).href);
-      // Reference identity is an optimization of the raw block used by
-      // compiled apps. The public block decodes untrusted JS on every patch.
-      const blk = intMod._dom$BitmaskCutoff$cutoff_view();
-      const rawRoot = new MiniElement("div");
-      blk.create(rawRoot, () => {});
-      const s0 = intMod._mach$BitmaskCutoff$CutoffMach()[0];
-      domRt.__metrics.reset();
-      blk.patch(s0);
-      check(domRt.__metrics.patchText === 5 && domRt.__metrics.patchKeyed === 1, "Direct block initial render");
-      // Same state ref -> O(1) instant return!
-      domRt.__metrics.reset();
-      blk.patch(s0);
-      check(domRt.__metrics.patchText === 0 && domRt.__metrics.patchKeyed === 0, "Direct block O(1) === instant return");
-      // New state with only `counter` changed (no _wm passed -> per-field === cutoff!)
-      const s1 = { ...s0, counter: 99 };
-      domRt.__metrics.reset();
-      blk.patch(s1);
-      check(domRt.__metrics.patchText === 1 && domRt.__metrics.patchKeyed === 0, "Direct block per-field === cutoff");
+    // 5) Direct Block-DOM `patch(state)` WITHOUT `_dirtyMask` still enforces O(1) `===` cutoff + per-field `===`!
+    const intMod: any = await import(pathToFileURL(join(distDir, "_internal/BitmaskCutoff.mjs")).href);
+    // Reference identity is an optimization of the raw block used by
+    // compiled apps. The public block decodes untrusted JS on every patch.
+    const blk = intMod._dom$BitmaskCutoff$cutoff_view();
+    const rawRoot = new MiniElement("div");
+    blk.create(rawRoot, () => {});
+    const s0 = intMod._mach$BitmaskCutoff$CutoffMach()[0];
+    domRt.__metrics.reset();
+    blk.patch(s0);
+    check(domRt.__metrics.patchText === 5 && domRt.__metrics.patchKeyed === 1, "Direct block initial render");
+    // Same state ref -> O(1) instant return!
+    domRt.__metrics.reset();
+    blk.patch(s0);
+    check(domRt.__metrics.patchText === 0 && domRt.__metrics.patchKeyed === 0, "Direct block O(1) === instant return");
+    // New state with only `counter` changed (no _wm passed -> per-field === cutoff!)
+    const s1 = { ...s0, counter: 99 };
+    domRt.__metrics.reset();
+    blk.patch(s1);
+    check(domRt.__metrics.patchText === 1 && domRt.__metrics.patchKeyed === 0, "Direct block per-field === cutoff");
 
-      blk.destroy();
-      mounted.unmount();
-    }
+    blk.destroy();
+    mounted.unmount();
+  }
 
-    // =========================================================================
-    // Suite 6: 10,000-Row Compiler-Hoisted O(1) Key Selectors (`patchKeyedSelect`)
-    // =========================================================================
-    {
-      const { distDir } = buildJsProject(
-        bin,
-        {
-          "src/KeySelector10k.tt": `module KeySelector10k
+  // Suite 6: 10,000-Row Compiler-Hoisted O(1) Key Selectors (`patchKeyedSelect`)
+  {
+    const { distDir } = buildJsProject(
+      bin,
+      {
+        "src/KeySelector10k.tt": `module KeySelector10k
 realm client
 
 import Core.Array
@@ -1177,170 +1086,159 @@ pub export app OptMatchTableApp {
   on_defect: on_def,
 }
 `,
-        },
-        true,
-      );
+      },
+      true,
+    );
 
-      const intSrc = readFileSync(join(distDir, "_internal/KeySelector10k.mjs"), "utf8");
-      check(
-        intSrc.includes("patchKeyedSelect as _dom_patchKeyedSelect"),
-        "KeySelector10k imports patchKeyedSelect",
-      );
-      const selCalls = (intSrc.match(/_dom_patchKeyedSelect\(/g) || []).length;
-      check(
-        selCalls === 3,
-        `KeySelector10k expected 3 hoisted _dom_patchKeyedSelect sites (direct, Some==, match), got ${selCalls}`,
-      );
+    const intSrc = readFileSync(join(distDir, "_internal/KeySelector10k.mjs"), "utf8");
+    check(
+      intSrc.includes("patchKeyedSelect as _dom_patchKeyedSelect"),
+      "KeySelector10k imports patchKeyedSelect",
+    );
+    const selCalls = (intSrc.match(/_dom_patchKeyedSelect\(/g) || []).length;
+    check(
+      selCalls === 3,
+      `KeySelector10k expected 3 hoisted _dom_patchKeyedSelect sites (direct, Some==, match), got ${selCalls}`,
+    );
 
-      const domRt: any = await import(pathToFileURL(join(distDir, "_taut_dom.mjs")).href);
-      const mod: any = await import(pathToFileURL(join(distDir, "KeySelector10k.mjs")).href);
+    const domRt: any = await import(pathToFileURL(join(distDir, "_taut_dom.mjs")).href);
+    const mod: any = await import(pathToFileURL(join(distDir, "KeySelector10k.mjs")).href);
 
-      // ---- Test Form 1: Direct `row.id == s.selected_id` on 10,000 rows ----
-      {
-        const rootEl = new MiniElement("div");
-        domRt.__metrics.reset();
-        const mounted = mod.DirectTableApp.mount(rootEl);
-        const tbody = findById(rootEl, "tb-direct")!;
-        const trs = findAllByTag(tbody, "tr");
-        check(trs.length === 10000, `Form 1 mounted 10,000 rows: got ${trs.length}`);
-        check(domRt.__metrics.patchKeyed === 1, "Form 1 initial mount ran patchKeyed once");
+    // ---- Test Form 1: Direct `row.id == s.selected_id` on 10,000 rows ----
+    {
+      const rootEl = new MiniElement("div");
+      domRt.__metrics.reset();
+      const mounted = mod.DirectTableApp.mount(rootEl);
+      const tbody = findById(rootEl, "tb-direct")!;
+      const trs = findAllByTag(tbody, "tr");
+      check(trs.length === 10000, `Form 1 mounted 10,000 rows: got ${trs.length}`);
+      check(domRt.__metrics.patchKeyed === 1, "Form 1 initial mount ran patchKeyed once");
 
-        // Select row 42 (0 -> 42): MUST patch exact 1 row (`<= 2`), 0 patchKeyed calls!
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "SelectDirect", value: 42 });
-        check(domRt.__metrics.patchKeyed === 0, `Form 1 (0->42) patchKeyed===0, got ${domRt.__metrics.patchKeyed}`);
-        check(domRt.__metrics.patchKeyedSelect === 1, `Form 1 (0->42) patchKeyedSelect===1, got ${domRt.__metrics.patchKeyedSelect}`);
-        check(domRt.__metrics.patchKeyedSelectRows === 1, `Form 1 (0->42) patched exact 1 row, got ${domRt.__metrics.patchKeyedSelectRows}`);
-        check(domRt.__metrics.patchClass === 1, `Form 1 (0->42) patchClass===1 (0 unaffected rows evaluated!), got ${domRt.__metrics.patchClass}`);
-        check(trs[41].getAttribute("class") === "danger", "Form 1 row 42 has class='danger'");
-        check(trs[0].getAttribute("class") === null, "Form 1 row 1 unaffected");
+      // Select row 42 (0 -> 42): MUST patch exact 1 row (`<= 2`), 0 patchKeyed calls!
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "SelectDirect", value: 42 });
+      check(domRt.__metrics.patchKeyed === 0, `Form 1 (0->42) patchKeyed===0, got ${domRt.__metrics.patchKeyed}`);
+      check(domRt.__metrics.patchKeyedSelect === 1, `Form 1 (0->42) patchKeyedSelect===1, got ${domRt.__metrics.patchKeyedSelect}`);
+      check(domRt.__metrics.patchKeyedSelectRows === 1, `Form 1 (0->42) patched exact 1 row, got ${domRt.__metrics.patchKeyedSelectRows}`);
+      check(domRt.__metrics.patchClass === 1, `Form 1 (0->42) patchClass===1 (0 unaffected rows evaluated!), got ${domRt.__metrics.patchClass}`);
+      check(trs[41].getAttribute("class") === "danger", "Form 1 row 42 has class='danger'");
+      check(trs[0].getAttribute("class") === null, "Form 1 row 1 unaffected");
 
-        // Change selection 42 -> 9999: MUST patch exact 2 rows (`<= 2`), 0 patchKeyed calls!
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "SelectDirect", value: 9999 });
-        check(domRt.__metrics.patchKeyed === 0, `Form 1 (42->9999) patchKeyed===0, got ${domRt.__metrics.patchKeyed}`);
-        check(domRt.__metrics.patchKeyedSelectRows === 2, `Form 1 (42->9999) patched exact 2 rows, got ${domRt.__metrics.patchKeyedSelectRows}`);
-        check(domRt.__metrics.patchClass === 2, `Form 1 (42->9999) patchClass===2 (0 unaffected rows evaluated!), got ${domRt.__metrics.patchClass}`);
-        check(trs[41].getAttribute("class") === null, "Form 1 row 42 deselected");
-        check(trs[9998].getAttribute("class") === "danger", "Form 1 row 9999 selected");
-        check(trs[5000].getAttribute("class") === null, "Form 1 row 5001 unaffected");
+      // Change selection 42 -> 9999: MUST patch exact 2 rows (`<= 2`), 0 patchKeyed calls!
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "SelectDirect", value: 9999 });
+      check(domRt.__metrics.patchKeyed === 0, `Form 1 (42->9999) patchKeyed===0, got ${domRt.__metrics.patchKeyed}`);
+      check(domRt.__metrics.patchKeyedSelectRows === 2, `Form 1 (42->9999) patched exact 2 rows, got ${domRt.__metrics.patchKeyedSelectRows}`);
+      check(domRt.__metrics.patchClass === 2, `Form 1 (42->9999) patchClass===2 (0 unaffected rows evaluated!), got ${domRt.__metrics.patchClass}`);
+      check(trs[41].getAttribute("class") === null, "Form 1 row 42 deselected");
+      check(trs[9998].getAttribute("class") === "danger", "Form 1 row 9999 selected");
+      check(trs[5000].getAttribute("class") === null, "Form 1 row 5001 unaffected");
 
-        // Replace with 3 rows and verify full VNode oracle parity + fallback to patchKeyed!
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "ReplaceSmall" });
-        check(domRt.__metrics.patchKeyed === 1, "Form 1 ReplaceSmall falls back to patchKeyed");
-        mounted.controller.dispatch({ tag: "SelectDirect", value: 2 });
-        const oracleEl = new MiniElement("div");
-        renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
-        check(serializeMiniDom(rootEl) === serializeMiniDom(oracleEl), "Form 1 matches fresh VNode oracle");
-        mounted.unmount();
-      }
-
-      // ---- Test Form 2: `Option.Some(row.id) == s.opt_sel_a` on 10,000 rows ----
-      {
-        const rootEl = new MiniElement("div");
-        domRt.__metrics.reset();
-        const mounted = mod.OptEqTableApp.mount(rootEl);
-        const ul = findById(rootEl, "ul-opteq")!;
-        const lis = findAllByTag(ul, "li");
-        check(lis.length === 10000, `Form 2 mounted 10,000 rows: got ${lis.length}`);
-
-        // None -> Some(500)
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "Some", value: 500 } });
-        check(domRt.__metrics.patchKeyed === 0, `Form 2 (None->500) patchKeyed===0, got ${domRt.__metrics.patchKeyed}`);
-        check(domRt.__metrics.patchKeyedSelectRows === 1, `Form 2 (None->500) patched 1 row, got ${domRt.__metrics.patchKeyedSelectRows}`);
-        check(domRt.__metrics.patchClass === 1, `Form 2 (None->500) patchClass===1, got ${domRt.__metrics.patchClass}`);
-        check(lis[499].getAttribute("class") === "selected", "Form 2 row 500 selected");
-
-        // Some(500) -> Some(7777)
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "Some", value: 7777 } });
-        check(domRt.__metrics.patchKeyed === 0, "Form 2 (500->7777) patchKeyed===0");
-        check(domRt.__metrics.patchKeyedSelectRows === 2, `Form 2 (500->7777) patched 2 rows, got ${domRt.__metrics.patchKeyedSelectRows}`);
-        check(domRt.__metrics.patchClass === 2, `Form 2 (500->7777) patchClass===2, got ${domRt.__metrics.patchClass}`);
-        check(lis[499].getAttribute("class") === "idle", "Form 2 row 500 deselected");
-        check(lis[7776].getAttribute("class") === "selected", "Form 2 row 7777 selected");
-
-        // Some(7777) -> Some(7777) (distinct Option object with same key -> 0 rows patched!)
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "Some", value: 7777 } });
-        check(domRt.__metrics.patchKeyed === 0, "Form 2 (7777->7777) patchKeyed===0");
-        check(domRt.__metrics.patchKeyedSelectRows === 0, `Form 2 (7777->7777) patched 0 rows, got ${domRt.__metrics.patchKeyedSelectRows}`);
-        check(domRt.__metrics.patchClass === 0, "Form 2 (7777->7777) patchClass===0");
-
-        // Some(7777) -> None
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "None" } });
-        check(domRt.__metrics.patchKeyed === 0, "Form 2 (7777->None) patchKeyed===0");
-        check(domRt.__metrics.patchKeyedSelectRows === 1, `Form 2 (7777->None) patched 1 row, got ${domRt.__metrics.patchKeyedSelectRows}`);
-        check(lis[7776].getAttribute("class") === "idle", "Form 2 row 7777 cleared on None");
-
-        // Replace with 3 rows and verify VNode oracle parity
-        mounted.controller.dispatch({ tag: "ReplaceSmall" });
-        mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "Some", value: 3 } });
-        const oracleEl = new MiniElement("div");
-        renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
-        check(serializeMiniDom(rootEl) === serializeMiniDom(oracleEl), "Form 2 matches fresh VNode oracle");
-        mounted.unmount();
-      }
-
-      // ---- Test Form 3: `match s.opt_sel_b { Some(sid) => sid == row.id, None => false }` + extra dep `s.theme` ----
-      {
-        const rootEl = new MiniElement("div");
-        domRt.__metrics.reset();
-        const mounted = mod.OptMatchTableApp.mount(rootEl);
-        const ul = findById(rootEl, "ul-optmatch")!;
-        const lis = findAllByTag(ul, "li");
-        check(lis.length === 10000, `Form 3 mounted 10,000 rows: got ${lis.length}`);
-
-        // None -> Some(1234): O(1) patchKeyedSelect!
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "SelectOptB", value: { tag: "Some", value: 1234 } });
-        check(domRt.__metrics.patchKeyed === 0, "Form 3 (None->1234) patchKeyed===0");
-        check(domRt.__metrics.patchKeyedSelectRows === 1, `Form 3 (None->1234) patched 1 row, got ${domRt.__metrics.patchKeyedSelectRows}`);
-        check(lis[1233].getAttribute("class") === "active-theme", "Form 3 row 1234 has active-theme");
-
-        // Some(1234) -> Some(8888): O(1) patchKeyedSelect (exact 2 rows)!
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "SelectOptB", value: { tag: "Some", value: 8888 } });
-        check(domRt.__metrics.patchKeyed === 0, "Form 3 (1234->8888) patchKeyed===0");
-        check(domRt.__metrics.patchKeyedSelectRows === 2, `Form 3 (1234->8888) patched 2 rows, got ${domRt.__metrics.patchKeyedSelectRows}`);
-        check(domRt.__metrics.patchClass === 2, `Form 3 (1234->8888) patchClass===2, got ${domRt.__metrics.patchClass}`);
-        check(lis[1233].getAttribute("class") === "idle", "Form 3 row 1234 deselected");
-        check(lis[8887].getAttribute("class") === "active-theme", "Form 3 row 8888 selected");
-
-        // Mutate extra non-selector dependency `s.theme` -> MUST safely fall back to full patchKeyed!
-        mounted.controller.dispatch({ tag: "ReplaceSmall" });
-        mounted.controller.dispatch({ tag: "SelectOptB", value: { tag: "Some", value: 2 } });
-        domRt.__metrics.reset();
-        mounted.controller.dispatch({ tag: "SetTheme", value: "gold-theme" });
-        check(domRt.__metrics.patchKeyed === 1, `Form 3 SetTheme falls back to patchKeyed, got ${domRt.__metrics.patchKeyed}`);
-        const smallLis = findAllByTag(findById(rootEl, "ul-optmatch")!, "li");
-        check(smallLis[1].getAttribute("class") === "gold-theme", `Form 3 SetTheme updated selected row class: got "${smallLis[1].getAttribute("class")}"`);
-        const oracleEl = new MiniElement("div");
-        renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
-        check(serializeMiniDom(rootEl) === serializeMiniDom(oracleEl), "Form 3 matches fresh VNode oracle");
-        mounted.unmount();
-      }
+      // Replace with 3 rows and verify full VNode oracle parity + fallback to patchKeyed!
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "ReplaceSmall" });
+      check(domRt.__metrics.patchKeyed === 1, "Form 1 ReplaceSmall falls back to patchKeyed");
+      mounted.controller.dispatch({ tag: "SelectDirect", value: 2 });
+      const oracleEl = new MiniElement("div");
+      renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
+      check(serializeMiniDom(rootEl) === serializeMiniDom(oracleEl), "Form 1 matches fresh VNode oracle");
+      mounted.unmount();
     }
-  } finally {
-    restoreGlobals();
-    for (const d of temps) {
-      try {
-        rmSync(d, { recursive: true, force: true });
-      } catch {}
+
+    // ---- Test Form 2: `Option.Some(row.id) == s.opt_sel_a` on 10,000 rows ----
+    {
+      const rootEl = new MiniElement("div");
+      domRt.__metrics.reset();
+      const mounted = mod.OptEqTableApp.mount(rootEl);
+      const ul = findById(rootEl, "ul-opteq")!;
+      const lis = findAllByTag(ul, "li");
+      check(lis.length === 10000, `Form 2 mounted 10,000 rows: got ${lis.length}`);
+
+      // None -> Some(500)
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "Some", value: 500 } });
+      check(domRt.__metrics.patchKeyed === 0, `Form 2 (None->500) patchKeyed===0, got ${domRt.__metrics.patchKeyed}`);
+      check(domRt.__metrics.patchKeyedSelectRows === 1, `Form 2 (None->500) patched 1 row, got ${domRt.__metrics.patchKeyedSelectRows}`);
+      check(domRt.__metrics.patchClass === 1, `Form 2 (None->500) patchClass===1, got ${domRt.__metrics.patchClass}`);
+      check(lis[499].getAttribute("class") === "selected", "Form 2 row 500 selected");
+
+      // Some(500) -> Some(7777)
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "Some", value: 7777 } });
+      check(domRt.__metrics.patchKeyed === 0, "Form 2 (500->7777) patchKeyed===0");
+      check(domRt.__metrics.patchKeyedSelectRows === 2, `Form 2 (500->7777) patched 2 rows, got ${domRt.__metrics.patchKeyedSelectRows}`);
+      check(domRt.__metrics.patchClass === 2, `Form 2 (500->7777) patchClass===2, got ${domRt.__metrics.patchClass}`);
+      check(lis[499].getAttribute("class") === "idle", "Form 2 row 500 deselected");
+      check(lis[7776].getAttribute("class") === "selected", "Form 2 row 7777 selected");
+
+      // Some(7777) -> Some(7777) (distinct Option object with same key -> 0 rows patched!)
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "Some", value: 7777 } });
+      check(domRt.__metrics.patchKeyed === 0, "Form 2 (7777->7777) patchKeyed===0");
+      check(domRt.__metrics.patchKeyedSelectRows === 0, `Form 2 (7777->7777) patched 0 rows, got ${domRt.__metrics.patchKeyedSelectRows}`);
+      check(domRt.__metrics.patchClass === 0, "Form 2 (7777->7777) patchClass===0");
+
+      // Some(7777) -> None
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "None" } });
+      check(domRt.__metrics.patchKeyed === 0, "Form 2 (7777->None) patchKeyed===0");
+      check(domRt.__metrics.patchKeyedSelectRows === 1, `Form 2 (7777->None) patched 1 row, got ${domRt.__metrics.patchKeyedSelectRows}`);
+      check(lis[7776].getAttribute("class") === "idle", "Form 2 row 7777 cleared on None");
+
+      // Replace with 3 rows and verify VNode oracle parity
+      mounted.controller.dispatch({ tag: "ReplaceSmall" });
+      mounted.controller.dispatch({ tag: "SelectOptA", value: { tag: "Some", value: 3 } });
+      const oracleEl = new MiniElement("div");
+      renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
+      check(serializeMiniDom(rootEl) === serializeMiniDom(oracleEl), "Form 2 matches fresh VNode oracle");
+      mounted.unmount();
+    }
+
+    // ---- Test Form 3: `match s.opt_sel_b { Some(sid) => sid == row.id, None => false }` + extra dep `s.theme` ----
+    {
+      const rootEl = new MiniElement("div");
+      domRt.__metrics.reset();
+      const mounted = mod.OptMatchTableApp.mount(rootEl);
+      const ul = findById(rootEl, "ul-optmatch")!;
+      const lis = findAllByTag(ul, "li");
+      check(lis.length === 10000, `Form 3 mounted 10,000 rows: got ${lis.length}`);
+
+      // None -> Some(1234): O(1) patchKeyedSelect!
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "SelectOptB", value: { tag: "Some", value: 1234 } });
+      check(domRt.__metrics.patchKeyed === 0, "Form 3 (None->1234) patchKeyed===0");
+      check(domRt.__metrics.patchKeyedSelectRows === 1, `Form 3 (None->1234) patched 1 row, got ${domRt.__metrics.patchKeyedSelectRows}`);
+      check(lis[1233].getAttribute("class") === "active-theme", "Form 3 row 1234 has active-theme");
+
+      // Some(1234) -> Some(8888): O(1) patchKeyedSelect (exact 2 rows)!
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "SelectOptB", value: { tag: "Some", value: 8888 } });
+      check(domRt.__metrics.patchKeyed === 0, "Form 3 (1234->8888) patchKeyed===0");
+      check(domRt.__metrics.patchKeyedSelectRows === 2, `Form 3 (1234->8888) patched 2 rows, got ${domRt.__metrics.patchKeyedSelectRows}`);
+      check(domRt.__metrics.patchClass === 2, `Form 3 (1234->8888) patchClass===2, got ${domRt.__metrics.patchClass}`);
+      check(lis[1233].getAttribute("class") === "idle", "Form 3 row 1234 deselected");
+      check(lis[8887].getAttribute("class") === "active-theme", "Form 3 row 8888 selected");
+
+      // Mutate extra non-selector dependency `s.theme` -> MUST safely fall back to full patchKeyed!
+      mounted.controller.dispatch({ tag: "ReplaceSmall" });
+      mounted.controller.dispatch({ tag: "SelectOptB", value: { tag: "Some", value: 2 } });
+      domRt.__metrics.reset();
+      mounted.controller.dispatch({ tag: "SetTheme", value: "gold-theme" });
+      check(domRt.__metrics.patchKeyed === 1, `Form 3 SetTheme falls back to patchKeyed, got ${domRt.__metrics.patchKeyed}`);
+      const smallLis = findAllByTag(findById(rootEl, "ul-optmatch")!, "li");
+      check(smallLis[1].getAttribute("class") === "gold-theme", `Form 3 SetTheme updated selected row class: got "${smallLis[1].getAttribute("class")}"`);
+      const oracleEl = new MiniElement("div");
+      renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
+      check(serializeMiniDom(rootEl) === serializeMiniDom(oracleEl), "Form 3 matches fresh VNode oracle");
+      mounted.unmount();
     }
   }
-
-  const zombies = countZombieZ3();
-  check(zombies === 0, `zombieZ3 must be 0, got ${zombies}`);
-  const rtName = typeof (globalThis as any).Bun !== "undefined" ? `Bun ${(globalThis as any).Bun.version}` : `Node ${process.version}`;
-  console.log(`diff_gate3_compiler_opt (${rtName}): ${passed} passed, ${failed} failed, zombieZ3=${zombies}`);
-  if (failed > 0) process.exit(1);
+} finally {
+  restoreGlobals();
+  for (const d of temps) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {}
+  }
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});

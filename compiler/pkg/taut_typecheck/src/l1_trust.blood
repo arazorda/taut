@@ -1,7 +1,7 @@
 namespace taut_typecheck
 
-// Trust Surfaces: `Secret(a)` confidentiality isolation/redaction and
-// `StaticText` closure + closed compiler literal validators for typed sinks (SPEC §5.1).
+// Trust boundaries: confidential `Secret(a)` values and the validators for
+// literals that reach SQL, URLs, HTML, CSS classes and shell arguments (SPEC §5.1).
 
 /// Audit record emitted whenever `Secret.expose` unwraps a `Secret(a)` value.
 pub struct SecretExposure {
@@ -19,1071 +19,383 @@ pub fn SecretExposure.new(
     fn_name: view str,
     inner_ty: TypeId,
 ) -> SecretExposure {
-    SecretExposure {
-        line,
-        col,
-        module_name: module_name.to_owned(),
-        fn_name: fn_name.to_owned(),
-        inner_ty,
-    }
+    SecretExposure { line, col, module_name: module_name.to_owned(), fn_name: fn_name.to_owned(), inner_ty }
 }
 
-/// True iff `ty` is or transitively contains a `Secret(a)` type (cycle-safe + DAG-memoized).
-/// Walks `Secret`, `Array`, `ArrayBuilder`, `Tuple`, `Record`, `Struct`, `Adt`, `Error`,
-/// `ErrorSet`, `Opaque`, `Fn`, and `Schema`.
+/// Returns whether a value of type `ty` can hold a `Secret`.
 pub fn contains_secret(
     pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
 ) -> bool {
-    let seen_tys: std.Set<u32> = std.Set.new()
-    let seen_defs: std.Set<u64> = std.Set.new()
-    contains_secret_rec(pool, payloads, ty, mut seen_tys, mut seen_defs)
+    type_contains(pool, payloads, ty) { kind => if kind is TypeKind.Secret { .. } { Search.Found } else { Search.Enter } }
 }
 
-/// True if `ty` recursively contains `View(...)` (cycle-safe; used to ban `View` in `State` and wire types).
+/// Returns whether a value of type `ty` can hold a `View`, which cannot be stored in `State`.
 pub fn ty_contains_view(
     pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
 ) -> bool {
-    let seen_tys: std.Set<u32> = std.Set.new()
-    let seen_defs: std.Set<u64> = std.Set.new()
-    ty_contains_view_rec(pool, payloads, ty, mut seen_tys, mut seen_defs)
-}
-
-fn ty_contains_view_rec(
-    pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-) -> bool {
-    if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) {
-        return false
-    }
-    seen_tys.insert(ty.raw)
-    match pool.kind(ty) {
-        TypeKind.View { .. } => true,
-        TypeKind.Array { elem } => ty_contains_view_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.ArrayBuilder { elem, .. } => ty_contains_view_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.Task { elem, .. } => ty_contains_view_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.Ref { elem } => ty_contains_view_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.Secret { inner } => ty_contains_view_rec(pool, payloads, inner, mut seen_tys, mut seen_defs),
-        TypeKind.Schema { inner, .. } => ty_contains_view_rec(pool, payloads, inner, mut seen_tys, mut seen_defs),
-        TypeKind.Tuple { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                if ty_contains_view_rec(pool, payloads, pool.id_at(elems, i), mut seen_tys, mut seen_defs) { return true }
-                i = i + 1u32
-            }
-            false
+    type_contains(pool, payloads, ty) { kind =>
+        match kind {
+            TypeKind.View { .. } => Search.Found,
+            TypeKind.Error { .. } | TypeKind.ErrorSet { .. } => Search.Skip,
+            TypeKind.Schema { inner, .. } => Search.Only { part: inner },
+            _ => Search.Enter,
         }
-        TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                if ty_contains_view_rec(pool, payloads, pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        TypeKind.Fn { params, ret, fails, .. } => {
-            let i: u32 = 0u32
-            while i < params.len {
-                if ty_contains_view_rec(pool, payloads, pool.id_at(params, i), mut seen_tys, mut seen_defs) { return true }
-                i = i + 1u32
-            }
-            if ty_contains_view_rec(pool, payloads, ret, mut seen_tys, mut seen_defs) { return true }
-            let j: u32 = 0u32
-            while j < fails.len {
-                if ty_contains_view_rec(pool, payloads, pool.id_at(fails, j), mut seen_tys, mut seen_defs) { return true }
-                j = j + 1u32
-            }
-            false
-        }
-        TypeKind.Struct { def, args } => {
-            let i: u32 = 0u32
-            while i < args.len {
-                if ty_contains_view_rec(pool, payloads, pool.id_at(args, i), mut seen_tys, mut seen_defs) { return true }
-                i = i + 1u32
-            }
-            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.struct_fields.get_view(def.raw) {
-                .Some(fs) => {
-                    let j: u64 = 0u64
-                    while j < fs.len() {
-                        if ty_contains_view_rec(pool, payloads, fs[j], mut seen_tys, mut seen_defs) { return true }
-                        j = j + 1u64
-                    }
-                }
-                .None => {}
-            }
-            false
-        }
-        TypeKind.Adt { def, args, .. } => {
-            let i: u32 = 0u32
-            while i < args.len {
-                if ty_contains_view_rec(pool, payloads, pool.id_at(args, i), mut seen_tys, mut seen_defs) { return true }
-                i = i + 1u32
-            }
-            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.adt_payloads.get_view(def.raw) {
-                .Some(ps) => {
-                    let j: u64 = 0u64
-                    while j < ps.len() {
-                        if ty_contains_view_rec(pool, payloads, ps[j], mut seen_tys, mut seen_defs) { return true }
-                        j = j + 1u64
-                    }
-                }
-                .None => {}
-            }
-            false
-        }
-        TypeKind.Opaque { def, args } => {
-            let i: u32 = 0u32
-            while i < args.len {
-                if ty_contains_view_rec(pool, payloads, pool.id_at(args, i), mut seen_tys, mut seen_defs) { return true }
-                i = i + 1u32
-            }
-            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.opaque_bases.get_view(def.raw) {
-                .Some(base) => ty_contains_view_rec(pool, payloads, base.to_owned(), mut seen_tys, mut seen_defs),
-                .None => false,
-            }
-        }
-        _ => false,
     }
 }
 
-fn contains_secret_range(
-    pool: TypePool,
-    payloads: NominalPayloadTable,
-    r: TyRange,
-    mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-) -> bool {
-    let i: u32 = 0u32
-    while i < r.len {
-        if contains_secret_rec(pool, payloads, pool.id_at(r, i), mut seen_tys, mut seen_defs) {
-            return true
-        }
-        i = i + 1u32
-    }
-    false
-}
-
-fn contains_secret_rec(
-    pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-) -> bool {
-    if seen_tys.contains(ty.raw) {
-        return false
-    }
-    seen_tys.insert(ty.raw)
-    match pool.kind(ty) {
-        TypeKind.Secret { .. } => true,
-        TypeKind.Array { elem } => contains_secret_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.ArrayBuilder { elem, .. } => contains_secret_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.Task { elem, .. } => contains_secret_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.Ref { elem } => contains_secret_rec(pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.View { msg, .. } => contains_secret_rec(pool, payloads, msg, mut seen_tys, mut seen_defs),
-        TypeKind.Tuple { elems } => contains_secret_range(pool, payloads, elems, mut seen_tys, mut seen_defs),
-        TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                if contains_secret_rec(pool, payloads, pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs) {
-                    return true
-                }
-                i = i + 1u32
-            }
-            false
-        }
-        TypeKind.Fn { params, ret, fails, .. } => {
-            contains_secret_range(pool, payloads, params, mut seen_tys, mut seen_defs)
-                || contains_secret_rec(pool, payloads, ret, mut seen_tys, mut seen_defs)
-                || contains_secret_range(pool, payloads, fails, mut seen_tys, mut seen_defs)
-        }
-        TypeKind.Schema { inner, rd, re } => {
-            contains_secret_rec(pool, payloads, inner, mut seen_tys, mut seen_defs)
-                || contains_secret_rec(pool, payloads, rd, mut seen_tys, mut seen_defs)
-                || contains_secret_rec(pool, payloads, re, mut seen_tys, mut seen_defs)
-        }
-        TypeKind.Struct { def, args } => {
-            if contains_secret_range(pool, payloads, args, mut seen_tys, mut seen_defs) {
-                return true
-            }
-            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.struct_fields.get_view(def.raw) {
-                .Some(fs) => {
-                    let i: u64 = 0u64
-                    while i < fs.len() {
-                        if contains_secret_rec(pool, payloads, fs[i], mut seen_tys, mut seen_defs) {
-                            return true
-                        }
-                        i = i + 1u64
-                    }
-                }
-                .None => {}
-            }
-            false
-        }
-        TypeKind.Adt { def, args, .. } => {
-            if contains_secret_range(pool, payloads, args, mut seen_tys, mut seen_defs) {
-                return true
-            }
-            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.adt_payloads.get_view(def.raw) {
-                .Some(ps) => {
-                    let i: u64 = 0u64
-                    while i < ps.len() {
-                        if contains_secret_rec(pool, payloads, ps[i], mut seen_tys, mut seen_defs) {
-                            return true
-                        }
-                        i = i + 1u64
-                    }
-                }
-                .None => {}
-            }
-            false
-        }
-        TypeKind.Error { def } => {
-            let dk: u64 = (3u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.error_payloads.get_view(def.raw) {
-                .Some(ps) => {
-                    let i: u64 = 0u64
-                    while i < ps.len() {
-                        if contains_secret_rec(pool, payloads, ps[i], mut seen_tys, mut seen_defs) {
-                            return true
-                        }
-                        i = i + 1u64
-                    }
-                }
-                .None => {}
-            }
-            false
-        }
-        TypeKind.ErrorSet { errs } => contains_secret_range(pool, payloads, errs, mut seen_tys, mut seen_defs),
-        TypeKind.Opaque { def, args } => {
-            if contains_secret_range(pool, payloads, args, mut seen_tys, mut seen_defs) {
-                return true
-            }
-            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.opaque_bases.get_view(def.raw) {
-                .Some(base) => contains_secret_rec(pool, payloads, base.to_owned(), mut seen_tys, mut seen_defs),
-                .None => false,
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Returns `Secret(arg_ty)` for `Secret.wrap(x: a) -> Secret(a)` (idempotent wrap avoids nothing; wraps explicitly).
+/// Returns the type of `Secret.wrap(x)`.
 pub fn check_secret_wrap_ty(mut pool: TypePool, arg_ty: TypeId) -> TypeId {
     pool.mk_secret(arg_ty)
 }
 
-/// Returns `Some(inner)` if `arg_ty` is `Secret(inner)` (for `Secret.expose`), else `.None`.
+/// Returns the type of `Secret.expose(x)`, or `None` when `x` is not a `Secret`.
 pub fn check_secret_expose_ty(pool: TypePool, arg_ty: TypeId) -> Option<TypeId> {
-    match pool.kind(arg_ty) {
-        TypeKind.Secret { inner } => .Some(inner),
-        _ => .None,
-    }
+    if pool.kind(arg_ty) is TypeKind.Secret { inner } { Option.Some(inner) } else { Option.None }
 }
 
-/// True when one type is `Secret(...)` and the other is not (no implicit `Secret(a) <-> a` coercion).
-pub fn is_implicit_secret_coercion(pool: TypePool, expected: TypeId, actual: TypeId) -> bool {
-    let e_sec: bool = pool.kind(expected) is TypeKind.Secret { .. }
-    let a_sec: bool = pool.kind(actual) is TypeKind.Secret { .. }
-    e_sec != a_sec
-}
-
-/// Returns the diagnostic code if `ty` contains a `Secret` flowing into a forbidden sink:
-/// - `"debug"`, `"log"`, `"interpolate"` -> `Some("SecretLeak")`
-/// - `"schema"` -> `Some("SecretInSchema")`
-/// - `"error"` -> `Some("SecretInError")`
+/// Returns the diagnostic code for a value of type `ty` that reaches `sink_kind`, if it can hold a `Secret`.
 pub fn check_secret_in_sink(
     pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
     sink_kind: view str,
 ) -> Option<str> {
-    if !contains_secret(pool, payloads, ty) {
-        return .None
-    }
-    if sink_kind == "schema" {
-        .Some("SecretInSchema")
-    } else if sink_kind == "error" {
-        .Some("SecretInError")
-    } else {
-        .Some("SecretLeak")
-    }
+    if !contains_secret(pool, payloads, ty) { return Option.None }
+    Option.Some(match sink_kind {
+        "schema" => "SecretInSchema",
+        "error" => "SecretInError",
+        _ => "SecretLeak",
+    })
 }
 
-// ============================================================================
-// `StaticText` Closure Rules & Closed Compiler Literal Validators (SPEC §5.1)
-// ============================================================================
-
-/// True iff `ty` is compile-time literal `StaticText`.
 pub fn is_static_text(pool: TypePool, ty: TypeId) -> bool {
     pool.kind(ty) is TypeKind.StaticText
 }
 
-fn is_any_text_ty(pool: TypePool, ty: TypeId) -> bool {
-    match pool.kind(ty) {
-        TypeKind.Text => true,
-        TypeKind.StaticText => true,
-        _ => false,
-    }
-}
-
-/// Branch join for `if`/`match`/`try`:
-/// - `StaticText` + `StaticText` -> `StaticText`
-/// - `StaticText` + `Text` (or vice versa) -> `Text` (one-way widening)
+/// Joins the types of two branches: text is static only when both branches are.
 pub fn join_text_types(pool: TypePool, a: TypeId, b: TypeId) -> TypeId {
-    if is_static_text(pool, a) && is_static_text(pool, b) {
-        TY_STATIC_TEXT
-    } else if is_any_text_ty(pool, a) && is_any_text_ty(pool, b) {
-        TY_TEXT
-    } else {
-        a
-    }
+    concat_text_types(pool, a, b) ?? a
 }
 
-/// String concatenation `++` typing:
-/// - `StaticText ++ StaticText` -> `Some(StaticText)`
-/// - Any other text/static-text combination -> `Some(Text)`
-/// - Non-text operand -> `.None`
+/// Returns the type of `a ++ b`, or `None` when an operand is not text.
 pub fn concat_text_types(pool: TypePool, a: TypeId, b: TypeId) -> Option<TypeId> {
-    if !is_any_text_ty(pool, a) || !is_any_text_ty(pool, b) {
-        return .None
-    }
-    if is_static_text(pool, a) && is_static_text(pool, b) {
-        .Some(TY_STATIC_TEXT)
-    } else {
-        .Some(TY_TEXT)
+    match (pool.kind(a), pool.kind(b)) {
+        (TypeKind.StaticText, TypeKind.StaticText) => Option.Some(TY_STATIC_TEXT),
+        (TypeKind.StaticText | TypeKind.Text, TypeKind.StaticText | TypeKind.Text) => Option.Some(TY_TEXT),
+        _ => Option.None,
     }
 }
 
-/// True iff `sink_name` is one of the 5 closed compiler-validated typed sinks.
+/// Returns whether calls of `sink_name` only accept a literal that the compiler can validate.
 pub fn is_typed_sink(sink_name: view str) -> bool {
-    sink_name == "Sql.query"
-        || sink_name == "Url.parse_literal"
-        || sink_name == "ClassList.of"
-        || sink_name == "Html.trusted"
-        || sink_name == "Shell.arg"
+    sink_name is "Sql.query" | "Url.parse_literal" | "ClassList.of" | "Html.trusted" | "Shell.arg"
 }
 
-/// Returns `Some("DynamicSinkText")` if `arg_ty` is not `StaticText`.
 pub fn check_sink_text_arg(pool: TypePool, arg_ty: TypeId) -> Option<str> {
-    if is_static_text(pool, arg_ty) {
-        .None
-    } else {
-        .Some("DynamicSinkText")
+    if is_static_text(pool, arg_ty) { Option.None } else { Option.Some("DynamicSinkText") }
+}
+
+/// Returns why the literal `lit` is not safe for `sink_name`, or `None` when it is.
+pub fn validate_sink_literal(sink_name: view str, lit: view str) -> Option<str> {
+    match sink_name {
+        "Sql.read" => validate_sql_read_fragment(lit),
+        "Sql.read_query" => validate_sql_read_query(lit),
+        "Sql.write" => validate_sql_write_literal(lit),
+        "Sql.query" => sql_text_error("Sql.query", lit),
+        "Url.parse_literal" => url_error(lit),
+        "ClassList.of" => class_list_error(lit),
+        "Html.trusted" => html_error(lit),
+        "Shell.arg" => shell_arg_error(lit),
+        _ => Option.None,
     }
-}
-
-fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-fn str_to_ascii_lower(s: view str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0u64
-    while i < s.len() {
-        out.push_byte(ascii_lower_byte(s.byte(i)))
-        i = i + 1u64
-    }
-    try { out.to_str()? } catch { std.Malformed { .. } => "" }
-}
-
-fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
-}
-
-fn is_ascii_ws(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
 fn is_ctrl_byte(b: u8) -> bool {
     b < 32u8 || b == 127u8
 }
 
-fn has_inline_event_handler(lower: view str) -> bool {
-    // Detect `on<alpha>+\\s*=` after any non-identifier boundary (catches `<img/onerror=`, `"onerror=`, `'onerror=`, `\fonerror=`, whitespace, `<`, start).
-    let n: u64 = lower.len()
+/// Space, tab, line feed and carriage return.
+fn is_blank_byte(b: u8) -> bool {
+    b is 32u8 | 9u8 | 10u8 | 13u8
+}
+
+fn lower_ascii(text: view str) -> str {
+    let owned: str = text.to_owned()
+    std.text.ascii_lower_str(owned)
+}
+
+fn has_any(text: view str, needles: [str]) -> bool {
+    needles.any { s => text.contains(s) }
+}
+
+fn starts_with_any(text: view str, prefixes: [str]) -> bool {
+    prefixes.any { s => text.starts_with(s) }
+}
+
+fn url_error(lit: view str) -> Option<str> {
+    if std.text.find_byte_from(lit, 0u64, { b => is_ctrl_byte(b) }) is Option.Some(_) {
+        return Option.Some("Url.parse_literal forbids control characters in URL literal")
+    }
+    let lower: str = lower_ascii(lit.trim())
+    if lower.is_empty() { return Option.Some("Url.parse_literal requires a non-empty URL literal") }
+    if starts_with_any(lower, ["javascript:", "data:", "vbscript:"]) {
+        return Option.Some("Url.parse_literal forbids dangerous URL scheme")
+    }
+    if starts_with_any(lower, ["//", "/\\"]) {
+        return Option.Some("Url.parse_literal forbids protocol-relative or backslash-prefixed URL")
+    }
+    if !starts_with_any(lower, ["https://", "http://", "mailto:", "/"]) {
+        return Option.Some("Url.parse_literal requires scheme in {https://, http://, mailto:, /}")
+    }
+    Option.None
+}
+
+fn class_list_error(lit: view str) -> Option<str> {
+    if lit.trim().is_empty() { return Option.Some("ClassList.of requires at least one CSS class token") }
     let i: u64 = 0u64
-    while i + 3u64 < n {
-        let prev_ok: bool = if i == 0u64 {
-            true
-        } else {
-            let pb: u8 = lower.byte(i - 1u64)
-            !is_ascii_alpha(pb) && !(pb >= 48u8 && pb <= 57u8) && pb != 95u8 && pb != 45u8
+    while i < lit.len() {
+        let start: u64 = std.text.skip_bytes(lit, i, { b => is_blank_byte(b) })
+        i = std.text.skip_bytes(lit, start, { b => !is_blank_byte(b) })
+        let token: view str = lit[start..i]
+        if std.text.find_byte_from(token, 0u64, { b => is_ctrl_byte(b) }) is Option.Some(_) {
+            return Option.Some("ClassList.of forbids control characters")
         }
-        if prev_ok && lower.byte(i) == 111u8 && lower.byte(i + 1u64) == 110u8 && is_ascii_alpha(lower.byte(i + 2u64)) {
-            let j: u64 = i + 2u64
-            while j < n && is_ascii_alpha(lower.byte(j)) {
-                j = j + 1u64
-            }
-            while j < n && is_ascii_ws(lower.byte(j)) {
-                j = j + 1u64
-            }
-            if j < n && lower.byte(j) == 61u8 {
-                return true
-            }
+        if token.starts_with("-") || token.ends_with("-") {
+            return Option.Some("ClassList.of forbids class tokens with leading or trailing '-'")
         }
-        i = i + 1u64
+    }
+    Option.None
+}
+
+fn html_error(lit: view str) -> Option<str> {
+    let lower: str = lower_ascii(lit)
+    if has_any(lower, ["<script", "<iframe", "srcdoc", "<object", "<embed", "<base", "<svg", "<animate"]) {
+        return Option.Some("Html.trusted forbids dangerous HTML tags/attributes")
+    }
+    if has_any(lower, ["javascript:", "vbscript:", "data:"]) {
+        return Option.Some("Html.trusted forbids executable URL schemes")
+    }
+    if lower.contains("&#") { return Option.Some("Html.trusted forbids numeric HTML character references") }
+    if has_inline_event_handler(lower) { return Option.Some("Html.trusted forbids inline event handler attributes") }
+    Option.None
+}
+
+/// Finds `on<name> =` after anything that cannot be part of a longer attribute name.
+fn has_inline_event_handler(lower: view str) -> bool {
+    let from: u64 = 0u64
+    while std.text.find_sub_in(lower, from, lower.len(), "on") is Option.Some(at) {
+        from = at + 1u64
+        if at > 0u64 && (std.text.is_ascii_alnum(lower.byte(at - 1u64)) || lower.byte(at - 1u64) is 95u8 | 45u8) { continue }
+        let name_end: u64 = std.text.skip_bytes(lower, at + 2u64, { b => std.text.is_ascii_alpha(b) })
+        let after: u64 = std.text.skip_bytes(lower, name_end, { b => is_blank_byte(b) })
+        if name_end > at + 2u64 && after < lower.len() && lower.byte(after) == 61u8 { return true }
     }
     false
 }
 
-/// Closed compiler validator for string literals passed to typed sinks.
-/// Returns `Some(error_message)` on rejection, `.None` when valid.
-pub fn validate_sink_literal(sink_name: view str, lit: view str) -> Option<str> {
-    if sink_name == "Sql.read" {
-        return validate_sql_read_fragment(lit)
-    }
-    if sink_name == "Sql.read_query" {
-        return validate_sql_read_query(lit)
-    }
-    if sink_name == "Sql.write" {
-        return validate_sql_write_literal(lit)
-    }
-    if sink_name == "Sql.query" {
-        if lit.trim().is_empty() {
-            return .Some("Sql.query requires a non-empty SQL literal")
-        }
-        if lit.contains(r#"${"#) {
-            return .Some(r#"Sql.query forbids raw interpolation placeholders '${...}'; use bound parameters"#)
-        }
-        let i: u64 = 0u64
-        while i < lit.len() {
-            if lit.byte(i) == 0u8 {
-                return .Some("Sql.query forbids NUL bytes in SQL literal")
-            }
-            i = i + 1u64
-        }
-        return .None
-    }
-    if sink_name == "Url.parse_literal" {
-        let raw_i: u64 = 0u64
-        while raw_i < lit.len() {
-            if is_ctrl_byte(lit.byte(raw_i)) {
-                return .Some("Url.parse_literal forbids control characters in URL literal")
-            }
-            raw_i = raw_i + 1u64
-        }
-        let trimmed = lit.trim()
-        if trimmed.is_empty() {
-            return .Some("Url.parse_literal requires a non-empty URL literal")
-        }
-        let lower = str_to_ascii_lower(trimmed)
-        if lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("vbscript:") {
-            return .Some("Url.parse_literal forbids dangerous URL scheme")
-        }
-        if lower.starts_with("//") || lower.starts_with("/\\") {
-            return .Some("Url.parse_literal forbids protocol-relative or backslash-prefixed URL")
-        }
-        let allowed: bool = lower.starts_with("https://")
-            || lower.starts_with("http://")
-            || lower.starts_with("mailto:")
-            || lower.starts_with("/")
-        if !allowed {
-            return .Some("Url.parse_literal requires scheme in {https://, http://, mailto:, /}")
-        }
-        return .None
-    }
-    if sink_name == "ClassList.of" {
-        if lit.trim().is_empty() {
-            return .Some("ClassList.of requires at least one CSS class token")
-        }
-        let i: u64 = 0u64
-        let n: u64 = lit.len()
-        while i < n {
-            let b: u8 = lit.byte(i)
-            if is_ctrl_byte(b) && !is_ascii_ws(b) {
-                return .Some("ClassList.of forbids control characters")
-            }
-            if is_ascii_ws(b) {
-                i = i + 1u64
-                continue
-            }
-            let start: u64 = i
-            while i < n && !is_ascii_ws(lit.byte(i)) {
-                let tb: u8 = lit.byte(i)
-                if is_ctrl_byte(tb) {
-                    return .Some("ClassList.of forbids control characters")
-                }
-                i = i + 1u64
-            }
-            let first: u8 = lit.byte(start)
-            let last: u8 = lit.byte(i - 1u64)
-            if first == 45u8 || last == 45u8 {
-                return .Some("ClassList.of forbids class tokens with leading or trailing '-'")
-            }
-        }
-        return .None
-    }
-    if sink_name == "Html.trusted" {
-        let lower = str_to_ascii_lower(lit)
-        if lower.contains("<script")
-            || lower.contains("<iframe")
-            || lower.contains("srcdoc")
-            || lower.contains("<object")
-            || lower.contains("<embed")
-            || lower.contains("<base")
-            || lower.contains("<svg")
-            || lower.contains("<animate")
-        {
-            return .Some("Html.trusted forbids dangerous HTML tags/attributes")
-        }
-        if lower.contains("javascript:") || lower.contains("vbscript:") || lower.contains("data:") {
-            return .Some("Html.trusted forbids executable URL schemes")
-        }
-        if lower.contains("&#") {
-            return .Some("Html.trusted forbids numeric HTML character references")
-        }
-        if has_inline_event_handler(lower) {
-            return .Some("Html.trusted forbids inline event handler attributes")
-        }
-        return .None
-    }
-    if sink_name == "Shell.arg" {
-        let i: u64 = 0u64
-        while i < lit.len() {
-            let b: u8 = lit.byte(i)
-            if is_ctrl_byte(b) {
-                return .Some("Shell.arg forbids control or newline characters")
-            }
-            // Reject shell metacharacters, redirections, expansions, globbing, quoting:
-            // ; | & ` > < $ { } * ? [ ] ~ \ " '
-            if b == 59u8 || b == 124u8 || b == 38u8 || b == 96u8
-                || b == 62u8 || b == 60u8 || b == 36u8 || b == 123u8 || b == 125u8
-                || b == 42u8 || b == 63u8 || b == 91u8 || b == 93u8 || b == 126u8
-                || b == 92u8 || b == 34u8 || b == 39u8
-            {
-                return .Some("Shell.arg forbids unescaped shell metacharacters")
-            }
-            i = i + 1u64
-        }
-        return .None
-    }
-    .None
-}
-
-// ============================================================================
-// Phase 6F (§P5): Strict Lexically Balanced `Sql.read` / `Sql.write` Validator
-// ============================================================================
-
-fn is_sql_ws(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
-}
-
-fn is_sql_ident_start(b: u8) -> bool {
-    is_ascii_alpha(b) || b == 95u8 || b >= 128u8
-}
-
-fn is_sql_ident_cont(b: u8) -> bool {
-    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b >= 128u8
-}
-
-fn is_banned_sql_read_keyword(lower: view str) -> bool {
-    lower == "insert"
-        || lower == "update"
-        || lower == "delete"
-        || lower == "replace"
-        || lower == "create"
-        || lower == "drop"
-        || lower == "alter"
-        || lower == "pragma"
-        || lower == "attach"
-        || lower == "detach"
-        || lower == "vacuum"
-        || lower == "reindex"
-        || lower == "begin"
-        || lower == "commit"
-        || lower == "rollback"
-        || lower == "savepoint"
-        || lower == "analyze"
-        || lower == "trigger"
-        || lower == "view"
-}
-
-fn is_always_banned_sql_fn(lower: view str) -> bool {
-    lower == "load_extension"
-        || lower == "fts3_tokenizer"
-        || lower == "sqlite_offset"
-        || lower == "writefile"
-}
-
-/// Skips ASCII whitespace and balanced `/* ... */` block comments starting at `pos`.
-/// Returns `Some(next_pos)` or `.None` if an unclosed `/*` block comment is encountered.
-fn sql_skip_ws_and_block_comments(lit: view str, start: u64) -> Option<u64> {
-    let n: u64 = lit.len()
-    let j: u64 = start
-    while j < n {
-        let b: u8 = lit.byte(j)
-        if is_sql_ws(b) {
-            j = j + 1u64
-            continue
-        }
-        if b == 47u8 && j + 1u64 < n && lit.byte(j + 1u64) == 42u8 {
-            j = j + 2u64
-            let closed: bool = false
-            while j + 1u64 < n {
-                if lit.byte(j) == 42u8 && lit.byte(j + 1u64) == 47u8 {
-                    j = j + 2u64
-                    closed = true
-                    break
-                }
-                j = j + 1u64
-            }
-            if !closed {
-                return .None
-            }
-            continue
-        }
-        break
-    }
-    .Some(j)
-}
-
-/// Checks if a token ending at `after_pos` is followed (after optional whitespace / block comments)
-/// by `(` (call syntax) or end-of-fragment (which could concatenate with `(...)` across `Sql.concat`).
-fn sql_followed_by_lparen_or_eof(lit: view str, after_pos: u64) -> bool {
-    match sql_skip_ws_and_block_comments(lit, after_pos) {
-        .None => true,
-        .Some(next_pos) => next_pos >= lit.len() || lit.byte(next_pos) == 40u8,
-    }
-}
-
-fn sql_check_banned_ident_fn(lower: view str, lit: view str, after_pos: u64) -> Option<str> {
-    if is_always_banned_sql_fn(lower) {
-        return .Some("Sql.read forbids side-effecting SQLite function '${lower}'")
-    }
-    if lower == "edit" && sql_followed_by_lparen_or_eof(lit, after_pos) {
-        return .Some("Sql.read forbids side-effecting SQLite function 'edit'")
-    }
-    .None
-}
-
-/// Strict lexically balanced SQL validator for `Sql.read` literals.
-/// When `require_leading_read_kw` is `true`, validates a standalone/assembled query and requires
-/// the leading statement keyword to be `SELECT`, `VALUES`, `EXPLAIN` (targeting `SELECT`/`VALUES`/`WITH`),
-/// or read-only `WITH ... SELECT`/`VALUES`.
-/// When `require_leading_read_kw` is `false`, validates a composable `Sql.read` fragment.
-pub fn validate_sql_read_literal(lit: view str, require_leading_read_kw: bool) -> Option<str> {
-    if lit.trim().is_empty() {
-        return .Some("Sql.read requires a non-empty SQL literal")
-    }
-    if lit.contains(r#"${"#) {
-        return .Some(r#"Sql.read forbids raw interpolation placeholders '${...}'; use bound parameters"#)
-    }
-    let n: u64 = lit.len()
-    let k: u64 = 0u64
-    while k < n {
-        if lit.byte(k) == 0u8 {
-            return .Some("Sql.read forbids NUL bytes in SQL literal")
-        }
-        k = k + 1u64
-    }
-
-    let tok_count: u64 = 0u64
-    let kw0: str = ""
-    let kw1: str = ""
-    let kw2: str = ""
-    let kw3: str = ""
-    let saw_select_or_values: bool = false
-
-    let i: u64 = 0u64
-    while i < n {
+fn shell_arg_error(lit: view str) -> Option<str> {
+    for i in 0..lit.len() {
         let b: u8 = lit.byte(i)
-        if is_sql_ws(b) {
-            i = i + 1u64
-            continue
+        if is_ctrl_byte(b) { return Option.Some("Shell.arg forbids control or newline characters") }
+        if std.text.find_byte_from(";|&`><$${}*?[]~\\\"'", 0u64, { c => c == b }) is Option.Some(_) {
+            return Option.Some("Shell.arg forbids unescaped shell metacharacters")
         }
-        // Line comments `--` are strictly forbidden inside `Sql.read` fragments (comment-out smuggling).
-        if b == 45u8 && i + 1u64 < n && lit.byte(i + 1u64) == 45u8 {
-            return .Some("Sql.read forbids '--' line comments")
-        }
-        // Balanced block comments `/* ... */`
-        if b == 47u8 && i + 1u64 < n && lit.byte(i + 1u64) == 42u8 {
-            i = i + 2u64
-            let closed_bc: bool = false
-            while i + 1u64 < n {
-                if lit.byte(i) == 42u8 && lit.byte(i + 1u64) == 47u8 {
-                    i = i + 2u64
-                    closed_bc = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !closed_bc {
-                return .Some("Sql.read forbids unclosed '/* ... */' block comment")
-            }
-            continue
-        }
-        // Stray unmatched `*/` block comment closer
-        if b == 42u8 && i + 1u64 < n && lit.byte(i + 1u64) == 47u8 {
-            return .Some("Sql.read forbids unmatched '*/' block comment terminator")
-        }
-        // Single-quoted string literal `'...'` (with SQL `''` escape)
-        if b == 39u8 {
-            i = i + 1u64
-            let closed_sq: bool = false
-            while i < n {
-                if lit.byte(i) == 39u8 {
-                    if i + 1u64 < n && lit.byte(i + 1u64) == 39u8 {
-                        i = i + 2u64
-                        continue
-                    }
-                    i = i + 1u64
-                    closed_sq = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !closed_sq {
-                return .Some("Sql.read forbids unclosed single-quoted string literal")
-            }
-            if tok_count == 0u64 { kw0 = "<lit>" }
-            tok_count = tok_count + 1u64
-            continue
-        }
-        // Double-quoted identifier `"..."` (with SQL `""` escape)
-        if b == 34u8 {
-            i = i + 1u64
-            let id_buf = std.bytes.Bytes.new()
-            let closed_dq: bool = false
-            while i < n {
-                let cb: u8 = lit.byte(i)
-                if cb == 34u8 {
-                    if i + 1u64 < n && lit.byte(i + 1u64) == 34u8 {
-                        id_buf.push_byte(34u8)
-                        i = i + 2u64
-                        continue
-                    }
-                    i = i + 1u64
-                    closed_dq = true
-                    break
-                }
-                id_buf.push_byte(ascii_lower_byte(cb))
-                i = i + 1u64
-            }
-            if !closed_dq {
-                return .Some("Sql.read forbids unclosed double-quoted identifier")
-            }
-            let id_s: str = try { id_buf.to_str()? } catch { std.Malformed { .. } => "" }
-            match sql_check_banned_ident_fn(id_s, lit, i) {
-                .Some(msg) => return .Some(msg),
-                .None => {},
-            }
-            if tok_count == 0u64 { kw0 = "<ident>" }
-            tok_count = tok_count + 1u64
-            continue
-        }
-        // Backtick-quoted identifier `` `...` `` (with SQLite `` `` `` escape)
-        if b == 96u8 {
-            i = i + 1u64
-            let id_buf = std.bytes.Bytes.new()
-            let closed_bt: bool = false
-            while i < n {
-                let cb: u8 = lit.byte(i)
-                if cb == 96u8 {
-                    if i + 1u64 < n && lit.byte(i + 1u64) == 96u8 {
-                        id_buf.push_byte(96u8)
-                        i = i + 2u64
-                        continue
-                    }
-                    i = i + 1u64
-                    closed_bt = true
-                    break
-                }
-                id_buf.push_byte(ascii_lower_byte(cb))
-                i = i + 1u64
-            }
-            if !closed_bt {
-                return .Some("Sql.read forbids unclosed backtick-quoted identifier")
-            }
-            let id_s: str = try { id_buf.to_str()? } catch { std.Malformed { .. } => "" }
-            match sql_check_banned_ident_fn(id_s, lit, i) {
-                .Some(msg) => return .Some(msg),
-                .None => {},
-            }
-            if tok_count == 0u64 { kw0 = "<ident>" }
-            tok_count = tok_count + 1u64
-            continue
-        }
-        // Bracket-quoted identifier `[...]`
-        if b == 91u8 {
-            i = i + 1u64
-            let id_buf = std.bytes.Bytes.new()
-            let closed_br: bool = false
-            while i < n {
-                let cb: u8 = lit.byte(i)
-                if cb == 93u8 {
-                    i = i + 1u64
-                    closed_br = true
-                    break
-                }
-                id_buf.push_byte(ascii_lower_byte(cb))
-                i = i + 1u64
-            }
-            if !closed_br {
-                return .Some("Sql.read forbids unclosed '[...]' bracket-quoted identifier")
-            }
-            let id_s: str = try { id_buf.to_str()? } catch { std.Malformed { .. } => "" }
-            match sql_check_banned_ident_fn(id_s, lit, i) {
-                .Some(msg) => return .Some(msg),
-                .None => {},
-            }
-            if tok_count == 0u64 { kw0 = "<ident>" }
-            tok_count = tok_count + 1u64
-            continue
-        }
-        // Unmatched closing bracket `]` outside quotes
-        if b == 93u8 {
-            return .Some("Sql.read forbids unmatched ']' bracket delimiter")
-        }
-        // Unquoted semicolon `;` is strictly forbidden (multi-statement smuggling)
-        if b == 59u8 {
-            return .Some("Sql.read forbids unquoted semicolon ';'")
-        }
-        // Named/numbered SQLite bind parameters (`:name`, `@name`, `$name`, `?1`)
-        if b == 58u8 || b == 64u8 || b == 36u8 {
-            i = i + 1u64
-            while i < n && is_sql_ident_cont(lit.byte(i)) {
-                i = i + 1u64
-            }
-            if tok_count == 0u64 { kw0 = "<param>" }
-            tok_count = tok_count + 1u64
-            continue
-        }
-        // Unquoted identifier or SQL keyword
-        if is_sql_ident_start(b) {
-            let tok_buf = std.bytes.Bytes.new()
-            while i < n && is_sql_ident_cont(lit.byte(i)) {
-                tok_buf.push_byte(ascii_lower_byte(lit.byte(i)))
-                i = i + 1u64
-            }
-            let tok: str = try { tok_buf.to_str()? } catch { std.Malformed { .. } => "" }
-            if is_banned_sql_read_keyword(tok) {
-                return .Some("Sql.read forbids write/DDL/admin SQL keyword '${tok}'")
-            }
-            match sql_check_banned_ident_fn(tok, lit, i) {
-                .Some(msg) => return .Some(msg),
-                .None => {},
-            }
-            if tok == "select" || tok == "values" {
-                saw_select_or_values = true
-            }
-            if tok_count == 0u64 {
-                kw0 = tok
-            } else if tok_count == 1u64 {
-                kw1 = tok
-            } else if tok_count == 2u64 {
-                kw2 = tok
-            } else if tok_count == 3u64 {
-                kw3 = tok
-            }
-            tok_count = tok_count + 1u64
-            continue
-        }
-        // Other punctuation or numeric literal
-        if tok_count == 0u64 { kw0 = "<other>" }
-        tok_count = tok_count + 1u64
-        i = i + 1u64
     }
-
-    if tok_count == 0u64 {
-        return .Some("Sql.read requires at least one SQL token")
-    }
-
-    if require_leading_read_kw {
-        if kw0 == "select" || kw0 == "values" {
-            return .None
-        }
-        if kw0 == "with" {
-            if !saw_select_or_values {
-                return .Some("Sql.read WITH query must be a read-only WITH ... SELECT/VALUES statement")
-            }
-            return .None
-        }
-        if kw0 == "explain" {
-            let target_ok: bool = if kw1 == "select" || kw1 == "values" {
-                true
-            } else if kw1 == "with" {
-                saw_select_or_values
-            } else if kw1 == "query" && kw2 == "plan" {
-                if kw3 == "select" || kw3 == "values" {
-                    true
-                } else if kw3 == "with" {
-                    saw_select_or_values
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-            if !target_ok {
-                return .Some("Sql.read EXPLAIN query must target SELECT, VALUES, or read-only WITH ... SELECT")
-            }
-            return .None
-        }
-        return .Some("Sql.read query must start with SELECT, VALUES, EXPLAIN, or read-only WITH ... SELECT")
-    }
-    .None
+    Option.None
 }
 
-/// Validates a composable `Sql.read` fragment literal (balanced delimiters, no `--`, no `;`,
-/// no DML/DDL/admin keywords, no side-effecting SQLite functions).
+// --- SQL literals ---
+
+fn sql_text_error(sink: view str, lit: view str) -> Option<str> {
+    if lit.trim().is_empty() { return Option.Some("${sink} requires a non-empty SQL literal") }
+    if lit.contains("$${") {
+        return Option.Some("${sink} forbids raw interpolation placeholders '$${...}'; use bound parameters")
+    }
+    // `Sql.write` rejects NUL while it reads the literal, and only outside quotes and comments.
+    if sink != "Sql.write" && lit.contains("\0") { return Option.Some("${sink} forbids NUL bytes in SQL literal") }
+    Option.None
+}
+
+fn is_sql_space(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+fn is_sql_word_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == 95u8 || b >= 128u8
+}
+
+/// Returns whether `text` stands at byte `i`, which can be inside a character.
+fn is_at(lit: view str, i: u64, text: view str) -> bool {
+    std.text.find_sub_in(lit, i, std.num.min(i + text.len(), lit.len()), text) is Option.Some(_)
+}
+
+/// Quoted text or a block comment in a SQL literal.
+enum SqlSpan {
+    None,
+    Closed { end: u64 },
+    Unclosed { what: str },
+}
+
+/// Returns the quoted text or block comment that starts at `start`.
+fn sql_span(lit: view str, start: u64) -> SqlSpan {
+    let (close, what) = match lit.byte(start) {
+        39u8 => ("'", "single-quoted string literal"),
+        34u8 => ("\"", "double-quoted identifier"),
+        96u8 => ("`", "backtick-quoted identifier"),
+        91u8 => ("]", "'[...]' bracket-quoted identifier"),
+        47u8 if is_at(lit, start, "/*") => ("*/", "'/* ... */' block comment"),
+        _ => return SqlSpan.None,
+    }
+    let from: u64 = start + close.len()
+    while std.text.find_sub_in(lit, from, lit.len(), close) is Option.Some(at) {
+        let end: u64 = at + close.len()
+        // A doubled quote is part of the text.
+        let is_escape: bool = lit.byte(start) == lit.byte(at) && end < lit.len() && lit.byte(end) == lit.byte(at)
+        if !is_escape { return SqlSpan.Closed { end } }
+        from = end + 1u64
+    }
+    SqlSpan.Unclosed { what }
+}
+
+/// Returns whether the word before `after` is called: `(` or the end of the literal follows it.
+fn is_sql_call(lit: view str, after: u64) -> bool {
+    let i: u64 = after
+    while i < lit.len() {
+        if is_sql_space(lit.byte(i)) {
+            i = i + 1u64
+            continue
+        }
+        if lit.byte(i) != 47u8 { return lit.byte(i) == 40u8 }
+        match sql_span(lit, i) {
+            SqlSpan.Closed { end } => { i = end },
+            SqlSpan.Unclosed { .. } => return true,
+            SqlSpan.None => return false,
+        }
+    }
+    true
+}
+
+fn sql_function_error(name: view str, lit: view str, after: u64) -> Option<str> {
+    let is_banned: bool = match name {
+        "load_extension" | "fts3_tokenizer" | "sqlite_offset" | "writefile" => true,
+        "edit" => is_sql_call(lit, after),
+        _ => false,
+    }
+    if is_banned { Option.Some("Sql.read forbids side-effecting SQLite function '${name}'") } else { Option.None }
+}
+
+fn is_sql_write_keyword(word: view str) -> bool {
+    word is "insert" | "update" | "delete" | "replace" | "create" | "drop" | "alter" | "pragma" | "attach" | "detach"
+        | "vacuum" | "reindex" | "begin" | "commit" | "rollback" | "savepoint" | "analyze" | "trigger" | "view"
+}
+
+/// Validates a `Sql.read` literal: balanced quotes and comments, one statement and nothing that writes.
+/// A complete query, unlike a fragment, must also start with a keyword that reads.
+pub fn validate_sql_read_literal(lit: view str, require_leading_read_kw: bool) -> Option<str> {
+    if sql_text_error("Sql.read", lit) is Option.Some(msg) { return Option.Some(msg) }
+    // One entry for each token, empty when the token is not a word.
+    let words: Vec<str> = []
+    let i: u64 = 0u64
+    while i < lit.len() {
+        let start: u64 = i
+        let b: u8 = lit.byte(start)
+        if is_sql_space(b) {
+            i = i + 1u64
+            continue
+        }
+        match sql_span(lit, start) {
+            SqlSpan.Unclosed { what } => return Option.Some("Sql.read forbids unclosed ${what}"),
+            SqlSpan.Closed { end } => {
+                i = end
+                if b == 47u8 { continue }
+                if b != 39u8 {
+                    let name: str = lower_ascii(lit[start + 1u64..end - 1u64])
+                    if sql_function_error(name, lit, end) is Option.Some(msg) { return Option.Some(msg) }
+                }
+                words.push("")
+                continue
+            },
+            SqlSpan.None => {},
+        }
+        if is_at(lit, start, "--") { return Option.Some("Sql.read forbids '--' line comments") }
+        if is_at(lit, start, "*/") { return Option.Some("Sql.read forbids unmatched '*/' block comment terminator") }
+        if b == 93u8 { return Option.Some("Sql.read forbids unmatched ']' bracket delimiter") }
+        if b == 59u8 { return Option.Some("Sql.read forbids unquoted semicolon ';'") }
+        i = start + 1u64
+        let is_word: bool = is_sql_word_start(b)
+        // `:name`, `@name` and `$name` are parameters.
+        if is_word || b is 58u8 | 64u8 | 36u8 {
+            i = std.text.skip_bytes(lit, i, { c => is_sql_word_start(c) || std.text.is_ascii_digit(c) })
+        }
+        let word: str = if is_word { lower_ascii(lit[start..i]) } else { "" }
+        if is_sql_write_keyword(word) { return Option.Some("Sql.read forbids write/DDL/admin SQL keyword '${word}'") }
+        if sql_function_error(word, lit, i) is Option.Some(msg) { return Option.Some(msg) }
+        words.push(word)
+    }
+    if words.is_empty() { return Option.Some("Sql.read requires at least one SQL token") }
+    if require_leading_read_kw { sql_statement_error(words) } else { Option.None }
+}
+
+/// Returns why the statement that `words` starts is not read-only.
+fn sql_statement_error(words: Vec<str>) -> Option<str> {
+    let has_read: bool = words.any { w => w is "select" | "values" }
+    let is_explain: bool = words[0u64] == "explain"
+    let verb: u64 = if !is_explain {
+        0u64
+    } else if words.len() > 2u64 && words[1u64] == "query" && words[2u64] == "plan" {
+        3u64
+    } else {
+        1u64
+    }
+    let is_ok: bool = verb < words.len() && match words[verb] {
+        "select" | "values" => true,
+        "with" => has_read,
+        _ => false,
+    }
+    if is_ok { return Option.None }
+    Option.Some(if is_explain {
+        "Sql.read EXPLAIN query must target SELECT, VALUES, or read-only WITH ... SELECT"
+    } else if words[0u64] == "with" {
+        "Sql.read WITH query must be a read-only WITH ... SELECT/VALUES statement"
+    } else {
+        "Sql.read query must start with SELECT, VALUES, EXPLAIN, or read-only WITH ... SELECT"
+    })
+}
+
+/// Validates a literal that `Sql.concat` can combine with others.
 pub fn validate_sql_read_fragment(lit: view str) -> Option<str> {
     validate_sql_read_literal(lit, false)
 }
 
-/// Validates a standalone or fully assembled `Sql.read` query (all fragment checks plus
-/// mandatory leading `SELECT` / `VALUES` / `EXPLAIN` / read-only `WITH ... SELECT`).
+/// Validates a complete query.
 pub fn validate_sql_read_query(lit: view str) -> Option<str> {
     validate_sql_read_literal(lit, true)
 }
 
-/// Validates a `Sql.write` literal (non-empty, no NUL bytes, no raw `${...}` interpolation,
-/// balanced quote/comment delimiters).
+/// Validates a `Sql.write` literal: balanced quotes and comments, and no text that looks interpolated.
 pub fn validate_sql_write_literal(lit: view str) -> Option<str> {
-    if lit.trim().is_empty() {
-        return .Some("Sql.write requires a non-empty SQL literal")
-    }
-    if lit.contains(r#"${"#) {
-        return .Some(r#"Sql.write forbids raw interpolation placeholders '${...}'; use bound parameters"#)
-    }
-    let n: u64 = lit.len()
+    if sql_text_error("Sql.write", lit) is Option.Some(msg) { return Option.Some(msg) }
     let i: u64 = 0u64
-    while i < n {
-        let b: u8 = lit.byte(i)
-        if b == 0u8 {
-            return .Some("Sql.write forbids NUL bytes in SQL literal")
-        }
-        if b == 45u8 && i + 1u64 < n && lit.byte(i + 1u64) == 45u8 {
-            // Skip line comment to newline inside write queries
-            while i < n && lit.byte(i) != 10u8 {
-                i = i + 1u64
-            }
+    while i < lit.len() {
+        if lit.byte(i) == 0u8 { return Option.Some("Sql.write forbids NUL bytes in SQL literal") }
+        if is_at(lit, i, "--") {
+            i = std.text.skip_bytes(lit, i, { b => b != 10u8 })
             continue
         }
-        if b == 47u8 && i + 1u64 < n && lit.byte(i + 1u64) == 42u8 {
-            i = i + 2u64
-            let closed_bc: bool = false
-            while i + 1u64 < n {
-                if lit.byte(i) == 42u8 && lit.byte(i + 1u64) == 47u8 {
-                    i = i + 2u64
-                    closed_bc = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !closed_bc {
-                return .Some("Sql.write forbids unclosed '/* ... */' block comment")
-            }
-            continue
+        match sql_span(lit, i) {
+            SqlSpan.Closed { end } => { i = end },
+            SqlSpan.Unclosed { what } => return Option.Some("Sql.write forbids unclosed ${what}"),
+            SqlSpan.None => { i = i + 1u64 },
         }
-        if b == 39u8 {
-            i = i + 1u64
-            let closed_sq: bool = false
-            while i < n {
-                if lit.byte(i) == 39u8 {
-                    if i + 1u64 < n && lit.byte(i + 1u64) == 39u8 {
-                        i = i + 2u64
-                        continue
-                    }
-                    i = i + 1u64
-                    closed_sq = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !closed_sq {
-                return .Some("Sql.write forbids unclosed single-quoted string literal")
-            }
-            continue
-        }
-        if b == 34u8 {
-            i = i + 1u64
-            let closed_dq: bool = false
-            while i < n {
-                if lit.byte(i) == 34u8 {
-                    if i + 1u64 < n && lit.byte(i + 1u64) == 34u8 {
-                        i = i + 2u64
-                        continue
-                    }
-                    i = i + 1u64
-                    closed_dq = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !closed_dq {
-                return .Some("Sql.write forbids unclosed double-quoted identifier")
-            }
-            continue
-        }
-        if b == 96u8 {
-            i = i + 1u64
-            let closed_bt: bool = false
-            while i < n {
-                if lit.byte(i) == 96u8 {
-                    if i + 1u64 < n && lit.byte(i + 1u64) == 96u8 {
-                        i = i + 2u64
-                        continue
-                    }
-                    i = i + 1u64
-                    closed_bt = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !closed_bt {
-                return .Some("Sql.write forbids unclosed backtick-quoted identifier")
-            }
-            continue
-        }
-        if b == 91u8 {
-            i = i + 1u64
-            let closed_br: bool = false
-            while i < n {
-                if lit.byte(i) == 93u8 {
-                    i = i + 1u64
-                    closed_br = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !closed_br {
-                return .Some("Sql.write forbids unclosed '[...]' bracket-quoted identifier")
-            }
-            continue
-        }
-        i = i + 1u64
     }
-    .None
+    Option.None
 }
 
-test "Phase 6F Sql.read strict lexically balanced validator: valid queries & fragments" {
+test "Sql.read accepts read-only queries and fragments" {
     // Standalone read queries
     assert validate_sql_read_query("SELECT id, name FROM users WHERE id = ?") is .None
     assert validate_sql_read_query("  /* header */ SELECT 'DELETE; -- ok' AS label, 'It''s fine' AS msg FROM users") is .None
@@ -1105,7 +417,7 @@ test "Phase 6F Sql.read strict lexically balanced validator: valid queries & fra
     assert validate_sink_literal("Sql.write", "INSERT INTO users (name) VALUES (?) RETURNING id") is .None
 }
 
-test "Phase 6F Sql.read strict validator: rejects all delimiter, comment, semicolon, keyword & function smuggling" {
+test "Sql.read rejects text that could change what the assembled query does" {
     // Empty, comment-only, interpolation
     assert validate_sql_read_fragment("") is .Some(_)
     assert validate_sql_read_fragment("   \t\n  ") is .Some(_)

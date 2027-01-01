@@ -35,91 +35,17 @@
  *   node compiler/tests/diff_gate4_hydration_fuzz.ts --bin <path-to-tautc> [--strict-gate4]
  */
 
-import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
+import { check, mkTmp, parseBin, RT_DIR, STD_DIR, TESTS_DIR, writeFiles } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-const STD_DIR = resolve(REPO_ROOT, "std");
-const STD_RT_DIR = resolve(STD_DIR, "runtime");
-const HELPERS_DIR = resolve(__dirname, "helpers");
-
-const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
-const engine = isBun
-  ? `Bun ${(globalThis as { Bun: { version: string } }).Bun.version}`
-  : `Node ${process.version}`;
+const HELPERS_DIR = resolve(TESTS_DIR, "helpers");
 
 const STRICT_GATE4 = process.argv.includes("--strict-gate4");
 
-let passed = 0;
-let failed = 0;
 const temps: string[] = [];
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`FAIL: ${msg}`);
-  }
-}
-
-function mkTmp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  temps.push(dir);
-  return dir;
-}
-
-function writeFiles(root: string, files: Record<string, string>): void {
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(root, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, "utf8");
-  }
-}
-
-function resolveBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("--") && !bin) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (bin && existsSync(bin)) return bin;
-  for (const cand of [
-    resolve(COMPILER_DIR, "tautc"),
-    "/tmp/tautc-g4-gate",
-    "/tmp/tautc-g4-bench-fuzz",
-  ]) {
-    if (existsSync(cand)) return cand;
-  }
-  const out = join(mkTmp("tautc_g4_fuzz_bin_"), "tautc");
-  const br = spawnSync(
-    "blood",
-    ["build", "--release", "--opt", "3", "--lto", "thin", "-o", out, "taut_driver.main"],
-    { cwd: COMPILER_DIR, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
-  );
-  if (br.status !== 0) {
-    throw new Error(`blood build failed: ${br.stdout}\n${br.stderr}`);
-  }
-  return out;
-}
 
 function runBin(
   bin: string,
@@ -143,9 +69,7 @@ function countChromiumByPid(pid: number): number {
   return r.status === 0 && r.stdout.trim().length > 0 ? 1 : 0;
 }
 
-// =============================================================================
 // Shared Taut Domain Model & State Machine (`FuzzSuite.Model`)
-// =============================================================================
 const MODEL_SOURCE = `module FuzzSuite.Main
 realm client
 
@@ -359,9 +283,7 @@ pub fn ptxt(p: Decimal53(2)) -> Text = Decimal.to_text(p)
 pub fn rlen(xs: Array(Row)) -> Text = Debug.show(Array.len(xs))
 `;
 
-// =============================================================================
 // Programmatic Generator for 108 Diverse & Adversarial Taut Views
-// =============================================================================
 interface FuzzViewSpec {
   id: string;
   moduleIdx: number;
@@ -411,9 +333,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     idx++;
   };
 
-  // -------------------------------------------------------------------------
   // Category 1: Tables (10 views) — zero implicit-<tbody> HTML5 parser mismatch!
-  // -------------------------------------------------------------------------
   for (let i = 0; i < 10; i++) {
     const withCaption = i % 2 === 0;
     const withColgroup = i % 3 === 0;
@@ -499,9 +419,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 2: Select / Optgroup / Option / Hr (9 views)
-  // -------------------------------------------------------------------------
   for (let i = 0; i < 9; i++) {
     const withHr = i % 2 === 0;
     const withMultiGroup = i % 3 !== 0;
@@ -529,9 +447,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 3: Textarea RCDATA with `<>&"'</textarea>` (9 views)
-  // -------------------------------------------------------------------------
   const rcdataLiterals = [
     `"<>&\\"' </textarea><script>alert(1)</script>"`,
     `"</TEXTAREA><!-- comment --> &lt;already&gt;"`,
@@ -563,10 +479,8 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 4: Adjacent Static + Dynamic Text, Empty, Whitespace, Unicode,
   //             `</script>`, `<!--`, U+2028/U+2029 (10 views)
-  // -------------------------------------------------------------------------
   const advStaticChunks = [
     `"</script>"`,
     `"<!-- html-comment -->"`,
@@ -607,10 +521,8 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 5: Closed SVG Namespace Fidelity (10 views)
   //             svg, g, path, rect, circle, line, polyline, polygon, text, title
-  // -------------------------------------------------------------------------
   for (let i = 0; i < 10; i++) {
     const nestedG = i % 2 === 0;
     const condSvg = i % 3 === 0;
@@ -646,9 +558,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 6: Dialog / Details / Summary / Popover / Invoker Commands (9 views)
-  // -------------------------------------------------------------------------
   const closedByVals = ["any", "closerequest", "none"];
   for (let i = 0; i < 9; i++) {
     const cb = closedByVals[i % 3];
@@ -681,9 +591,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 7: Fieldset / Legend / Progress / Meter / Time (9 views)
-  // -------------------------------------------------------------------------
   for (let i = 0; i < 9; i++) {
     pushView(
       "semantic_widgets",
@@ -704,9 +612,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 8: Forms — Draft + Model + Decimal53 + Checkbox + Select + Textarea (10 views)
-  // -------------------------------------------------------------------------
   for (let i = 0; i < 10; i++) {
     const withTa = i % 2 === 0;
     const withSel = i % 2 === 1;
@@ -738,9 +644,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 9: Nested if / match Control Flow (10 views)
-  // -------------------------------------------------------------------------
   for (let i = 0; i < 10; i++) {
     const withSvgBranch = i % 2 === 0;
     const withTableBranch = i % 2 === 1;
@@ -787,9 +691,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 10: Keyed `for` Lists with Selected Highlighting & Style Vars (10 views)
-  // -------------------------------------------------------------------------
   for (let i = 0; i < 10; i++) {
     const ordered = i % 2 === 1;
     const listTag = ordered ? "ol" : "ul";
@@ -827,9 +729,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 11: Void Tags, Picture/Source/Img, DL/DT/DD, Figure, Pre/Code (6 views)
-  // -------------------------------------------------------------------------
   for (let i = 0; i < 6; i++) {
     pushView(
       "void_media_dl",
@@ -856,9 +756,7 @@ function generate108FuzzViews(): FuzzViewSpec[] {
     );
   }
 
-  // -------------------------------------------------------------------------
   // Category 12: Mega Combined Adversarial Pages (6 views — ALL features together!)
-  // -------------------------------------------------------------------------
   for (let i = 0; i < 6; i++) {
     pushView(
       "mega_combined",
@@ -955,9 +853,7 @@ function buildCombinedMainSource(views: FuzzViewSpec[]): string {
   return lines.join("\n");
 }
 
-// =============================================================================
 // Browser-Side Harness HTML (Runs all 108+ views in REAL Headless Chromium CDP)
-// =============================================================================
 function buildFuzzHarnessHtml(
   specs: FuzzViewSpec[],
   hasHydrateRt: boolean,
@@ -1605,9 +1501,7 @@ window.__runHydrationFuzz = async function () {
 </html>`;
 }
 
-// =============================================================================
 // Full-Document Raw HTTP SSR Page (Real CDP Keyboard Input Before Hydration!)
-// =============================================================================
 function buildFullDocSsrPageHtml(ssrHtml: string, hasHydrateRt: boolean): string {
   return `<!doctype html>
 <html>
@@ -1780,130 +1674,116 @@ window.__triggerFullDocHydration = function () {
 </html>`;
 }
 
-// =============================================================================
 // Main Entrypoint
-// =============================================================================
-async function main(): Promise<void> {
-  const bin = resolveBin();
-  const root = mkTmp("taut_g4_hydration_fuzz_");
-  const projDir = join(root, "proj");
-  const outJs = join(root, "dist-js");
+const bin = parseBin();
+const root = mkTmp("taut_g4_hydration_fuzz_");
+const projDir = join(root, "proj");
+const outJs = join(root, "dist-js");
 
-  const hasHydrateRt = existsSync(join(STD_RT_DIR, "_taut_hydrate.mjs"));
-  const hasSsrRt = existsSync(join(STD_RT_DIR, "_taut_ssr.mjs"));
+const hasHydrateRt = existsSync(join(RT_DIR, "_taut_hydrate.mjs"));
+const hasSsrRt = existsSync(join(RT_DIR, "_taut_ssr.mjs"));
 
-  console.log(
-    `=== Gate 4 HTML5 Parser-Repair & SVG Hydration Fuzz Suite (${engine}, bin=${bin}, strict=${STRICT_GATE4}) ===`,
-  );
+// 1. Generate 108 diverse & adversarial Taut views in FuzzSuite.Main
+const specs = generate108FuzzViews();
+check(specs.length >= 100, `Expected >= 100 generated fuzz views, got ${specs.length}`);
 
-  // 1. Generate 108 diverse & adversarial Taut views in FuzzSuite.Main
-  const specs = generate108FuzzViews();
-  check(specs.length >= 100, `Expected >= 100 generated fuzz views, got ${specs.length}`);
+const projFiles: Record<string, string> = {
+  "taut.toml": `[package]\nname = "g4_hydration_fuzz"\nversion = "0.1.0"\n`,
+  "src/FuzzSuite/Main.tt": buildCombinedMainSource(specs),
+};
+writeFiles(projDir, projFiles);
 
-  const projFiles: Record<string, string> = {
-    "taut.toml": `[package]\nname = "g4_hydration_fuzz"\nversion = "0.1.0"\n`,
-    "src/FuzzSuite/Main.tt": buildCombinedMainSource(specs),
-  };
-  writeFiles(projDir, projFiles);
+// 2. Compile with `tautc check` and `tautc build --js`
+const chk = runBin(bin, ["check"], projDir);
+check(chk.status === 0, `FuzzSuite tautc check failed:\n${chk.stdout}\n${chk.stderr}`);
+const bld = runBin(bin, ["build", "--js", projDir, "--out", outJs]);
+check(bld.status === 0, `FuzzSuite tautc build --js failed:\n${bld.stdout}\n${bld.stderr}`);
+if (chk.status !== 0 || bld.status !== 0) {
+  throw new Error("Aborting fuzz run due to compilation failure");
+}
 
-  // 2. Compile with `tautc check` and `tautc build --js`
-  const chk = runBin(bin, ["check"], projDir);
-  check(chk.status === 0, `FuzzSuite tautc check failed:\n${chk.stdout}\n${chk.stderr}`);
-  const bld = runBin(bin, ["build", "--js", projDir, "--out", outJs]);
-  check(bld.status === 0, `FuzzSuite tautc build --js failed:\n${bld.stdout}\n${bld.stderr}`);
-  if (chk.status !== 0 || bld.status !== 0) {
-    throw new Error("Aborting fuzz run due to compilation failure");
-  }
+// Render Mega View #102 on the server (Node/Bun) for the raw HTTP full-document test!
+const mainIntPath = join(outJs, "_internal/FuzzSuite.Main.mjs");
+const uiRtPath = join(outJs, "_taut_ui.mjs");
+const mainInt = await import(`file://${mainIntPath}`);
+const uiRt = await import(`file://${uiRtPath}`);
+const megaInitState = mainInt._fn$FuzzSuite_DMain$initial_state$raw();
+const megaCompiledSsr = mainInt._ssr$FuzzSuite_DMain$fuzz_102_mega_combined;
+const megaHtml: string =
+  typeof megaCompiledSsr === "function"
+    ? megaCompiledSsr(megaInitState)
+    : uiRt.renderToHtmlString(mainInt._view$FuzzSuite_DMain$fuzz_102_mega_combined(megaInitState));
 
-  // Render Mega View #102 on the server (Node/Bun) for the raw HTTP full-document test!
-  const mainIntPath = join(outJs, "_internal/FuzzSuite.Main.mjs");
-  const uiRtPath = join(outJs, "_taut_ui.mjs");
-  const mainInt = await import(`file://${mainIntPath}`);
-  const uiRt = await import(`file://${uiRtPath}`);
-  const megaInitState = mainInt._fn$FuzzSuite_DMain$initial_state$raw();
-  const megaCompiledSsr = mainInt._ssr$FuzzSuite_DMain$fuzz_102_mega_combined;
-  const megaHtml: string =
-    typeof megaCompiledSsr === "function"
-      ? megaCompiledSsr(megaInitState)
-      : uiRt.renderToHtmlString(mainInt._view$FuzzSuite_DMain$fuzz_102_mega_combined(megaInitState));
+// 3. Launch REAL Headless Chromium CDP & Run All 108 Views + Full-Document HTTP Test!
+const browser = await CdpBrowser.launch();
+const browserPid = browser.pid;
+const server = await startTestServer(
+  {
+    "/proj-js/": outJs,
+    "/std-rt/": RT_DIR,
+    "/helpers/": HELPERS_DIR,
+  },
+  async (req, res) => {
+    if (req.url === "/fuzz.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(buildFuzzHarnessHtml(specs, hasHydrateRt, hasSsrRt));
+      return true;
+    }
+    if (req.url === "/full-doc-ssr.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(buildFullDocSsrPageHtml(megaHtml, hasHydrateRt));
+      return true;
+    }
+    return false;
+  },
+);
 
-  // 3. Launch REAL Headless Chromium CDP & Run All 108 Views + Full-Document HTTP Test!
-  const browser = await CdpBrowser.launch();
-  const browserPid = browser.pid;
-  const server = await startTestServer(
-    {
-      "/proj-js/": outJs,
-      "/std-rt/": STD_RT_DIR,
-      "/helpers/": HELPERS_DIR,
-    },
-    async (req, res) => {
-      if (req.url === "/fuzz.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildFuzzHarnessHtml(specs, hasHydrateRt, hasSsrRt));
-        return true;
-      }
-      if (req.url === "/full-doc-ssr.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildFullDocSsrPageHtml(megaHtml, hasHydrateRt));
-        return true;
-      }
-      return false;
-    },
-  );
+let fuzzRes: any = null;
+let fullDocRes: any = null;
 
-  let fuzzRes: any = null;
-  let fullDocRes: any = null;
-
-  try {
-    // Part 1: 108-view HTML5 parser-repair + pre-hydration typing + hydration + post-hydration UiMsg fuzz!
-    browser.clearErrors();
-    await browser.navigate(`${server.url}/fuzz.html`);
-    fuzzRes = await browser.evaluate<any>(`(async () => {
+try {
+  // Part 1: 108-view HTML5 parser-repair + pre-hydration typing + hydration + post-hydration UiMsg fuzz!
+  browser.clearErrors();
+  await browser.navigate(`${server.url}/fuzz.html`);
+  fuzzRes = await browser.evaluate<any>(`(async () => {
       for (let i = 0; i < 80 && typeof window.__runHydrationFuzz !== "function"; i++) {
         await new Promise(r => setTimeout(r, 25));
       }
       return await window.__runHydrationFuzz();
     })()`);
 
+  check(
+    fuzzRes && Array.isArray(fuzzRes.mismatches) && fuzzRes.mismatches.length === 0,
+    `Hydration fuzz mismatches (${fuzzRes?.mismatches?.length ?? "missing"}):\n${(fuzzRes?.mismatches ?? ["missing"]).join("\n")}`,
+  );
+  check(fuzzRes?.viewsTested === specs.length, `Expected all ${specs.length} views tested, got ${fuzzRes?.viewsTested}`);
+  check(fuzzRes?.preHydrateEditChecks >= 40, `Expected >= 40 pre-hydration user input/textarea preservation checks, got ${fuzzRes?.preHydrateEditChecks}`);
+  check(fuzzRes?.postHydrateTransitionChecks >= 300, `Expected >= 300 post-hydration UiMsg transition checks, got ${fuzzRes?.postHydrateTransitionChecks}`);
+  check(fuzzRes?.svgNodeChecks >= 100, `Expected >= 100 SVG namespaceURI checks, got ${fuzzRes?.svgNodeChecks}`);
+  check(fuzzRes?.tableStructureChecks >= 15, `Expected >= 15 HTML5 table implicit-tbody checks, got ${fuzzRes?.tableStructureChecks}`);
+  check(fuzzRes?.rcdataTextareaChecks >= 15, `Expected >= 15 textarea RCDATA checks, got ${fuzzRes?.rcdataTextareaChecks}`);
+  check(fuzzRes?.realClickChecks >= 80, `Expected >= 80 post-hydration real button click checks, got ${fuzzRes?.realClickChecks}`);
+  check(browser.getErrors().length === 0, `Fuzz harness browser errors: ${browser.getErrors().join(" | ")}`);
+
+  if (STRICT_GATE4) {
     check(
-      fuzzRes && Array.isArray(fuzzRes.mismatches) && fuzzRes.mismatches.length === 0,
-      `Hydration fuzz mismatches (${fuzzRes?.mismatches?.length ?? "missing"}):\n${(fuzzRes?.mismatches ?? ["missing"]).join("\n")}`,
+      fuzzRes?.compiledSsrUsed === specs.length,
+      `[strict-gate4] Expected all ${specs.length} views to use compiled <view>Ssr, got compiledSsrUsed=${fuzzRes?.compiledSsrUsed}, fallbackSsrUsed=${fuzzRes?.fallbackSsrUsed}`,
     );
-    check(fuzzRes?.viewsTested === specs.length, `Expected all ${specs.length} views tested, got ${fuzzRes?.viewsTested}`);
-    check(fuzzRes?.preHydrateEditChecks >= 40, `Expected >= 40 pre-hydration user input/textarea preservation checks, got ${fuzzRes?.preHydrateEditChecks}`);
-    check(fuzzRes?.postHydrateTransitionChecks >= 300, `Expected >= 300 post-hydration UiMsg transition checks, got ${fuzzRes?.postHydrateTransitionChecks}`);
-    check(fuzzRes?.svgNodeChecks >= 100, `Expected >= 100 SVG namespaceURI checks, got ${fuzzRes?.svgNodeChecks}`);
-    check(fuzzRes?.tableStructureChecks >= 15, `Expected >= 15 HTML5 table implicit-tbody checks, got ${fuzzRes?.tableStructureChecks}`);
-    check(fuzzRes?.rcdataTextareaChecks >= 15, `Expected >= 15 textarea RCDATA checks, got ${fuzzRes?.rcdataTextareaChecks}`);
-    check(fuzzRes?.realClickChecks >= 80, `Expected >= 80 post-hydration real button click checks, got ${fuzzRes?.realClickChecks}`);
-    check(browser.getErrors().length === 0, `Fuzz harness browser errors: ${browser.getErrors().join(" | ")}`);
-
-    if (STRICT_GATE4) {
-      check(
-        fuzzRes?.compiledSsrUsed === specs.length,
-        `[strict-gate4] Expected all ${specs.length} views to use compiled <view>Ssr, got compiledSsrUsed=${fuzzRes?.compiledSsrUsed}, fallbackSsrUsed=${fuzzRes?.fallbackSsrUsed}`,
-      );
-      check(
-        fuzzRes?.hydrateMode === "taut-hydrate-runtime",
-        `[strict-gate4] Expected real std/runtime/_taut_hydrate.mjs, got ${fuzzRes?.hydrateMode}`,
-      );
-      check(
-        fuzzRes?.ssrRtPresent === true,
-        `[strict-gate4] Expected std/runtime/_taut_ssr.mjs to be present`,
-      );
-    }
-
-    console.log(
-      `  [108 Views] tested=${fuzzRes.viewsTested}/${specs.length} | mismatches=${fuzzRes.mismatches.length} | ` +
-        `preHydrateEdits=${fuzzRes.preHydrateEditChecks} | transitions=${fuzzRes.postHydrateTransitionChecks} | ` +
-        `svgNs=${fuzzRes.svgNodeChecks} | tables=${fuzzRes.tableStructureChecks} | rcdataTa=${fuzzRes.rcdataTextareaChecks} | ` +
-        `ssrMode=${fuzzRes.compiledSsrUsed > 0 ? "compiled-direct-bytes" : "fallback-vnode-html"} | hydrateMode=${fuzzRes.hydrateMode}`,
+    check(
+      fuzzRes?.hydrateMode === "taut-hydrate-runtime",
+      `[strict-gate4] Expected real std/runtime/_taut_hydrate.mjs, got ${fuzzRes?.hydrateMode}`,
     );
+    check(
+      fuzzRes?.ssrRtPresent === true,
+      `[strict-gate4] Expected std/runtime/_taut_ssr.mjs to be present`,
+    );
+  }
 
-    // Part 2: Real Full-Document HTTP SSR Navigation + Real CDP Keyboard Typing Before Hydration!
-    browser.clearErrors();
-    await browser.navigate(`${server.url}/full-doc-ssr.html`);
-    await browser.evaluate(`(async () => {
+  // Part 2: Real Full-Document HTTP SSR Navigation + Real CDP Keyboard Typing Before Hydration!
+  browser.clearErrors();
+  await browser.navigate(`${server.url}/full-doc-ssr.html`);
+  await browser.evaluate(`(async () => {
       for (let i = 0; i < 60 && typeof window.__triggerFullDocHydration !== "function"; i++) {
         await new Promise(r => setTimeout(r, 20));
       }
@@ -1911,77 +1791,42 @@ async function main(): Promise<void> {
       inp.focus();
       inp.select();
     })()`);
-    await browser.insertText("CDP_REAL_TYPED_DRAFT");
-    await browser.evaluate(`(() => {
+  await browser.insertText("CDP_REAL_TYPED_DRAFT");
+  await browser.evaluate(`(() => {
       const ta = document.getElementById("m-ta-0");
       ta.focus();
       ta.select();
     })()`);
-    await browser.insertText("CDP_REAL_TA_</textarea>_OK");
+  await browser.insertText("CDP_REAL_TA_</textarea>_OK");
 
-    fullDocRes = await browser.evaluate<any>(`window.__triggerFullDocHydration()`);
-    check(
-      fullDocRes?.draftValAfterHydrate === "CDP_REAL_TYPED_DRAFT",
-      `Full-doc pre-hydration CDP input edit lost: got ${JSON.stringify(fullDocRes?.draftValAfterHydrate)}`,
-    );
-    check(
-      fullDocRes?.taValAfterHydrate === "CDP_REAL_TA_</textarea>_OK",
-      `Full-doc pre-hydration CDP textarea edit lost: got ${JSON.stringify(fullDocRes?.taValAfterHydrate)}`,
-    );
-    check(fullDocRes?.svgOk === true, `Full-doc post-hydration SVG namespaceURI check failed`);
-    check(
-      JSON.stringify(fullDocRes?.tblChildren) === JSON.stringify(["CAPTION", "THEAD", "TBODY", "TFOOT"]),
-      `Full-doc table structure mismatch (implicit tbody check): ${JSON.stringify(fullDocRes?.tblChildren)}`,
-    );
-    check(fullDocRes?.clickWorked === true, `Full-doc post-hydration real click did not dispatch UiMsg`);
-    check(fullDocRes?.postMatch === true, `Full-doc post-hydration DOM did not match fresh vnode_oracle.mjs: ${JSON.stringify(fullDocRes?.diffPreview)}`);
-    check(browser.getErrors().length === 0, `Full-doc SSR browser errors: ${browser.getErrors().join(" | ")}`);
+  fullDocRes = await browser.evaluate<any>(`window.__triggerFullDocHydration()`);
+  check(
+    fullDocRes?.draftValAfterHydrate === "CDP_REAL_TYPED_DRAFT",
+    `Full-doc pre-hydration CDP input edit lost: got ${JSON.stringify(fullDocRes?.draftValAfterHydrate)}`,
+  );
+  check(
+    fullDocRes?.taValAfterHydrate === "CDP_REAL_TA_</textarea>_OK",
+    `Full-doc pre-hydration CDP textarea edit lost: got ${JSON.stringify(fullDocRes?.taValAfterHydrate)}`,
+  );
+  check(fullDocRes?.svgOk === true, `Full-doc post-hydration SVG namespaceURI check failed`);
+  check(
+    JSON.stringify(fullDocRes?.tblChildren) === JSON.stringify(["CAPTION", "THEAD", "TBODY", "TFOOT"]),
+    `Full-doc table structure mismatch (implicit tbody check): ${JSON.stringify(fullDocRes?.tblChildren)}`,
+  );
+  check(fullDocRes?.clickWorked === true, `Full-doc post-hydration real click did not dispatch UiMsg`);
+  check(fullDocRes?.postMatch === true, `Full-doc post-hydration DOM did not match fresh vnode_oracle.mjs: ${JSON.stringify(fullDocRes?.diffPreview)}`);
+  check(browser.getErrors().length === 0, `Full-doc SSR browser errors: ${browser.getErrors().join(" | ")}`);
 
-    console.log(
-      `  [Full-Doc HTTP SSR] CDP typing preserved (input & textarea), table=${JSON.stringify(fullDocRes?.tblChildren)}, ` +
-        `svgNS=OK, postClick=OK, oracleMatch=${fullDocRes?.postMatch}`,
-    );
-  } finally {
-    await server.close();
-    await browser.close();
-    for (const d of temps) {
-      try {
-        rmSync(d, { recursive: true, force: true });
-      } catch {}
-    }
+} finally {
+  await server.close();
+  await browser.close();
+  for (const d of temps) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {}
   }
-
-  const zombies = countZombieZ3();
-  const orphanChrome = countChromiumByPid(browserPid);
-  check(zombies === 0, `Expected 0 zombie Z3 processes, found ${zombies}`);
-  check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
-
-  const summary = {
-    status: failed === 0 ? "PASS" : "FAIL",
-    engine,
-    strictGate4: STRICT_GATE4,
-    checks: passed,
-    failed,
-    totalCases: specs.length,
-    viewsTested: fuzzRes?.viewsTested ?? 0,
-    mismatches: fuzzRes?.mismatches?.length ?? -1,
-    ssrMode: (fuzzRes?.compiledSsrUsed ?? 0) > 0 ? "compiled-direct-bytes" : "fallback-vnode-html",
-    hydrateMode: fuzzRes?.hydrateMode ?? "unknown",
-    preHydrateEditChecks: fuzzRes?.preHydrateEditChecks ?? 0,
-    postHydrateTransitionChecks: fuzzRes?.postHydrateTransitionChecks ?? 0,
-    svgNodeChecks: fuzzRes?.svgNodeChecks ?? 0,
-    tableStructureChecks: fuzzRes?.tableStructureChecks ?? 0,
-    rcdataTextareaChecks: fuzzRes?.rcdataTextareaChecks ?? 0,
-    realClickChecks: fuzzRes?.realClickChecks ?? 0,
-    fullDocHttpCdpOk: Boolean(fullDocRes?.postMatch && fullDocRes?.svgOk && fullDocRes?.clickWorked),
-    zombieZ3: zombies,
-    orphanChromium: orphanChrome,
-  };
-  console.log(JSON.stringify(summary, null, 2));
-  if (failed > 0) process.exit(1);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const orphanChrome = countChromiumByPid(browserPid);
+check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
+

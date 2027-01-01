@@ -1,0 +1,321 @@
+namespace taut_driver
+
+// Size-only rewrites for `build --spa --opt --no-sourcemap`. Each one keeps behaviour and only
+// touches code, never literals.
+
+/// Collapses whitespace and drops comments, keeping the newlines that end a statement.
+@inline(never)
+fn spa_minify_js(src: view str) -> str {
+    let b: [u8] = src
+    js_edit(src) { l, out =>
+        let is_space = l.tok == .Byte && js_is_space(b[l.lo])
+        if is_space {
+            let newline = false
+            while l.hi < b.len() && js_is_space(b[l.hi]) { l.hi = l.hi + 1 }
+            for i in l.lo..l.hi { if b[i] == '\n' { newline = true } }
+            l.tok = .Skip
+            if out.len() > 0 && l.hi < b.len() {
+                let last = out.byte(out.len() - 1)
+                let next = b[l.hi]
+                if newline && !js_one_of(last, ";{,([\n") && !js_one_of(next, "})],;") {
+                    out.push_byte('\n')
+                } else if (js_is_word(last) && js_is_word(next)) || (last == next && js_one_of(last, "+-/")) {
+                    out.push_byte(' ')
+                }
+            }
+        }
+        is_space || l.tok == .Skip
+    }
+}
+
+@inline(never)
+fn spa_strip_semi_before_rbrace(src: view str) -> str {
+    let b: [u8] = src
+    js_edit(src) { l, out =>
+        let depth = l.interp.len()
+        let found = l.tok == .Byte && js_one_of(b[l.lo], ";,") && l.hi < b.len() && b[l.hi] == '}'
+            && (depth == 0 || l.interp[depth - 1] > 0)
+        if found { l.tok = .Skip }
+        found
+    }
+}
+
+/// Position after the leading `import` statements of minified code.
+fn js_imports_end(src: view str) -> u64 {
+    let b: [u8] = src
+    let pos: u64 = 0
+    while js_starts_at(b, pos, "import") && js_one_of(b[pos + 6], " {*") { pos = js_statement_end(b, pos) }
+    pos
+}
+
+fn js_insert_after_imports(src: view str, code: view str) -> str {
+    let at = js_imports_end(src)
+    "${src[0..at]}${code}${src[at..src.len()]}"
+}
+
+const HARDEN_HELPER: str = r#"const _$P=p=>{let d={value:void 0,enumerable:0,writable:0,configurable:0};Object.defineProperty(p,"then",d);Object.defineProperty(p,"constructor",d);Object.freeze(p)};"#
+
+/// Shares the statements that harden and freeze a class prototype.
+@inline(never)
+fn spa_dedup_freeze_proto(src: view str) -> str {
+    let head = "Object.defineProperty("
+    let hidden = "{value:undefined,enumerable:false,writable:false,configurable:false});"
+    let count: u64 = 0
+    let out = js_edit(src) { l, out =>
+        let class: view str = if l.tok == .Word && js_starts_at(src, l.lo, head) {
+            js_imported_name(src[l.lo + head.len()..src.len()])
+        } else {
+            ""
+        }
+        let full = "${head}${class}.prototype,\"then\",${hidden}${head}${class}.prototype,\"constructor\",${hidden}Object.freeze(${class}.prototype);"
+        let found = !class.is_empty() && class.len() <= 58 && js_starts_at(src, l.lo, full)
+        if found {
+            count = count + 1
+            out.push_str("_$$P(${class}.prototype);")
+            l.hi = l.lo + full.len()
+            l.tok = .Literal
+        }
+        found
+    }
+    if count == 0 { out } else { js_insert_after_imports(out, HARDEN_HELPER) }
+}
+
+// ---- Boundary checks ----
+
+/// Shortens declarations and constant expressions that the emitter writes in long form.
+@inline(never)
+fn spa_peephole(src: view str) -> str {
+    let b: [u8] = src
+    let missing = "\"Missing required field '\""
+    // Inside `let a,b` with no initializer yet, so a following `let` can join it.
+    let bare_let = false
+    js_edit(src) { l, out =>
+        let word: view str = if l.tok == .Word { l.text() } else { "" }
+        let end: Option<u64> = .None
+        if l.tok == .Literal || l.tok == .Template {
+            bare_let = false
+            if src[l.lo..l.hi] == missing && js_starts_at(b, l.hi, "+\"") {
+                let stop = js_string_end(b, l.hi + 1)
+                if js_starts_at(b, stop, "+\"'\"") {
+                    out.push_str("${missing[0..missing.len() - 1]}${src[l.hi + 2..stop - 1]}'\"")
+                    end = .Some(stop + 4)
+                }
+            }
+        } else if (word == "let" || word == "const") && l.at_statement() {
+            if js_match(src, l.hi, " _unused# = @ ;") is .Some(stop) {
+                l.hi = stop
+                l.tok = .Skip
+                return true
+            }
+            bare_let = word == "let"
+            if word == "let" && js_match(src, l.hi, " @=undefined;") is .Some(stop) {
+                bare_let = false
+                out.push_str("let ${js_ident_after(src, l.hi, " ") ?? ""};")
+                end = .Some(stop)
+            }
+        } else if l.tok == .Byte && bare_let && js_match(src, l.lo, ";let @").is_some() {
+            out.push_byte(',')
+            end = .Some(l.lo + 5)
+        } else if l.tok == .Byte {
+            if b[l.lo] == '\n' || !(js_is_space(b[l.lo]) || b[l.lo] == ',') { bare_let = false }
+            if js_starts_at(b, l.lo, ".concat([") {
+                let arg = l.lo + 9
+                let stop = if b[arg] == '"' { js_string_end(b, arg) } else { js_match(src, arg, "_ek") ?? arg }
+                if stop > arg && js_starts_at(b, stop, "])") {
+                    out.push_str(".concat(${src[arg..stop]})")
+                    end = .Some(stop + 2)
+                }
+            }
+        }
+        if end is .Some(stop) {
+            l.hi = stop
+            l.tok = .Literal
+        }
+        end.is_some()
+    }
+}
+
+const SHORT_FORMS: [(str, str); 31] = [
+    ("return undefined;", "return;"),
+    ("===undefined", "===void 0"),
+    ("!==undefined", "!==void 0"),
+    // Twice, because matches can share an `&&`.
+    ("&&true&&", "&&"),
+    ("&&true&&", "&&"),
+    ("&&true)", ")"),
+    ("&&true)", ")"),
+    (
+        "((_ctx&&typeof _ctx.withCaps===\"function\")?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({...(_ctx?_ctx.caps:undefined),..._lv})}))",
+        "(_ctx?.withCaps?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({..._ctx?.caps,..._lv})}))",
+    ),
+    (",false)", ",!1)"),
+    (",true)", ",!0)"),
+    ("[false,", "[!1,"),
+    ("[true,", "[!0,"),
+    (":false,", ":!1,"),
+    (":true,", ":!0,"),
+    ("for(const ", "for(let "),
+    ("return false;", "return !1;"),
+    ("return true;", "return !0;"),
+    ("if(_lv&&_lv._tautFail)return _lv;", "if(_lv?._tautFail)return _lv;"),
+    ("if(val===null||typeof val!==\"object\")", "if(!val||typeof val!=\"object\")"),
+    ("if(v===null||typeof v!==\"object\")", "if(!v||typeof v!=\"object\")"),
+    ("typeof _ctx!==\"undefined\"", "typeof _ctx!=\"undefined\""),
+    ("typeof _iv===\"function\"", "typeof _iv==\"function\""),
+    ("{const ", "{let "),
+    (";const ", ";let "),
+    ("\nconst ", "\nlet "),
+    ("let _ks=Object.keys(raw);for(let _ki=0;_ki<_ks.length;_ki++){let _ek=_ks[_ki];", "for(let _ek of Object.keys(raw)){"),
+    ("let _ks=Object.keys(r);for(let _ki=0;_ki<_ks.length;_ki++){let _ek=_ks[_ki];", "for(let _ek of Object.keys(r)){"),
+    (">250000)", ">25e4)"),
+    (">1000000)", ">1e6)"),
+    ("===false", "===!1"),
+    ("===true", "===!0"),
+]
+
+/// Locals the emitter never reassigns, so `let` is safe wherever their `const` stands.
+const CONST_LOCALS: str = "_t0 _t1 _t2 _t3 _t4 _t5 _t6 _t7 _t8 _t9 _b _p _errs _ks _ek _n0 _r0 _r1"
+
+/// Repeated code worth a local helper: minimum uses, code, replacement, helper binding.
+const SHARED_CODE: [(u64, str, str, str); 8] = [
+    (4, "\"Taut.Boundary.", "_$$B+\"", "_$$B=\"Taut.Boundary.\""),
+    (6, "Object.freeze(", "_$$Z(", "_$$Z=Object.freeze"),
+    (5, "Object.hasOwn(", "_$$H(", "_$$H=Object.hasOwn"),
+    (2, "\"Maximum node count (250000) exceeded\"", "_$$M", "_$$M=\"Maximum node count (250000) exceeded\""),
+    (2, "\"Hostile or unreadable input value\"", "_$$U", "_$$U=\"Hostile or unreadable input value\""),
+    (2, "\"Maximum nesting depth (32) exceeded\"", "_$$D", "_$$D=\"Maximum nesting depth (32) exceeded\""),
+    (
+        2,
+        "(_ctx?.withCaps?_ctx.withCaps(_lv):_$$Z({caps:_$$Z({..._ctx?.caps,..._lv})}))",
+        "(_$$W(_ctx,_lv))",
+        "_$$W=(c,l)=>c?.withCaps?c.withCaps(l):_$$Z({caps:_$$Z({...c?.caps,...l})})",
+    ),
+    (
+        2,
+        "(_ctx?.withCaps?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({..._ctx?.caps,..._lv})}))",
+        "(_$$W(_ctx,_lv))",
+        "_$$W=(c,l)=>c?.withCaps?c.withCaps(l):Object.freeze({caps:Object.freeze({...c?.caps,...l})})",
+    ),
+]
+
+/// Returns a value directly instead of through a local, when every use has that shape.
+fn js_return_directly(src: view str, local: (str, str), done: (str, str)) -> str {
+    let (opened, opens) = js_replace(src, local.0, local.1)
+    let (closed, closes) = js_replace(opened, done.0, done.1)
+    if opens == closes { closed } else { src.to_owned() }
+}
+
+/// Shortens the decoder and boundary guards that make up most of an emitted module.
+@inline(never)
+fn spa_compact_boundary_checks(src: view str) -> str {
+    let s = js_return_directly(spa_peephole(src), ("const _ffOut=", "return "), (";return _ffOut;}", ";}"))
+    s = js_return_directly(
+        s, ("const _st=Object.freeze(new ", "return Object.freeze(new "), (";return _st;}", ";}"),
+    )
+    s = js_replace_all(s, SHORT_FORMS)
+    for name in std.text.split_whitespace(CONST_LOCALS) {
+        let (next, _) = js_replace(s, "const ${name}=", "let ${name}=")
+        s = next
+    }
+    s = js_replace_all(s, [("patch(_scr){},", "")])
+    let helpers: Vec<str> = Vec.new()
+    for (min_uses, code, short, helper) in SHARED_CODE {
+        let (next, uses) = js_replace(s, code, short)
+        if uses < min_uses { continue }
+        s = next
+        helpers.push(helper.clone())
+    }
+    if helpers.is_empty() { return s }
+    js_insert_after_imports(js_replace_all(s, [("_$$B+\"\"", "_$$B")]), "let ${std.text.join(helpers, ",")};")
+}
+
+// ---- Native method captures ----
+
+const P1_NATIVE: [(str, str); 2] = [
+    (
+        "function _p1_arrFilter(xs, f) { if (!_p1_inited) _p1_init(); const out = []; for (let i = 0, n = xs.length; i < n; i++) { const r = f(xs[i]); if (_p1_isFail(r)) return r; if (r) _p1_arrPush(out, xs[i]); } return out; }",
+        "function _p1_arrFilter(a,f){return a.filter(f)}",
+    ),
+    (
+        "function _p1_textContains(s, needle) { if (!_p1_inited) _p1_init(); return _p1_strIndexOf(s, needle, 0) >= 0; }",
+        "function _p1_textContains(s,n){return s.includes(n)}",
+    ),
+]
+const P1_INIT: str = "function _p1_init() { if (_p1_inited) return; _p1_inited = true;"
+const P1_BIND: str = " const _c = Function.prototype.call;"
+const P1_IS_FAIL: str = "function _p1_isFail(v) { return v !== null && typeof v === \"object\" && _p1_getProto(v) === _p1_failProto; }\n"
+
+/// Drops the captured prototype methods of `_p1_init` that the module never uses, and
+/// `_p1_init` itself when none is left.
+@inline(never)
+fn spa_prune_p1_init(raw: view str) -> str {
+    // Without `_Fail` values a callback cannot fail, so the native methods do the same.
+    let src = if raw.contains("new _Fail") { raw.to_owned() } else { js_replace_all(raw, P1_NATIVE) }
+    let .Some(vars) = js_find(src, "var _p1_inited = false, ") else { return src }
+    let .Some(captures) = js_between(src, "${P1_INIT}${P1_BIND} ", " }\n") else { return src }
+    let assignments = captures.to_owned()
+    let .Some(init) = js_find(src, P1_INIT) else { return src }
+    let before: view str = src[0..vars]
+    let after = src[init + P1_INIT.len() + P1_BIND.len() + 1 + captures.len() + 3..src.len()].clone()
+    let (without_is_fail, _) = js_replace(after, P1_IS_FAIL, "")
+    if !before.contains("_p1_isFail") && !without_is_fail.contains("_p1_isFail") { after = without_is_fail }
+
+    let names = ""
+    let kept = ""
+    for capture in std.text.split_views(assignments, ";") {
+        let name = js_imported_name(capture.trim_view())
+        if name.is_empty() || !(before.contains(name) || after.contains(name)) { continue }
+        names.push(", ${name}")
+        kept.push(" ${capture.trim_view()};")
+    }
+    if kept.is_empty() {
+        let (bare, _) = js_replace(after, "_p1_init();\n", "")
+        if !before.contains("_p1_init") && !bare.contains("_p1_init") { return "${before}${bare}" }
+    }
+    let bind = if kept.contains("_c.bind(") { P1_BIND } else { "" }
+    "${before}var _p1_inited = false${names};\n${P1_INIT}${bind}${kept} }\n${after}"
+}
+
+// ---- Compiler-internal names ----
+
+const INTERNAL_PREFIXES: [str; 44] = [
+    "_fn$$", "_S$$", "_A$$", "_V$$", "_mk$$", "_checkStruct$$", "_checkDom$$", "_dom$$", "_view$$", "_app$$", "_mach$$",
+    "_M$$", "_SnapS$$", "_SnapAR$$", "_SnapR$$", "_snap$$", "_in$$", "_out$$", "_nv$$", "_OutNames$$", "_tpl$$", "_E$$",
+    "_EV$$", "_layer$$", "_scDesc$$", "_scDec", "_ScJNum", "_scIsJNum", "_scCheck", "_scPush", "_scMk", "_scOk",
+    "_scFail", "_scEnc", "_p1_", "_dom_patch", "_dom_tpl", "_dom_delegate", "_dom_mount", "_dom_define", "_dom_elNS",
+    "_dom_bind", "_ffi$$", "_scWrap",
+]
+
+fn spa_is_internal_name(name: view str) -> bool {
+    name.byte(0) == '_'
+        && (name == "_wCaps" || name == "_opCtx" || INTERNAL_PREFIXES.any { prefix => name.starts_with(prefix) })
+}
+
+/// `$a` .. `$9`, then `$aa` and so on: never a JS keyword, DOM property or user name.
+fn spa_short_name(index: u64) -> str {
+    let digits = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let head = if index < 62 { "$$" } else { spa_short_name(index / 62 - 1) }
+    "${head}${digits[index % 62..index % 62 + 1]}"
+}
+
+/// Gives the compiler's own names short ones across all modules, shortest for the most used.
+@inline(never)
+fn spa_mangle_internal_syms(sources: view Vec<str>) -> Vec<str> {
+    let uses: std.Map<str, u64> = std.Map.new()
+    for src in sources {
+        let l = JsLexer.new(src)
+        while l.next() {
+            if l.tok != .Word || !spa_is_internal_name(l.text()) { continue }
+            let _ = uses.update_or_insert_str(l.text(), { => 1u64 }, { n => n = n + 1 })
+        }
+    }
+    let ranked = uses.into_entries()
+    ranked.sort_by { (a: (str, u64), b: (str, u64)) -> std.Ordering => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
+    let short: std.Map<str, str> = std.Map.new()
+    for i in 0..ranked.len() { short.insert_str_view(ranked[i].0, spa_short_name(i)) }
+    [js_edit(src) { l, out =>
+        let renamed: Option<view str> = if l.tok == .Word { short.get_view_str(l.text()) } else { Option.None }
+        if renamed is .Some(name) { out.push_str(name) }
+        renamed.is_some()
+    } for src in sources]
+}

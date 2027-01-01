@@ -1,12 +1,9 @@
 namespace taut_verify
 
-// Taut Phase 2 — Persistent Deterministic Z3 Interactive Session Runner.
-// Port of `phase0/0b-verify/src/z3_runner.ts` using Blood 0.0.22 `std.sys.spawn_io` (`IoChild`).
-// Executes each VC after a fresh `(reset)` + `:random-seed` + `:rlimit` in a single persistent
-// `z3 -in -smt2` child process, lazily fetching `(get-model)` only on `sat && want_model`.
+// One persistent `z3 -in -smt2` process. Every query starts from a fresh `(reset)` with a fixed
+// seed and resource limit, so an answer never depends on earlier queries or on wall-clock time.
 
-pub const EOC_MARKER: str = "__TAUT_EOC__"
-pub const EOM_MARKER: str = "__TAUT_EOM__"
+const END_OF_ANSWER: str = "__TAUT_EOC__"
 
 @derive(std.Eq, Copy)
 pub enum Z3SatStatus {
@@ -16,678 +13,173 @@ pub enum Z3SatStatus {
     Error,
 }
 
-pub struct Z3Query {
-    id: str,
-    smt_body: str,
-    want_model: bool,
-    rlimit: u64,
-}
-
-pub struct Z3QueryResult {
+struct Z3QueryResult {
     id: str,
     status: Z3SatStatus,
-    duration_ms: u64,
-    duration_ns: u64,
-    model: std.Map<str, str>,
-    has_model: bool,
-    raw_model: str,
-    error_message: str,
+    duration_ms: u64 = 0u64,
+    model: std.Map<str, str> = std.Map.new(),
+    has_model: bool = false,
+    error_message: str = "",
 }
 
-pub struct Z3SessionOptions {
-    own_group: bool = true,
-    z3_path: str,
-    default_rlimit: u64,
-    random_seed: u64,
-}
-
-pub fn Z3SessionOptions.default() -> Z3SessionOptions {
-    Z3SessionOptions {
-        z3_path: "",
-        default_rlimit: 1000000u64,
-        random_seed: 0u64,
-    }
-}
-
-pub struct Z3Session {
+struct Z3Session {
     // A failed query invalidates the run even if an optional check or a
     // successful retry would otherwise hide it from the final VC list.
     first_error: str = "",
-    local: ObligationCache,
+    local: ObligationCache = ObligationCache.disabled(),
     child: std.sys.IoChild,
-    default_rlimit: u64,
+    rlimit: u64,
     random_seed: u64,
-    stdout_buf: std.bytes.Bytes,
-    closed: bool,
 }
 
-/// Locates the `z3` executable deterministically:
-/// `override_path` -> `Z3_PATH` -> `/opt/homebrew/bin/z3` -> `/usr/local/bin/z3` -> `/usr/bin/z3` -> `PATH`.
-pub fn find_z3_binary(override_path: view str) -> str needs { std.sys.Env, std.sys.Fs } {
-    if override_path.len() > 0u64 {
-        return override_path.to_owned()
+/// Locates `z3`: `override_path`, then `Z3_PATH`, the usual install directories, and `PATH`.
+fn find_z3_binary(override_path: view str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if override_path.len() > 0u64 { return override_path.to_owned() }
+    if std.sys.Env.var("Z3_PATH") is .Some(path) && path.len() > 0u64 { return path.clone() }
+    for path in ["/opt/homebrew/bin/z3", "/usr/local/bin/z3", "/usr/bin/z3"] {
+        if std.sys.Fs.exists(path) ?? false { return path.clone() }
     }
-    match std.sys.Env.var("Z3_PATH") {
-        Option.Some(v) => {
-            if v.len() > 0u64 { return v }
-        },
-        Option.None => {},
-    }
-    let c0 = "/opt/homebrew/bin/z3"
-    if (try { std.sys.Fs.exists(c0)? } catch { _ => false }) { return c0 }
-    let c1 = "/usr/local/bin/z3"
-    if (try { std.sys.Fs.exists(c1)? } catch { _ => false }) { return c1 }
-    let c2 = "/usr/bin/z3"
-    if (try { std.sys.Fs.exists(c2)? } catch { _ => false }) { return c2 }
-    match std.sys.which("z3", std.sys.WhichMode.BinaryOnly) {
-        Option.Some(p) => p,
-        Option.None => "z3",
-    }
+    std.sys.which("z3", std.sys.WhichMode.BinaryOnly) ?? "z3"
 }
 
 /// Returns the installed Z3 version string (e.g. `"Z3 version 5.5.0 - 64 bit"`).
 pub fn get_z3_version(z3_path: view str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let bin = find_z3_binary(z3_path)
-    let cmd = std.sys.command(bin)
+    let cmd = std.sys.command(find_z3_binary(z3_path))
     std.sys.arg(mut cmd, "--version")
-    let out = std.sys.Process.run_status(cmd)?
-    trim_ascii(out.stdout)
+    std.text.trim(std.sys.Process.run_status(cmd)?.stdout)
 }
 
-priv fn is_ascii_ws(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
-}
+const OPEN: u8 = 40u8
+const CLOSE: u8 = 41u8
+const QUOTE: u8 = 34u8
+const BAR: u8 = 124u8
 
-priv fn trim_ascii(s: view str) -> str {
-    let n = s.len()
-    let start: u64 = 0u64
-    while start < n && is_ascii_ws(s.byte(start)) {
-        start = start + 1u64
-    }
-    let end = n
-    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
-        end = end - 1u64
-    }
-    if start == 0u64 && end == n { return s.to_owned() }
-    let b = std.bytes.Bytes.new()
-    b.push_str_range(s, start, end - start)
-    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
-}
-
-priv fn collapse_ws_trim(s: view str) -> str {
-    let n = s.len()
-    let start: u64 = 0u64
-    while start < n && is_ascii_ws(s.byte(start)) {
-        start = start + 1u64
-    }
-    let end = n
-    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
-        end = end - 1u64
-    }
-    let out = std.bytes.Bytes.new()
-    let in_ws = false
-    let i = start
-    while i < end {
+/// Index just past the SMT-LIB token or parenthesized expression at or after `from`.
+fn skip_sexpr(s: view str, from: u64) -> u64 {
+    let depth = 0u64
+    let i = std.text.skip_bytes(s, from, std.text.is_ascii_space)
+    while i < s.len() {
         let ch = s.byte(i)
-        if is_ascii_ws(ch) {
-            if !in_ws {
-                out.push_byte(32u8)
-                in_ws = true
-            }
-        } else {
-            out.push_byte(ch)
-            in_ws = false
-        }
         i = i + 1u64
+        if ch == OPEN {
+            depth = depth + 1u64
+        } else if ch == CLOSE {
+            depth = depth.saturating_sub(1u64)
+        } else if ch == QUOTE || ch == BAR {
+            i = std.text.skip_bytes(s, i, |b| b != ch) + 1u64
+        } else if depth == 0u64 {
+            i = std.text.skip_bytes(s, i, |b| !std.text.is_ascii_space(b) && b != OPEN && b != CLOSE)
+        }
+        if depth == 0u64 { return i }
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    s.len()
 }
 
-priv fn starts_with_bytes(s: view str, pos: u64, needle: view str) -> bool {
-    let nlen = needle.len()
-    if pos + nlen > s.len() { return false }
-    let i: u64 = 0u64
-    while i < nlen {
-        if s.byte(pos + i) != needle.byte(i) { return false }
-        i = i + 1u64
+/// Reads the `(define-fun <name> () <sort> <body>)` constants of a `(get-model)` answer. Text length
+/// functions are kept too, as `:fn:<name>`: a replay needs them to build a text of the chosen size.
+fn parse_z3_model(raw: view str) -> std.Map<str, str> {
+    let model: std.Map<str, str> = std.Map.new()
+    let head = "(define-fun "
+    let at = std.text.find(raw, head) ?? raw.len()
+    while at < raw.len() {
+        let end = skip_sexpr(raw, at)
+        let name_end = skip_sexpr(raw, at + head.len())
+        let params_end = skip_sexpr(raw, name_end)
+        let name = std.text.trim(raw[(at + head.len())..name_end])
+        let constant = std.text.trim_view(raw[name_end..params_end]) == "()"
+        if constant || name.starts_with("taut_text_") {
+            let body = raw[skip_sexpr(raw, params_end)..(end - 1u64)]
+            model.insert(if constant { name } else { ":fn:${name}" }, std.text.join(std.text.split_whitespace(body), " "))
+        }
+        at = std.text.find_from(raw, head, end) ?? raw.len()
     }
-    true
+    model
 }
 
-priv fn bytes_slice_str(s: view str, start: u64, end: u64) -> str {
-    if end <= start { return "" }
-    let b = std.bytes.Bytes.new()
-    b.push_str_range(s, start, end - start)
-    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
-}
-
-/// Parses top-level `(define-fun <name> () <sort> <body>)` assignments from Z3 `(get-model)` output.
-pub fn parse_z3_model(raw_model: view str) -> std.Map<str, str> {
-    let result: std.Map<str, str> = std.Map.new()
-    let prefix = "(define-fun "
-    let plen = prefix.len()
-    let len = raw_model.len()
-    let pos: u64 = 0u64
-
-    while pos < len {
-        // Find next "(define-fun "
-        let idx = len
-        let scan = pos
-        while scan + plen <= len {
-            if starts_with_bytes(raw_model, scan, prefix) {
-                idx = scan
-                break
-            }
-            scan = scan + 1u64
-        }
-        if idx >= len { break }
-
-        // Extract balanced S-expression
-        let depth: i32 = 0i32
-        let in_str = false
-        let in_pipe = false
-        let end = idx
-        while end < len {
-            let ch = raw_model.byte(end)
-            if in_str {
-                if ch == 92u8 && end + 1u64 < len {
-                    end = end + 2u64
-                    continue
-                }
-                if ch == 34u8 {
-                    in_str = false
-                }
-            } else if in_pipe {
-                if ch == 124u8 {
-                    in_pipe = false
-                }
-            } else {
-                if ch == 34u8 {
-                    in_str = true
-                } else if ch == 124u8 {
-                    in_pipe = true
-                } else if ch == 40u8 {
-                    depth = depth + 1i32
-                } else if ch == 41u8 {
-                    depth = depth - 1i32
-                    if depth == 0i32 {
-                        end = end + 1u64
-                        break
-                    }
-                }
-            }
-            end = end + 1u64
-        }
-
-        let cur = idx + plen
-        pos = end
-
-        while cur < end && is_ascii_ws(raw_model.byte(cur)) {
-            cur = cur + 1u64
-        }
-        let name_start = cur
-        if cur < end && raw_model.byte(cur) == 124u8 {
-            cur = cur + 1u64
-            while cur < end && raw_model.byte(cur) != 124u8 {
-                cur = cur + 1u64
-            }
-            if cur >= end { continue }
-            cur = cur + 1u64
-        } else {
-            while cur < end && !is_ascii_ws(raw_model.byte(cur)) && raw_model.byte(cur) != 40u8 && raw_model.byte(cur) != 41u8 {
-                cur = cur + 1u64
-            }
-        }
-        if cur == name_start { continue }
-        let name = bytes_slice_str(raw_model, name_start, cur)
-
-        // Keep constants, plus the text length functions a replay needs to
-        // rebuild a text of the size the solver chose.
-        while cur < end && is_ascii_ws(raw_model.byte(cur)) {
-            cur = cur + 1u64
-        }
-        if cur + 2u64 > end || raw_model.byte(cur) != 40u8 { continue }
-        if raw_model.byte(cur + 1u64) == 41u8 {
-            cur = cur + 2u64
-        } else if name.starts_with("taut_text_") {
-            let open = 0u64
-            while cur < end {
-                let ch = raw_model.byte(cur)
-                cur = cur + 1u64
-                if ch == 40u8 { open = open + 1u64 }
-                if ch == 41u8 {
-                    open = open - 1u64
-                    if open == 0u64 { break }
-                }
-            }
-            name = ":fn:${name}"
-        } else {
-            continue
-        }
-
-        // Skip sort (atom, `|quoted|` symbol, or balanced S-expression like `(Array Int Int)`)
-        while cur < end && is_ascii_ws(raw_model.byte(cur)) {
-            cur = cur + 1u64
-        }
-        if cur >= end { continue }
-        if raw_model.byte(cur) == 40u8 {
-            let s_depth: i32 = 0i32
-            let s_in_str = false
-            let s_in_pipe = false
-            while cur < end {
-                let ch = raw_model.byte(cur)
-                if s_in_str {
-                    if ch == 92u8 && cur + 1u64 < end {
-                        cur = cur + 2u64
-                        continue
-                    }
-                    if ch == 34u8 { s_in_str = false }
-                } else if s_in_pipe {
-                    if ch == 124u8 { s_in_pipe = false }
-                } else if ch == 34u8 {
-                    s_in_str = true
-                } else if ch == 124u8 {
-                    s_in_pipe = true
-                } else if ch == 40u8 {
-                    s_depth = s_depth + 1i32
-                } else if ch == 41u8 {
-                    s_depth = s_depth - 1i32
-                    if s_depth == 0i32 {
-                        cur = cur + 1u64
-                        break
-                    }
-                }
-                cur = cur + 1u64
-            }
-        } else if raw_model.byte(cur) == 124u8 {
-            cur = cur + 1u64
-            while cur < end && raw_model.byte(cur) != 124u8 {
-                cur = cur + 1u64
-            }
-            if cur < end { cur = cur + 1u64 }
-        } else {
-            while cur < end && !is_ascii_ws(raw_model.byte(cur)) {
-                cur = cur + 1u64
-            }
-        }
-
-        if cur >= end - 1u64 { continue }
-        let raw_body = bytes_slice_str(raw_model, cur, end - 1u64)
-        let body = collapse_ws_trim(raw_body)
-        result.insert(move name, move body)
-    }
-
-    result
-}
-
-priv fn push_u64_to_bytes(mut out: std.bytes.Bytes, v: u64) {
-    if v == 0u64 {
-        out.push_byte(48u8)
-        return
-    }
-    let tmp = std.bytes.Bytes.new()
-    let x = v
-    while x > 0u64 {
-        let d: u8 = (x % 10u64).to_u8()
-        tmp.push_byte(48u8 + d)
-        x = x / 10u64
-    }
-    let i = tmp.len()
-    while i > 0u64 {
-        i = i - 1u64
-        out.push_byte(tmp.byte(i))
-    }
-}
-
-priv fn is_marker_line(line: view str, marker: view str) -> bool {
-    if line == marker { return true }
-    let mlen = marker.len()
-    if line.len() == mlen + 2u64 && line.byte(0u64) == 34u8 && line.byte(mlen + 1u64) == 34u8 {
-        return starts_with_bytes(line, 1u64, marker)
-    }
-    false
-}
-
-/// Opens a persistent interactive `z3 -in -smt2` process.
-pub fn Z3Session.open(opts: Z3SessionOptions) -> Z3Session needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let bin = find_z3_binary(opts.z3_path)
-    let cmd = std.sys.command(bin)
+fn Z3Session.open(opts: VerifyOptions) -> Z3Session needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command(find_z3_binary(opts.z3_path))
     std.sys.arg(mut cmd, "-in")
     std.sys.arg(mut cmd, "-smt2")
-    let child = std.sys.spawn_io(
-        cmd,
-        std.sys.SpawnOptions {
-            stdin: std.sys.StdinMode.Pipe,
-            stdout: std.sys.Stream.Capture,
-            stderr: std.sys.Stream.Capture,
-            own_group: opts.own_group,
-            reset_sigpipe: true,
-        },
-    )?
-    let rlimit = if opts.default_rlimit == 0u64 { 1000000u64 } else { opts.default_rlimit }
-    Z3Session {
-        local: ObligationCache.disabled(),
-        child,
-        default_rlimit: rlimit,
-        random_seed: opts.random_seed,
-        stdout_buf: std.bytes.Bytes.with_capacity(4096u64),
-        closed: false,
-    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        // Editors own the entire preview process group, including Z3.
+        own_group: !opts.editor,
+        reset_sigpipe: true,
+    })?
+    Z3Session { child, rlimit: if opts.rlimit == 0u64 { 1000000u64 } else { opts.rlimit }, random_seed: opts.random_seed }
 }
 
-priv fn drain_stderr_nonblocking(mut sess: Z3Session) -> str {
-    let err_buf = std.bytes.Bytes.new()
-    let iters: u32 = 0u32
-    while iters < 64u32 {
-        let got: u64 = try {
-            std.sys.IoChild.read_stderr_within(mut sess.child, mut err_buf, 0u64)?
-        } catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        if got == 0u64 { break }
-        iters = iters + 1u32
-    }
-    if err_buf.is_empty() { return "" }
-    std.bytes.Bytes.into_str_lossy(move err_buf)
-}
-
-priv fn send_and_read_until(mut sess: Z3Session, payload: [u8], marker: view str) -> Vec<str> fails { std.sys.IoError } {
-    std.sys.IoChild.write_all(mut sess.child, payload)?
-    let lines: Vec<str> = Vec.new()
-    let scan_pos: u64 = 0u64
-    let done = false
-
-    while !done {
-        // Parse complete lines from stdout_buf
-        let blen = sess.stdout_buf.len()
-        while scan_pos < blen {
-            let nl = blen
-            let k = scan_pos
-            while k < blen {
-                if sess.stdout_buf.byte(k) == 10u8 {
-                    nl = k
-                    break
-                }
-                k = k + 1u64
-            }
-            if nl >= blen { break }
-            let end = nl
-            if end > scan_pos && sess.stdout_buf.byte(end - 1u64) == 13u8 {
-                end = end - 1u64
-            }
-            let line = try {
-                std.bytes.Bytes.to_str_range(sess.stdout_buf, scan_pos, end)?
-            } catch {
-                std.Malformed { .. } => "",
-            }
-            scan_pos = nl + 1u64
-            if is_marker_line(line, marker) {
-                done = true
-                break
-            } else {
-                lines.push(move line)
-            }
-        }
-
-        // Shift remaining unread bytes to front of stdout_buf
-        if scan_pos > 0u64 {
-            let rem = sess.stdout_buf.len() - scan_pos
-            if rem == 0u64 {
-                sess.stdout_buf.clear()
-            } else {
-                let tail = std.bytes.Bytes.with_capacity(rem)
-                tail.push_bytes(sess.stdout_buf.view_range(scan_pos, sess.stdout_buf.len()))
-                sess.stdout_buf = move tail
-            }
-            scan_pos = 0u64
-        }
-
-        if done { break }
-
-        let got = std.sys.IoChild.read_stdout_some(mut sess.child, mut sess.stdout_buf)?
-        if got == 0u64 {
-            sess.closed = true
+/// Sends `commands` and returns the non-empty lines Z3 prints for them, on either stream.
+fn ask(mut sess: Z3Session, commands: view str) -> Vec<str> fails { std.sys.IoError } {
+    std.sys.IoChild.write_all(mut sess.child, std.bytes.of_str("${commands}\n(echo \"${END_OF_ANSWER}\")\n").view_of())?
+    let answer = std.bytes.Bytes.new()
+    answer.push_str("\n")
+    while !std.bytes.ends_with(answer.view_of(), std.bytes.of_str("\n${END_OF_ANSWER}\n").view_of()) {
+        if std.sys.IoChild.read_stdout_some(mut sess.child, mut answer)? == 0u64 {
             fail std.sys.io(std.sys.IoKind.BrokenPipe, "z3 EOF before marker")
         }
     }
-
-    lines
+    answer.truncate(answer.len() - END_OF_ANSWER.len() - 1u64)
+    while (try { std.sys.IoChild.read_stderr_within(mut sess.child, mut answer, 0u64)? } catch { _ => 0u64 }) > 0u64 {}
+    let lines = std.text.lines(std.bytes.Bytes.into_str_lossy(move answer))
+    [std.text.trim(line) for line in lines if std.text.trim_view(line).len() > 0u64]
 }
 
-priv fn join_lines(lines: [str]) -> str {
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i < lines.len() {
-        if i > 0u64 { out.push_byte(10u8) }
-        out.push_str(lines[i])
-        i = i + 1u64
+/// Decides one query. Only an exact `unsat` answer proves anything, so every error, limit or
+/// unexpected output line yields a status other than `Unsat`.
+fn Z3Session.check(mut sess: Z3Session, id: view str, smt_body: view str, want_model: bool) -> Z3QueryResult needs { std.sys.Clock } {
+    if smt_body.len() > SMT_QUERY_BYTES || smt_body.contains(SMT_LIMIT_MARK) {
+        return Z3QueryResult { id: id.to_owned(), status: .Unknown, error_message: "SMT construction limit exceeded" }
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
-}
-
-priv fn format_io_kind(kind: std.sys.IoKind) -> str {
-    match kind {
-        std.sys.IoKind.NotFound => "NotFound",
-        std.sys.IoKind.Denied => "Denied",
-        std.sys.IoKind.BrokenPipe => "BrokenPipe",
-        std.sys.IoKind.TimedOut => "TimedOut",
-        std.sys.IoKind.WouldBlock => "WouldBlock",
-        std.sys.IoKind.Invalid => "Invalid",
-        std.sys.IoKind.Other { code } => "Other(${code})",
-        _ => "IoError",
-    }
-}
-
-priv fn format_z3_io_error(err: std.sys.IoError) -> str {
-    let ks = format_io_kind(err.kind)
-    if err.path.len() > 0u64 {
-        "Z3 I/O error (${ks}): ${err.path}"
-    } else {
-        "Z3 I/O error (${ks})"
-    }
-}
-
-priv fn make_error_result(id: view str, msg: view str, dur_ns: u64) -> Z3QueryResult {
-    Z3QueryResult {
-        id: id.to_owned(),
-        status: Z3SatStatus.Error,
-        duration_ms: dur_ns / 1000000u64,
-        duration_ns: dur_ns,
-        model: std.Map.new(),
-        has_model: false,
-        raw_model: "",
-        error_message: msg.to_owned(),
-    }
-}
-
-/// Runs a single isolated VC query preceded by a fresh `(reset)`.
-pub fn Z3Session.check(mut sess: Z3Session, query: Z3Query) -> Z3QueryResult needs { std.sys.Clock } {
-    let result = run_query(mut sess, query)
-    if result.status is Z3SatStatus.Error && sess.first_error.len() == 0u64 {
-        sess.first_error = "${query.id}: ${result.error_message}"
-    }
-    result
-}
-
-priv fn run_query(mut sess: Z3Session, query: Z3Query) -> Z3QueryResult needs { std.sys.Clock } {
-    let t0 = std.sys.Clock.now()
-    if sess.closed {
-        return make_error_result(query.id, "Z3Session is closed", std.sys.Clock.now() - t0)
-    }
-
-    if query.smt_body.len() > SMT_QUERY_BYTES || query.smt_body.contains(SMT_LIMIT_MARK) {
-        let limited = make_error_result(query.id, "SMT construction limit exceeded", std.sys.Clock.now() - t0)
-        limited.status = Z3SatStatus.Unknown
-        return limited
-    }
-    let rlimit = if query.rlimit == 0u64 { sess.default_rlimit } else { query.rlimit }
-    let key = obligation_key(sess.local, query, sess.random_seed, rlimit)
-    if key.len() == 64u64 {
-        if sess.local.prior.contains(key.clone()) || sess.local.current.contains(key.clone()) {
+    let key = obligation_key(sess, smt_body, want_model)
+    if key.len() > 0u64 {
+        if sess.local.prior.contains(key) || sess.local.current.contains(key) {
             sess.local.keep(key)
             sess.local.hits = sess.local.hits + 1u64
-            let hit = make_error_result(query.id, "", 0u64)
-            hit.status = Z3SatStatus.Unsat
-            return hit
+            return Z3QueryResult { id: id.to_owned(), status: .Unsat }
         }
         sess.local.misses = sess.local.misses + 1u64
     }
-    let payload = std.bytes.Bytes.with_capacity(query.smt_body.len() + 192u64)
-    payload.push_str("(reset)\n(set-option :produce-models true)\n(set-option :random-seed ")
-    push_u64_to_bytes(mut payload, sess.random_seed)
-    payload.push_str(")\n(set-option :rlimit ")
-    push_u64_to_bytes(mut payload, rlimit)
-    payload.push_str(")\n")
-    payload.push_str(query.smt_body)
-    payload.push_str("\n(check-sat)\n(echo \"")
-    payload.push_str(EOC_MARKER)
-    payload.push_str("\")\n")
-
-    let out_res: std.Result<Vec<str>, std.sys.IoError> = try {
-        std.Result.Ok { value: send_and_read_until(mut sess, payload.view_of(), EOC_MARKER)? }
+    let started = std.sys.Clock.now()
+    let result = Z3QueryResult { id: id.to_owned(), status: .Error }
+    try {
+        let options = "(reset)\n(set-option :produce-models true)\n(set-option :random-seed ${sess.random_seed})\n(set-option :rlimit ${sess.rlimit})"
+        let answer = ask(mut sess, "${options}\n${smt_body}\n(check-sat)")?
+        result.status = match std.text.join(answer, "\n") {
+            "unsat" => .Unsat,
+            "sat" => .Sat,
+            "unknown" => .Unknown,
+            _ => .Error,
+        }
+        if result.status is .Error {
+            answer.retain(|line| line != "unsat" && line != "sat" && line != "unknown")
+            result.error_message = std.text.join(answer, "\n")
+        }
+        if want_model && result.status is .Sat {
+            let model = std.text.join(ask(mut sess, "(get-model)")?, "\n")
+            if model.starts_with("(error") || skip_sexpr(model, 0u64) != model.len() {
+                result.status = .Error
+                result.error_message = model
+            } else {
+                result.model = parse_z3_model(model)
+                result.has_model = true
+            }
+        }
     } catch {
-        e => std.Result.Err { error: e },
-    }
-    let out_lines: Vec<str> = match out_res {
-        std.Result.Ok { value } => move value,
-        std.Result.Err { error } => {
-            return make_error_result(query.id, format_z3_io_error(error), std.sys.Clock.now() - t0)
+        e => {
+            result.status = .Error
+            result.error_message = "Z3 I/O error: ${e}"
         },
     }
-
-    let status = Z3SatStatus.Error
-    let errors: Vec<str> = Vec.new()
-    let i: u64 = 0u64
-    while i < out_lines.len() {
-        let trimmed = trim_ascii(out_lines[i])
-        if trimmed == "unsat" {
-            status = Z3SatStatus.Unsat
-        } else if trimmed == "sat" {
-            status = Z3SatStatus.Sat
-        } else if trimmed == "unknown" {
-            status = Z3SatStatus.Unknown
-        } else if trimmed.len() > 0u64 {
-            errors.push(move trimmed)
-        }
-        i = i + 1u64
-    }
-
-    let stderr_str = trim_ascii(drain_stderr_nonblocking(mut sess))
-    if stderr_str.len() > 0u64 {
-        errors.push(move stderr_str)
-    }
-
-    // B1: NEVER let a trailing sat/unsat/unknown overwrite a Z3 `(error ...)` or stderr failure.
-    if errors.len() > 0u64 {
-        status = Z3SatStatus.Error
-    }
-
-    let has_model = false
-    let raw_model = ""
-    let model: std.Map<str, str> = std.Map.new()
-
-    if status is Z3SatStatus.Sat && query.want_model {
-        let m_req = std.bytes.Bytes.new()
-        m_req.push_str("(get-model)\n(echo \"")
-        m_req.push_str(EOM_MARKER)
-        m_req.push_str("\")\n")
-        let m_res: std.Result<Vec<str>, std.sys.IoError> = try {
-            std.Result.Ok { value: send_and_read_until(mut sess, m_req.view_of(), EOM_MARKER)? }
-        } catch {
-            e => std.Result.Err { error: e },
-        }
-        let m_lines: Vec<str> = match m_res {
-            std.Result.Ok { value } => move value,
-            std.Result.Err { error } => {
-                errors.push(format_z3_io_error(error))
-                Vec.new()
-            },
-        }
-        let m_stderr = trim_ascii(drain_stderr_nonblocking(mut sess))
-        let m_errs: Vec<str> = Vec.new()
-        let j: u64 = 0u64
-        while j < m_lines.len() {
-            let trimmed = trim_ascii(m_lines[j])
-            if starts_with_bytes(trimmed, 0u64, "(error") {
-                m_errs.push(move trimmed)
-            }
-            j = j + 1u64
-        }
-        if m_stderr.len() > 0u64 {
-            m_errs.push(move m_stderr)
-        }
-        if m_errs.len() > 0u64 {
-            // M1: Never swallow `(get-model)` errors.
-            status = Z3SatStatus.Error
-            let k: u64 = 0u64
-            while k < m_errs.len() {
-                errors.push(m_errs[k].clone())
-                k = k + 1u64
-            }
-        } else if errors.len() == 0u64 {
-            raw_model = trim_ascii(join_lines(m_lines.view_of()))
-            model = parse_z3_model(raw_model)
-            has_model = true
-        }
-    }
-
-    if status is Z3SatStatus.Unsat && errors.len() == 0u64 { sess.local.keep(key) }
-    let dur_ns = std.sys.Clock.now() - t0
-    Z3QueryResult {
-        id: query.id.clone(),
-        status,
-        duration_ms: dur_ns / 1000000u64,
-        duration_ns: dur_ns,
-        model,
-        has_model,
-        raw_model,
-        error_message: if errors.len() > 0u64 { join_lines(errors.view_of()) } else { "" },
-    }
+    if result.status is .Unsat { sess.local.keep(key) }
+    if result.status is .Error && sess.first_error.len() == 0u64 { sess.first_error = "${id}: ${result.error_message}" }
+    result.duration_ms = (std.sys.Clock.now() - started) / 1000000u64
+    result
 }
 
-/// Gracefully closes the Z3 child process with no zombie leak.
-pub fn Z3Session.close(move sess: Z3Session) needs { std.sys.Process } {
-    if sess.closed {
-        std.sys.IoChild.abort(move sess.child)
-        return
-    }
-    let exit_b = std.bytes.Bytes.new()
-    exit_b.push_str("(exit)\n")
-    let _ = try { std.sys.IoChild.write_all(mut sess.child, exit_b.view_of())? } catch { _ => () }
-    std.sys.IoChild.close_stdin(mut sess.child)
-    let exited: std.Option<std.sys.Exit> = try {
-        std.sys.IoChild.wait_within(mut sess.child, 500000000u64)?
-    } catch {
-        _ => std.Option.None,
-    }
-    match exited {
-        Option.Some(_) => {
-            let _ = try { std.sys.IoChild.wait(move sess.child)? } catch { _ => std.sys.Exit.Unknown }
-        },
-        Option.None => {
-            std.sys.IoChild.abort(move sess.child)
-        },
-    }
-}
-
-/// Runs a batch of isolated VCs in one persistent Z3 process (fresh `(reset)` per VC).
-pub fn run_z3_queries(
-    queries: [Z3Query],
-    opts: Z3SessionOptions,
-) -> Vec<Z3QueryResult> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let sess = Z3Session.open(opts)?
-    let results: Vec<Z3QueryResult> = Vec.new()
-    let i: u64 = 0u64
-    while i < queries.len() {
-        let q = Z3Query {
-            id: queries[i].id.clone(),
-            smt_body: queries[i].smt_body.clone(),
-            want_model: queries[i].want_model,
-            rlimit: queries[i].rlimit,
-        }
-        results.push(Z3Session.check(mut sess, q))
-        i = i + 1u64
-    }
-    Z3Session.close(move sess)
-    results
+/// Ends the Z3 process. Every verdict is already known, so a slow or failed exit is only cut short.
+fn Z3Session.close(move sess: Z3Session) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move sess.child)
 }

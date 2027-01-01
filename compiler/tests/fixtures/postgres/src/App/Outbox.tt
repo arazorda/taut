@@ -1,0 +1,195 @@
+-- The transactional outbox on Postgres (`pg_*`) and on a SQLite file (`sqlite_*`), one operation per export.
+module App.Outbox
+realm server
+
+import App.Pg
+import Core.Array
+import Core.Option
+import Core.Outcome
+import Std.Outbox
+import Std.Sql
+import Std.SqlAsync
+import TautPg.Outbox
+
+fn t0() -> Int = 1798540800000
+
+fn orders() -> Std.Sql.Migration
+= Std.Sql.Migration { version: 1, name: "orders", sql: "CREATE TABLE orders (id TEXT PRIMARY KEY)" }
+
+pub error Aborted =
+  | Aborted
+
+fn on_file(
+  target: Text,
+  body: fn() -> a fails Std.Sql.SqlError uses { Std.Sql.Db, ..e },
+) -> a
+  fails Std.Sql.SqlError
+  uses { Host, ..e }
+= {
+  Std.Sql.configure_file_path(path: target)
+  with_scoped_layer(Std.Sql.FileDb, fn() => body()?)?
+}
+
+-- A SQLite transaction body cannot fail with SqlError itself.
+fn or_abort(
+  _ body: fn() -> a fails Std.Sql.SqlError uses e,
+) -> a
+  fails Aborted
+  uses e
+= try {
+  body()?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(_) => fail Aborted.Aborted,
+  Std.Sql.SqlError.SyntaxError(_) => fail Aborted.Aborted,
+  Std.Sql.SqlError.ConstraintViolation(_) => fail Aborted.Aborted,
+  Std.Sql.SqlError.Decode(_) => fail Aborted.Aborted,
+  Std.Sql.SqlError.NotFound => fail Aborted.Aborted,
+  Std.Sql.SqlError.MultipleRows(_) => fail Aborted.Aborted,
+  Std.Sql.SqlError.TransactionError(_) => fail Aborted.Aborted,
+  Std.Sql.SqlError.MigrationTampered(_, _) => fail Aborted.Aborted,
+  Std.Sql.SqlError.MigrationMissing(_, _) => fail Aborted.Aborted,
+  Std.Sql.SqlError.MigrationError(_) => fail Aborted.Aborted,
+  Std.Sql.SqlError.DriverError(_) => fail Aborted.Aborted,
+}
+
+fn config() -> Std.Outbox.OutboxConfig
+= Std.Outbox.OutboxConfig { lease_duration_ms: 1000, max_retries: 3, batch_size: 10, base_backoff_ms: 100, max_backoff_ms: 1000 }
+
+fn event(_ seq: Int) -> Std.Outbox.OutboxKey
+= Std.Outbox.OutboxKey { tenant: "acme", op_key: "op", event_type: "Created", event_seq: seq }
+
+fn trace() -> Core.Option.Option(Text) = Core.Option.Option.Some("00-trace-01")
+
+pub export fn pg_migrate(target: Text) -> Unit
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= App.Pg.on(target: target, body: fn() => Std.SqlAsync.migrate(migrations: Array.concat([orders()], ys: TautPg.Outbox.pg_migrations())).await?).await?
+
+pub export fn pg_claim(target: Text, worker: Text, after_ms: Int) -> Array(TautPg.Outbox.OutboxRow)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= App.Pg.on(target: target, body: fn() => TautPg.Outbox.pg_claim_batch(worker_id: worker, now_ms: t0() + after_ms, cfg: config()).await?).await?
+
+pub export fn pg_ack(target: Text, id: Int, worker: Text, token: Int, after_ms: Int) -> Std.Outbox.AckDecision
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= App.Pg.on(target: target, body: fn() => TautPg.Outbox.pg_ack(id: id, worker_id: worker, fencing_token: token, now_ms: t0() + after_ms).await?).await?
+
+pub export fn pg_reject(target: Text, id: Int, worker: Text, token: Int, after_ms: Int) -> Std.Outbox.FailureDecision
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= App.Pg.on(target: target, body: fn() => TautPg.Outbox.pg_fail_or_dlq(id: id, worker_id: worker, fencing_token: token, error_msg: "refused", now_ms: t0() + after_ms, cfg: config()).await?).await?
+
+pub export fn pg_dedup(target: Text) -> Std.Outbox.DedupDecision
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= App.Pg.on(target: target, body: fn() => TautPg.Outbox.pg_record_consumer_dedup(consumer_id: "c1", key: event(0), now_ms: t0()).await?).await?
+
+pub export fn pg_dead_letters(target: Text) -> Array(TautPg.Outbox.DlqRow)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= App.Pg.on(target: target, body: fn() => TautPg.Outbox.pg_list_dlq().await?).await?
+
+pub export fn pg_counts(target: Text) -> (Int, Int)
+  fails Std.Sql.SqlError
+  uses { Host, Async }
+= App.Pg.on(target: target, body: fn() => {
+  let order_count = Std.SqlAsync.one(q: Std.SqlAsync.read(sql: "SELECT COUNT(*) FROM orders", params: []), row: Int.schema).await?
+  (order_count, Std.SqlAsync.one(q: Std.SqlAsync.read(sql: "SELECT COUNT(*) FROM _taut_outbox", params: []), row: Int.schema).await?)
+}).await?
+
+-- One order with three events. The third event may be claimed twice, the others three times.
+pub export fn pg_order(target: Text, refuse: Bool) -> Std.SqlAsync.CommitOutcome((Int, Int, Int), Text)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= App.Pg.on(target: target, body: fn() => Std.SqlAsync.transaction(body: fn(tx) => {
+  let _ = Std.SqlAsync.tx_execute(tx: tx, q: Std.SqlAsync.write(sql: "INSERT INTO orders (id) VALUES ('o1')", params: [])).await?
+  let a = TautPg.Outbox.pg_enqueue(tx: tx, key: event(0), payload_json: "{\"n\":0}", trace_ctx: trace(), max_retries: 3, now_ms: t0()).await?
+  let b = TautPg.Outbox.pg_enqueue(tx: tx, key: event(1), payload_json: "{}", trace_ctx: Core.Option.Option.None, max_retries: 3, now_ms: t0()).await?
+  let c = TautPg.Outbox.pg_enqueue(tx: tx, key: event(2), payload_json: "{}", trace_ctx: Core.Option.Option.None, max_retries: 2, now_ms: t0()).await?
+  let ids: Outcome((Int, Int, Int), Text) = if refuse { Fail("refused") } else { Ok((a, b, c)) }
+  ids
+}).await?).await?
+
+pub export fn pg_enqueue(target: Text, max_retries: Int, now_ms: Int) -> Std.SqlAsync.CommitOutcome(Int, Text)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= App.Pg.on(target: target, body: fn() => Std.SqlAsync.transaction(body: fn(tx) => {
+  let id: Outcome(Int, Text) = Ok(TautPg.Outbox.pg_enqueue(tx: tx, key: event(9), payload_json: "{}", trace_ctx: trace(), max_retries: max_retries, now_ms: now_ms).await?)
+  id
+}).await?).await?
+
+-- Records the delivery, then rolls its transaction back.
+pub export fn pg_dedup_refused(target: Text) -> Std.SqlAsync.CommitOutcome(Int, Text)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= App.Pg.on(target: target, body: fn() => Std.SqlAsync.transaction(body: fn(tx) => {
+  let _ = TautPg.Outbox.pg_record_consumer_dedup_tx(tx: tx, consumer_id: "c1", key: event(0), now_ms: t0()).await?
+  let refused: Outcome(Int, Text) = Fail("refused")
+  refused
+}).await?).await?
+
+pub export fn sqlite_migrate(target: Text) -> Unit
+  fails Std.Sql.SqlError
+  uses { Host, Write }
+= on_file(target: target, body: fn() => Std.Sql.migrate(migrations: Array.concat([orders()], ys: TautPg.Outbox.sqlite_migrations()))?)?
+
+pub export fn sqlite_claim(target: Text, worker: Text, after_ms: Int) -> Array(TautPg.Outbox.OutboxRow)
+  fails Std.Sql.SqlError
+  uses { Host, Write }
+= on_file(target: target, body: fn() => TautPg.Outbox.sqlite_claim_batch(worker_id: worker, now_ms: t0() + after_ms, cfg: config())?)?
+
+pub export fn sqlite_ack(target: Text, id: Int, worker: Text, token: Int, after_ms: Int) -> Std.Outbox.AckDecision
+  fails Std.Sql.SqlError
+  uses { Host, Write }
+= on_file(target: target, body: fn() => TautPg.Outbox.sqlite_ack(id: id, worker_id: worker, fencing_token: token, now_ms: t0() + after_ms)?)?
+
+pub export fn sqlite_reject(target: Text, id: Int, worker: Text, token: Int, after_ms: Int) -> Std.Outbox.FailureDecision
+  fails Std.Sql.SqlError
+  uses { Host, Write }
+= on_file(target: target, body: fn() => TautPg.Outbox.sqlite_fail_or_dlq(id: id, worker_id: worker, fencing_token: token, error_msg: "refused", now_ms: t0() + after_ms, cfg: config())?)?
+
+pub export fn sqlite_dedup(target: Text) -> Std.Outbox.DedupDecision
+  fails Std.Sql.SqlError
+  uses { Host, Write }
+= on_file(target: target, body: fn() => TautPg.Outbox.sqlite_record_consumer_dedup(consumer_id: "c1", key: event(0), now_ms: t0())?)?
+
+pub export fn sqlite_dead_letters(target: Text) -> Array(TautPg.Outbox.DlqRow)
+  fails Std.Sql.SqlError
+  uses { Host, Write }
+= on_file(target: target, body: fn() => TautPg.Outbox.sqlite_list_dlq()?)?
+
+pub export fn sqlite_counts(target: Text) -> (Int, Int)
+  fails Std.Sql.SqlError
+  uses { Host, Write }
+= on_file(target: target, body: fn() => {
+  let order_count = Std.Sql.one(q: Std.Sql.read(sql: "SELECT COUNT(*) FROM orders", params: []), row: Int.schema)?
+  (order_count, Std.Sql.one(q: Std.Sql.read(sql: "SELECT COUNT(*) FROM _taut_outbox", params: []), row: Int.schema)?)
+})?
+
+pub export fn sqlite_order(target: Text, refuse: Bool) -> (Int, Int, Int)
+  fails { Std.Sql.SqlError, Aborted }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: target)
+  with_scoped_layer(Std.Sql.FileDb, fn() => Std.Sql.transaction(body: fn(tx) => {
+    let ids = or_abort(fn() => {
+      let _ = Std.Sql.execute(q: Std.Sql.write(sql: "INSERT INTO orders (id) VALUES ('o1')", params: []))?
+      let a = TautPg.Outbox.sqlite_enqueue(_tx: tx, key: event(0), payload_json: "{\"n\":0}", trace_ctx: trace(), max_retries: 3, now_ms: t0())?
+      let b = TautPg.Outbox.sqlite_enqueue(_tx: tx, key: event(1), payload_json: "{}", trace_ctx: Core.Option.Option.None, max_retries: 3, now_ms: t0())?
+      let c = TautPg.Outbox.sqlite_enqueue(_tx: tx, key: event(2), payload_json: "{}", trace_ctx: Core.Option.Option.None, max_retries: 2, now_ms: t0())?
+      (a, b, c)
+    })?
+    if refuse { fail Aborted.Aborted } else { ids }
+  })?)?
+}
+
+pub export fn sqlite_enqueue(target: Text, max_retries: Int, now_ms: Int) -> Int
+  fails { Std.Sql.SqlError, Aborted }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: target)
+  with_scoped_layer(Std.Sql.FileDb, fn() => Std.Sql.transaction(body: fn(tx) => or_abort(fn() => {
+    TautPg.Outbox.sqlite_enqueue(_tx: tx, key: event(9), payload_json: "{}", trace_ctx: trace(), max_retries: max_retries, now_ms: now_ms)?
+  })?)?)?
+}

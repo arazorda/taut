@@ -13,26 +13,16 @@
  *   node compiler/tests/diff_gap_010_facade.ts --bin <path-to-tautc>
  */
 
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { assert, check, parseBin, run, writeProjFile } from "./helpers/harness.ts";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
 const ENGINE = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
 
 let passed = 0;
 let failed = 0;
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`  FAIL (${ENGINE}): ${msg}`);
-  }
-}
 
 function checkEq<T>(actual: T, expected: T, msg: string): void {
   if (Object.is(actual, expected)) {
@@ -54,45 +44,6 @@ function checkDeepEq(actual: unknown, expected: unknown, msg: string): void {
   }
 }
 
-function assert(cond: unknown, msg: string): asserts cond {
-  if (!cond) throw new Error(`ASSERT FAIL (${ENGINE}): ${msg}`);
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("-") && !bin) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (!bin) {
-    const candidate = resolve(__dirname, "../tautc");
-    if (existsSync(candidate)) bin = candidate;
-  }
-  if (!bin || !existsSync(bin)) {
-    throw new Error("Missing --bin <path-to-tautc> (binary not found)");
-  }
-  return bin;
-}
-
-function runBin(bin: string, args: string[], cwd?: string) {
-  const r = spawnSync(bin, args, {
-    encoding: "utf8",
-    cwd,
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const p = join(root, rel);
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, content, "utf8");
-}
-
 async function importFresh(filePath: string): Promise<Record<string, unknown>> {
   const url = `${pathToFileURL(filePath).href}?t=${Date.now()}_${Math.random().toString(36).slice(2)}`;
   return (await import(url)) as Record<string, unknown>;
@@ -101,7 +52,6 @@ async function importFresh(filePath: string): Promise<Record<string, unknown>> {
 type Outcome<T> = { ok: true; value: T } | { ok: false; error: { kind: string; message: string; details?: { path?: string } } };
 
 async function testSameModuleRoundTrips(bin: string, tmp: string): Promise<void> {
-  console.log(`[${ENGINE}] 1. Same-module struct, ADT, record, recursive, Map/Set & special-field round-trips`);
   const dir = join(tmp, "same_mod");
   const outDir = join(dir, "dist");
   writeProjFile(
@@ -279,7 +229,7 @@ pub export fn count_text_set(s: Core.Set.Set(Text)) -> Int uses {} = Core.Set.si
 `,
   );
 
-  const b = runBin(bin, ["build", "--js", "--no-cache", join(dir, "src/SameMod.tt"), "--out", outDir]);
+  const b = run(bin, ["build", "--js", "--no-cache", join(dir, "src/SameMod.tt"), "--out", outDir]);
   assert(b.status === 0, `SameMod build failed:\n${b.stdout}\n${b.stderr}`);
 
   const mod = await importFresh(join(outDir, "SameMod.mjs"));
@@ -429,7 +379,6 @@ pub export fn count_text_set(s: Core.Set.Set(Text)) -> Int uses {} = Core.Set.si
 }
 
 async function testCrossModuleAndLinkedRuntime(bin: string, tmp: string): Promise<void> {
-  console.log(`[${ENGINE}] 2. Cross-module round-trips (plain multi-file, --link-runtime, & separate builds)`);
 
   const modASrc = `module Producer
 realm shared
@@ -473,7 +422,7 @@ pub export fn status_cents(st: Producer.Status) -> Int uses {} =
     writeProjFile(dir, "src/Consumer.tt", modBSrc);
     const args = ["build", "--js", "--no-cache", dir, "--out", outDir];
     if (mode === "link-runtime") args.push("--link-runtime");
-    const b = runBin(bin, args);
+    const b = run(bin, args);
     assert(b.status === 0, `cross-module (${mode}) build failed:\n${b.stdout}\n${b.stderr}`);
 
     const prod = await importFresh(join(outDir, "Producer.mjs"));
@@ -526,8 +475,8 @@ pub export fn recv_msg(m: Msg) -> Int uses {} = m.id
 pub export fn recv_tag(t: Tag) -> Int uses {} = match t { Tag.One => 0, Tag.Two(n) => n }
 `,
   );
-  const ba = runBin(bin, ["build", "--js", "--no-cache", join(sepA, "src/SepA.tt"), "--out", join(sepA, "dist")]);
-  const bb = runBin(bin, ["build", "--js", "--no-cache", join(sepB, "src/SepB.tt"), "--out", join(sepB, "dist")]);
+  const ba = run(bin, ["build", "--js", "--no-cache", join(sepA, "src/SepA.tt"), "--out", join(sepA, "dist")]);
+  const bb = run(bin, ["build", "--js", "--no-cache", join(sepB, "src/SepB.tt"), "--out", join(sepB, "dist")]);
   assert(ba.status === 0 && bb.status === 0, `separate builds failed: ${ba.stderr} ${bb.stderr}`);
   const mA = await importFresh(join(sepA, "dist/SepA.mjs"));
   const mB = await importFresh(join(sepB, "dist/SepB.mjs"));
@@ -545,7 +494,6 @@ pub export fn recv_tag(t: Tag) -> Int uses {} = match t { Tag.One => 0, Tag.Two(
 }
 
 async function testSpliitReproPatterns(bin: string, tmp: string): Promise<void> {
-  console.log(`[${ENGINE}] 3. Real spliit-taut repro patterns (Balances & Deletion round-trips)`);
   const dir = join(tmp, "spliit_repro");
   const outDir = join(dir, "dist");
 
@@ -620,7 +568,7 @@ pub export fn is_active(rec: GroupRecord) -> Bool uses {} =
 `,
   );
 
-  const b = runBin(bin, [
+  const b = run(bin, [
     "build",
     "--js",
     "--no-cache",
@@ -668,7 +616,6 @@ pub export fn is_active(rec: GroupRecord) -> Bool uses {} =
 }
 
 async function testHttpAndRpcRoundTrip(bin: string, tmp: string): Promise<void> {
-  console.log(`[${ENGINE}] 4. HTTP decodeBody & RPC validateArgs round-trip with Taut-egressed structs`);
   const dir = join(tmp, "http_rpc");
   const outDir = join(dir, "dist");
   writeProjFile(
@@ -704,7 +651,7 @@ pub remote fn rpc_echo(a: Int, b: Text) -> GapApi.BodyArgs =
   GapApi.BodyArgs { a: a, b: b }
 `,
   );
-  const b = runBin(bin, ["build", "--js", "--no-cache", dir, "--out", outDir]);
+  const b = run(bin, ["build", "--js", "--no-cache", dir, "--out", outDir]);
   assert(b.status === 0, `GapServer build failed:\n${b.stdout}\n${b.stderr}`);
   const api = await importFresh(join(outDir, "GapApi.mjs"));
   const srv = await importFresh(join(outDir, "GapServer.mjs"));
@@ -736,7 +683,6 @@ pub remote fn rpc_echo(a: Int, b: Text) -> GapApi.BodyArgs =
 }
 
 async function testNegativeSecurityRejections(bin: string, tmp: string): Promise<void> {
-  console.log(`[${ENGINE}] 5. Negative security checks (hostile prototypes, class instances, forged objects)`);
   const dir = join(tmp, "sec_neg");
   const outDir = join(dir, "dist");
   writeProjFile(
@@ -760,7 +706,7 @@ pub export fn take_rec(r: { a: Int, b: Text }) -> Int uses {} = r.a
 pub export fn take_choice(c: Choice) -> Int uses {} = match c { Choice.NoneChoice => 0, Choice.Val(n) => n }
 `,
   );
-  const b = runBin(bin, ["build", "--js", "--no-cache", join(dir, "src/SecNeg.tt"), "--out", outDir]);
+  const b = run(bin, ["build", "--js", "--no-cache", join(dir, "src/SecNeg.tt"), "--out", outDir]);
   assert(b.status === 0, `SecNeg build failed:\n${b.stdout}\n${b.stderr}`);
   const mod = await importFresh(join(outDir, "SecNeg.mjs"));
 
@@ -975,24 +921,15 @@ pub export fn take_choice(c: Choice) -> Int uses {} = match c { Choice.NoneChoic
   if (!rGp.ok) checkEq(rGp.error.kind, "Taut.Boundary.TypeMismatch", "grandparent proto TypeMismatch");
 }
 
-async function main(): Promise<void> {
-  const bin = parseBin();
-  const tmp = mkdtempSync(join(tmpdir(), "taut-gap-010-"));
-  try {
-    await testSameModuleRoundTrips(bin, tmp);
-    await testCrossModuleAndLinkedRuntime(bin, tmp);
-    await testSpliitReproPatterns(bin, tmp);
-    await testHttpAndRpcRoundTrip(bin, tmp);
-    await testNegativeSecurityRejections(bin, tmp);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-
-  console.log(`\n=== GAP-010 Facade Round-Trip (${ENGINE}): ${passed} passed, ${failed} failed ===`);
-  if (failed > 0) process.exit(1);
+const bin = parseBin();
+const tmp = mkdtempSync(join(tmpdir(), "taut-gap-010-"));
+try {
+  await testSameModuleRoundTrips(bin, tmp);
+  await testCrossModuleAndLinkedRuntime(bin, tmp);
+  await testSpliitReproPatterns(bin, tmp);
+  await testHttpAndRpcRoundTrip(bin, tmp);
+  await testNegativeSecurityRejections(bin, tmp);
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
 }
 
-main().catch((err) => {
-  console.error(`FATAL (${ENGINE}):`, err);
-  process.exit(1);
-});

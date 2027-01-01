@@ -1,0 +1,223 @@
+namespace taut_verify
+
+/// The functions whose contracts or rules a proof used. These are more precise than the calls in the
+/// source: a checked restricted call need not depend on safety for unrestricted inputs.
+struct ProofNode {
+    fn_idx: u32,
+    callees: Vec<u32>,
+    /// Callees in other packages whose published relations were used.
+    imported: Vec<u32>,
+}
+
+pub struct ProofDependencies {
+    pub audit: BodyAudit,
+    /// Per module, in the order of its function reports.
+    nodes: Vec<Vec<ProofNode>>,
+    invalid_types: std.Set<u64>,
+}
+
+pub fn ProofDependencies.empty() -> ProofDependencies {
+    ProofDependencies { audit: BodyAudit.empty(), nodes: Vec.new(), invalid_types: std.Set.new() }
+}
+
+/// Names the rules, summaries and transparent bodies that the proof of function `fi` in module `mi` used.
+pub fn ProofDependencies.premises(deps: ProofDependencies, env: taut_typecheck.TypeEnv, rules: [Vec<taut_syntax.RuleDecl>], mi: u64, fi: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if mi >= deps.nodes.len() || fi >= deps.nodes[mi].len() { return out }
+    let node = deps.nodes[mi][fi]
+    for callee in node.callees {
+        let f = env.fns[callee.to_u64()]
+        let home = env.modules[f.mod_idx.to_u64()].name
+        if f.name.starts_with("rule: ") {
+            push_unique_str(mut out, "${home}.${f.name}")
+        } else if node.imported.contains(callee) {
+            if f.is_transparent { push_unique_str(mut out, "${home}.body: ${f.name}") }
+            for r in rules[f.mod_idx.to_u64()] {
+                if r.is_pub && r.subject == f.name { push_unique_str(mut out, "${home}.summary: ${r.label}") }
+            }
+        }
+    }
+    out
+}
+
+/// Passes assumptions and failures of callees on to their callers, up to a fixed point.
+pub fn recheck_dependencies(mut proof: ProjectVerifyReport, deps: ProofDependencies) {
+    let place: std.Map<u32, (u64, u64)> = std.Map.new()
+    for mi in 0..deps.nodes.len() {
+        for fi in 0..deps.nodes[mi].len() { place.insert(deps.nodes[mi][fi].fn_idx, (mi, fi)) }
+    }
+    let changed = true
+    // Status and finite dependency sets only grow.
+    while changed {
+        changed = false
+        for mi in 0..deps.nodes.len() {
+            for fi in 0..deps.nodes[mi].len() {
+                for id in deps.nodes[mi][fi].callees {
+                    let Option.Some(at) = place.get_view(id) else { continue }
+                    let (cm, cf) = at.to_owned()
+                    let callee = proof.modules[cm].functions[cf]
+                    let assumed = callee.assumed_deps.clone()
+                    let unverified = callee.unverified_deps.clone()
+                    match callee.status {
+                        .Proved => {},
+                        .ProvedModulo => assumed.push(callee.fn_name.clone()),
+                        _ => unverified.push(callee.fn_name.clone()),
+                    }
+                    changed = proof.modules[mi].functions[fi].depend_on(assumed, unverified) || changed
+                }
+            }
+        }
+    }
+    proof.all_proved = true
+    for mi in 0..proof.modules.len() {
+        let proved = proof.modules[mi].all_proved && !proof.modules[mi].functions.any(|f| !(f.status is .Proved))
+        proof.modules[mi].all_proved = proved
+        proof.all_proved = proof.all_proved && proved
+    }
+}
+
+/// Records what the proof of `f` rests on and says whether any of it is new.
+fn FnVerifyReport.depend_on(mut f: FnVerifyReport, assumed: Vec<str>, unverified: Vec<str>) -> bool {
+    let known = f.assumed_deps.len() + f.unverified_deps.len()
+    for d in assumed { push_unique_str(mut f.assumed_deps, d) }
+    for d in unverified { push_unique_str(mut f.unverified_deps, d) }
+    let total = f.assumed_deps.len() + f.unverified_deps.len()
+    let weaker = total > 0u64 && f.status is .Proved
+    if weaker { f.status = .ProvedModulo }
+    weaker || total > known
+}
+
+/// A call into a checked dependency needs the exact relation selected for this caller, valid types
+/// and an independently proved body. Recheck transitive edges again after validating witnesses.
+pub fn guard_imports(mut proof: ProjectVerifyReport, deps: ProofDependencies, env: view taut_typecheck.TypeEnv) {
+    let proved: std.Set<u32> = std.Set.new()
+    for mi in 0..deps.nodes.len() {
+        if !env.modules[mi].checked_dependency || deps.invalid_types.contains(mi) { continue }
+        for fi in 0..deps.nodes[mi].len() {
+            if proof.modules[mi].functions[fi].status is .Proved { proved.insert(deps.nodes[mi][fi].fn_idx) }
+        }
+    }
+    for mi in 0..deps.nodes.len() {
+        for fi in 0..deps.nodes[mi].len() {
+            let node = deps.nodes[mi][fi]
+            for callee in node.callees {
+                let f = env.fns[callee.to_u64()]
+                let home = env.modules[f.mod_idx.to_u64()]
+                if home.checked_dependency && f.mod_idx.to_u64() != mi && !(proved.contains(callee) && node.imported.contains(callee)) {
+                    let _ = proof.modules[mi].functions[fi].depend_on([], ["${home.name}.${f.name}"])
+                }
+            }
+        }
+    }
+    recheck_dependencies(mut proof, deps)
+}
+
+/// Checks and verifies a set of sources.
+pub fn verify_project(rel_paths: Vec<str>, contents: Vec<str>, opts: VerifyOptions)
+    -> ProjectVerifyReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let (tc, asts, path_to_ast) = taut_typecheck.check_files_reuse_asts(rel_paths, contents)
+    let local = ObligationCache.disabled()
+    let deps = ProofDependencies.empty()
+    prove_modules(move tc, move asts, path_to_ast, opts, std.Set.new(), mut local, mut deps)?
+}
+
+/// Verifies exactly the graph that was checked and lowered for execution. Several parameters are no
+/// longer used; new callers should prefer `prove_modules`.
+pub fn verify_checked_project(
+    move tc_res: taut_typecheck.TypecheckResult,
+    move asts: Vec<taut_syntax.Ast>,
+    move path_to_ast: std.Map<str, u64>,
+    _saved_paths: Vec<str>,
+    _saved_contents: Vec<str>,
+    opts: VerifyOptions,
+    target_mods: std.Set<str>,
+    _preseeded: Vec<str>,
+    _started: u64,
+    mut local: ObligationCache,
+    mut deps: ProofDependencies,
+) -> ProjectVerifyReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    prove_modules(move tc_res, move asts, path_to_ast, opts, target_mods, mut local, mut deps)?
+}
+
+/// Verifies the modules named in `targets`, or all if there are none. Every checked module gets a
+/// report, in the order of `tc.env.modules`.
+pub fn prove_modules(
+    move tc: taut_typecheck.TypecheckResult,
+    move asts: Vec<taut_syntax.Ast>,
+    path_to_ast: std.Map<str, u64>,
+    opts: VerifyOptions,
+    targets: std.Set<str>,
+    mut local: ObligationCache,
+    mut deps: ProofDependencies,
+) -> ProjectVerifyReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let z3_version = get_z3_version(opts.z3_path)?
+    let proof = ProjectVerifyReport { all_proved: false, z3_version, modules: Vec.new(), total_duration_ms: 0u64 }
+    if tc.env.diagnostics.len() > 0u64 { proof.z3_version = "typecheck error: ${tc.env.diagnostics[0u64].message}" }
+    if tc.env.diagnostics.len() > 0u64 || tc.env.modules.len() == 0u64 { return proof }
+
+    let sess = Z3Session.open(opts)?
+    if !opts.ci_mode {
+        sess.local = std.mem.replace(mut local, ObligationCache.disabled())
+        if sess.local.scope.len() > 0u64 { sess.local.scope = sha256_hex_safe("${sess.local.scope}:${proof.z3_version}") }
+    }
+    let trees = module_trees(tc.env, asts.view_of(), path_to_ast)
+    let scc_ids = call_groups(move fn_callees(tc.env, asts.view_of(), trees.view_of()))
+    // Put the trees in the order of their modules.
+    for mi in 0..trees.len() {
+        let from = trees[mi]
+        while from < mi { from = trees[from] }
+        asts.swap(mi, from)
+    }
+    let laws = check_collection_laws(tc.env, asts.view_of())
+    let ctx = VcCtx { tenv: tc.env, asts, reports: tc.reports, opts: opts.clone(), laws, scc_ids }
+    for mi in 0..ctx.tenv.modules.len() {
+        let name = ctx.tenv.modules[mi].name.clone()
+        let functions: Vec<FnVerifyReport> = Vec.new()
+        let nodes: Vec<ProofNode> = Vec.new()
+        if targets.len() == 0u64 || targets.contains(name) {
+            for (fn_idx, fd) in fns_in_call_order(ctx, mi) {
+                let report = verify_fn(mut ctx, mut sess, mut deps.audit, fn_idx, fd)
+                ctx.fn_proofs.insert(fn_idx, match report.status { .Proved => .Proved, .ProvedModulo => .Conditional, _ => .Failed })
+                nodes.push(ProofNode { fn_idx, callees: ctx.called_fn_idxs.clone(), imported: ctx.imported_facts.clone() })
+                functions.push(report)
+            }
+        }
+        deps.nodes.push(nodes)
+        proof.modules.push(ModuleVerifyReport { module_name: name, all_proved: true, z3_version: proof.z3_version.clone(), functions, total_duration_ms: 0u64 })
+    }
+    // Declarations are checked without using what was proved about functions.
+    ctx.fn_proofs = std.Map.new()
+    ctx.scc_ids = Vec.new()
+    ctx.laws = CollectionLaws {}
+    for mi in 0..ctx.tenv.modules.len() {
+        if targets.len() > 0u64 && !targets.contains(ctx.tenv.modules[mi].name) { continue }
+        let found = check_declarations(mut ctx, mut sess, mi)
+        if found.uninhabited.len() + found.failed.len() > 0u64 {
+            deps.invalid_types.insert(mi)
+            proof.modules[mi].report_declarations(found)
+        }
+    }
+    proof.solver_error = sess.first_error.clone()
+    local = std.mem.replace(mut sess.local, ObligationCache.disabled())
+    Z3Session.close(move sess)
+    recheck_dependencies(mut proof, deps)
+    proof.all_proved = proof.all_proved && proof.solver_error.len() == 0u64
+    proof.total_duration_ms = (std.sys.Clock.now() - started) / 1000000u64
+    proof
+}
+
+/// A report has no place for declarations, so the first function of the module carries their failures.
+fn ModuleVerifyReport.report_declarations(mut m: ModuleVerifyReport, move found: DeclFindings) {
+    m.all_proved = false
+    if m.functions.len() == 0u64 { return }
+    if found.uninhabited.len() > 0u64 {
+        m.functions[0u64].inhabitation = CheckReport {
+            z3_status: Z3SatStatus.Unsat,
+            message: "uninhabited type invariant: ${found.uninhabited[0u64]}",
+        }
+        if m.functions[0u64].status is .Proved { m.functions[0u64].status = .Unknown }
+    }
+    if found.failed.len() > 0u64 { m.functions[0u64].status = .Refuted }
+    while found.failed.try_pop() is .Some(vc) { m.functions[0u64].vcs.push(vc) }
+}

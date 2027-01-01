@@ -19,92 +19,23 @@
  *   node compiler/tests/diff_rfc2_s0_js_fixes.ts --bin <path-to-tautc>
  */
 
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const STD_DIR = join(REPO_ROOT, "std");
+const bin = parseBin();
+const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
+const rtFlag = engine.toLowerCase();
 
-interface CmdResult {
-  status: number | null;
-  stdout: string;
-  stderr: string;
-}
-
-let passed = 0;
-let failed = 0;
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`  FAIL: ${msg}`);
-  }
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    }
-  }
-  if (!bin) {
-    const candidate = resolve(__dirname, "../tautc");
-    if (existsSync(candidate)) bin = candidate;
-  }
-  if (!bin || !existsSync(bin)) {
-    throw new Error("Missing --bin <path-to-tautc> (binary not found)");
-  }
-  return bin;
-}
-
-function runBin(bin: string, args: string[], input?: string, cwd?: string): CmdResult {
-  const r = spawnSync(bin, args, {
-    encoding: "utf8",
-    input,
-    cwd,
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const p = join(root, rel);
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, content, "utf8");
-}
-
-async function main(): Promise<void> {
-  const bin = parseBin();
-  const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
-  const rtFlag = engine.toLowerCase();
-  console.log(`=== RFC-0002 Stage 0 JS Fixes Suite (${engine}, bin=${bin}) ===`);
-
-  const tmpDirs: string[] = [];
-  const mkTmp = (prefix: string): string => {
-    const d = mkdtempSync(join(tmpdir(), prefix));
-    tmpDirs.push(d);
-    return d;
-  };
-
-  try {
-    // -------------------------------------------------------------------------
-    // §1. R0-10: Async lambda layer ops install cleanly + genuinely async init awaited
-    // -------------------------------------------------------------------------
-    {
-      const proj = mkTmp("taut_s0_r010_");
-      const out = join(proj, "out");
-      writeProjFile(
-        proj,
-        "src/App/AsyncLayerOps.tt",
-        `module App.AsyncLayerOps
+// §1. R0-10: Async lambda layer ops install cleanly + genuinely async init awaited
+{
+  const proj = mkTmp("taut_s0_r010_");
+  const out = join(proj, "out");
+  writeProjFile(
+    proj,
+    "src/App/AsyncLayerOps.tt",
+    `module App.AsyncLayerOps
 realm server
 
 pub cap Prefix in realm server {
@@ -230,65 +161,62 @@ simulate "sim_r010_async_layer_ops" uses { Async } = {
   true
 }
 `,
-      );
+  );
 
-      const b = runBin(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
-      check(b.status === 0, `§1 R0-10 build failed: ${b.stdout}\n${b.stderr}`);
+  const b = run(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
+  check(b.status === 0, `§1 R0-10 build failed: ${b.stdout}\n${b.stderr}`);
 
-      // Verify emitted layer initializers: sync-init layers MUST NOT be `export async function`!
-      const intJs = readFileSync(join(out, "_internal/App.AsyncLayerOps.mjs"), "utf8");
-      check(
-        intJs.includes("export function _layer$App_DAsyncLayerOps$BaseAsyncDb("),
-        "§1 BaseAsyncDb initializer must be synchronous `export function`",
-      );
-      check(
-        intJs.includes("export function _layer$App_DAsyncLayerOps$InlineDecDb("),
-        "§1 InlineDecDb initializer must be synchronous `export function`",
-      );
-      check(
-        intJs.includes("export function _layer$App_DAsyncLayerOps$NamedDecDb("),
-        "§1 NamedDecDb initializer must be synchronous `export function`",
-      );
-      check(
-        intJs.includes("export async function _layer$App_DAsyncLayerOps$AsyncInitDb("),
-        "§1 AsyncInitDb initializer MUST be `export async function`",
-      );
+  // Verify emitted layer initializers: sync-init layers MUST NOT be `export async function`!
+  const intJs = readFileSync(join(out, "_internal/App.AsyncLayerOps.mjs"), "utf8");
+  check(
+    intJs.includes("export function _layer$App_DAsyncLayerOps$BaseAsyncDb("),
+    "§1 BaseAsyncDb initializer must be synchronous `export function`",
+  );
+  check(
+    intJs.includes("export function _layer$App_DAsyncLayerOps$InlineDecDb("),
+    "§1 InlineDecDb initializer must be synchronous `export function`",
+  );
+  check(
+    intJs.includes("export function _layer$App_DAsyncLayerOps$NamedDecDb("),
+    "§1 NamedDecDb initializer must be synchronous `export function`",
+  );
+  check(
+    intJs.includes("export async function _layer$App_DAsyncLayerOps$AsyncInitDb("),
+    "§1 AsyncInitDb initializer MUST be `export async function`",
+  );
 
-      const mod = await import(pathToFileURL(join(out, "App.AsyncLayerOps.mjs")).href);
-      const r1 = await mod.run_base_async_lambda();
-      check(r1.ok && r1.value === "base:k1", `§1a run_base_async_lambda got ${JSON.stringify(r1)}`);
+  const mod = await import(pathToFileURL(join(out, "App.AsyncLayerOps.mjs")).href);
+  const r1 = await mod.run_base_async_lambda();
+  check(r1.ok && r1.value === "base:k1", `§1a run_base_async_lambda got ${JSON.stringify(r1)}`);
 
-      const r2 = await mod.run_inline_async_decorator();
-      check(r2.ok && r2.value === "inline(base:k2)", `§1b run_inline_async_decorator got ${JSON.stringify(r2)}`);
+  const r2 = await mod.run_inline_async_decorator();
+  check(r2.ok && r2.value === "inline(base:k2)", `§1b run_inline_async_decorator got ${JSON.stringify(r2)}`);
 
-      const r3 = await mod.run_named_async_decorator();
-      check(r3.ok && r3.value === "named(base:k3)", `§1c run_named_async_decorator got ${JSON.stringify(r3)}`);
+  const r3 = await mod.run_named_async_decorator();
+  check(r3.ok && r3.value === "named(base:k3)", `§1c run_named_async_decorator got ${JSON.stringify(r3)}`);
 
-      const r4 = await mod.run_stacked_async_decorators();
-      check(r4.ok && r4.value === "named(inline(base:k4))", `§1d run_stacked_async_decorators got ${JSON.stringify(r4)}`);
+  const r4 = await mod.run_stacked_async_decorators();
+  check(r4.ok && r4.value === "named(inline(base:k4))", `§1d run_stacked_async_decorators got ${JSON.stringify(r4)}`);
 
-      const r5 = await mod.run_async_init_scoped_layer();
-      check(r5.ok && r5.value === "inline(init_ok:k5)", `§1e run_async_init_scoped_layer got ${JSON.stringify(r5)}`);
+  const r5 = await mod.run_async_init_scoped_layer();
+  check(r5.ok && r5.value === "inline(init_ok:k5)", `§1e run_async_init_scoped_layer got ${JSON.stringify(r5)}`);
 
-      const r6 = await mod.run_composed_async_layer();
-      check(r6.ok && r6.value === "cfg:k6", `§1f run_composed_async_layer got ${JSON.stringify(r6)}`);
+  const r6 = await mod.run_composed_async_layer();
+  check(r6.ok && r6.value === "cfg:k6", `§1f run_composed_async_layer got ${JSON.stringify(r6)}`);
 
-      const simR = runBin(bin, ["test", "--sim", "--runtime", rtFlag, "--no-cache", proj]);
-      check(simR.status === 0, `§1 R0-10 sim test failed: ${simR.stdout}\n${simR.stderr}`);
-      console.log(`  [§1] R0-10 async lambda layer ops & async initializers (${engine}): OK`);
-    }
+  const simR = run(bin, ["test", "--sim", "--runtime", rtFlag, "--no-cache", proj]);
+  check(simR.status === 0, `§1 R0-10 sim test failed: ${simR.stdout}\n${simR.stderr}`);
+}
 
-    // -------------------------------------------------------------------------
-    // §2. R0-11: Dynamic `_ctx` span/capability correlation, zero self-recursion,
-    //            real `Std.Trace` nesting, `_ctx.tel`/`_ctx.sim` preservation, 0 B pure
-    // -------------------------------------------------------------------------
-    {
-      const proj = mkTmp("taut_s0_r011_");
-      const out = join(proj, "out");
-      writeProjFile(
-        proj,
-        "src/App/CtxCorrel.tt",
-        `module App.CtxCorrel
+// §2. R0-11: Dynamic `_ctx` span/capability correlation, zero self-recursion,
+//            real `Std.Trace` nesting, `_ctx.tel`/`_ctx.sim` preservation, 0 B pure
+{
+  const proj = mkTmp("taut_s0_r011_");
+  const out = join(proj, "out");
+  writeProjFile(
+    proj,
+    "src/App/CtxCorrel.tt",
+    `module App.CtxCorrel
 realm server
 
 pub cap SpanCtx in realm server {
@@ -441,54 +369,54 @@ pub export fn multi_cap_mutual_decorator() -> Int = {
 
 pub export fn pure_fn_zero_ctx(x: Int) -> Int = x + 1
 `,
-      );
+  );
 
-      // Pure module check: 0 B `_wCaps`/`_opCtx` overhead
-      writeProjFile(
-        proj,
-        "src/App/PureOnly.tt",
-        `module App.PureOnly
+  // Pure module check: 0 B `_wCaps`/`_opCtx` overhead
+  writeProjFile(
+    proj,
+    "src/App/PureOnly.tt",
+    `module App.PureOnly
 realm server
 
 pub export fn add(a: Int, b: Int) -> Int = a + b
 `,
-      );
+  );
 
-      const b = runBin(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
-      check(b.status === 0, `§2 R0-11 build failed: ${b.stdout}\n${b.stderr}`);
+  const b = run(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
+  check(b.status === 0, `§2 R0-11 build failed: ${b.stdout}\n${b.stderr}`);
 
-      const pureJs = readFileSync(join(out, "_internal/App.PureOnly.mjs"), "utf8");
-      check(
-        !pureJs.includes("_wCaps") && !pureJs.includes("_opCtx") && !pureJs.includes("_ctx"),
-        "§2 pure module must have 0 B `_ctx`/`_wCaps`/`_opCtx` overhead",
-      );
+  const pureJs = readFileSync(join(out, "_internal/App.PureOnly.mjs"), "utf8");
+  check(
+    !pureJs.includes("_wCaps") && !pureJs.includes("_opCtx") && !pureJs.includes("_ctx"),
+    "§2 pure module must have 0 B `_ctx`/`_wCaps`/`_opCtx` overhead",
+  );
 
-      const mod = await import(pathToFileURL(join(out, "App.CtxCorrel.mjs")).href);
+  const mod = await import(pathToFileURL(join(out, "App.CtxCorrel.mjs")).href);
 
-      const s1 = mod.sync_decorator_sees_live_span();
-      check(
-        s1.ok && s1.value === "root>req>store.get|root>req>op|val:abc",
-        `§2a sync decorator span correlation mismatch: ${JSON.stringify(s1)}`,
-      );
+  const s1 = mod.sync_decorator_sees_live_span();
+  check(
+    s1.ok && s1.value === "root>req>store.get|root>req>op|val:abc",
+    `§2a sync decorator span correlation mismatch: ${JSON.stringify(s1)}`,
+  );
 
-      const s2 = await mod.async_nested_decorators_correlate();
-      check(
-        s2.ok && s2.value === "root>req>inline.aget|root>req>op>named.aget|aval:xyz",
-        `§2b async nested decorator span correlation mismatch: ${JSON.stringify(s2)}`,
-      );
+  const s2 = await mod.async_nested_decorators_correlate();
+  check(
+    s2.ok && s2.value === "root>req>inline.aget|root>req>op>named.aget|aval:xyz",
+    `§2b async nested decorator span correlation mismatch: ${JSON.stringify(s2)}`,
+  );
 
-      // PairA.fa(10) = BasePair.fb(BasePair.fa(10)) = (10+1)*2 = 22
-      // PairB.fb(10) = BasePair.fa(BasePair.fb(10)) = (10*2)+1 = 21 => 43
-      const s3 = mod.multi_cap_mutual_decorator();
-      check(s3.ok && s3.value === 43, `§2c multi_cap_mutual_decorator expected 43, got ${JSON.stringify(s3)}`);
+  // PairA.fa(10) = BasePair.fb(BasePair.fa(10)) = (10+1)*2 = 22
+  // PairB.fb(10) = BasePair.fa(BasePair.fb(10)) = (10*2)+1 = 21 => 43
+  const s3 = mod.multi_cap_mutual_decorator();
+  check(s3.ok && s3.value === 43, `§2c multi_cap_mutual_decorator expected 43, got ${JSON.stringify(s3)}`);
 
-      // §2d: Real `Std.Trace` (`--std-dir std`) end-to-end sync & async decorator child span correlation!
-      const traceProj = mkTmp("taut_s0_std_trace_");
-      const traceOut = join(traceProj, "out");
-      writeProjFile(
-        traceProj,
-        "src/App/TracedDec.tt",
-        `module App.TracedDec
+  // §2d: Real `Std.Trace` (`--std-dir std`) end-to-end sync & async decorator child span correlation!
+  const traceProj = mkTmp("taut_s0_std_trace_");
+  const traceOut = join(traceProj, "out");
+  writeProjFile(
+    traceProj,
+    "src/App/TracedDec.tt",
+    `module App.TracedDec
 realm server
 
 import Std.Trace
@@ -575,42 +503,42 @@ pub export fn run_traced_async() -> (Text, Text) uses { Async } = {
   })
 }
 `,
-      );
-      const bTr = runBin(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", traceProj, "--out", traceOut]);
-      check(bTr.status === 0, `§2d Std.Trace decorator build failed: ${bTr.stdout}\n${bTr.stderr}`);
+  );
+  const bTr = run(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", traceProj, "--out", traceOut]);
+  check(bTr.status === 0, `§2d Std.Trace decorator build failed: ${bTr.stdout}\n${bTr.stderr}`);
 
-      const trMod = await import(pathToFileURL(join(traceOut, "App.TracedDec.mjs")).href);
-      const trSync = trMod.run_traced_sync();
-      check(trSync.ok, `§2d run_traced_sync failed: ${JSON.stringify(trSync)}`);
-      if (trSync.ok) {
-        const [outerTp, payload] = trSync.value as [string, string];
-        const [seenParent, childTp, val] = payload.split("|");
-        const outerTraceId = outerTp.split("-")[1];
-        const childTraceId = childTp.split("-")[1];
-        check(outerTp !== "NONE" && outerTp.startsWith("00-"), `§2d sync outer traceparent valid: ${outerTp}`);
-        check(seenParent === outerTp, `§2d sync decorator must see active outer span (not NoTraceparent): seen=${seenParent} outer=${outerTp}`);
-        check(childTraceId === outerTraceId && childTp !== outerTp, `§2d sync child span correlates with outer trace_id: child=${childTp} outer=${outerTp}`);
-        check(val === "sync:u1", `§2d sync base repo value: ${val}`);
-      }
+  const trMod = await import(pathToFileURL(join(traceOut, "App.TracedDec.mjs")).href);
+  const trSync = trMod.run_traced_sync();
+  check(trSync.ok, `§2d run_traced_sync failed: ${JSON.stringify(trSync)}`);
+  if (trSync.ok) {
+    const [outerTp, payload] = trSync.value as [string, string];
+    const [seenParent, childTp, val] = payload.split("|");
+    const outerTraceId = outerTp.split("-")[1];
+    const childTraceId = childTp.split("-")[1];
+    check(outerTp !== "NONE" && outerTp.startsWith("00-"), `§2d sync outer traceparent valid: ${outerTp}`);
+    check(seenParent === outerTp, `§2d sync decorator must see active outer span (not NoTraceparent): seen=${seenParent} outer=${outerTp}`);
+    check(childTraceId === outerTraceId && childTp !== outerTp, `§2d sync child span correlates with outer trace_id: child=${childTp} outer=${outerTp}`);
+    check(val === "sync:u1", `§2d sync base repo value: ${val}`);
+  }
 
-      const trAsync = await trMod.run_traced_async();
-      check(trAsync.ok, `§2d run_traced_async failed: ${JSON.stringify(trAsync)}`);
-      if (trAsync.ok) {
-        const [outerTp, payload] = trAsync.value as [string, string];
-        const [seenParent, childTp, val] = payload.split("|");
-        const outerTraceId = outerTp.split("-")[1];
-        const childTraceId = childTp.split("-")[1];
-        check(outerTp !== "NONE" && outerTp.startsWith("00-"), `§2d async outer traceparent valid: ${outerTp}`);
-        check(seenParent === outerTp, `§2d async decorator must see active outer span: seen=${seenParent} outer=${outerTp}`);
-        check(childTraceId === outerTraceId && childTp !== outerTp, `§2d async child span correlates with outer trace_id: child=${childTp} outer=${outerTp}`);
-        check(val === "async:u2", `§2d async base repo value: ${val}`);
-      }
+  const trAsync = await trMod.run_traced_async();
+  check(trAsync.ok, `§2d run_traced_async failed: ${JSON.stringify(trAsync)}`);
+  if (trAsync.ok) {
+    const [outerTp, payload] = trAsync.value as [string, string];
+    const [seenParent, childTp, val] = payload.split("|");
+    const outerTraceId = outerTp.split("-")[1];
+    const childTraceId = childTp.split("-")[1];
+    check(outerTp !== "NONE" && outerTp.startsWith("00-"), `§2d async outer traceparent valid: ${outerTp}`);
+    check(seenParent === outerTp, `§2d async decorator must see active outer span: seen=${seenParent} outer=${outerTp}`);
+    check(childTraceId === outerTraceId && childTp !== outerTp, `§2d async child span correlates with outer trace_id: child=${childTp} outer=${outerTp}`);
+    check(val === "async:u2", `§2d async base repo value: ${val}`);
+  }
 
-      // §2e: Direct verification of `_ctx.tel` and `_ctx.sim` preservation across ALL `_ctx` clone sites!
-      writeProjFile(
-        proj,
-        "src/App/TelSimCtx.tt",
-        `module App.TelSimCtx
+  // §2e: Direct verification of `_ctx.tel` and `_ctx.sim` preservation across ALL `_ctx` clone sites!
+  writeProjFile(
+    proj,
+    "src/App/TelSimCtx.tt",
+    `module App.TelSimCtx
 realm server
 
 pub cap BaseCap in realm server {
@@ -676,80 +604,77 @@ pub fn composed_fn() -> Text uses { ProbeCap } = {
   with_layer(CompProbe, fn() => ProbeCap.read_tag())
 }
 `,
-      );
-      const out2 = join(proj, "out2");
-      const b2 = runBin(bin, ["build", "--js", "--no-cache", proj, "--out", out2]);
-      check(b2.status === 0, `§2e TelSimCtx build failed: ${b2.stdout}\n${b2.stderr}`);
+  );
+  const out2 = join(proj, "out2");
+  const b2 = run(bin, ["build", "--js", "--no-cache", proj, "--out", out2]);
+  check(b2.status === 0, `§2e TelSimCtx build failed: ${b2.stdout}\n${b2.stderr}`);
 
-      const intMod = await import(pathToFileURL(join(out2, "_internal/App.TelSimCtx.mjs")).href);
-      const asyncRt = await import(pathToFileURL(join(out2, "_taut_async.mjs")).href);
+  const intMod = await import(pathToFileURL(join(out2, "_internal/App.TelSimCtx.mjs")).href);
+  const asyncRt = await import(pathToFileURL(join(out2, "_taut_async.mjs")).href);
 
-      const telMark = Object.freeze({ span: "sp-123", fields: { req: "r1" } });
-      const simMark = Object.freeze({ scheduleId: 7 });
+  const telMark = Object.freeze({ span: "sp-123", fields: { req: "r1" } });
+  const simMark = Object.freeze({ scheduleId: 7 });
 
-      // Instrument a cap op that inspects the `_ctx` it receives!
-      const seenTel: unknown[] = [];
-      const seenSim: unknown[] = [];
-      const spyCap = Object.freeze({
-        read_tag(_ctx: { tel?: unknown; sim?: unknown }) {
-          seenTel.push(_ctx?.tel);
-          seenSim.push(_ctx?.sim);
-          return "spy";
-        },
-      });
-      const baseSyncCtx = Object.freeze({
-        caps: Object.freeze({ "App.TelSimCtx.ProbeCap": spyCap }),
-        tel: telMark,
-        sim: simMark,
-      });
+  // Instrument a cap op that inspects the `_ctx` it receives!
+  const seenTel: unknown[] = [];
+  const seenSim: unknown[] = [];
+  const spyCap = Object.freeze({
+    read_tag(_ctx: { tel?: unknown; sim?: unknown }) {
+      seenTel.push(_ctx?.tel);
+      seenSim.push(_ctx?.sim);
+      return "spy";
+    },
+  });
+  const baseSyncCtx = Object.freeze({
+    caps: Object.freeze({ "App.TelSimCtx.ProbeCap": spyCap }),
+    tel: telMark,
+    sim: simMark,
+  });
 
-      const ts1 = intMod._fn$App_DTelSimCtx$sync_wl_fn$raw(baseSyncCtx);
-      check(ts1 === "dec:spy", `§2e sync with_layer result: ${ts1}`);
-      check(seenTel.at(-1) === telMark && seenSim.at(-1) === simMark, "§2e sync with_layer + decorator op preserved tel & sim");
+  const ts1 = intMod._fn$App_DTelSimCtx$sync_wl_fn$raw(baseSyncCtx);
+  check(ts1 === "dec:spy", `§2e sync with_layer result: ${ts1}`);
+  check(seenTel.at(-1) === telMark && seenSim.at(-1) === simMark, "§2e sync with_layer + decorator op preserved tel & sim");
 
-      // Sync with_scoped_layer: verify _sc & _sc.withCaps preserve tel & sim!
-      const intSrc = readFileSync(join(out2, "_internal/App.TelSimCtx.mjs"), "utf8");
-      check(intSrc.includes("const _sc = { ..._p, onExit("), "§2e sync with_scoped_layer spreads _p into _sc");
-      check(intSrc.includes("withCaps(lv) { return Object.freeze({ ...this, caps:"), "§2e sync _sc.withCaps spreads this");
-      const ts2 = intMod._fn$App_DTelSimCtx$sync_wsl_fn$raw(baseSyncCtx);
-      check(ts2 === "scoped", `§2e sync with_scoped_layer result: ${ts2}`);
+  // Sync with_scoped_layer: verify _sc & _sc.withCaps preserve tel & sim!
+  const intSrc = readFileSync(join(out2, "_internal/App.TelSimCtx.mjs"), "utf8");
+  check(intSrc.includes("const _sc = { ..._p, onExit("), "§2e sync with_scoped_layer spreads _p into _sc");
+  check(intSrc.includes("withCaps(lv) { return Object.freeze({ ...this, caps:"), "§2e sync _sc.withCaps spreads this");
+  const ts2 = intMod._fn$App_DTelSimCtx$sync_wsl_fn$raw(baseSyncCtx);
+  check(ts2 === "scoped", `§2e sync with_scoped_layer result: ${ts2}`);
 
-      // Sync Layer.compose preserves tel & sim
-      const ts3 = intMod._fn$App_DTelSimCtx$composed_fn$raw(baseSyncCtx);
-      check(ts3 === "drv:base", `§2e sync Layer.compose result: ${ts3}`);
+  // Sync Layer.compose preserves tel & sim
+  const ts3 = intMod._fn$App_DTelSimCtx$composed_fn$raw(baseSyncCtx);
+  check(ts3 === "drv:base", `§2e sync Layer.compose result: ${ts3}`);
 
-      // Async with_layer + FiberContext preserves tel & sim!
-      const asyncRes = await asyncRt.runAsync(async (fc: { tel?: unknown; sim?: unknown; withCaps: (lv: unknown) => unknown }) => {
-        fc.tel = telMark;
-        fc.sim = simMark;
-        const fcWithCap = fc.withCaps({ "App.TelSimCtx.ProbeCap": spyCap }) as { tel?: unknown; sim?: unknown };
-        fcWithCap.tel = telMark;
-        fcWithCap.sim = simMark;
-        return await intMod._fn$App_DTelSimCtx$async_wl_fn$raw(fcWithCap);
-      });
-      check(asyncRes === "dec:spy", `§2e async with_layer result: ${asyncRes}`);
-      check(seenTel.at(-1) === telMark && seenSim.at(-1) === simMark, "§2e async with_layer + decorator op preserved tel & sim");
+  // Async with_layer + FiberContext preserves tel & sim!
+  const asyncRes = await asyncRt.runAsync(async (fc: { tel?: unknown; sim?: unknown; withCaps: (lv: unknown) => unknown }) => {
+    fc.tel = telMark;
+    fc.sim = simMark;
+    const fcWithCap = fc.withCaps({ "App.TelSimCtx.ProbeCap": spyCap }) as { tel?: unknown; sim?: unknown };
+    fcWithCap.tel = telMark;
+    fcWithCap.sim = simMark;
+    return await intMod._fn$App_DTelSimCtx$async_wl_fn$raw(fcWithCap);
+  });
+  check(asyncRes === "dec:spy", `§2e async with_layer result: ${asyncRes}`);
+  check(seenTel.at(-1) === telMark && seenSim.at(-1) === simMark, "§2e async with_layer + decorator op preserved tel & sim");
 
-      const ts4 = await asyncRt.runAsync(async (fc: { tel?: unknown; sim?: unknown }) => {
-        fc.tel = telMark;
-        fc.sim = simMark;
-        return await intMod._fn$App_DTelSimCtx$async_wsl_fn$raw(fc);
-      });
-      check(ts4 === "scoped", `§2e async with_scoped_layer result: ${ts4}`);
+  const ts4 = await asyncRt.runAsync(async (fc: { tel?: unknown; sim?: unknown }) => {
+    fc.tel = telMark;
+    fc.sim = simMark;
+    return await intMod._fn$App_DTelSimCtx$async_wsl_fn$raw(fc);
+  });
+  check(ts4 === "scoped", `§2e async with_scoped_layer result: ${ts4}`);
 
-      console.log(`  [§2] R0-11 dynamic _ctx correlation, Std.Trace nesting, zero recursion & tel/sim preservation (${engine}): OK`);
-    }
+}
 
-    // -------------------------------------------------------------------------
-    // §3. R0-7: `Json.decode_string` returns catchable `_Fail(Schema.DecodeError)`
-    // -------------------------------------------------------------------------
-    {
-      const proj = mkTmp("taut_s0_r07_");
-      const out = join(proj, "out");
-      writeProjFile(
-        proj,
-        "src/App/JsonCatch.tt",
-        `module App.JsonCatch
+// §3. R0-7: `Json.decode_string` returns catchable `_Fail(Schema.DecodeError)`
+{
+  const proj = mkTmp("taut_s0_r07_");
+  const out = join(proj, "out");
+  writeProjFile(
+    proj,
+    "src/App/JsonCatch.tt",
+    `module App.JsonCatch
 realm server
 
 pub domain Qty = Int in 1..=100
@@ -855,104 +780,90 @@ simulate "sim_r07_catchable_json" uses { Async } = {
   true
 }
 `,
-      );
+  );
 
-      const b = runBin(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
-      check(b.status === 0, `§3 R0-7 build failed: ${b.stdout}\n${b.stderr}`);
+  const b = run(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
+  check(b.status === 0, `§3 R0-7 build failed: ${b.stdout}\n${b.stderr}`);
 
-      const mod = await import(pathToFileURL(join(out, "App.JsonCatch.mjs")).href);
-      const intMod = await import(pathToFileURL(join(out, "_internal/App.JsonCatch.mjs")).href);
+  const mod = await import(pathToFileURL(join(out, "App.JsonCatch.mjs")).href);
+  const intMod = await import(pathToFileURL(join(out, "_internal/App.JsonCatch.mjs")).href);
 
-      // Valid inputs succeed
-      check(mod.try_decode_int("42").value === 42, "§3a valid int");
-      check(mod.try_decode_stmt_short_circuit("7").value === 107, "§3a valid stmt decode");
-      check(mod.try_decode_nested_if(true, "15").value === 30, "§3a valid nested if");
-      check(mod.try_decode_order('{"qty":10,"code":"ok"}').value === "ok", "§3a valid order");
-      check(mod.try_decode_f64("2.5").value === 2.5, "§3a valid f64");
+  // Valid inputs succeed
+  check(mod.try_decode_int("42").value === 42, "§3a valid int");
+  check(mod.try_decode_stmt_short_circuit("7").value === 107, "§3a valid stmt decode");
+  check(mod.try_decode_nested_if(true, "15").value === 30, "§3a valid nested if");
+  check(mod.try_decode_order('{"qty":10,"code":"ok"}').value === "ok", "§3a valid order");
+  check(mod.try_decode_f64("2.5").value === 2.5, "§3a valid f64");
 
-      // Invalid inputs are caught cleanly (ZERO traps!)
-      const badInts = [
-        "{bad json",
-        "9007199254740991.4",
-        "1.00000000000000001",
-        "1e-1000",
-        "[".repeat(40) + "1" + "]".repeat(40),
-        "123 trailing",
-      ];
-      for (const raw of badInts) {
-        const r = mod.try_decode_int(raw);
-        check(r.ok && r.value === -1, `§3b try_decode_int(${raw.slice(0, 20)}) must catch, got ${JSON.stringify(r)}`);
-        const rs = mod.try_decode_stmt_short_circuit(raw);
-        check(rs.ok && rs.value === -999, `§3b stmt short-circuit(${raw.slice(0, 20)}) must catch, got ${JSON.stringify(rs)}`);
-      }
-
-      check(mod.try_decode_nested_if(true, "{bad").value === -77, "§3c nested if catches bad JSON");
-
-      const badOrders = [
-        "{bad json",
-        '{"qty":999,"code":"ok"}', // domain violation
-        '{"qty":5,"code":"ok","extra":1}', // unknown field
-        '{"qty":5,"qty":6,"code":"ok"}', // duplicate key
-        '{"__proto__":{"polluted":true},"qty":5,"code":"ok"}', // prototype pollution
-      ];
-      for (const raw of badOrders) {
-        const r = mod.try_decode_order(raw);
-        check(r.ok && r.value === "ERR", `§3d try_decode_order(${raw}) must catch, got ${JSON.stringify(r)}`);
-      }
-      check(({} as Record<string, unknown>).polluted === undefined, "§3d Object.prototype stays clean");
-
-      check(mod.try_decode_f64("1e400").value === -1.0, "§3e non-finite Float64 caught");
-
-      const asyncOk = await mod.try_decode_async("37");
-      check(asyncOk.ok && asyncOk.value === 42, `§3f async valid decode: ${JSON.stringify(asyncOk)}`);
-      const asyncBad = await mod.try_decode_async("{bad json");
-      check(asyncBad.ok && asyncBad.value === -55, `§3f async bad decode caught: ${JSON.stringify(asyncBad)}`);
-
-      // Fallible propagation via `?` and exported fallible fn
-      check(mod.decode_via_question_mark("12").value === 12, "§3g ? valid");
-      check(mod.decode_via_question_mark("{bad").value === -42, "§3g ? catches _Fail");
-      const expFail = mod.decode_fallible_export("{bad json");
-      check(
-        !expFail.ok && expFail.error?.kind === "Schema.DecodeError",
-        `§3g fallible export returns Schema.DecodeError _Err: ${JSON.stringify(expFail)}`,
-      );
-
-      // Direct internal check: `_Fail` payload structure (`_fail`, `_tautFail`, `Schema.DecodeError`, `kind`, `message`, `path`)
-      const rawFail = intMod._fn$App_DJsonCatch$decode_fallible_helper$raw("{bad json");
-      check(
-        rawFail &&
-          rawFail._fail === true &&
-          rawFail._tautFail === true &&
-          rawFail.error?._kind === "Schema.DecodeError" &&
-          rawFail.error?.kind === "Taut.Boundary.InvalidJson" &&
-          typeof rawFail.error?.message === "string" &&
-          rawFail.error?.path === "json",
-        `§3h raw _Fail payload mismatch: ${JSON.stringify(rawFail)}`,
-      );
-      const rawDepthFail = intMod._fn$App_DJsonCatch$decode_fallible_helper$raw("[".repeat(40) + "1" + "]".repeat(40));
-      check(
-        rawDepthFail &&
-          rawDepthFail._fail === true &&
-          rawDepthFail.error?._kind === "Schema.DecodeError" &&
-          rawDepthFail.error?.kind === "Taut.Boundary.DepthLimitExceeded",
-        `§3h raw depth _Fail mismatch: ${JSON.stringify(rawDepthFail)}`,
-      );
-
-      const simR7 = runBin(bin, ["test", "--sim", "--runtime", rtFlag, "--no-cache", proj]);
-      check(simR7.status === 0, `§3 R0-7 sim test failed: ${simR7.stdout}\n${simR7.stderr}`);
-      console.log(`  [§3] R0-7 catchable Json.decode_string _Fail(Schema.DecodeError) (${engine}): OK`);
-    }
-  } finally {
-    for (const d of tmpDirs) {
-      rmSync(d, { recursive: true, force: true });
-    }
+  // Invalid inputs are caught cleanly (ZERO traps!)
+  const badInts = [
+    "{bad json",
+    "9007199254740991.4",
+    "1.00000000000000001",
+    "1e-1000",
+    "[".repeat(40) + "1" + "]".repeat(40),
+    "123 trailing",
+  ];
+  for (const raw of badInts) {
+    const r = mod.try_decode_int(raw);
+    check(r.ok && r.value === -1, `§3b try_decode_int(${raw.slice(0, 20)}) must catch, got ${JSON.stringify(r)}`);
+    const rs = mod.try_decode_stmt_short_circuit(raw);
+    check(rs.ok && rs.value === -999, `§3b stmt short-circuit(${raw.slice(0, 20)}) must catch, got ${JSON.stringify(rs)}`);
   }
 
-  console.log(`\n=== Summary (${engine}): ${passed} passed, ${failed} failed ===`);
-  if (failed > 0) process.exit(1);
+  check(mod.try_decode_nested_if(true, "{bad").value === -77, "§3c nested if catches bad JSON");
+
+  const badOrders = [
+    "{bad json",
+    '{"qty":999,"code":"ok"}', // domain violation
+    '{"qty":5,"code":"ok","extra":1}', // unknown field
+    '{"qty":5,"qty":6,"code":"ok"}', // duplicate key
+    '{"__proto__":{"polluted":true},"qty":5,"code":"ok"}', // prototype pollution
+  ];
+  for (const raw of badOrders) {
+    const r = mod.try_decode_order(raw);
+    check(r.ok && r.value === "ERR", `§3d try_decode_order(${raw}) must catch, got ${JSON.stringify(r)}`);
+  }
+  check(({} as Record<string, unknown>).polluted === undefined, "§3d Object.prototype stays clean");
+
+  check(mod.try_decode_f64("1e400").value === -1.0, "§3e non-finite Float64 caught");
+
+  const asyncOk = await mod.try_decode_async("37");
+  check(asyncOk.ok && asyncOk.value === 42, `§3f async valid decode: ${JSON.stringify(asyncOk)}`);
+  const asyncBad = await mod.try_decode_async("{bad json");
+  check(asyncBad.ok && asyncBad.value === -55, `§3f async bad decode caught: ${JSON.stringify(asyncBad)}`);
+
+  // Fallible propagation via `?` and exported fallible fn
+  check(mod.decode_via_question_mark("12").value === 12, "§3g ? valid");
+  check(mod.decode_via_question_mark("{bad").value === -42, "§3g ? catches _Fail");
+  const expFail = mod.decode_fallible_export("{bad json");
+  check(
+    !expFail.ok && expFail.error?.kind === "Schema.DecodeError",
+    `§3g fallible export returns Schema.DecodeError _Err: ${JSON.stringify(expFail)}`,
+  );
+
+  // Direct internal check: `_Fail` payload structure (`_fail`, `_tautFail`, `Schema.DecodeError`, `kind`, `message`, `path`)
+  const rawFail = intMod._fn$App_DJsonCatch$decode_fallible_helper$raw("{bad json");
+  check(
+    rawFail &&
+      rawFail._fail === true &&
+      rawFail._tautFail === true &&
+      rawFail.error?._kind === "Schema.DecodeError" &&
+      rawFail.error?.kind === "Taut.Boundary.InvalidJson" &&
+      typeof rawFail.error?.message === "string" &&
+      rawFail.error?.path === "json",
+    `§3h raw _Fail payload mismatch: ${JSON.stringify(rawFail)}`,
+  );
+  const rawDepthFail = intMod._fn$App_DJsonCatch$decode_fallible_helper$raw("[".repeat(40) + "1" + "]".repeat(40));
+  check(
+    rawDepthFail &&
+      rawDepthFail._fail === true &&
+      rawDepthFail.error?._kind === "Schema.DecodeError" &&
+      rawDepthFail.error?.kind === "Taut.Boundary.DepthLimitExceeded",
+    `§3h raw depth _Fail mismatch: ${JSON.stringify(rawDepthFail)}`,
+  );
+
+  const simR7 = run(bin, ["test", "--sim", "--runtime", rtFlag, "--no-cache", proj]);
+  check(simR7.status === 0, `§3 R0-7 sim test failed: ${simR7.stdout}\n${simR7.stderr}`);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});

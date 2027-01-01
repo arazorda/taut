@@ -24,48 +24,19 @@
  *   node compiler/tests/diff_phase6b_p1.ts --bin <path-to-tautc>
  */
 
+import { check, flag, mkTmp, writeProjFile } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
-
-function parseArg(flag: string): string | null {
-  const idx = process.argv.indexOf(flag);
-  if (idx >= 0 && idx + 1 < process.argv.length) return process.argv[idx + 1];
-  return null;
-}
-
-const BIN = parseArg("--bin") ?? process.env.TAUTC_BIN ?? "";
+const BIN = flag("--bin") ?? process.env.TAUTC_BIN ?? "";
 if (!BIN || !existsSync(BIN)) {
   console.error("Usage: diff_phase6b_p1.ts --bin <path-to-tautc>");
   process.exit(2);
 }
 
-const ENGINE = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "bun" : "node";
-let totalChecks = 0;
-
-function check(cond: unknown, msg: string): void {
-  totalChecks++;
-  if (!cond) throw new Error(`ASSERT FAIL [${totalChecks}] (${ENGINE}): ${msg}`);
-}
-
 const tempDirs: string[] = [];
-function makeTmp(prefix: string): string {
-  const d = mkdtempSync(join(tmpdir(), prefix));
-  tempDirs.push(d);
-  return d;
-}
-
-function writeProjFile(root: string, rel: string, content: string): string {
-  const full = join(root, rel);
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, content, "utf8");
-  return full;
-}
 
 function runBin(bin: string, args: string[], input?: string) {
   return spawnSync(bin, args, {
@@ -193,9 +164,7 @@ function normVal(v: any): any {
   return v;
 }
 
-// ============================================================================
 // Taut Program 1: Comprehensive P1 Core.* + Generic Ord Differential Module
-// ============================================================================
 const P1_MOD_SRC = `module P1.Suite
 
 import Core.Text
@@ -402,9 +371,7 @@ pub export fn prop_arr_batch(arrs: Array(Array(Int))) -> Int =
   prop_arr_loop(arrs: arrs, i: 0, n: Array.len(arrs), acc: 0)
 `;
 
-// ============================================================================
 // Taut Program 2: Outcome.attempt + Fallible/Sync-Cap Array HOFs (JS + Interp)
-// ============================================================================
 const OUTCOME_HOF_SRC = `module P1.Effects
 
 import Core.Array
@@ -496,12 +463,9 @@ function makeRng(seed: number) {
 }
 
 async function main() {
-  console.log(`[diff_phase6b_p1] Engine=${ENGINE} bin=${BIN}`);
 
-  // =========================================================================
   // Setup projects & build JS, JS --runtime-check-specs, and C99 (O2 + ASan/UBSan)
-  // =========================================================================
-  const p1Dir = makeTmp("taut_p6b_p1_");
+  const p1Dir = mkTmp("taut_p6b_p1_");
   writeProjFile(p1Dir, "taut.toml", `[package]\nname = "p1suite"\nversion = "0.1.0"\n`);
   writeProjFile(p1Dir, "src/P1/Suite.tt", P1_MOD_SRC);
 
@@ -569,9 +533,7 @@ async function main() {
     }
   }
 
-  // =========================================================================
   // §1 Exhaustive Small-Domain Edge Cases Across ALL 4 Backends
-  // =========================================================================
   const ALL_ECMA_WS = [
     "\t", "\n", "\v", "\f", "\r", " ",
     "\u00A0", "\u1680",
@@ -730,11 +692,7 @@ async function main() {
   checkAll4("a_is_perm", [[1, 1, 2], [1, 2, 2]], false);
   checkAll4("a_slice_concat", [[10, 20, 30, 40], 2], [10, 20, 30, 40]);
 
-  console.log(`  [§1] Exhaustive small-domain 4-backend parity (${totalChecks} checks): OK`);
-
-  // =========================================================================
   // §2 Trap Parity Across ALL 4 Backends
-  // =========================================================================
   function checkAllTrap(fnName: string, args: any[]) {
     const argsJson = JSON.stringify(args);
     let jsTrapped = false;
@@ -773,13 +731,10 @@ async function main() {
   // Regression (#136.3): Text.pad_start_scalars 64 MiB UTF-8 byte cap across all 4 backends + interp
   checkAllTrap("t_pad_start", ["a", 70000000, "x"]);
   checkAllTrap("t_pad_start", ["a", 20000000, "😀"]);
-  console.log(`  [§2] Trap parity across all 4 backends (${totalChecks} checks): OK`);
 
-  // =========================================================================
   // §3 Outcome.attempt, Sync HOF Effect/Error Discipline & Explicit-Unit Rejections
-  // =========================================================================
   {
-    const effDir = makeTmp("taut_p6b_eff_");
+    const effDir = mkTmp("taut_p6b_eff_");
     writeProjFile(effDir, "taut.toml", `[package]\nname = "p1eff"\nversion = "0.1.0"\n`);
     writeProjFile(effDir, "src/P1/Effects.tt", OUTCOME_HOF_SRC);
 
@@ -863,12 +818,9 @@ pub fn f(x: Int) -> Outcome(Int, E1) uses { Net, Async } =
       delete (Object.prototype as any)._fail;
     }
 
-    console.log(`  [§3] Outcome.attempt, sync HOF effects/errors & explicit-unit rejections (${totalChecks} checks): OK`);
   }
 
-  // =========================================================================
   // §4 Hostile-JS Monkey-Patch & Prototype-Pollution Immunity
-  // =========================================================================
   {
     const rawMod = await import(pathToFileURL(join(jsOut, "_internal", "P1.Suite.mjs")).href);
     const saved = {
@@ -973,14 +925,11 @@ pub fn f(x: Int) -> Outcome(Int, E1) uses { Net, Async } =
         delete (Object.prototype as any)._fail;
       }
     }
-    console.log(`  [§4] Hostile-JS monkey-patch & prototype-pollution immunity (${totalChecks} checks): OK`);
   }
 
-  // =========================================================================
   // §5 Pay-as-you-go 0 B Overhead Gate for Pure Modules
-  // =========================================================================
   {
-    const pureDir = makeTmp("taut_p6b_pure_");
+    const pureDir = mkTmp("taut_p6b_pure_");
     writeProjFile(pureDir, "taut.toml", `[package]\nname = "p1pure"\nversion = "0.1.0"\n`);
     writeProjFile(pureDir, "src/P1/Pure.tt", PURE_SRC);
     const pureOut = join(pureDir, "out_js");
@@ -992,12 +941,9 @@ pub fn f(x: Int) -> Outcome(Int, E1) uses { Net, Async } =
     check(Boolean(purePath), `Pure .mjs not found: ${JSON.stringify(pureMeta)}`);
     const emitted = readFileSync(purePath!, "utf8");
     check(!emitted.includes("_p1_"), `Pure module must have 0 B P1 helper overhead, found _p1_ in:\n${emitted}`);
-    console.log(`  [§5] Pay-as-you-go 0 B overhead gate (${totalChecks} checks): OK`);
   }
 
-  // =========================================================================
   // §6 >= 100,000 Generated Property Checks Across ALL 4 Backends!
-  // =========================================================================
   {
     const rng = makeRng(0x6B002026);
     const alphabet = [
@@ -1060,10 +1006,8 @@ pub fn f(x: Int) -> Outcome(Int, E1) uses { Net, Async } =
 
     const totalPropChecks = (expTextOk + expNumOk + expArrOk) * 4 + (interpTextOk + interpNumOk + interpArrOk) * 5;
     check(totalPropChecks >= 100_000, `Expected >= 100,000 generated property checks, ran ${totalPropChecks}`);
-    console.log(`  [§6] Generated property checks across 4 backends + interp: ${totalPropChecks.toLocaleString()} checks OK!`);
   }
 
-  console.log(`[diff_phase6b_p1] ALL PASSED on ${ENGINE} (assertions=${totalChecks})`);
 }
 
 main()

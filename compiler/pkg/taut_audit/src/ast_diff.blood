@@ -1,8 +1,8 @@
 namespace taut_audit
 
-// Commit 55: AST-level trust, exposure, signature, contract, and rest-pattern diff
-// (`LevelDowngraded`, `RealmWidened`, `ExposureIncreased`, `TrustIncreased`,
-// `SignatureChanged`, `ContractChanged`, `RestPatternAffected`).
+// AST-level trust, exposure, signature, contract, and rest-pattern diff
+// (`RealmWidened`, `ExposureIncreased`, `TrustIncreased`, `SignatureChanged`,
+// `ContractChanged`, `RestPatternAffected`, `ViewBehaviorChanged`, `RemoteSurfaceChanged`).
 
 pub struct RestSiteRef {
     pub module: str,
@@ -23,1859 +23,911 @@ pub struct AuditFinding {
     pub rest_sites: Vec<RestSiteRef>,
 }
 
-fn make_finding(
-    kind: str,
-    module: view str,
-    symbol: view str,
-    file: view str,
-    line: u32,
-    detail: view str,
-) -> AuditFinding {
+fn finding(kind: view str, module: view str, symbol: view str, file: view str, line: u32, detail: view str) -> AuditFinding {
     AuditFinding {
-        kind: kind.clone(),
-        module: module.to_owned(),
-        symbol: symbol.to_owned(),
-        file: file.to_owned(),
-        line,
-        detail: detail.to_owned(),
-        rest_sites: Vec.new(),
+        kind: kind.to_owned(), module: module.to_owned(), symbol: symbol.to_owned(),
+        file: file.to_owned(), line, detail: detail.to_owned(), rest_sites: Vec.new(),
     }
-}
-
-fn str_vec_contains(xs: [str], needle: view str) -> bool {
-    let i: u64 = 0u64
-    while i < xs.len() {
-        if xs[i] == needle { return true }
-        i = i + 1u64
-    }
-    false
 }
 
 fn parse_leading_u64(s: view str) -> Option<u64> {
-    let b: [u8] = s
-    let i: u64 = 0u64
-    let acc: u64 = 0u64
-    let saw_digit: bool = false
-    while i < b.len() {
-        let ch = b[i]
-        if ch >= 48u8 && ch <= 57u8 {
-            saw_digit = true
-            acc = acc * 10u64 + (ch - 48u8).to_u64()
-        } else if ch == 95u8 {
-            // underscore separator
-        } else {
-            break
-        }
-        i = i + 1u64
+    let (acc, saw) = (0u64, false)
+    for ch in std.bytes.of_str(s) {
+        if ch >= '0' && ch <= '9' { saw = true; acc = acc * 10 + (ch - '0').to_u64() }
+        else if ch != '_' { break }
     }
-    if saw_digit { Option.Some(acc) } else { Option.None }
+    if saw { .Some(acc) } else { .None }
 }
 
-fn field_decl_exists(ast: taut_syntax.Ast, fields: taut_syntax.SliceRange, target: view str) -> bool {
-    let i: u32 = 0u32
-    while i < fields.len {
-        let f = ast.field_decls[(fields.start + i).to_u64()]
+fn field_decl_exists(ast: view taut_syntax.Ast, fields: taut_syntax.SliceRange, target: view str) -> bool {
+    for f in taut_typecheck.slice_of(ast.field_decls, fields) {
         if ast.idents[f.name.to_u64()].name == target { return true }
-        i = i + 1u32
     }
     false
 }
 
 fn scan_pat_rest_sites(
-    ast: taut_syntax.Ast,
-    mod_name: view str,
-    file_path: view str,
-    fn_name: view str,
-    pat_id: u32,
-    type_name: view str,
-    variant_name: view str,
-    base_fields: taut_syntax.SliceRange,
-    cur_fields: taut_syntax.SliceRange,
-    base_ast: taut_syntax.Ast,
-    cur_ast: taut_syntax.Ast,
-    _depth: u32,
+    ast: view taut_syntax.Ast, mod_name: view str, file_path: view str, fn_name: view str, pat_id: u32,
+    type_name: view str, variant_name: view str,
+    base_fields: taut_syntax.SliceRange, cur_fields: taut_syntax.SliceRange,
+    base_ast: view taut_syntax.Ast, cur_ast: view taut_syntax.Ast,
     mut out: Vec<RestSiteRef>,
 ) {
-    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() {
-        return
-    }
-    let stack: Vec<u32> = Vec.new()
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() { return }
+    let stack: Vec<u32> = [pat_id]
     let visited: std.Set<u32> = std.Set.new()
-    stack.push(pat_id)
-    while stack.len() > 0u64 {
-        let cur: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
-        if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.pats.len() || visited.contains(cur) {
-            continue
-        }
+    while stack.try_pop() is .Some(cur) {
+        if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.pats.len() || visited.contains(cur) { continue }
         let _ = visited.insert(cur)
         let p = ast.pats[cur.to_u64()]
         match p.kind {
-            taut_syntax.PatKind.Tuple { elems } => {
-                let i: u32 = elems.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    stack.push(ast.id_pool[(elems.start + i).to_u64()])
-                }
-            }
-            taut_syntax.PatKind.Or { alts } => {
-                let i: u32 = alts.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    stack.push(ast.id_pool[(alts.start + i).to_u64()])
-                }
-            }
+            taut_syntax.PatKind.Tuple { elems: xs } | taut_syntax.PatKind.Or { alts: xs } => {
+                let i = xs.len
+                while i > 0 { i = i - 1; stack.push(ast.id_pool[(xs.start + i).to_u64()]) }
+            },
             taut_syntax.PatKind.Ctor { path, is_record, args, fields, has_rest, .. } => {
-                let seg = last_path_seg(ast, path)
-                let target_seg: view str = if variant_name.len() > 0u64 { variant_name } else { type_name }
-                if is_record && has_rest && seg == target_seg {
+                let target_seg: view str = if variant_name.is_empty() { type_name } else { variant_name }
+                if is_record && has_rest && last_path_seg(ast, path) == target_seg {
                     out.push(RestSiteRef {
-                        module: mod_name.to_owned(),
-                        file: file_path.to_owned(),
-                        fn_name: fn_name.to_owned(),
-                        type_name: type_name.to_owned(),
-                        variant_name: variant_name.to_owned(),
-                        line: p.span.line,
+                        module: mod_name.to_owned(), file: file_path.to_owned(), fn_name: fn_name.to_owned(),
+                        type_name: type_name.to_owned(), variant_name: variant_name.to_owned(), line: p.span.line,
                     })
                 }
-                let fi: u32 = fields.len
-                while fi > 0u32 {
-                    fi = fi - 1u32
-                    stack.push(ast.field_pats[(fields.start + fi).to_u64()].pat)
-                }
-                let ai: u32 = args.len
-                while ai > 0u32 {
-                    ai = ai - 1u32
-                    stack.push(ast.id_pool[(args.start + ai).to_u64()])
-                }
-            }
+                let fi = fields.len
+                while fi > 0 { fi = fi - 1; stack.push(ast.field_pats[(fields.start + fi).to_u64()].pat) }
+                let ai = args.len
+                while ai > 0 { ai = ai - 1; stack.push(ast.id_pool[(args.start + ai).to_u64()]) }
+            },
             taut_syntax.PatKind.Record { fields, has_rest } => {
-                if has_rest && variant_name.len() == 0u64 && fields.len > 0u32 {
-                    let all_known: bool = true
-                    let matched_base: bool = false
-                    let fi: u32 = 0u32
-                    while fi < fields.len {
-                        let fp = ast.field_pats[(fields.start + fi).to_u64()]
-                        let fname = ast.idents[fp.name.to_u64()].name
-                        if field_decl_exists(base_ast, base_fields, fname) {
-                            matched_base = true
-                        }
-                        if !field_decl_exists(cur_ast, cur_fields, fname) {
-                            all_known = false
-                        }
-                        fi = fi + 1u32
+                if has_rest && variant_name.is_empty() && fields.len > 0 {
+                    let (all_known, matched_base) = (true, false)
+                    for fp in taut_typecheck.slice_of(ast.field_pats, fields) {
+                        let fname: view str = ast.idents[fp.name.to_u64()].name
+                        if field_decl_exists(base_ast, base_fields, fname) { matched_base = true }
+                        if !field_decl_exists(cur_ast, cur_fields, fname) { all_known = false }
                     }
                     if matched_base && all_known {
                         out.push(RestSiteRef {
-                            module: mod_name.to_owned(),
-                            file: file_path.to_owned(),
-                            fn_name: fn_name.to_owned(),
-                            type_name: type_name.to_owned(),
-                            variant_name: "",
-                            line: p.span.line,
+                            module: mod_name.to_owned(), file: file_path.to_owned(), fn_name: fn_name.to_owned(),
+                            type_name: type_name.to_owned(), variant_name: "", line: p.span.line,
                         })
                     }
                 }
-                let fi: u32 = fields.len
-                while fi > 0u32 {
-                    fi = fi - 1u32
-                    stack.push(ast.field_pats[(fields.start + fi).to_u64()].pat)
-                }
-            }
-            _ => {}
+                let fi = fields.len
+                while fi > 0 { fi = fi - 1; stack.push(ast.field_pats[(fields.start + fi).to_u64()].pat) }
+            },
+            _ => {},
         }
     }
 }
 
 fn scan_expr_rest_sites(
-    ast: taut_syntax.Ast,
-    mod_name: view str,
-    file_path: view str,
-    fn_name: view str,
-    expr_id: u32,
-    type_name: view str,
-    variant_name: view str,
-    base_fields: taut_syntax.SliceRange,
-    cur_fields: taut_syntax.SliceRange,
-    base_ast: taut_syntax.Ast,
-    cur_ast: taut_syntax.Ast,
-    _depth: u32,
+    ast: view taut_syntax.Ast, mod_name: view str, file_path: view str, fn_name: view str, expr_id: u32,
+    type_name: view str, variant_name: view str,
+    base_fields: taut_syntax.SliceRange, cur_fields: taut_syntax.SliceRange,
+    base_ast: view taut_syntax.Ast, cur_ast: view taut_syntax.Ast,
     mut out: Vec<RestSiteRef>,
 ) {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() {
-        return
-    }
-    let stack: Vec<u32> = Vec.new()
-    let visited: std.Set<u32> = std.Set.new()
-    stack.push(expr_id)
-    while stack.len() > 0u64 {
-        let cur: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
-        if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.exprs.len() || visited.contains(cur) {
-            continue
-        }
-        let _ = visited.insert(cur)
-        let e = ast.exprs[cur.to_u64()]
-        match e.kind {
-            taut_syntax.ExprKind.Paren { inner } => stack.push(inner),
-            taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
-                let i: u32 = elems.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    stack.push(ast.id_pool[(elems.start + i).to_u64()])
-                }
-            }
-            taut_syntax.ExprKind.StructLit { spread, fields, .. } | taut_syntax.ExprKind.RecordLit { spread, fields } => {
-                let i: u32 = fields.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    stack.push(ast.field_inits[(fields.start + i).to_u64()].value)
-                }
-                stack.push(spread)
-            }
-            taut_syntax.ExprKind.Binary { left, right, .. } | taut_syntax.ExprKind.Pipe { left, right } => {
-                stack.push(right)
-                stack.push(left)
-            }
-            taut_syntax.ExprKind.Unary { operand, .. } => stack.push(operand),
-            taut_syntax.ExprKind.Field { target, .. } | taut_syntax.ExprKind.TupleIndex { target, .. } | taut_syntax.ExprKind.Await { target } | taut_syntax.ExprKind.TryProp { target } => stack.push(target),
-            taut_syntax.ExprKind.Index { target, index } => {
-                stack.push(index)
-                stack.push(target)
-            }
-            taut_syntax.ExprKind.Fail { error } => stack.push(error),
-            taut_syntax.ExprKind.Assume { body, .. } => stack.push(body),
-            taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-                stack.push(trailing_block)
-                let i: u32 = args.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    stack.push(ast.call_args[(args.start + i).to_u64()].value)
-                }
-                stack.push(callee)
-            }
-            taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-                stack.push(tail)
-                let i: u32 = stmts.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    let st = ast.stmts[(stmts.start + i).to_u64()]
-                    match st.kind {
-                        taut_syntax.StmtKind.Let { pat, value, .. } => {
-                            scan_pat_rest_sites(ast, mod_name, file_path, fn_name, pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
-                            stack.push(value)
-                        }
-                        taut_syntax.StmtKind.Expr { expr } => {
-                            stack.push(expr)
-                        }
+    for eid in taut_typecheck.exprs_under(ast, expr_id) {
+        if eid.to_u64() >= ast.exprs.len() { continue }
+        match ast.exprs[eid.to_u64()].kind {
+            taut_syntax.ExprKind.Block { stmts, .. } => {
+                let i = stmts.len
+                while i > 0 {
+                    i = i - 1
+                    if ast.stmts[(stmts.start + i).to_u64()].kind is taut_syntax.StmtKind.Let { pat, .. } {
+                        scan_pat_rest_sites(ast, mod_name, file_path, fn_name, pat, type_name, variant_name,
+                            base_fields, cur_fields, base_ast, cur_ast, mut out)
                     }
                 }
-            }
-            taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-                stack.push(else_expr)
-                stack.push(then_blk)
-                stack.push(cond)
-            }
-            taut_syntax.ExprKind.Match { scrutinee, arms } => {
-                let i: u32 = arms.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    let arm = ast.match_arms[(arms.start + i).to_u64()]
-                    scan_pat_rest_sites(ast, mod_name, file_path, fn_name, arm.pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
-                    stack.push(arm.body)
+            },
+            taut_syntax.ExprKind.Match { arms, .. } | taut_syntax.ExprKind.TryCatch { arms, .. } => {
+                let i = arms.len
+                while i > 0 {
+                    i = i - 1
+                    let pat = ast.match_arms[(arms.start + i).to_u64()].pat
+                    scan_pat_rest_sites(ast, mod_name, file_path, fn_name, pat, type_name, variant_name,
+                        base_fields, cur_fields, base_ast, cur_ast, mut out)
                 }
-                stack.push(scrutinee)
-            }
-            taut_syntax.ExprKind.For { pat, iter, key, body } => {
-                scan_pat_rest_sites(ast, mod_name, file_path, fn_name, pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
-                stack.push(body)
-                stack.push(key)
-                stack.push(iter)
-            }
-            taut_syntax.ExprKind.TryCatch { body, arms } => {
-                let i: u32 = arms.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    let arm = ast.match_arms[(arms.start + i).to_u64()]
-                    scan_pat_rest_sites(ast, mod_name, file_path, fn_name, arm.pat, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
-                    stack.push(arm.body)
-                }
-                stack.push(body)
-            }
-            taut_syntax.ExprKind.Lambda { body, .. } => {
-                stack.push(body)
-            }
-            _ => {}
+            },
+            taut_syntax.ExprKind.For { pat, .. } => {
+                scan_pat_rest_sites(ast, mod_name, file_path, fn_name, pat, type_name, variant_name,
+                    base_fields, cur_fields, base_ast, cur_ast, mut out)
+            },
+            _ => {},
         }
     }
 }
 
 fn collect_all_rest_sites(
-    all_cur_asts: [taut_syntax.Ast],
-    all_cur_paths: [str],
-    type_name: view str,
-    variant_name: view str,
-    base_ast: taut_syntax.Ast,
-    cur_ast: taut_syntax.Ast,
-    base_fields: taut_syntax.SliceRange,
-    cur_fields: taut_syntax.SliceRange,
+    all_cur_asts: [taut_syntax.Ast], all_cur_paths: [str],
+    type_name: view str, variant_name: view str,
+    base_ast: view taut_syntax.Ast, cur_ast: view taut_syntax.Ast,
+    base_fields: taut_syntax.SliceRange, cur_fields: taut_syntax.SliceRange,
 ) -> Vec<RestSiteRef> {
     let out: Vec<RestSiteRef> = Vec.new()
-    let ai: u64 = 0u64
-    while ai < all_cur_asts.len() {
+    for ai in 0..all_cur_asts.len() {
         let mast = all_cur_asts[ai]
         let mname = mast.path_str(mast.header.name)
         let fpath: view str = if ai < all_cur_paths.len() { all_cur_paths[ai] } else { "" }
-        let di: u64 = 0u64
-        while di < mast.decls.len() {
-            match mast.decls[di] {
-                taut_syntax.TopDecl.Fn(fd) => {
-                    let fname = mast.idents[fd.name.to_u64()].name
-                    if fd.body != taut_syntax.NO_ID {
-                        scan_expr_rest_sites(mast, mname, fpath, fname, fd.body, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
-                    }
-                }
-                taut_syntax.TopDecl.View(vd) => {
-                    let vname = mast.idents[vd.name.to_u64()].name
-                    if vd.body != taut_syntax.NO_ID {
-                        scan_expr_rest_sites(mast, mname, fpath, vname, vd.body, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
-                    }
-                }
-                taut_syntax.TopDecl.Let(ld) => {
-                    let lname = mast.idents[ld.name.to_u64()].name
-                    if ld.value != taut_syntax.NO_ID {
-                        scan_expr_rest_sites(mast, mname, fpath, lname, ld.value, type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, 0u32, mut out)
-                    }
-                }
-                _ => {}
+        for d in mast.decls {
+            let (nm_id, body) = match d {
+                taut_syntax.TopDecl.Fn(fd) => (fd.name, fd.body),
+                taut_syntax.TopDecl.View(vd) => (vd.name, vd.body),
+                taut_syntax.TopDecl.Let(ld) => (ld.name, ld.value),
+                _ => continue,
             }
-            di = di + 1u64
+            if body != taut_syntax.NO_ID {
+                scan_expr_rest_sites(mast, mname, fpath, mast.idents[nm_id.to_u64()].name, body,
+                    type_name, variant_name, base_fields, cur_fields, base_ast, cur_ast, mut out)
+            }
         }
-        ai = ai + 1u64
     }
     out
 }
 
-fn find_fn_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.FnDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Fn(fd) => {
-                if ast.idents[fd.name.to_u64()].name == name { return Option.Some(fd) }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn find_struct_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.StructDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Struct(s) => {
-                if ast.idents[s.name.to_u64()].name == name { return Option.Some(s) }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn find_adt_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.AdtDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Adt(a) => {
-                if ast.idents[a.name.to_u64()].name == name { return Option.Some(a) }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn find_error_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.ErrorDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Error(e) => {
-                if ast.idents[e.name.to_u64()].name == name { return Option.Some(e) }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn find_opaque_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.OpaqueDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Opaque(op) => {
-                if ast.idents[op.name.to_u64()].name == name { return Option.Some(op) }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn find_domain_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.DomainDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Domain(d) => {
-                if ast.idents[d.name.to_u64()].name == name { return Option.Some(d) }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn find_cap_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.CapDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Cap(c) => {
-                if ast.idents[c.name.to_u64()].name == name { return Option.Some(c) }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn find_foreign_fn_decl(ast: taut_syntax.Ast, target: view str) -> Option<taut_syntax.ForeignFnDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.ForeignFn(ff) => {
-                if ast.path_str(ff.target) == target { return Option.Some(ff) }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn find_foreign_comp_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.ForeignComponentDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.ForeignComponent(fc) => {
-                if ast.idents[fc.name.to_u64()].name == name {
-                    return Option.Some(fc)
-                }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn foreign_elem_sig_str(ast: taut_syntax.Ast, fe: taut_syntax.ForeignElementDecl) -> str {
+fn foreign_elem_sig_str(ast: view taut_syntax.Ast, fe: taut_syntax.ForeignElementDecl) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str(if fe.is_pub { "pub:" } else { "priv:" })
-    b.push_str(fe.tag_name)
-    b.push_byte(123u8)
-    let i: u32 = 0u32
-    while i < fe.members.len {
-        if i > 0u32 { b.push_byte(44u8) }
+    b.push_str("${if fe.is_pub { "pub:" } else { "priv:" }}${fe.tag_name}{")
+    for i in 0..fe.members.len {
+        if i > 0 { b.push_byte(',') }
         let m = ast.foreign_elem_members[(fe.members.start + i).to_u64()]
-        b.push_u64(m.kind.to_u64())
-        b.push_byte(58u8)
-        b.push_str(m.name)
-        b.push_byte(58u8)
-        push_type_compact(mut b, ast, m.ty, 0u32)
-        i = i + 1u32
+        b.push_str("${m.kind}:${m.name}:")
+        push_type_compact(mut b, ast, m.ty, 0)
     }
-    b.push_byte(125u8)
-    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+    b.push_byte('}')
+    b.into_str_lossy()
 }
 
-fn foreign_surface_sig_str(ast: taut_syntax.Ast, fs: taut_syntax.ForeignSurfaceDecl) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str(if fs.is_pub { "pub:" } else { "priv:" })
-    push_type_compact(mut b, ast, fs.snapshot_ty, 0u32)
-    b.push_byte(59u8)
-    push_type_compact(mut b, ast, fs.msg_ty, 0u32)
-    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+fn foreign_surface_sig_str(ast: view taut_syntax.Ast, fs: taut_syntax.ForeignSurfaceDecl) -> str {
+    "${if fs.is_pub { "pub:" } else { "priv:" }}${type_compact_str(ast, fs.snapshot_ty)};${type_compact_str(ast, fs.msg_ty)}"
 }
 
-fn find_view_decl(ast: taut_syntax.Ast, name: view str) -> Option<taut_syntax.ViewDecl> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.View(vd) => {
-                if ast.idents[vd.name.to_u64()].name == name {
-                    return Option.Some(vd)
-                }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn ad_opt_expr_sig(ast: taut_syntax.Ast, eid: u32) -> str {
+fn ad_opt_expr_sig(ast: view taut_syntax.Ast, eid: u32) -> str {
     if eid == taut_syntax.NO_ID { "" } else { hash_view_body_sha256(ast, eid) }
 }
 
-fn is_html_mod_expr(ast: taut_syntax.Ast, expr_id: u32) -> bool {
-    let tid = unwrap_paren(ast, expr_id)
-    if tid == taut_syntax.NO_ID || tid.to_u64() >= ast.exprs.len() {
-        return false
-    }
-    match ast.exprs[tid.to_u64()].kind {
-        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "Html",
-        taut_syntax.ExprKind.PathExpr { path } => last_path_seg(ast, path) == "Html",
-        _ => false,
-    }
-}
-
-fn scan_has_html_trusted(ast: taut_syntax.Ast, expr_id: u32, _depth: u32) -> bool {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() {
-        return false
-    }
-    let stack: Vec<u32> = Vec.new()
-    let visited: std.Set<u32> = std.Set.new()
-    stack.push(expr_id)
-    while stack.len() > 0u64 {
-        let cur: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
-        if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.exprs.len() || visited.contains(cur) {
-            continue
-        }
-        let _ = visited.insert(cur)
-        let e = ast.exprs[cur.to_u64()]
-        match e.kind {
+fn scan_has_html_trusted(ast: view taut_syntax.Ast, expr_id: u32) -> bool {
+    for eid in taut_typecheck.exprs_under(ast, expr_id) {
+        if eid.to_u64() >= ast.exprs.len() { continue }
+        match ast.exprs[eid.to_u64()].kind {
             taut_syntax.ExprKind.PathExpr { path } => {
                 let p = ast.path_str(path)
                 if p == "Html.trusted" || p.ends_with(".Html.trusted") { return true }
-            }
-            taut_syntax.ExprKind.Field { target, field } => {
-                if ast.idents[field.to_u64()].name == "trusted" && is_html_mod_expr(ast, target) {
-                    return true
-                }
-                stack.push(target)
-            }
-            taut_syntax.ExprKind.Paren { inner } => stack.push(inner),
-            taut_syntax.ExprKind.Unary { operand, .. } => stack.push(operand),
-            taut_syntax.ExprKind.Binary { left, right, .. } | taut_syntax.ExprKind.Pipe { left, right } => {
-                stack.push(right)
-                stack.push(left)
-            }
-            taut_syntax.ExprKind.TupleIndex { target, .. } | taut_syntax.ExprKind.Await { target } | taut_syntax.ExprKind.TryProp { target } => stack.push(target),
-            taut_syntax.ExprKind.Index { target, index } => {
-                stack.push(index)
-                stack.push(target)
-            }
-            taut_syntax.ExprKind.Fail { error } => stack.push(error),
-            taut_syntax.ExprKind.Assume { body, .. } => stack.push(body),
-            taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-                stack.push(trailing_block)
-                let i: u32 = 0u32
-                while i < args.len {
-                    stack.push(ast.call_args[(args.start + i).to_u64()].value)
-                    i = i + 1u32
-                }
-                stack.push(callee)
-            }
-            taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-                stack.push(tail)
-                let i: u32 = 0u32
-                while i < stmts.len {
-                    match ast.stmts[(stmts.start + i).to_u64()].kind {
-                        taut_syntax.StmtKind.Let { value, .. } => stack.push(value),
-                        taut_syntax.StmtKind.Expr { expr } => stack.push(expr),
+            },
+            taut_syntax.ExprKind.Field { target, field } => if ast.idents[field.to_u64()].name == "trusted" {
+                let tid = unwrap_paren(ast, target)
+                if tid != taut_syntax.NO_ID && tid.to_u64() < ast.exprs.len() {
+                    let is_html = match ast.exprs[tid.to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "Html",
+                        taut_syntax.ExprKind.PathExpr { path } => last_path_seg(ast, path) == "Html",
+                        _ => false,
                     }
-                    i = i + 1u32
+                    if is_html { return true }
                 }
-            }
-            taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-                stack.push(else_expr)
-                stack.push(then_blk)
-                stack.push(cond)
-            }
-            taut_syntax.ExprKind.Match { scrutinee, arms } => {
-                let i: u32 = 0u32
-                while i < arms.len {
-                    stack.push(ast.match_arms[(arms.start + i).to_u64()].body)
-                    i = i + 1u32
-                }
-                stack.push(scrutinee)
-            }
-            taut_syntax.ExprKind.TryCatch { body, arms } => {
-                let i: u32 = 0u32
-                while i < arms.len {
-                    stack.push(ast.match_arms[(arms.start + i).to_u64()].body)
-                    i = i + 1u32
-                }
-                stack.push(body)
-            }
-            taut_syntax.ExprKind.Lambda { body, .. } => stack.push(body),
-            taut_syntax.ExprKind.For { iter, key, body, .. } => {
-                stack.push(body)
-                stack.push(key)
-                stack.push(iter)
-            }
-            taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
-                let i: u32 = 0u32
-                while i < elems.len {
-                    stack.push(ast.id_pool[(elems.start + i).to_u64()])
-                    i = i + 1u32
-                }
-            }
-            taut_syntax.ExprKind.StructLit { spread, fields, .. } | taut_syntax.ExprKind.RecordLit { spread, fields } => {
-                stack.push(spread)
-                let i: u32 = 0u32
-                while i < fields.len {
-                    stack.push(ast.field_inits[(fields.start + i).to_u64()].value)
-                    i = i + 1u32
-                }
-            }
-            _ => {}
+            },
+            _ => {},
         }
     }
     false
 }
 
-fn view_labels_has(ast: taut_syntax.Ast, labels: taut_syntax.SliceRange, target: view str) -> bool {
-    let i: u32 = 0u32
-    while i < labels.len {
-        let iid = ast.id_pool[(labels.start + i).to_u64()]
-        if iid.to_u64() < ast.idents.len() && ast.idents[iid.to_u64()].name == target {
-            return true
-        }
-        i = i + 1u32
+fn view_labels_has(ast: view taut_syntax.Ast, labels: taut_syntax.SliceRange, target: view str) -> bool {
+    for iid in taut_typecheck.slice_of(ast.id_pool, labels) {
+        if iid.to_u64() < ast.idents.len() && ast.idents[iid.to_u64()].name == target { return true }
     }
     false
 }
 
-fn find_foreign_npm(ast: taut_syntax.Ast, pkg: view str, binding: view str) -> bool {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.ForeignNpm(fnm) => {
-                if fnm.pkg_name == pkg && ast.idents[fnm.binding.to_u64()].name == binding {
-                    return true
-                }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    false
-}
-
-fn domain_contract_str(ast: taut_syntax.Ast, d: taut_syntax.DomainDecl) -> str {
+fn domain_contract_str(ast: view taut_syntax.Ast, d: taut_syntax.DomainDecl) -> str {
     let out = std.bytes.Bytes.new()
     if d.has_range {
         out.push_str("in ")
-        push_expr_compact(mut out, ast, d.range_min, 0u32)
+        push_expr_compact(mut out, ast, d.range_min, 0)
         out.push_str("..=")
-        push_expr_compact(mut out, ast, d.range_max, 0u32)
+        push_expr_compact(mut out, ast, d.range_max, 0)
     }
-    let i: u32 = 0u32
-    while i < d.invariants.len {
-        out.push_str(" inv:")
-        push_expr_compact(mut out, ast, ast.id_pool[(d.invariants.start + i).to_u64()], 0u32)
-        i = i + 1u32
-    }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    push_invariants_compact(mut out, ast, d.invariants)
+    out.into_str_lossy()
 }
 
-fn invariants_str(ast: taut_syntax.Ast, invs: taut_syntax.SliceRange) -> str {
+fn invariants_str(ast: view taut_syntax.Ast, invs: taut_syntax.SliceRange) -> str {
     let out = std.bytes.Bytes.new()
-    let i: u32 = 0u32
-    while i < invs.len {
-        if i > 0u32 { out.push_str(";") }
-        push_expr_compact(mut out, ast, ast.id_pool[(invs.start + i).to_u64()], 0u32)
-        i = i + 1u32
+    for i in 0..invs.len {
+        if i > 0 { out.push_byte(';') }
+        push_expr_compact(mut out, ast, ast.id_pool[(invs.start + i).to_u64()], 0)
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    out.into_str_lossy()
 }
 
-fn fields_compact_str(ast: taut_syntax.Ast, fields: taut_syntax.SliceRange) -> str {
+fn fields_compact_str(ast: view taut_syntax.Ast, fields: taut_syntax.SliceRange) -> str {
     let out = std.bytes.Bytes.new()
-    let i: u32 = 0u32
-    while i < fields.len {
-        if i > 0u32 { out.push_byte(44u8) }
+    for i in 0..fields.len {
+        if i > 0 { out.push_byte(',') }
         let f = ast.field_decls[(fields.start + i).to_u64()]
-        out.push_str(ast.idents[f.name.to_u64()].name)
-        out.push_byte(58u8)
-        push_type_compact(mut out, ast, f.ty, 0u32)
-        i = i + 1u32
+        out.push_str("${ast.idents[f.name.to_u64()].name}:")
+        push_type_compact(mut out, ast, f.ty, 0)
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    out.into_str_lossy()
 }
 
-fn variants_compact_str(ast: taut_syntax.Ast, vars: taut_syntax.SliceRange) -> str {
+fn variants_compact_str(ast: view taut_syntax.Ast, vars: taut_syntax.SliceRange) -> str {
     let out = std.bytes.Bytes.new()
-    let i: u32 = 0u32
-    while i < vars.len {
-        let v = ast.variants[(vars.start + i).to_u64()]
-        out.push_byte(124u8)
-        out.push_str(ast.idents[v.name.to_u64()].name)
-        if v.is_tuple {
-            out.push_byte(40u8)
-            let ti: u32 = 0u32
-            while ti < v.tuple_types.len {
-                if ti > 0u32 { out.push_byte(44u8) }
-                push_type_compact(mut out, ast, ast.id_pool[(v.tuple_types.start + ti).to_u64()], 0u32)
-                ti = ti + 1u32
-            }
-            out.push_byte(41u8)
-        } else if v.is_record {
-            out.push_byte(123u8)
-            out.push_str(fields_compact_str(ast, v.record_fields))
-            out.push_byte(125u8)
-        }
-        i = i + 1u32
-    }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    push_variants_compact(mut out, ast, vars)
+    out.into_str_lossy()
 }
 
-fn collect_type_refs_rec(ast: taut_syntax.Ast, ty_id: u32, _depth: u32, mut out: Vec<str>) {
-    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() {
-        return
-    }
-    let stack: Vec<u32> = Vec.new()
-    let visited: std.Set<u32> = std.Set.new()
-    stack.push(ty_id)
-    while stack.len() > 0u64 {
-        let cur: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
-        if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.types.len() || visited.contains(cur) {
-            continue
-        }
-        let _ = visited.insert(cur)
+fn collect_type_refs(ast: view taut_syntax.Ast, ty_id: u32, mut out: Vec<str>) {
+    for cur in taut_typecheck.types_under(ast, ty_id) {
+        if cur.to_u64() >= ast.types.len() { continue }
         match ast.types[cur.to_u64()].kind {
-            taut_syntax.TypeKind.Named { path, args } => {
+            taut_syntax.TypeKind.Named { path, .. } => {
                 let nm = last_path_seg(ast, path)
-                if nm.len() > 0u64 {
-                    out.push(nm.to_owned())
+                if !nm.is_empty() { out.push(nm.to_owned()) }
+            },
+            taut_syntax.TypeKind.FnTy { fails, .. } => {
+                for fid in taut_typecheck.slice_of(ast.id_pool, fails) {
+                    let fnm = last_path_seg(ast, fid)
+                    if !fnm.is_empty() { out.push(fnm.to_owned()) }
                 }
-                let i: u32 = args.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    let a = ast.type_args[(args.start + i).to_u64()]
-                    if !a.is_int {
-                        stack.push(a.ty)
-                    }
-                }
-            }
-            taut_syntax.TypeKind.Tuple { elems } => {
-                let i: u32 = elems.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    stack.push(ast.id_pool[(elems.start + i).to_u64()])
-                }
-            }
-            taut_syntax.TypeKind.Record { fields } => {
-                let i: u32 = fields.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    stack.push(ast.field_decls[(fields.start + i).to_u64()].ty)
-                }
-            }
-            taut_syntax.TypeKind.FnTy { params, ret, fails, .. } => {
-                let fi: u32 = 0u32
-                while fi < fails.len {
-                    let fnm = last_path_seg(ast, ast.id_pool[(fails.start + fi).to_u64()])
-                    if fnm.len() > 0u64 { out.push(fnm.to_owned()) }
-                    fi = fi + 1u32
-                }
-                stack.push(ret)
-                let i: u32 = params.len
-                while i > 0u32 {
-                    i = i - 1u32
-                    stack.push(ast.id_pool[(params.start + i).to_u64()])
-                }
-            }
-            _ => {}
+            },
+            _ => {},
         }
     }
 }
 
-fn collect_remote_referenced_types(ast: taut_syntax.Ast) -> Vec<str> {
+fn collect_variant_type_refs(ast: view taut_syntax.Ast, vars: taut_syntax.SliceRange, mut work: Vec<str>) {
+    for v in taut_typecheck.slice_of(ast.variants, vars) {
+        if v.is_tuple {
+            for tid in taut_typecheck.slice_of(ast.id_pool, v.tuple_types) { collect_type_refs(ast, tid, mut work) }
+        } else if v.is_record {
+            for f in taut_typecheck.slice_of(ast.field_decls, v.record_fields) { collect_type_refs(ast, f.ty, mut work) }
+        }
+    }
+}
+
+fn collect_remote_referenced_types(ast: view taut_syntax.Ast) -> Vec<str> {
     let work: Vec<str> = Vec.new()
-    let di: u64 = 0u64
-    while di < ast.decls.len() {
-        match ast.decls[di] {
-            taut_syntax.TopDecl.Fn(fd) => {
-                if fd.modifier is taut_syntax.FnModifier.Remote {
-                    let pi: u32 = 0u32
-                    while pi < fd.params.len {
-                        collect_type_refs_rec(ast, ast.fn_params[(fd.params.start + pi).to_u64()].ty, 0u32, mut work)
-                        pi = pi + 1u32
-                    }
-                    collect_type_refs_rec(ast, fd.ret_type, 0u32, mut work)
-                    if fd.fails_set {
-                        let fi: u32 = 0u32
-                        while fi < fd.fails.len {
-                            let fnm = last_path_seg(ast, ast.id_pool[(fd.fails.start + fi).to_u64()])
-                            if fnm.len() > 0u64 { work.push(fnm.to_owned()) }
-                            fi = fi + 1u32
-                        }
-                    }
+    for d in ast.decls {
+        if d is taut_syntax.TopDecl.Fn(fd) && fd.modifier is taut_syntax.FnModifier.Remote {
+            for p in taut_typecheck.slice_of(ast.fn_params, fd.params) { collect_type_refs(ast, p.ty, mut work) }
+            collect_type_refs(ast, fd.ret_type, mut work)
+            if fd.fails_set {
+                for fid in taut_typecheck.slice_of(ast.id_pool, fd.fails) {
+                    let fnm = last_path_seg(ast, fid)
+                    if !fnm.is_empty() { work.push(fnm.to_owned()) }
                 }
             }
-            _ => {}
         }
-        di = di + 1u64
     }
     let seen: Vec<str> = Vec.new()
-    let wi: u64 = 0u64
+    let wi: u64 = 0
     while wi < work.len() {
         let nm = work[wi].clone()
-        if str_vec_contains(seen.view_of(), nm) {
-            wi = wi + 1u64
-            continue
-        }
+        wi = wi + 1
+        if (seen.any { x => x == nm }) { continue }
         seen.push(nm.clone())
-        let dj: u64 = 0u64
-        while dj < ast.decls.len() {
-            match ast.decls[dj] {
-                taut_syntax.TopDecl.Struct(sd) => {
-                    if ast.idents[sd.name.to_u64()].name == nm {
-                        let fi: u32 = 0u32
-                        while fi < sd.fields.len {
-                            collect_type_refs_rec(ast, ast.field_decls[(sd.fields.start + fi).to_u64()].ty, 0u32, mut work)
-                            fi = fi + 1u32
-                        }
-                    }
-                }
-                taut_syntax.TopDecl.Domain(dd) => {
-                    if ast.idents[dd.name.to_u64()].name == nm {
-                        collect_type_refs_rec(ast, dd.base_type, 0u32, mut work)
-                    }
-                }
-                taut_syntax.TopDecl.Adt(ad) => {
-                    if ast.idents[ad.name.to_u64()].name == nm {
-                        let vi: u32 = 0u32
-                        while vi < ad.variants.len {
-                            let v = ast.variants[(ad.variants.start + vi).to_u64()]
-                            if v.is_tuple {
-                                let ti: u32 = 0u32
-                                while ti < v.tuple_types.len {
-                                    collect_type_refs_rec(ast, ast.id_pool[(v.tuple_types.start + ti).to_u64()], 0u32, mut work)
-                                    ti = ti + 1u32
-                                }
-                            } else if v.is_record {
-                                let fi: u32 = 0u32
-                                while fi < v.record_fields.len {
-                                    collect_type_refs_rec(ast, ast.field_decls[(v.record_fields.start + fi).to_u64()].ty, 0u32, mut work)
-                                    fi = fi + 1u32
-                                }
-                            }
-                            vi = vi + 1u32
-                        }
-                    }
-                }
-                taut_syntax.TopDecl.Error(ed) => {
-                    if ast.idents[ed.name.to_u64()].name == nm {
-                        let vi: u32 = 0u32
-                        while vi < ed.variants.len {
-                            let v = ast.variants[(ed.variants.start + vi).to_u64()]
-                            if v.is_tuple {
-                                let ti: u32 = 0u32
-                                while ti < v.tuple_types.len {
-                                    collect_type_refs_rec(ast, ast.id_pool[(v.tuple_types.start + ti).to_u64()], 0u32, mut work)
-                                    ti = ti + 1u32
-                                }
-                            } else if v.is_record {
-                                let fi: u32 = 0u32
-                                while fi < v.record_fields.len {
-                                    collect_type_refs_rec(ast, ast.field_decls[(v.record_fields.start + fi).to_u64()].ty, 0u32, mut work)
-                                    fi = fi + 1u32
-                                }
-                            }
-                            vi = vi + 1u32
-                        }
-                    }
-                }
-                _ => {}
+        for d in ast.decls {
+            match d {
+                taut_syntax.TopDecl.Struct(sd) => if ast.idents[sd.name.to_u64()].name == nm {
+                    for f in taut_typecheck.slice_of(ast.field_decls, sd.fields) { collect_type_refs(ast, f.ty, mut work) }
+                },
+                taut_syntax.TopDecl.Domain(dd) => if ast.idents[dd.name.to_u64()].name == nm {
+                    collect_type_refs(ast, dd.base_type, mut work)
+                },
+                taut_syntax.TopDecl.Adt(ad) => if ast.idents[ad.name.to_u64()].name == nm {
+                    collect_variant_type_refs(ast, ad.variants, mut work)
+                },
+                taut_syntax.TopDecl.Error(ed) => if ast.idents[ed.name.to_u64()].name == nm {
+                    collect_variant_type_refs(ast, ed.variants, mut work)
+                },
+                _ => {},
             }
-            dj = dj + 1u64
         }
-        wi = wi + 1u64
     }
     seen
 }
 
-fn collect_both_remote_refs(base_ast: taut_syntax.Ast, cur_ast: taut_syntax.Ast) -> Vec<str> {
-    let out = collect_remote_referenced_types(base_ast)
-    let cur_refs = collect_remote_referenced_types(cur_ast)
-    let i: u64 = 0u64
-    while i < cur_refs.len() {
-        if !str_vec_contains(out.view_of(), cur_refs[i]) {
-            out.push(cur_refs[i].clone())
+fn diff_record_variants(
+    mod_name: view str, type_name: view str, cur_file: view str, decl_line: u32,
+    prefix: view str, kind_label: view str,
+    base_ast: view taut_syntax.Ast, cur_ast: view taut_syntax.Ast,
+    base_vars: taut_syntax.SliceRange, cur_vars: taut_syntax.SliceRange,
+    all_cur_asts: [taut_syntax.Ast], all_cur_paths: [str],
+    remote_refs: [str], mut findings: Vec<AuditFinding>,
+) {
+    for cv in taut_typecheck.slice_of(cur_ast.variants, cur_vars) {
+        if !cv.is_record { continue }
+        let vname: view str = cur_ast.idents[cv.name.to_u64()].name
+        for bv in taut_typecheck.slice_of(base_ast.variants, base_vars) {
+            if !bv.is_record || base_ast.idents[bv.name.to_u64()].name != vname { continue }
+            let gained = false
+            for f in taut_typecheck.slice_of(cur_ast.field_decls, cv.record_fields) {
+                if !field_decl_exists(base_ast, bv.record_fields, cur_ast.idents[f.name.to_u64()].name) { gained = true }
+            }
+            if gained {
+                findings.push(finding("SignatureChanged", mod_name, type_name, cur_file, cv.span.line,
+                    "${prefix}${vname} added required field(s)"))
+                let sites = collect_all_rest_sites(all_cur_asts, all_cur_paths, type_name, vname,
+                    base_ast, cur_ast, bv.record_fields, cv.record_fields)
+                if !sites.is_empty() {
+                    let f = finding("RestPatternAffected", mod_name, type_name, cur_file, cv.span.line,
+                        "${prefix}${vname} gained field(s) matched by `{ .. }` rest pattern")
+                    findings.push(AuditFinding { rest_sites: sites, ..f })
+                }
+            }
         }
-        i = i + 1u64
     }
-    out
+    if (remote_refs.any { x => x == type_name }) && variants_compact_str(base_ast, base_vars) != variants_compact_str(cur_ast, cur_vars) {
+        findings.push(finding("RemoteSurfaceChanged", mod_name, type_name, cur_file, decl_line, "${kind_label} referenced by remote fn changed"))
+    }
+}
+
+fn find_fn_decl(ast: view taut_syntax.Ast, name: view str) -> Option<taut_syntax.FnDecl> {
+    for d in ast.decls { if d is taut_syntax.TopDecl.Fn(fd) && ast.idents[fd.name.to_u64()].name == name { return .Some(fd) } }
+    .None
+}
+
+fn find_view_decl(ast: view taut_syntax.Ast, name: view str) -> Option<taut_syntax.ViewDecl> {
+    for d in ast.decls { if d is taut_syntax.TopDecl.View(vd) && ast.idents[vd.name.to_u64()].name == name { return .Some(vd) } }
+    .None
 }
 
 pub fn diff_module_asts(
-    base_ast: taut_syntax.Ast,
-    cur_ast: taut_syntax.Ast,
-    all_cur_asts: [taut_syntax.Ast],
-    all_cur_paths: [str],
+    base_ast: view taut_syntax.Ast, cur_ast: view taut_syntax.Ast,
+    all_cur_asts: [taut_syntax.Ast], all_cur_paths: [str],
 ) -> Vec<AuditFinding> {
     let mod_name = cur_ast.path_str(cur_ast.header.name)
     let cur_file: str = ""
-    let pi: u64 = 0u64
-    while pi < all_cur_asts.len() {
+    for pi in 0..all_cur_asts.len() {
         if all_cur_asts[pi].path_str(all_cur_asts[pi].header.name) == mod_name && pi < all_cur_paths.len() {
             cur_file = all_cur_paths[pi].clone()
             break
         }
-        pi = pi + 1u64
     }
-
     let findings: Vec<AuditFinding> = Vec.new()
-    let remote_refs = collect_both_remote_refs(base_ast, cur_ast)
+    let remote_refs = collect_remote_referenced_types(base_ast)
+    for r in collect_remote_referenced_types(cur_ast) { push_str_dedup(mut remote_refs, r) }
 
-    // 2. Module realm widening / exposure (e.g., server -> shared/client, client -> shared).
-    let base_realm = taut_core.effective_realm_of(base_ast.header)
-    let cur_realm = taut_core.effective_realm_of(cur_ast.header)
+    // Module realm widening / exposure
+    let (base_realm, cur_realm) = (taut_core.effective_realm_of(base_ast.header), taut_core.effective_realm_of(cur_ast.header))
     if realm_rank(cur_realm) > realm_rank(base_realm) || cur_realm.as_str() != base_realm.as_str() {
-        let d = std.bytes.Bytes.new()
-        d.push_str(base_realm.as_str())
-        d.push_str(" -> ")
-        d.push_str(cur_realm.as_str())
-        let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
+        let detail = "${base_realm.as_str()} -> ${cur_realm.as_str()}"
         if realm_rank(cur_realm) > realm_rank(base_realm) {
-            findings.push(make_finding("RealmWidened", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
+            findings.push(finding("RealmWidened", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
         }
-        findings.push(make_finding("RealmExposure", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
+        findings.push(finding("RealmExposure", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
     }
 
-    // 3. Scan declarations in cur_ast against base_ast.
-    let di: u64 = 0u64
-    while di < cur_ast.decls.len() {
-        match cur_ast.decls[di] {
+    // Scan cur_ast declarations against base_ast
+    for decl in cur_ast.decls {
+        match decl {
             taut_syntax.TopDecl.Cap(cc) => {
-                let cname = cur_ast.idents[cc.name.to_u64()].name
-                match find_cap_decl(base_ast, cname) {
-                    .Some(bc) => {
-                        let added_bits = cc.realm_mask & (bc.realm_mask ^ 0xffu8)
-                        if added_bits != 0u8 {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str(taut_syntax.Realm.mask_str(bc.realm_mask))
-                            d.push_str(" -> ")
-                            d.push_str(taut_syntax.Realm.mask_str(cc.realm_mask))
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("RealmWidened", mod_name, cname, cur_file, cc.span.line, detail))
+                let cname: view str = cur_ast.idents[cc.name.to_u64()].name
+                for bd in base_ast.decls {
+                    if bd is taut_syntax.TopDecl.Cap(bc) && base_ast.idents[bc.name.to_u64()].name == cname {
+                        if (cc.realm_mask & (bc.realm_mask ^ 0xff)) != 0 {
+                            let detail = "${taut_syntax.Realm.mask_str(bc.realm_mask)} -> ${taut_syntax.Realm.mask_str(cc.realm_mask)}"
+                            findings.push(finding("RealmWidened", mod_name, cname, cur_file, cc.span.line, detail))
                         }
+                        break
                     }
-                    .None => {}
                 }
-            }
+            },
             taut_syntax.TopDecl.ForeignNpm(cnm) => {
-                let bname = cur_ast.idents[cnm.binding.to_u64()].name
-                if !find_foreign_npm(base_ast, cnm.pkg_name, bname) {
-                    let d = std.bytes.Bytes.new()
-                    d.push_str("added foreign npm ")
-                    d.push_str(cnm.pkg_name)
-                    let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                    findings.push(make_finding("ExposureIncreased", mod_name, bname, cur_file, cnm.span.line, detail))
+                let bname: view str = cur_ast.idents[cnm.binding.to_u64()].name
+                let existed = base_ast.decls.any { x =>
+                    x is taut_syntax.TopDecl.ForeignNpm(fnm) && fnm.pkg_name == cnm.pkg_name && base_ast.idents[fnm.binding.to_u64()].name == bname
                 }
-            }
+                if !existed {
+                    findings.push(finding("ExposureIncreased", mod_name, bname, cur_file, cnm.span.line, "added foreign npm ${cnm.pkg_name}"))
+                }
+            },
             taut_syntax.TopDecl.ForeignFn(cff) => {
                 let target = cur_ast.path_str(cff.target)
-                match find_foreign_fn_decl(base_ast, target) {
-                    .None => {
-                        findings.push(make_finding("ExposureIncreased", mod_name, target, cur_file, cff.span.line, "added foreign fn"))
-                    }
+                let base_ff: Option<taut_syntax.ForeignFnDecl> = .None
+                for bd in base_ast.decls {
+                    if bd is taut_syntax.TopDecl.ForeignFn(bff) && base_ast.path_str(bff.target) == target { base_ff = .Some(bff); break }
+                }
+                match base_ff {
+                    .None => findings.push(finding("ExposureIncreased", mod_name, target, cur_file, cff.span.line, "added foreign fn")),
                     .Some(bff) => {
-                        let be = extract_foreign_fn_entry(base_ast, bff)
-                        let ce = extract_foreign_fn_entry(cur_ast, cff)
-                        if (be.idempotent == "false" || be.idempotent == "") && ce.idempotent == "true" {
-                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "idempotent: false -> true"))
+                        let (be, ce) = (extract_foreign_fn_entry(base_ast, bff), extract_foreign_fn_entry(cur_ast, cff))
+                        if (be.idempotent == "false" || be.idempotent.is_empty()) && ce.idempotent == "true" {
+                            findings.push(finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "idempotent: false -> true"))
                         }
                         if (be.access == "write" || be.access == "readwrite") && (ce.access == "read" || ce.access == "readonly") {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str("access: ")
-                            d.push_str(be.access)
-                            d.push_str(" -> ")
-                            d.push_str(ce.access)
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, detail))
+                            findings.push(finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "access: ${be.access} -> ${ce.access}"))
                         }
-                        if be.encode != ce.encode && (be.encode == "strict" || be.encode.len() > 0u64) {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str("encode: ")
-                            d.push_str(be.encode)
-                            d.push_str(" -> ")
-                            d.push_str(ce.encode)
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, detail))
+                        if be.encode != ce.encode && !be.encode.is_empty() {
+                            findings.push(finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "encode: ${be.encode} -> ${ce.encode}"))
                         }
-                        if be.decode != ce.decode && (be.decode == "strict" || be.decode.len() > 0u64) {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str("decode: ")
-                            d.push_str(be.decode)
-                            d.push_str(" -> ")
-                            d.push_str(ce.decode)
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, detail))
+                        if be.decode != ce.decode && !be.decode.is_empty() {
+                            findings.push(finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "decode: ${be.decode} -> ${ce.decode}"))
                         }
-                        if be.cancel != ce.cancel && be.cancel.len() > 0u64 {
-                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "cancel clause changed"))
+                        if be.cancel != ce.cancel && !be.cancel.is_empty() {
+                            findings.push(finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "cancel clause changed"))
                         }
-                        if be.timeout != ce.timeout && be.timeout.len() > 0u64 {
-                            match parse_leading_u64(be.timeout) {
-                                .Some(bt) => match parse_leading_u64(ce.timeout) {
-                                    .Some(ct) => {
-                                        if ct > bt {
-                                            findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "timeout widened"))
-                                        }
-                                    }
-                                    .None => findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "timeout changed")),
-                                },
-                                .None => {}
+                        if be.timeout != ce.timeout && !be.timeout.is_empty() {
+                            if parse_leading_u64(be.timeout) is .Some(bt) {
+                                match parse_leading_u64(ce.timeout) {
+                                    .Some(ct) => if ct > bt {
+                                        findings.push(finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "timeout widened"))
+                                    },
+                                    .None => findings.push(finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "timeout changed")),
+                                }
                             }
                         }
-                        let ui: u64 = 0u64
-                        while ui < be.uses.len() {
-                            if !str_vec_contains(ce.uses.view_of(), be.uses[ui]) {
-                                let d = std.bytes.Bytes.new()
-                                d.push_str("dropped capability from uses: ")
-                                d.push_str(be.uses[ui])
-                                let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                                findings.push(make_finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, detail))
+                        for u in be.uses {
+                            if !(ce.uses.any { x => x == u }) {
+                                findings.push(finding("TrustIncreased", mod_name, target, cur_file, cff.span.line, "dropped capability from uses: ${u}"))
                             }
-                            ui = ui + 1u64
                         }
+                    },
+                }
+            },
+            taut_syntax.TopDecl.ForeignComponent(cfc) => {
+                let fcname: view str = cur_ast.idents[cfc.name.to_u64()].name
+                let base_fc: Option<taut_syntax.ForeignComponentDecl> = .None
+                for bd in base_ast.decls {
+                    if bd is taut_syntax.TopDecl.ForeignComponent(bfc) && base_ast.idents[bfc.name.to_u64()].name == fcname {
+                        base_fc = .Some(bfc); break
                     }
                 }
-            }
-            taut_syntax.TopDecl.ForeignComponent(cfc) => {
-                let fcname = cur_ast.idents[cfc.name.to_u64()].name
-                match find_foreign_comp_decl(base_ast, fcname) {
-                    .None => {
-                        findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "added foreign component"))
-                    }
+                match base_fc {
+                    .None => findings.push(finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "added foreign component")),
                     .Some(bfc) => {
-                        let be = extract_foreign_component_entry(base_ast, bfc)
-                        let ce = extract_foreign_component_entry(cur_ast, cfc)
-                        if be.params != ce.params {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component params changed"))
-                        }
-                        if be.ret_type != ce.ret_type {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component ret_type changed"))
-                        }
-                        if be.from != ce.from {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component from changed"))
-                        }
-                        if be.props != ce.props {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component props changed"))
-                        }
-                        if be.events != ce.events {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component events changed"))
-                        }
-                        if be.content != ce.content {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component content changed"))
-                        }
-                        if be.memo != ce.memo {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component memo changed"))
-                        }
-                        if be.ssr != ce.ssr {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component ssr changed"))
-                        }
-                        if be.trusted != ce.trusted {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component trusted changed"))
+                        let (be, ce) = (extract_foreign_component_entry(base_ast, bfc), extract_foreign_component_entry(cur_ast, cfc))
+                        let pairs: [(str, bool)] = [
+                            ("params", be.params != ce.params), ("ret_type", be.ret_type != ce.ret_type),
+                            ("from", be.from != ce.from), ("props", be.props != ce.props),
+                            ("events", be.events != ce.events), ("content", be.content != ce.content),
+                            ("memo", be.memo != ce.memo), ("ssr", be.ssr != ce.ssr), ("trusted", be.trusted != ce.trusted),
+                        ]
+                        for (field_nm, changed) in pairs {
+                            if changed {
+                                findings.push(finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line,
+                                    "foreign component ${field_nm} changed"))
+                            }
                         }
                         if be.retains != ce.retains && ce.retains == "true" {
-                            findings.push(make_finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line, "foreign component retains: false -> true"))
+                            findings.push(finding("TrustIncreased", mod_name, fcname, cur_file, cfc.span.line,
+                                "foreign component retains: false -> true"))
                         }
-                    }
+                    },
                 }
-            }
+            },
             taut_syntax.TopDecl.View(cvd) => {
-                let vname = cur_ast.idents[cvd.name.to_u64()].name
-                let cur_trusted = scan_has_html_trusted(cur_ast, cvd.body, 0u32)
+                let vname: view str = cur_ast.idents[cvd.name.to_u64()].name
+                let cur_trusted = scan_has_html_trusted(cur_ast, cvd.body)
                 match find_view_decl(base_ast, vname) {
                     .None => {
                         if cvd.is_pub {
-                            findings.push(make_finding("ViewBehaviorChanged", mod_name, vname, cur_file, cvd.span.line, "added pub view"))
-                            findings.push(make_finding("ExposureIncreased", mod_name, vname, cur_file, cvd.span.line, "added pub view"))
+                            findings.push(finding("ViewBehaviorChanged", mod_name, vname, cur_file, cvd.span.line, "added pub view"))
+                            findings.push(finding("ExposureIncreased", mod_name, vname, cur_file, cvd.span.line, "added pub view"))
                         }
                         if cur_trusted {
-                            findings.push(make_finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, "added view using Html.trusted"))
+                            findings.push(finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, "added view using Html.trusted"))
                         }
-                    }
+                    },
                     .Some(bvd) => {
-                        let base_trusted = scan_has_html_trusted(base_ast, bvd.body, 0u32)
-                        if !base_trusted && cur_trusted {
-                            findings.push(make_finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, "added Html.trusted in view"))
+                        if !scan_has_html_trusted(base_ast, bvd.body) && cur_trusted {
+                            findings.push(finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, "added Html.trusted in view"))
                         }
                         if bvd.is_pub != cvd.is_pub {
                             let kind = if cvd.is_pub { "ExposureIncreased" } else { "SignatureChanged" }
-                            findings.push(make_finding(kind, mod_name, vname, cur_file, cvd.span.line, "view visibility changed"))
+                            findings.push(finding(kind, mod_name, vname, cur_file, cvd.span.line, "view visibility changed"))
                         }
                         if cvd.is_pub && (params_text(base_ast, bvd.params) != params_text(cur_ast, cvd.params)
-                            || type_text(base_ast, bvd.ret_type) != type_text(cur_ast, cvd.ret_type)) {
-                            findings.push(make_finding("SignatureChanged", mod_name, vname, cur_file, cvd.span.line, "view parameters or message type changed"))
+                            || type_text(base_ast, bvd.ret_type) != type_text(cur_ast, cvd.ret_type))
+                        {
+                            findings.push(finding("SignatureChanged", mod_name, vname, cur_file, cvd.span.line,
+                                "view parameters or message type changed"))
                         }
-                        let content_changed: bool = false
-                        let widened: bool = false
-                        let li: u32 = 0u32
-                        while li < cvd.content_labels.len {
-                            let iid = cur_ast.id_pool[(cvd.content_labels.start + li).to_u64()]
-                            if iid.to_u64() < cur_ast.idents.len() {
-                                let lname = cur_ast.idents[iid.to_u64()].name
-                                if !view_labels_has(base_ast, bvd.content_labels, lname) {
-                                    widened = true
-                                    content_changed = true
-                                }
+                        let (content_changed, widened) = (false, false)
+                        for iid in taut_typecheck.slice_of(cur_ast.id_pool, cvd.content_labels) {
+                            if iid.to_u64() < cur_ast.idents.len()
+                                && !view_labels_has(base_ast, bvd.content_labels, cur_ast.idents[iid.to_u64()].name)
+                            {
+                                widened = true; content_changed = true
                             }
-                            li = li + 1u32
                         }
-                        let bli: u32 = 0u32
-                        while bli < bvd.content_labels.len {
-                            let iid = base_ast.id_pool[(bvd.content_labels.start + bli).to_u64()]
-                            if iid.to_u64() < base_ast.idents.len() {
-                                let lname = base_ast.idents[iid.to_u64()].name
-                                if !view_labels_has(cur_ast, cvd.content_labels, lname) {
-                                    content_changed = true
-                                }
+                        for iid in taut_typecheck.slice_of(base_ast.id_pool, bvd.content_labels) {
+                            if iid.to_u64() < base_ast.idents.len()
+                                && !view_labels_has(cur_ast, cvd.content_labels, base_ast.idents[iid.to_u64()].name)
+                            {
+                                content_changed = true
                             }
-                            bli = bli + 1u32
                         }
-                        let bcs = vw_content_labels_str(base_ast, bvd.content_labels)
-                        let ccs = vw_content_labels_str(cur_ast, cvd.content_labels)
+                        let (bcs, ccs) = (vw_content_labels_str(base_ast, bvd.content_labels), vw_content_labels_str(cur_ast, cvd.content_labels))
                         if widened {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str("view content widened: { ")
-                            d.push_str(bcs)
-                            d.push_str(" } -> { ")
-                            d.push_str(ccs)
-                            d.push_str(" }")
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, detail))
+                            findings.push(finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line,
+                                "view content widened: { ${bcs} } -> { ${ccs} }"))
                         }
-                        let brows: Vec<ViewWitnessRow> = Vec.new()
-                        if bvd.body != taut_syntax.NO_ID {
-                            vw_walk_expr(base_ast, bvd.body, "*", 0u32, mut brows)
-                        }
-                        let crows: Vec<ViewWitnessRow> = Vec.new()
-                        if cvd.body != taut_syntax.NO_ID {
-                            vw_walk_expr(cur_ast, cvd.body, "*", 0u32, mut crows)
-                        }
-                        let b_body_fp = if bvd.body != taut_syntax.NO_ID { hash_view_body_sha256(base_ast, bvd.body) } else { "" }
-                        let c_body_fp = if cvd.body != taut_syntax.NO_ID { hash_view_body_sha256(cur_ast, cvd.body) } else { "" }
+                        let (brows, crows): (Vec<ViewWitnessRow>, Vec<ViewWitnessRow>) = (Vec.new(), Vec.new())
+                        if bvd.body != taut_syntax.NO_ID { vw_walk_expr(base_ast, bvd.body, "*", 0, mut brows) }
+                        if cvd.body != taut_syntax.NO_ID { vw_walk_expr(cur_ast, cvd.body, "*", 0, mut crows) }
                         let witnesses_changed = !witness_rows_equal(brows.view_of(), crows.view_of())
-                        let body_changed = b_body_fp != c_body_fp
+                        let body_changed = ad_opt_expr_sig(base_ast, bvd.body) != ad_opt_expr_sig(cur_ast, cvd.body)
                         if cvd.is_pub && !same_wiring(brows.view_of(), crows.view_of()) {
-                            findings.push(make_finding("ViewWitnessChanged", mod_name, vname, cur_file, cvd.span.line, "controls send different messages or appear in different states"))
+                            findings.push(finding("ViewWitnessChanged", mod_name, vname, cur_file, cvd.span.line,
+                                "controls send different messages or appear in different states"))
                         }
                         if cvd.is_pub && content_changed && !widened {
-                            findings.push(make_finding("SignatureChanged", mod_name, vname, cur_file, cvd.span.line, "view content labels changed"))
+                            findings.push(finding("SignatureChanged", mod_name, vname, cur_file, cvd.span.line, "view content labels changed"))
                         }
                         if content_changed || witnesses_changed || body_changed {
-                            let detail: str = if content_changed {
-                                let d = std.bytes.Bytes.new()
-                                d.push_str("view content labels changed: { ")
-                                d.push_str(bcs)
-                                d.push_str(" } -> { ")
-                                d.push_str(ccs)
-                                d.push_str(" }")
-                                try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "view content labels changed" }
-                            } else if witnesses_changed {
-                                "view interactive witnesses changed"
-                            } else {
-                                "view body behavior changed"
-                            }
-                            findings.push(make_finding("ViewBehaviorChanged", mod_name, vname, cur_file, cvd.span.line, detail))
+                            let detail = if content_changed { "view content labels changed: { ${bcs} } -> { ${ccs} }" }
+                                else if witnesses_changed { "view interactive witnesses changed" }
+                                else { "view body behavior changed" }
+                            findings.push(finding("ViewBehaviorChanged", mod_name, vname, cur_file, cvd.span.line, detail))
                         }
-                    }
+                    },
                 }
-            }
+            },
             taut_syntax.TopDecl.Fn(cfd) => {
-                let fname = cur_ast.idents[cfd.name.to_u64()].name
-                if scan_has_html_trusted(cur_ast, cfd.body, 0u32) {
-                    let had = match find_fn_decl(base_ast, fname) {
-                        .Some(prior) => scan_has_html_trusted(base_ast, prior.body, 0u32),
-                        .None => false,
-                    }
-                    if !had { findings.push(make_finding("TrustIncreased", mod_name, fname, cur_file, cfd.span.line, "added Html.trusted in function")) }
+                let fname: view str = cur_ast.idents[cfd.name.to_u64()].name
+                let base_opt = find_fn_decl(base_ast, fname)
+                if scan_has_html_trusted(cur_ast, cfd.body) {
+                    let had = match base_opt { .Some(prior) => scan_has_html_trusted(base_ast, prior.body), .None => false }
+                    if !had { findings.push(finding("TrustIncreased", mod_name, fname, cur_file, cfd.span.line, "added Html.trusted in function")) }
                 }
                 let cur_unchecked = attr_is(cur_ast, cfd.attrs, "unchecked_export")
-                let cur_is_remote = cfd.modifier is taut_syntax.FnModifier.Remote
-                match find_fn_decl(base_ast, fname) {
+                let cur_remote = cfd.modifier is taut_syntax.FnModifier.Remote
+                match base_opt {
                     .None => {
-                        if cur_is_remote {
-                            findings.push(make_finding("RemoteSurfaceChanged", mod_name, fname, cur_file, cfd.span.line, "added remote fn"))
-                        }
-                        if cfd.is_export {
-                            findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added exported fn"))
-                        }
-                        if cur_unchecked {
-                            findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added @unchecked_export"))
-                        }
-                    }
+                        if cur_remote { findings.push(finding("RemoteSurfaceChanged", mod_name, fname, cur_file, cfd.span.line, "added remote fn")) }
+                        if cfd.is_export { findings.push(finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added exported fn")) }
+                        if cur_unchecked { findings.push(finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added @unchecked_export")) }
+                    },
                     .Some(bfd) => {
-                        let base_is_remote = bfd.modifier is taut_syntax.FnModifier.Remote
-                        let base_unchecked = attr_is(base_ast, bfd.attrs, "unchecked_export")
-                        let bsig = fn_sig_compact_str(base_ast, bfd)
-                        let csig = fn_sig_compact_str(cur_ast, cfd)
-                        if cur_is_remote || base_is_remote {
-                            if cur_is_remote != base_is_remote || bsig != csig {
-                                let d = std.bytes.Bytes.new()
-                                d.push_str(bsig)
-                                d.push_str(" -> ")
-                                d.push_str(csig)
-                                let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                                findings.push(make_finding("RemoteSurfaceChanged", mod_name, fname, cur_file, cfd.span.line, detail))
-                            }
+                        let (bsig, csig) = (fn_sig_compact_str(base_ast, bfd), fn_sig_compact_str(cur_ast, cfd))
+                        let base_remote = bfd.modifier is taut_syntax.FnModifier.Remote
+                        if (cur_remote || base_remote) && (cur_remote != base_remote || bsig != csig) {
+                            findings.push(finding("RemoteSurfaceChanged", mod_name, fname, cur_file, cfd.span.line, "${bsig} -> ${csig}"))
                         }
                         if !bfd.is_export && cfd.is_export {
-                            findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "fn became export"))
+                            findings.push(finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "fn became export"))
                         }
-                        if !base_unchecked && cur_unchecked {
-                            findings.push(make_finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added @unchecked_export"))
+                        if !attr_is(base_ast, bfd.attrs, "unchecked_export") && cur_unchecked {
+                            findings.push(finding("ExposureIncreased", mod_name, fname, cur_file, cfd.span.line, "added @unchecked_export"))
                         }
                         if bsig != csig {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str(bsig)
-                            d.push_str(" -> ")
-                            d.push_str(csig)
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("SignatureChanged", mod_name, fname, cur_file, cfd.span.line, detail))
+                            findings.push(finding("SignatureChanged", mod_name, fname, cur_file, cfd.span.line, "${bsig} -> ${csig}"))
                         }
-                        let bctr = fn_contracts_compact_str(base_ast, bfd)
-                        let cctr = fn_contracts_compact_str(cur_ast, cfd)
+                        let (bctr, cctr) = (fn_contracts_compact_str(base_ast, bfd), fn_contracts_compact_str(cur_ast, cfd))
                         if bctr != cctr {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str(bctr)
-                            d.push_str(" -> ")
-                            d.push_str(cctr)
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("ContractChanged", mod_name, fname, cur_file, cfd.span.line, detail))
+                            findings.push(finding("ContractChanged", mod_name, fname, cur_file, cfd.span.line, "${bctr} -> ${cctr}"))
                         }
                         if cfd.modifier is taut_syntax.FnModifier.Spec || bfd.modifier is taut_syntax.FnModifier.Spec {
-                            let bb = expr_compact_str(base_ast, bfd.body)
-                            let cb = expr_compact_str(cur_ast, cfd.body)
+                            let (bb, cb) = (expr_compact_str(base_ast, bfd.body), expr_compact_str(cur_ast, cfd.body))
                             if bb != cb {
-                                let d = std.bytes.Bytes.new()
-                                d.push_str("spec body: ")
-                                d.push_str(bb)
-                                d.push_str(" -> ")
-                                d.push_str(cb)
-                                let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                                findings.push(make_finding("ContractChanged", mod_name, fname, cur_file, cfd.span.line, detail))
+                                findings.push(finding("ContractChanged", mod_name, fname, cur_file, cfd.span.line, "spec body: ${bb} -> ${cb}"))
                             }
                         }
-                    }
+                    },
                 }
-            }
+            },
             taut_syntax.TopDecl.Opaque(cop) => {
-                let oname = cur_ast.idents[cop.name.to_u64()].name
-                match find_opaque_decl(base_ast, oname) {
-                    .Some(bop) => {
-                        let binv = invariants_str(base_ast, bop.invariants)
-                        let cinv = invariants_str(cur_ast, cop.invariants)
+                let oname: view str = cur_ast.idents[cop.name.to_u64()].name
+                for bd in base_ast.decls {
+                    if bd is taut_syntax.TopDecl.Opaque(bop) && base_ast.idents[bop.name.to_u64()].name == oname {
+                        let (binv, cinv) = (invariants_str(base_ast, bop.invariants), invariants_str(cur_ast, cop.invariants))
                         if binv != cinv {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str("opaque invariant: ")
-                            d.push_str(binv)
-                            d.push_str(" -> ")
-                            d.push_str(cinv)
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("ContractChanged", mod_name, oname, cur_file, cop.span.line, detail))
+                            findings.push(finding("ContractChanged", mod_name, oname, cur_file, cop.span.line, "opaque invariant: ${binv} -> ${cinv}"))
                         }
+                        break
                     }
-                    .None => {}
                 }
-            }
+            },
             taut_syntax.TopDecl.Domain(cd) => {
-                let dname = cur_ast.idents[cd.name.to_u64()].name
-                match find_domain_decl(base_ast, dname) {
-                    .Some(bd) => {
-                        let bty = type_compact_str(base_ast, bd.base_type)
-                        let cty = type_compact_str(cur_ast, cd.base_type)
+                let dname: view str = cur_ast.idents[cd.name.to_u64()].name
+                for bdecl in base_ast.decls {
+                    if bdecl is taut_syntax.TopDecl.Domain(bd) && base_ast.idents[bd.name.to_u64()].name == dname {
+                        let (bty, cty) = (type_compact_str(base_ast, bd.base_type), type_compact_str(cur_ast, cd.base_type))
                         if bty != cty {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str("base type: ")
-                            d.push_str(bty)
-                            d.push_str(" -> ")
-                            d.push_str(cty)
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("SignatureChanged", mod_name, dname, cur_file, cd.span.line, detail))
+                            findings.push(finding("SignatureChanged", mod_name, dname, cur_file, cd.span.line, "base type: ${bty} -> ${cty}"))
                         }
-                        let bc = domain_contract_str(base_ast, bd)
-                        let cc = domain_contract_str(cur_ast, cd)
+                        let (bc, cc) = (domain_contract_str(base_ast, bd), domain_contract_str(cur_ast, cd))
                         if bc != cc {
-                            let d = std.bytes.Bytes.new()
-                            d.push_str(bc)
-                            d.push_str(" -> ")
-                            d.push_str(cc)
-                            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                            findings.push(make_finding("ContractChanged", mod_name, dname, cur_file, cd.span.line, detail))
+                            findings.push(finding("ContractChanged", mod_name, dname, cur_file, cd.span.line, "${bc} -> ${cc}"))
                         }
-                        if (bty != cty || bc != cc) && str_vec_contains(remote_refs.view_of(), dname) {
-                            findings.push(make_finding("RemoteSurfaceChanged", mod_name, dname, cur_file, cd.span.line, "domain referenced by remote fn changed"))
+                        if (bty != cty || bc != cc) && (remote_refs.any { x => x == dname }) {
+                            findings.push(finding("RemoteSurfaceChanged", mod_name, dname, cur_file, cd.span.line,
+                                "domain referenced by remote fn changed"))
                         }
+                        break
                     }
-                    .None => {}
                 }
-            }
+            },
             taut_syntax.TopDecl.Struct(cs) => {
-                let sname = cur_ast.idents[cs.name.to_u64()].name
-                match find_struct_decl(base_ast, sname) {
-                    .Some(bs) => {
-                        let gained: bool = false
-                        let fi: u32 = 0u32
-                        while fi < cs.fields.len {
-                            let fname = cur_ast.idents[cur_ast.field_decls[(cs.fields.start + fi).to_u64()].name.to_u64()].name
-                            if !field_decl_exists(base_ast, bs.fields, fname) {
-                                gained = true
-                            }
-                            fi = fi + 1u32
+                let sname: view str = cur_ast.idents[cs.name.to_u64()].name
+                for bdecl in base_ast.decls {
+                    if bdecl is taut_syntax.TopDecl.Struct(bs) && base_ast.idents[bs.name.to_u64()].name == sname {
+                        let gained = false
+                        for f in taut_typecheck.slice_of(cur_ast.field_decls, cs.fields) {
+                            if !field_decl_exists(base_ast, bs.fields, cur_ast.idents[f.name.to_u64()].name) { gained = true }
                         }
                         if gained {
                             let sites = collect_all_rest_sites(all_cur_asts, all_cur_paths, sname, "", base_ast, cur_ast, bs.fields, cs.fields)
-                            if sites.len() > 0u64 {
-                                let f = make_finding("RestPatternAffected", mod_name, sname, cur_file, cs.span.line, "struct gained field(s) matched by `{ .. }` rest pattern")
+                            if !sites.is_empty() {
+                                let f = finding("RestPatternAffected", mod_name, sname, cur_file, cs.span.line,
+                                    "struct gained field(s) matched by `{ .. }` rest pattern")
                                 findings.push(AuditFinding { rest_sites: sites, ..f })
                             }
                         }
-                        let binv = invariants_str(base_ast, bs.invariants)
-                        let cinv = invariants_str(cur_ast, cs.invariants)
+                        let (binv, cinv) = (invariants_str(base_ast, bs.invariants), invariants_str(cur_ast, cs.invariants))
                         if binv != cinv {
-                            findings.push(make_finding("ContractChanged", mod_name, sname, cur_file, cs.span.line, "struct invariant changed"))
+                            findings.push(finding("ContractChanged", mod_name, sname, cur_file, cs.span.line, "struct invariant changed"))
                         }
-                        let bfc = fields_compact_str(base_ast, bs.fields)
-                        let cfc = fields_compact_str(cur_ast, cs.fields)
-                        if (bfc != cfc || binv != cinv) && str_vec_contains(remote_refs.view_of(), sname) {
-                            findings.push(make_finding("RemoteSurfaceChanged", mod_name, sname, cur_file, cs.span.line, "struct referenced by remote fn changed"))
+                        if (fields_compact_str(base_ast, bs.fields) != fields_compact_str(cur_ast, cs.fields) || binv != cinv)
+                            && (remote_refs.any { x => x == sname })
+                        {
+                            findings.push(finding("RemoteSurfaceChanged", mod_name, sname, cur_file, cs.span.line,
+                                "struct referenced by remote fn changed"))
                         }
+                        break
                     }
-                    .None => {}
                 }
-            }
+            },
             taut_syntax.TopDecl.Adt(ca) => {
-                let aname = cur_ast.idents[ca.name.to_u64()].name
-                match find_adt_decl(base_ast, aname) {
-                    .Some(ba) => {
-                        let vi: u32 = 0u32
-                        while vi < ca.variants.len {
-                            let cv = cur_ast.variants[(ca.variants.start + vi).to_u64()]
-                            if cv.is_record {
-                                let vname = cur_ast.idents[cv.name.to_u64()].name
-                                let bvi: u32 = 0u32
-                                while bvi < ba.variants.len {
-                                    let bv = base_ast.variants[(ba.variants.start + bvi).to_u64()]
-                                    if bv.is_record && base_ast.idents[bv.name.to_u64()].name == vname {
-                                        let gained: bool = false
-                                        let fi: u32 = 0u32
-                                        while fi < cv.record_fields.len {
-                                            let fname = cur_ast.idents[cur_ast.field_decls[(cv.record_fields.start + fi).to_u64()].name.to_u64()].name
-                                            if !field_decl_exists(base_ast, bv.record_fields, fname) {
-                                                gained = true
-                                            }
-                                            fi = fi + 1u32
-                                        }
-                                        if gained {
-                                            let sd = std.bytes.Bytes.new()
-                                            sd.push_str("variant ")
-                                            sd.push_str(vname)
-                                            sd.push_str(" added required field(s)")
-                                            let sdetail = try { std.bytes.Bytes.into_str(move sd)? } catch { std.Malformed { .. } => "" }
-                                            findings.push(make_finding("SignatureChanged", mod_name, aname, cur_file, cv.span.line, sdetail))
-                                            let sites = collect_all_rest_sites(all_cur_asts, all_cur_paths, aname, vname, base_ast, cur_ast, bv.record_fields, cv.record_fields)
-                                            if sites.len() > 0u64 {
-                                                let d = std.bytes.Bytes.new()
-                                                d.push_str("variant ")
-                                                d.push_str(vname)
-                                                d.push_str(" gained field(s) matched by `{ .. }` rest pattern")
-                                                let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                                                let f = make_finding("RestPatternAffected", mod_name, aname, cur_file, cv.span.line, detail)
-                                                findings.push(AuditFinding { rest_sites: sites, ..f })
-                                            }
-                                        }
-                                    }
-                                    bvi = bvi + 1u32
-                                }
-                            }
-                            vi = vi + 1u32
-                        }
-                        if str_vec_contains(remote_refs.view_of(), aname) {
-                            let bvcs = variants_compact_str(base_ast, ba.variants)
-                            let cvcs = variants_compact_str(cur_ast, ca.variants)
-                            if bvcs != cvcs {
-                                findings.push(make_finding("RemoteSurfaceChanged", mod_name, aname, cur_file, ca.span.line, "adt referenced by remote fn changed"))
-                            }
-                        }
+                let aname: view str = cur_ast.idents[ca.name.to_u64()].name
+                for bdecl in base_ast.decls {
+                    if bdecl is taut_syntax.TopDecl.Adt(ba) && base_ast.idents[ba.name.to_u64()].name == aname {
+                        diff_record_variants(mod_name, aname, cur_file, ca.span.line, "variant ", "adt",
+                            base_ast, cur_ast, ba.variants, ca.variants, all_cur_asts, all_cur_paths, remote_refs.view_of(), mut findings)
+                        break
                     }
-                    .None => {}
                 }
-            }
+            },
             taut_syntax.TopDecl.Error(ce) => {
-                let ename = cur_ast.idents[ce.name.to_u64()].name
-                match find_error_decl(base_ast, ename) {
-                    .Some(be) => {
-                        let vi: u32 = 0u32
-                        while vi < ce.variants.len {
-                            let cv = cur_ast.variants[(ce.variants.start + vi).to_u64()]
-                            if cv.is_record {
-                                let vname = cur_ast.idents[cv.name.to_u64()].name
-                                let bvi: u32 = 0u32
-                                while bvi < be.variants.len {
-                                    let bv = base_ast.variants[(be.variants.start + bvi).to_u64()]
-                                    if bv.is_record && base_ast.idents[bv.name.to_u64()].name == vname {
-                                        let gained: bool = false
-                                        let fi: u32 = 0u32
-                                        while fi < cv.record_fields.len {
-                                            let fname = cur_ast.idents[cur_ast.field_decls[(cv.record_fields.start + fi).to_u64()].name.to_u64()].name
-                                            if !field_decl_exists(base_ast, bv.record_fields, fname) {
-                                                gained = true
-                                            }
-                                            fi = fi + 1u32
-                                        }
-                                        if gained {
-                                            let sd = std.bytes.Bytes.new()
-                                            sd.push_str("error variant ")
-                                            sd.push_str(vname)
-                                            sd.push_str(" added required field(s)")
-                                            let sdetail = try { std.bytes.Bytes.into_str(move sd)? } catch { std.Malformed { .. } => "" }
-                                            findings.push(make_finding("SignatureChanged", mod_name, ename, cur_file, cv.span.line, sdetail))
-                                            let sites = collect_all_rest_sites(all_cur_asts, all_cur_paths, ename, vname, base_ast, cur_ast, bv.record_fields, cv.record_fields)
-                                            if sites.len() > 0u64 {
-                                                let d = std.bytes.Bytes.new()
-                                                d.push_str("error variant ")
-                                                d.push_str(vname)
-                                                d.push_str(" gained field(s) matched by `{ .. }` rest pattern")
-                                                let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-                                                let f = make_finding("RestPatternAffected", mod_name, ename, cur_file, cv.span.line, detail)
-                                                findings.push(AuditFinding { rest_sites: sites, ..f })
-                                            }
-                                        }
-                                    }
-                                    bvi = bvi + 1u32
-                                }
-                            }
-                            vi = vi + 1u32
-                        }
-                        if str_vec_contains(remote_refs.view_of(), ename) {
-                            let bvcs = variants_compact_str(base_ast, be.variants)
-                            let cvcs = variants_compact_str(cur_ast, ce.variants)
-                            if bvcs != cvcs {
-                                findings.push(make_finding("RemoteSurfaceChanged", mod_name, ename, cur_file, ce.span.line, "error referenced by remote fn changed"))
-                            }
-                        }
+                let ename: view str = cur_ast.idents[ce.name.to_u64()].name
+                for bdecl in base_ast.decls {
+                    if bdecl is taut_syntax.TopDecl.Error(be) && base_ast.idents[be.name.to_u64()].name == ename {
+                        diff_record_variants(mod_name, ename, cur_file, ce.span.line, "error variant ", "error",
+                            base_ast, cur_ast, be.variants, ce.variants, all_cur_asts, all_cur_paths, remote_refs.view_of(), mut findings)
+                        break
                     }
-                    .None => {}
                 }
-            }
+            },
             taut_syntax.TopDecl.App(cap) => {
-                let aname = cur_ast.idents[cap.name.to_u64()].name
-                let found_b: bool = false
-                let b_i: u64 = 0u64
-                while b_i < base_ast.decls.len() {
-                    match base_ast.decls[b_i] {
-                        taut_syntax.TopDecl.App(bap) => {
-                            if base_ast.idents[bap.name.to_u64()].name == aname {
-                                found_b = true
-                                let changed: bool = bap.is_pub != cap.is_pub
-                                    || bap.is_export != cap.is_export
-                                    || ad_opt_expr_sig(base_ast, bap.machine_expr) != ad_opt_expr_sig(cur_ast, cap.machine_expr)
-                                    || ad_opt_expr_sig(base_ast, bap.view_expr) != ad_opt_expr_sig(cur_ast, cap.view_expr)
-                                    || ad_opt_expr_sig(base_ast, bap.needs_expr) != ad_opt_expr_sig(cur_ast, cap.needs_expr)
-                                    || ad_opt_expr_sig(base_ast, bap.load_expr) != ad_opt_expr_sig(cur_ast, cap.load_expr)
-                                    || ad_opt_expr_sig(base_ast, bap.perform_expr) != ad_opt_expr_sig(cur_ast, cap.perform_expr)
-                                    || ad_opt_expr_sig(base_ast, bap.subscriptions_expr) != ad_opt_expr_sig(cur_ast, cap.subscriptions_expr)
-                                    || ad_opt_expr_sig(base_ast, bap.on_defect_expr) != ad_opt_expr_sig(cur_ast, cap.on_defect_expr)
-                                    || ad_opt_expr_sig(base_ast, bap.route_expr) != ad_opt_expr_sig(cur_ast, cap.route_expr)
-                                if changed {
-                                    findings.push(make_finding("ExposureChanged", mod_name, aname, cur_file, cap.span.line, "app declaration targets or visibility changed"))
-                                }
-                            }
+                let aname: view str = cur_ast.idents[cap.name.to_u64()].name
+                let found_b = false
+                for bdecl in base_ast.decls {
+                    if bdecl is taut_syntax.TopDecl.App(bap) && base_ast.idents[bap.name.to_u64()].name == aname {
+                        found_b = true
+                        let changed = bap.is_pub != cap.is_pub || bap.is_export != cap.is_export
+                            || ad_opt_expr_sig(base_ast, bap.machine_expr) != ad_opt_expr_sig(cur_ast, cap.machine_expr)
+                            || ad_opt_expr_sig(base_ast, bap.view_expr) != ad_opt_expr_sig(cur_ast, cap.view_expr)
+                            || ad_opt_expr_sig(base_ast, bap.needs_expr) != ad_opt_expr_sig(cur_ast, cap.needs_expr)
+                            || ad_opt_expr_sig(base_ast, bap.load_expr) != ad_opt_expr_sig(cur_ast, cap.load_expr)
+                            || ad_opt_expr_sig(base_ast, bap.perform_expr) != ad_opt_expr_sig(cur_ast, cap.perform_expr)
+                            || ad_opt_expr_sig(base_ast, bap.subscriptions_expr) != ad_opt_expr_sig(cur_ast, cap.subscriptions_expr)
+                            || ad_opt_expr_sig(base_ast, bap.on_defect_expr) != ad_opt_expr_sig(cur_ast, cap.on_defect_expr)
+                            || ad_opt_expr_sig(base_ast, bap.route_expr) != ad_opt_expr_sig(cur_ast, cap.route_expr)
+                        if changed {
+                            findings.push(finding("ExposureChanged", mod_name, aname, cur_file, cap.span.line,
+                                "app declaration targets or visibility changed"))
                         }
-                        _ => {}
                     }
-                    b_i = b_i + 1u64
                 }
                 if !found_b && (cap.is_pub || cap.is_export) {
-                    findings.push(make_finding("ExposureChanged", mod_name, aname, cur_file, cap.span.line, "added pub/export app"))
+                    findings.push(finding("ExposureChanged", mod_name, aname, cur_file, cap.span.line, "added pub/export app"))
                 }
-            }
+            },
             taut_syntax.TopDecl.ForeignElement(cfe) => {
-                let fename = cur_ast.idents[cfe.name.to_u64()].name
-                let found_fe: bool = false
-                let bi_fe: u64 = 0u64
-                while bi_fe < base_ast.decls.len() {
-                    match base_ast.decls[bi_fe] {
-                        taut_syntax.TopDecl.ForeignElement(bfe) => {
-                            if base_ast.idents[bfe.name.to_u64()].name == fename {
-                                found_fe = true
-                                if foreign_elem_sig_str(base_ast, bfe) != foreign_elem_sig_str(cur_ast, cfe) {
-                                    findings.push(make_finding("TrustIncreased", mod_name, fename, cur_file, cfe.span.line, "Assumed foreign element boundary changed"))
-                                }
-                            }
+                let fename: view str = cur_ast.idents[cfe.name.to_u64()].name
+                let found_fe = false
+                for bdecl in base_ast.decls {
+                    if bdecl is taut_syntax.TopDecl.ForeignElement(bfe) && base_ast.idents[bfe.name.to_u64()].name == fename {
+                        found_fe = true
+                        if foreign_elem_sig_str(base_ast, bfe) != foreign_elem_sig_str(cur_ast, cfe) {
+                            findings.push(finding("TrustIncreased", mod_name, fename, cur_file, cfe.span.line,
+                                "Assumed foreign element boundary changed"))
                         }
-                        _ => {}
                     }
-                    bi_fe = bi_fe + 1u64
                 }
                 if !found_fe {
-                    findings.push(make_finding("TrustIncreased", mod_name, fename, cur_file, cfe.span.line, "added Assumed foreign element boundary"))
+                    findings.push(finding("TrustIncreased", mod_name, fename, cur_file, cfe.span.line, "added Assumed foreign element boundary"))
                 }
-            }
+            },
             taut_syntax.TopDecl.ForeignSurface(cfs) => {
-                let fsname = cur_ast.idents[cfs.name.to_u64()].name
-                let found_fs: bool = false
-                let bi_fs: u64 = 0u64
-                while bi_fs < base_ast.decls.len() {
-                    match base_ast.decls[bi_fs] {
-                        taut_syntax.TopDecl.ForeignSurface(bfs) => {
-                            if base_ast.idents[bfs.name.to_u64()].name == fsname {
-                                found_fs = true
-                                if foreign_surface_sig_str(base_ast, bfs) != foreign_surface_sig_str(cur_ast, cfs) {
-                                    findings.push(make_finding("TrustIncreased", mod_name, fsname, cur_file, cfs.span.line, "Assumed foreign surface boundary changed"))
-                                }
-                            }
+                let fsname: view str = cur_ast.idents[cfs.name.to_u64()].name
+                let found_fs = false
+                for bdecl in base_ast.decls {
+                    if bdecl is taut_syntax.TopDecl.ForeignSurface(bfs) && base_ast.idents[bfs.name.to_u64()].name == fsname {
+                        found_fs = true
+                        if foreign_surface_sig_str(base_ast, bfs) != foreign_surface_sig_str(cur_ast, cfs) {
+                            findings.push(finding("TrustIncreased", mod_name, fsname, cur_file, cfs.span.line,
+                                "Assumed foreign surface boundary changed"))
                         }
-                        _ => {}
                     }
-                    bi_fs = bi_fs + 1u64
                 }
                 if !found_fs {
-                    findings.push(make_finding("TrustIncreased", mod_name, fsname, cur_file, cfs.span.line, "added Assumed foreign surface boundary"))
+                    findings.push(finding("TrustIncreased", mod_name, fsname, cur_file, cfs.span.line, "added Assumed foreign surface boundary"))
                 }
-            }
+            },
             taut_syntax.TopDecl.Widget(cw) => {
-                let wname = cur_ast.idents[cw.name.to_u64()].name
-                let found_w: bool = false
-                let bi_w: u64 = 0u64
-                while bi_w < base_ast.decls.len() {
-                    match base_ast.decls[bi_w] {
-                        taut_syntax.TopDecl.Widget(bw) => {
-                            if base_ast.idents[bw.name.to_u64()].name == wname {
-                                found_w = true
-                                if bw.tag_name != cw.tag_name {
-                                    findings.push(make_finding("WireIncompatible", mod_name, wname, cur_file, cw.span.line, "widget custom element tag changed"))
-                                    findings.push(make_finding("ExposureChanged", mod_name, wname, cur_file, cw.span.line, "widget custom element tag changed"))
-                                } else if bw.is_pub != cw.is_pub || bw.is_export != cw.is_export || ad_opt_expr_sig(base_ast, bw.app_expr) != ad_opt_expr_sig(cur_ast, cw.app_expr) {
-                                    findings.push(make_finding("ExposureChanged", mod_name, wname, cur_file, cw.span.line, "widget declaration target or visibility changed"))
-                                }
-                            }
+                let wname: view str = cur_ast.idents[cw.name.to_u64()].name
+                let found_w = false
+                for bdecl in base_ast.decls {
+                    if bdecl is taut_syntax.TopDecl.Widget(bw) && base_ast.idents[bw.name.to_u64()].name == wname {
+                        found_w = true
+                        if bw.tag_name != cw.tag_name {
+                            findings.push(finding("WireIncompatible", mod_name, wname, cur_file, cw.span.line, "widget custom element tag changed"))
+                            findings.push(finding("ExposureChanged", mod_name, wname, cur_file, cw.span.line, "widget custom element tag changed"))
+                        } else if bw.is_pub != cw.is_pub || bw.is_export != cw.is_export
+                            || ad_opt_expr_sig(base_ast, bw.app_expr) != ad_opt_expr_sig(cur_ast, cw.app_expr)
+                        {
+                            findings.push(finding("ExposureChanged", mod_name, wname, cur_file, cw.span.line,
+                                "widget declaration target or visibility changed"))
                         }
-                        _ => {}
                     }
-                    bi_w = bi_w + 1u64
                 }
                 if !found_w && (cw.is_pub || cw.is_export) {
-                    findings.push(make_finding("ExposureChanged", mod_name, wname, cur_file, cw.span.line, "added pub/export widget"))
+                    findings.push(finding("ExposureChanged", mod_name, wname, cur_file, cw.span.line, "added pub/export widget"))
                 }
-            }
-            _ => {}
+            },
+            _ => {},
         }
-        di = di + 1u64
     }
 
-    // 4. Removed `remote fn` / removed `pub view` / removed `app` check.
-    let bdi: u64 = 0u64
-    while bdi < base_ast.decls.len() {
-        match base_ast.decls[bdi] {
-            taut_syntax.TopDecl.App(bap) => {
-                if bap.is_pub || bap.is_export {
-                    let baname = base_ast.idents[bap.name.to_u64()].name
-                    let exists_c: bool = false
-                    let ci_a: u64 = 0u64
-                    while ci_a < cur_ast.decls.len() {
-                        match cur_ast.decls[ci_a] {
-                            taut_syntax.TopDecl.App(cap2) => {
-                                if cur_ast.idents[cap2.name.to_u64()].name == baname { exists_c = true; break }
-                            }
-                            _ => {}
-                        }
-                        ci_a = ci_a + 1u64
-                    }
-                    if !exists_c {
-                        findings.push(make_finding("ExposureChanged", mod_name, baname, cur_file, bap.span.line, "removed pub/export app"))
-                    }
+    // Removed declarations check
+    for bdecl in base_ast.decls {
+        match bdecl {
+            taut_syntax.TopDecl.App(bap) => if bap.is_pub || bap.is_export {
+                let nm: view str = base_ast.idents[bap.name.to_u64()].name
+                if !(cur_ast.decls.any { d => d is taut_syntax.TopDecl.App(c) && cur_ast.idents[c.name.to_u64()].name == nm }) {
+                    findings.push(finding("ExposureChanged", mod_name, nm, cur_file, bap.span.line, "removed pub/export app"))
                 }
-            }
-            taut_syntax.TopDecl.Widget(bw) => {
-                if bw.is_pub || bw.is_export {
-                    let bwname = base_ast.idents[bw.name.to_u64()].name
-                    let exists_w: bool = false
-                    let ci_w: u64 = 0u64
-                    while ci_w < cur_ast.decls.len() {
-                        match cur_ast.decls[ci_w] {
-                            taut_syntax.TopDecl.Widget(cw2) => {
-                                if cur_ast.idents[cw2.name.to_u64()].name == bwname { exists_w = true; break }
-                            }
-                            _ => {}
-                        }
-                        ci_w = ci_w + 1u64
-                    }
-                    if !exists_w {
-                        findings.push(make_finding("ExposureChanged", mod_name, bwname, cur_file, bw.span.line, "removed pub/export widget"))
-                        findings.push(make_finding("WireIncompatible", mod_name, bwname, cur_file, bw.span.line, "removed pub/export widget"))
-                    }
+            },
+            taut_syntax.TopDecl.Widget(bw) => if bw.is_pub || bw.is_export {
+                let nm: view str = base_ast.idents[bw.name.to_u64()].name
+                if !(cur_ast.decls.any { d => d is taut_syntax.TopDecl.Widget(c) && cur_ast.idents[c.name.to_u64()].name == nm }) {
+                    findings.push(finding("ExposureChanged", mod_name, nm, cur_file, bw.span.line, "removed pub/export widget"))
+                    findings.push(finding("WireIncompatible", mod_name, nm, cur_file, bw.span.line, "removed pub/export widget"))
                 }
-            }
+            },
             taut_syntax.TopDecl.ForeignElement(bfe) => {
-                let bfename = base_ast.idents[bfe.name.to_u64()].name
-                let exists_fe: bool = false
-                let ci_fe: u64 = 0u64
-                while ci_fe < cur_ast.decls.len() {
-                    match cur_ast.decls[ci_fe] {
-                        taut_syntax.TopDecl.ForeignElement(cfe2) => {
-                            if cur_ast.idents[cfe2.name.to_u64()].name == bfename { exists_fe = true; break }
-                        }
-                        _ => {}
-                    }
-                    ci_fe = ci_fe + 1u64
+                let nm: view str = base_ast.idents[bfe.name.to_u64()].name
+                if !(cur_ast.decls.any { d => d is taut_syntax.TopDecl.ForeignElement(c) && cur_ast.idents[c.name.to_u64()].name == nm }) {
+                    findings.push(finding("TrustIncreased", mod_name, nm, cur_file, bfe.span.line, "removed Assumed foreign element boundary"))
                 }
-                if !exists_fe {
-                    findings.push(make_finding("TrustIncreased", mod_name, bfename, cur_file, bfe.span.line, "removed Assumed foreign element boundary"))
-                }
-            }
+            },
             taut_syntax.TopDecl.ForeignSurface(bfs) => {
-                let bfsname = base_ast.idents[bfs.name.to_u64()].name
-                let exists_fs: bool = false
-                let ci_fs: u64 = 0u64
-                while ci_fs < cur_ast.decls.len() {
-                    match cur_ast.decls[ci_fs] {
-                        taut_syntax.TopDecl.ForeignSurface(cfs2) => {
-                            if cur_ast.idents[cfs2.name.to_u64()].name == bfsname { exists_fs = true; break }
-                        }
-                        _ => {}
-                    }
-                    ci_fs = ci_fs + 1u64
+                let nm: view str = base_ast.idents[bfs.name.to_u64()].name
+                if !(cur_ast.decls.any { d => d is taut_syntax.TopDecl.ForeignSurface(c) && cur_ast.idents[c.name.to_u64()].name == nm }) {
+                    findings.push(finding("TrustIncreased", mod_name, nm, cur_file, bfs.span.line, "removed Assumed foreign surface boundary"))
                 }
-                if !exists_fs {
-                    findings.push(make_finding("TrustIncreased", mod_name, bfsname, cur_file, bfs.span.line, "removed Assumed foreign surface boundary"))
+            },
+            taut_syntax.TopDecl.Fn(bfd) => if bfd.modifier is taut_syntax.FnModifier.Remote {
+                let nm: view str = base_ast.idents[bfd.name.to_u64()].name
+                if find_fn_decl(cur_ast, nm) is .None {
+                    findings.push(finding("RemoteSurfaceChanged", mod_name, nm, cur_file, bfd.span.line, "removed remote fn"))
                 }
-            }
-            taut_syntax.TopDecl.Fn(bfd) => {
-                if bfd.modifier is taut_syntax.FnModifier.Remote {
-                    let bname = base_ast.idents[bfd.name.to_u64()].name
-                    if find_fn_decl(cur_ast, bname) is .None {
-                        findings.push(make_finding("RemoteSurfaceChanged", mod_name, bname, cur_file, bfd.span.line, "removed remote fn"))
-                    }
+            },
+            taut_syntax.TopDecl.View(bvd) => if bvd.is_pub {
+                let nm: view str = base_ast.idents[bvd.name.to_u64()].name
+                if find_view_decl(cur_ast, nm) is .None {
+                    findings.push(finding("ViewBehaviorChanged", mod_name, nm, cur_file, bvd.span.line, "removed pub view"))
+                    findings.push(finding("SignatureChanged", mod_name, nm, cur_file, bvd.span.line, "removed pub view"))
                 }
-            }
-            taut_syntax.TopDecl.View(bvd) => {
-                if bvd.is_pub {
-                    let bvname = base_ast.idents[bvd.name.to_u64()].name
-                    if find_view_decl(cur_ast, bvname) is .None {
-                        findings.push(make_finding("ViewBehaviorChanged", mod_name, bvname, cur_file, bvd.span.line, "removed pub view"))
-                        findings.push(make_finding("SignatureChanged", mod_name, bvname, cur_file, bvd.span.line, "removed pub view"))
-                    }
-                }
-            }
-            _ => {}
+            },
+            _ => {},
         }
-        bdi = bdi + 1u64
     }
 
-    // 5. Secret.expose exposure increase check (per-function counts catch `1 -> 1` moves!).
-    let btcb = collect_module_tcb(base_ast, "")
-    let ctcb = collect_module_tcb(cur_ast, cur_file)
+    // Secret.expose per-function exposure increase check
+    let (btcb, ctcb) = (collect_module_tcb(base_ast, ""), collect_module_tcb(cur_ast, cur_file))
     let b_counts: std.Map<str, u32> = std.Map.new()
-    let bi: u64 = 0u64
-    while bi < btcb.secret_expose_sites.len() {
-        let fnm = btcb.secret_expose_sites[bi].fn_name
-        let prev: u32 = match b_counts.get_view_str(fnm) { .Some(v) => v, .None => 0u32 }
-        b_counts.insert(fnm.clone(), prev + 1u32)
-        bi = bi + 1u64
+    for site in btcb.secret_expose_sites {
+        let prev = match b_counts.get_view_str(site.fn_name) { .Some(v) => v, .None => 0u32 }
+        b_counts.insert(site.fn_name.clone(), prev + 1)
     }
     let c_counts: std.Map<str, u32> = std.Map.new()
     let c_lines: std.Map<str, u32> = std.Map.new()
     let c_order: Vec<str> = Vec.new()
-    let ci: u64 = 0u64
-    while ci < ctcb.secret_expose_sites.len() {
-        let site = ctcb.secret_expose_sites[ci]
-        let fnm = site.fn_name
-        match c_counts.get_view_str(fnm) {
-            .Some(v) => {
-                c_counts.insert(fnm.clone(), v + 1u32)
-            }
+    for site in ctcb.secret_expose_sites {
+        match c_counts.get_view_str(site.fn_name) {
+            .Some(v) => c_counts.insert(site.fn_name.clone(), v + 1),
             .None => {
-                c_counts.insert(fnm.clone(), 1u32)
-                c_lines.insert(fnm.clone(), site.line)
-                c_order.push(fnm.clone())
-            }
+                c_counts.insert(site.fn_name.clone(), 1)
+                c_lines.insert(site.fn_name.clone(), site.line)
+                c_order.push(site.fn_name.clone())
+            },
         }
-        ci = ci + 1u64
     }
-    let oi: u64 = 0u64
-    while oi < c_order.len() {
-        let fnm = c_order[oi]
-        let bc: u32 = match b_counts.get_view_str(fnm) { .Some(v) => v, .None => 0u32 }
-        let cc: u32 = match c_counts.get_view_str(fnm) { .Some(v) => v, .None => 0u32 }
+    for fnm in c_order {
+        let bc = match b_counts.get_view_str(fnm) { .Some(v) => v, .None => 0u32 }
+        let cc = match c_counts.get_view_str(fnm) { .Some(v) => v, .None => 0u32 }
         if cc > bc {
-            let ln: u32 = match c_lines.get_view_str(fnm) { .Some(v) => v, .None => cur_ast.header.span.line }
-            let d = std.bytes.Bytes.new()
-            d.push_str("Secret.expose in ")
-            d.push_str(fnm)
-            d.push_str(": ")
-            d.push_u64(bc.to_u64())
-            d.push_str(" -> ")
-            d.push_u64(cc.to_u64())
-            let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-            findings.push(make_finding("ExposureIncreased", mod_name, fnm, cur_file, ln, detail))
+            let ln = match c_lines.get_view_str(fnm) { .Some(v) => v, .None => cur_ast.header.span.line }
+            findings.push(finding("ExposureIncreased", mod_name, fnm, cur_file, ln, "Secret.expose in ${fnm}: ${bc} -> ${cc}"))
         }
-        oi = oi + 1u64
     }
-
-    // 5. Wire compatibility findings merged? Keep separate in `wire_compat.blood`,
-    //    exposed cleanly as `diff` + `wire_compat` in JSON.
     findings
 }
 
-pub fn diff_project_asts(
-    base_asts: [taut_syntax.Ast],
-    cur_asts: [taut_syntax.Ast],
-    cur_paths: [str],
-) -> Vec<AuditFinding> {
+pub fn diff_project_asts(base_asts: [taut_syntax.Ast], cur_asts: [taut_syntax.Ast], cur_paths: [str]) -> Vec<AuditFinding> {
     let all: Vec<AuditFinding> = Vec.new()
-    let ci: u64 = 0u64
-    while ci < cur_asts.len() {
+    for ci in 0..cur_asts.len() {
         let cur = cur_asts[ci]
         let mname = cur.path_str(cur.header.name)
         let fpath: view str = if ci < cur_paths.len() { cur_paths[ci] } else { "" }
-        let matched: bool = false
-        let bi: u64 = 0u64
-        while bi < base_asts.len() {
-            let base = base_asts[bi]
+        let matched = false
+        for base in base_asts {
             if base.path_str(base.header.name) == mname {
                 matched = true
-                let fs = diff_module_asts(base, cur, cur_asts, cur_paths)
-                let fi: u64 = 0u64
-                while fi < fs.len() {
-                    all.push(fs[fi].clone())
-                    fi = fi + 1u64
-                }
+                for f in diff_module_asts(base, cur, cur_asts, cur_paths) { all.push(f.clone()) }
                 break
             }
-            bi = bi + 1u64
         }
         if !matched {
             let tcb = collect_module_tcb(cur, fpath)
-            if tcb.foreign_components.len() > 0u64 {
-                all.push(make_finding("TrustIncreased", mname, mname, fpath, cur.header.span.line, "added module with foreign component"))
+            if !tcb.foreign_components.is_empty() {
+                all.push(finding("TrustIncreased", mname, mname, fpath, cur.header.span.line, "added module with foreign component"))
             }
-            if tcb.remote_fns.len() > 0u64 {
-                all.push(make_finding("RemoteSurfaceChanged", mname, mname, fpath, cur.header.span.line, "added module with remote fn"))
+            if !tcb.remote_fns.is_empty() {
+                all.push(finding("RemoteSurfaceChanged", mname, mname, fpath, cur.header.span.line, "added module with remote fn"))
             }
-            if tcb.foreign_npm.len() > 0u64 || tcb.foreign_fns.len() > 0u64 || tcb.unchecked_exports.len() > 0u64 || tcb.secret_expose_sites.len() > 0u64 || tcb.exported_fns.len() > 0u64 {
-                all.push(make_finding("ExposureIncreased", mname, mname, fpath, cur.header.span.line, "added module with external/FFI/export/secret surface"))
+            if !tcb.foreign_npm.is_empty() || !tcb.foreign_fns.is_empty() || !tcb.unchecked_exports.is_empty()
+                || !tcb.secret_expose_sites.is_empty() || !tcb.exported_fns.is_empty()
+            {
+                all.push(finding("ExposureIncreased", mname, mname, fpath, cur.header.span.line,
+                    "added module with external/FFI/export/secret surface"))
             }
         }
-        ci = ci + 1u64
     }
-    // Check deleted exported modules.
-    let bi: u64 = 0u64
-    while bi < base_asts.len() {
-        let base = base_asts[bi]
+    for base in base_asts {
         let mname = base.path_str(base.header.name)
-        let still_exists: bool = false
-        let cj: u64 = 0u64
-        while cj < cur_asts.len() {
-            if cur_asts[cj].path_str(cur_asts[cj].header.name) == mname {
-                still_exists = true
-                break
-            }
-            cj = cj + 1u64
+        if !(cur_asts.any { c => c.path_str(c.header.name) == mname }) {
+            all.push(finding("SignatureChanged", mname, mname, "", base.header.span.line, "deleted exported module"))
         }
-        if !still_exists {
-            all.push(make_finding("SignatureChanged", mname, mname, "", base.header.span.line, "deleted exported module"))
-        }
-        bi = bi + 1u64
     }
     all
 }
 
 pub fn dump_audit_diff_json(findings: [AuditFinding]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_byte(91u8)
-    let i: u64 = 0u64
-    while i < findings.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        let f = findings[i]
-        out.push_str("{\"kind\":")
-        push_json_str(mut out, f.kind)
-        out.push_str(",\"module\":")
-        push_json_str(mut out, f.module)
-        out.push_str(",\"symbol\":")
-        push_json_str(mut out, f.symbol)
-        out.push_str(",\"file\":")
-        push_json_str(mut out, f.file)
-        out.push_str(",\"line\":")
-        out.push_u64(f.line.to_u64())
-        out.push_str(",\"detail\":")
-        push_json_str(mut out, f.detail)
-        out.push_str(",\"rest_sites\":[")
-        let ri: u64 = 0u64
-        while ri < f.rest_sites.len() {
-            if ri > 0u64 { out.push_byte(44u8) }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('[')
+    for i in 0..findings.len() {
+        if i > 0 { out.push_byte(',') }
+        let f: view AuditFinding = findings[i]
+        out.push_str("{\"kind\":${json_str(f.kind)},\"module\":${json_str(f.module)},\"symbol\":${json_str(f.symbol)},")
+        out.push_str("\"file\":${json_str(f.file)},\"line\":${f.line},\"detail\":${json_str(f.detail)},\"rest_sites\":[")
+        for ri in 0..f.rest_sites.len() {
+            if ri > 0 { out.push_byte(',') }
             let rs = f.rest_sites[ri]
-            out.push_str("{\"module\":")
-            push_json_str(mut out, rs.module)
-            out.push_str(",\"file\":")
-            push_json_str(mut out, rs.file)
-            out.push_str(",\"fn\":")
-            push_json_str(mut out, rs.fn_name)
-            out.push_str(",\"type\":")
-            push_json_str(mut out, rs.type_name)
-            out.push_str(",\"variant\":")
-            push_json_str(mut out, rs.variant_name)
-            out.push_str(",\"line\":")
-            out.push_u64(rs.line.to_u64())
-            out.push_byte(125u8)
-            ri = ri + 1u64
+            out.push_str("{\"module\":${json_str(rs.module)},\"file\":${json_str(rs.file)},\"fn\":${json_str(rs.fn_name)},")
+            out.push_str("\"type\":${json_str(rs.type_name)},\"variant\":${json_str(rs.variant_name)},\"line\":${rs.line}}")
         }
         out.push_str("]}")
-        i = i + 1u64
     }
-    out.push_byte(93u8)
+    out.push_byte(']')
     out
 }
 
 test "ast_diff_deep_ast_no_depth96_truncation" {
-    // M6: Deep expression (> 120 depth) MUST still detect Html.trusted AND rest-pattern sites!
     let b1 = std.bytes.Bytes.new()
     b1.push_str("module Deep.Aud\nrealm shared\npub struct Item { a: Int, b: Int }\npub fn f(x: Item) -> Int = ")
-    let d: u32 = 0u32
-    while d < 120u32 { b1.push_str("if true { "); d = d + 1u32 }
+    for _ in 0..120 { b1.push_str("if true { ") }
     b1.push_str("match x { Item { a, .. } => { let _ = Html.trusted(\"x\")\n a } }")
-    let d2: u32 = 0u32
-    while d2 < 120u32 { b1.push_str(" } else { 0 }"); d2 = d2 + 1u32 }
+    for _ in 0..120 { b1.push_str(" } else { 0 }") }
     b1.push_str("\n")
-    let src = try { std.bytes.Bytes.into_str(move b1)? } catch { std.Malformed { .. } => "" }
-    let ast = try { taut_syntax.parse_module(src, false)? } catch { _ => { assert(false); return } }
-
-    let found_ht: bool = false
+    let ast = try { taut_syntax.parse_module(b1.into_str_lossy(), false)? } catch { _ => { assert false; return } }
+    let found_ht = false
     let rest_sites: Vec<RestSiteRef> = Vec.new()
-    let sfields = taut_syntax.SliceRange { start: 0u32, len: 0u32 }
-    let di: u64 = 0u64
-    while di < ast.decls.len() {
-        match ast.decls[di] {
+    let sfields = taut_syntax.SliceRange { start: 0, len: 0 }
+    for d in ast.decls {
+        match d {
             taut_syntax.TopDecl.Struct(sd) => { sfields = sd.fields },
             taut_syntax.TopDecl.Fn(fd) => {
-                found_ht = scan_has_html_trusted(ast, fd.body, 0u32)
-                scan_expr_rest_sites(ast, "Deep.Aud", "Deep.Aud.tt", "f", fd.body, "Item", "", sfields, sfields, ast, ast, 0u32, mut rest_sites)
+                found_ht = scan_has_html_trusted(ast, fd.body)
+                scan_expr_rest_sites(ast, "Deep.Aud", "Deep.Aud.tt", "f", fd.body, "Item", "", sfields, sfields, ast, ast, mut rest_sites)
             },
             _ => {},
         }
-        di = di + 1u64
     }
-    assert(found_ht)
-    assert(rest_sites.len() == 1u64)
+    assert found_ht
+    assert rest_sites.len() == 1
 }

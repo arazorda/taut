@@ -1,13 +1,54 @@
 namespace taut_driver
 
-// Local replay and caching never grant guard erasure.
-// A test observation is reported separately from the required evidence.
-fn rule_error(json: bool, preview: bool, msg: view str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    if json {
-        let escaped = init_json_escape(msg)
-        std.sys.Stdio.write_out("{\"preview\":${preview},\"ok\":false,\"error\":\"${escaped}\"}\n")?
-    } else { std.sys.Stdio.eprintln(msg) }
-    1u8
+// Local replay and caching never grant guard erasure. A test observation is reported
+// separately from the required evidence.
+
+@derive(std.Eq)
+enum RuleCommand { Check, Test, Verify, Build, Lock, LockCheck }
+
+fn RuleCommand.name(command: RuleCommand) -> view str {
+    match command { .Check => "check", .Test => "test", .Verify => "verify", .Build => "build", .Lock => "lock", .LockCheck => "lock-check" }
+}
+
+struct RuleRequest {
+    command: RuleCommand,
+    target: str,
+    manifest: TautManifest,
+    json: bool,
+    /// One isolated file, without project policy or caching.
+    preview: bool,
+    /// The unsaved buffers of an editor.
+    editor: bool,
+    /// Evidence for a release: checks the policy lock and never uses local results.
+    release: bool,
+    /// Prints a report only on failure, because the command goes on.
+    quiet: bool,
+    rlimit: u64,
+    /// JSON results of the scenarios that already ran.
+    scenarios: str,
+    /// Where `check` writes the SQL manifest and `lock` its lock file, if not the default.
+    output: str,
+    /// Local results, or "" to not use any.
+    cache_dir: str,
+    edits: Option<taut_audit.CheckFixResult>,
+}
+
+fn RuleRequest.new(command: RuleCommand, target: view str, manifest: TautManifest, json: bool) -> RuleRequest {
+    let rlimit = manifest.rlimit
+    RuleRequest {
+        command: command.clone(), target: target.to_owned(), manifest: manifest.clone(), json, preview: false, editor: false, release: false, quiet: false,
+        rlimit, scenarios: "null", output: "", cache_dir: "", edits: .None,
+    }
+}
+
+fn rule_exit(json: bool, preview: bool, message: view str) -> CliExit {
+    if !json { return failure(message) }
+    CliExit { code: 1, message: "", json: "{\"preview\":${preview},\"ok\":false,\"error\":${taut_audit.json_str(message)}}\n" }
+}
+
+/// The function that holds the claim: the one a summary is about, or one of its own.
+fn rule_fn_name(rule: view taut_syntax.RuleDecl) -> str {
+    if rule.subject.is_empty() { "rule: ${rule.label}" } else { rule.subject.clone() }
 }
 
 fn rule_budget_exhausted(run: view taut_interp.RuleRun) -> bool {
@@ -17,188 +58,134 @@ fn rule_budget_exhausted(run: view taut_interp.RuleRun) -> bool {
 
 fn conditional_detail(f: view taut_verify.FnVerifyReport) -> str {
     let reason = "Conditional proof"
-    let i = 0u64
-    while i < f.assumed_deps.len() {
+    for i in 0..f.assumed_deps.len() {
         reason = "${reason} assumes ${f.assumed_deps[i]}"
-        i = i + 1u64
     }
-    i = 0u64
-    while i < f.unverified_deps.len() {
+    for i in 0..f.unverified_deps.len() {
         reason = "${reason} needs ${f.unverified_deps[i]}"
-        i = i + 1u64
     }
     reason
 }
 
-// `tautc verify <std-dir>` checks the library's own rules. Every other
-// target sees library modules only through the proofs that use them.
-fn verify_target_is_library(cmd: view str, target: view str, snap: view Option<taut_core.StdSnapshot>) -> bool needs { std.sys.Host } {
-    match snap {
-        .Some(lib) => cmd == "verify" && lib.std_dir.len() > 0u64
-            && resolve_real_project_dir(target) == resolve_real_project_dir(lib.std_dir),
+/// Whether `tautc verify` names the library itself. Every other target sees library modules
+/// only through the proofs that use them.
+fn targets_library(request: view RuleRequest, std_lib: view Option<taut_core.StdSnapshot>) -> bool needs { std.sys.Host } {
+    match std_lib {
+        .Some(lib) => request.command == .Verify && !lib.std_dir.is_empty() && absolute_dir(request.target) == absolute_dir(lib.std_dir),
         .None => false,
     }
 }
 
-fn library_sources(snap: view Option<taut_core.StdSnapshot>) -> (Vec<str>, Vec<str>, Vec<(str, str)>) {
-    let seed = std.bytes.Bytes.new()
-    seed.push_str("module Main\n")
-    match snap {
-        .Some(lib) => for name in lib.tt_modules.view_of() { seed.push_str("import ${name}\n") },
-        .None => {},
+fn library_files(std_lib: view Option<taut_core.StdSnapshot>) -> Vec<(str, str)> {
+    let imports = match std_lib { .Some(lib) => std.text.join(["import ${name}\n" for name in lib.tt_modules], ""), .None => "" }
+    reachable_std(TtFiles { paths: ["src/Main.tt"], contents: ["module Main\n${imports}"] }, std_lib)
+}
+
+/// `run_rules` on the project as it is on disk.
+fn run_project_rules(request: view RuleRequest, std_lib: view Option<taut_core.StdSnapshot>) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let (files, imports) = try {
+        let imports = load_dependencies(request.target, request.manifest)?
+        (load_tt_files(request.target, request.manifest.src_dir)?, imports)
+    } catch {
+        LoadError { message } => fail rule_exit(request.json, request.preview, message),
+        _ => ?,
     }
-    let pairs = match snap {
-        .Some(lib) => taut_typecheck.filter_reachable_std_pairs([try { seed.into_str()? } catch { _ => "" }], lib),
-        .None => Vec.new(),
-    }
-    let paths: Vec<str> = Vec.new()
-    let sources: Vec<str> = Vec.new()
-    for (path, text) in pairs.view_of() {
-        paths.push(path.clone())
-        sources.push(text.clone())
-    }
-    (paths, sources, pairs)
+    run_rules(request, files, imports, std_lib)?
+}
+
+fn write_sql_manifest(request: view RuleRequest, all: view TtFiles, imports: view Dependencies) needs { std.sys.Host } fails { std.sys.IoError } {
+    let m = request.manifest
+    let label = if m.name.is_empty() { strip_trailing_slash(request.target) } else { m.name.clone() }
+    let text = format_sql_manifest_json(extract_project_sql_manifest_scoped(label, all.paths, all.contents, imports.files.paths.len()))
+    if request.output == "-" { std.sys.Stdio.write_out(text)?; return }
+    let parent = parent_dir_of(request.output)
+    if parent != "." { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write_atomic(request.output, std.bytes.of_str(text).view_of())?
 }
 
 fn run_rules(
-    cmd: view str, target: view str, m: view TautManifest, mode: taut_syntax.RuleMode,
-    json: bool, ci: bool, limit: u64, scenarios: view str, artifact_path: view str, local_dir: view str, snap: view Option<taut_core.StdSnapshot>,
-) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let loaded = load_tt_inputs_with_src_dir(target, m.src_dir)?
-    run_rule_inputs(cmd, target, m, mode, json, ci, limit, scenarios, artifact_path, local_dir, loaded, load_dependencies(target, m)?, false, snap, .None)?
-}
-
-fn run_rule_inputs(
-    request: view str, target: view str, m: view TautManifest, mode: taut_syntax.RuleMode,
-    json: bool, ci: bool, limit: u64, scenarios: view str, artifact_path: view str, local_dir: view str,
-    loaded: view LoadedTtInputs, imports: view DependencySnapshot, building: bool, snap: view Option<taut_core.StdSnapshot>,
-    edits: Option<taut_audit.CheckFixResult>,
-) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    request: view RuleRequest, files: view TtFiles, imports: view Dependencies, std_lib: view Option<taut_core.StdSnapshot>,
+) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
     let start = std.sys.Clock.now()
-    let editor = request == "editor-test" || request == "editor-verify"
-    let cmd: view str = if request == "editor-test" { "test" } else if request == "editor-verify" { "verify" } else { request }
-    let preview = mode == taut_syntax.RuleMode.Preview || editor
-    if imports.err_msg.len() > 0u64 { return rule_error(json, preview, imports.err_msg)? }
-    if !loaded.ok { return rule_error(json, preview, loaded.err_msg)? }
-    let files: Vec<(str, str)> = Vec.new()
-    let i: u64 = 0u64
-    while i < loaded.rel_paths.len() {
-        files.push((loaded.rel_paths[i].clone(), loaded.contents[i].clone()))
-        i = i + 1u64
-    }
-    let library = files.len() == 0u64 && verify_target_is_library(cmd, target, snap)
-    if files.len() == 0u64 && !library { return no_modules_found(cmd, target, m.src_dir, json)? }
-    let (all_paths, all_sources, std_files) = if library { library_sources(snap) }
-        else { rule_sources(imports, loaded.rel_paths, loaded.contents, snap) }
-    if !check_missing_std_imports(all_paths, all_sources, snap, json)? { return 1u8 }
+    let m: view TautManifest = request.manifest
+    let (json, editor, ci, limit) = (request.json, request.editor, request.release, request.rlimit)
+    let preview = request.preview || editor
+    let locking = request.command == .Lock || request.command == .LockCheck
+    let library = files.paths.is_empty() && targets_library(request, std_lib)
+    if files.paths.is_empty() && !library { fail no_modules_found(request.command.name(), request.target, m.src_dir, json) }
+    let all = if library { TtFiles.empty() } else { imports.files.clone() }
+    all.append(files)
+    let std_files = if library { library_files(std_lib) } else { reachable_std(all, std_lib) }
+    for (path, text) in std_files { all.push(path, text) }
+    require_std_imports(all, std_lib, json)?
     // Release evidence and reviewed policy rest on the pinned library. An
     // explicitly unpinned one is only for local work, with cached results of its own.
-    let std_key = active_std_cache_key(snap, "")
-    let std_pinned = std_files.len() == 0u64 || std_key == taut_core.PINNED_STD_SHA256
-    if !std_pinned && (ci || cmd == "lock" || cmd == "lock-check") {
-        return rule_error(json, preview, "Rule imports require the pinned standard library")?
+    let std_key = std_cache_key(std_lib)
+    let std_pinned = std_files.is_empty() || std_key == taut_core.PINNED_STD_SHA256
+    if !std_pinned && (ci || locking) { fail rule_exit(json, preview, "Rule imports require the pinned standard library") }
+    let mode = if request.preview { taut_syntax.RuleMode.Preview } else { taut_syntax.RuleMode.Rules }
+    let (tc, asts, index) = taut_typecheck.check_rule_graph(imports.roots, std_files, files.pairs(0), mode, imports.published)
+    if !request.preview {
+        for i in 0..all.paths.len() { if imports.published.get_view_str(all.paths[i]) is .Some(text) { all.contents[i] = text.to_owned() } }
     }
-    let (tc, asts, index) = taut_typecheck.check_rule_graph(imports.roots.clone(), std_files, files, mode, imports.published)
-    if mode == taut_syntax.RuleMode.Rules {
-        let k = 0u64
-        while k < all_paths.len() {
-            match imports.published.get_view_str(all_paths[k]) {
-                .Some(raw) => all_sources[k] = raw.to_owned(),
-                .None => {},
-            }
-            k = k + 1u64
-        }
-    }
-    if tc.env.diagnostics.len() == 0u64 {
+    let diagnostics = tc.env.diagnostics.clone()
+    if diagnostics.is_empty() {
         let policy_error = taut_typecheck.validate_profiles(tc.env, asts.view_of(), index, m.profiles.view_of())
-        if policy_error.len() == 0u64 { policy_error = rule_policy_error(tc.env, imports, m.require_safe.view_of()) }
-        if policy_error.len() > 0u64 { return rule_error(json, preview, policy_error)? }
-        if cmd == "check" && artifact_path.len() > 0u64 {
-            let label = if m.name.len() > 0u64 { m.name.clone() } else { strip_trailing_slash(target) }
-            let sql = extract_project_sql_manifest_scoped(label, all_paths, all_sources, imports.paths.len())
-            let payload = format_sql_manifest_json(sql)
-            if artifact_path == "-" { std.sys.Stdio.write_out(payload)?; return 0u8 }
-            let parent = parent_dir_of(artifact_path)
-            if parent.len() > 0u64 && parent != "." { std.sys.Fs.make_dir_all(parent)? }
-            std.sys.Fs.write_atomic(artifact_path, std.bytes.of_str(payload).view_of())?
+        if policy_error.is_empty() { policy_error = rule_policy_error(tc.env, imports, m.require_safe.view_of()) }
+        if !policy_error.is_empty() { fail rule_exit(json, preview, policy_error) }
+        if request.command == .Check && !request.output.is_empty() {
+            write_sql_manifest(request, all, imports)?
+            if request.output == "-" { return 0 }
         }
     }
-    if json {
-        match edits {
-            .Some(fixed) => {
-                let report = fixed
-                report.diagnostics = tc.env.diagnostics.clone()
-                report.ok = report.diagnostics.len() == 0u64
-                let text = enrich_report_json_live(taut_audit.dump_check_fix_json(report), report.diagnostics)
-                std.sys.Stdio.write_out("${text}\n")?
-                return if report.ok { 0u8 } else { 1u8 }
-            },
-            .None => {},
-        }
+    if json && request.edits is .Some(edits) {
+        let report = edits.clone()
+        report.ok = diagnostics.is_empty()
+        report.diagnostics = diagnostics.clone()
+        std.sys.Stdio.write_out("${enrich_report_json_live(taut_audit.dump_check_fix_json(report), diagnostics)}\n")?
+        return if report.ok { 0 } else { 1 }
     }
-    if tc.env.diagnostics.len() > 0u64 {
-        let d = tc.env.diagnostics[0u64]
-        let message = "${d.file}:${d.line}:${d.col} ${d.message}"
-        if !json {
-            eprint_enriched_diags(tc.env.diagnostics)
-            return 1u8
-        }
-        let out = std.bytes.Bytes.new()
-        out.push_str("{\"preview\":${preview},\"ok\":false,\"error\":")
-        taut_audit.push_json_str(mut out, message)
-        out.push_str(",\"diagnostics\":[")
-        push_decl_diags_json(mut out, tc.env.diagnostics)
-        out.push_str("]}\n")
-        let report = try { out.into_str()? } catch { _ => return rule_error(true, preview, message)? }
-        std.sys.Stdio.write_out(enrich_report_json_live(report, tc.env.diagnostics))?
-        return 1u8
+    if !diagnostics.is_empty() {
+        let first = diagnostics[0]
+        let error = taut_audit.json_str("${first.file}:${first.line}:${first.col} ${first.message}")
+        fail diagnostics_exit(json, "{\"preview\":${preview},\"ok\":false,\"error\":${error},\"diagnostics\":[${diagnostics_json(diagnostics)}]}", diagnostics)
     }
-    if mode == taut_syntax.RuleMode.Rules && !library && (ci || cmd == "lock" || cmd == "lock-check") {
-        let rc = check_rule_lock(cmd, target, artifact_path, m, tc.env, asts, index, imports, json)?
-        if rc != 0u8 || cmd != "verify" { return rc }
+    if !request.preview && !library && (ci || locking) {
+        check_rule_lock(request, tc.env, asts, index, imports)?
+        if locking { return 0 }
     }
-    if cmd == "build" { return 0u8 }
-    if cmd == "check" {
+    if request.command == .Build { return 0 }
+    if request.command == .Check {
         std.sys.Stdio.write_out(if json { "{\"ok\":true,\"diagnostics\":[]}\n" } else { "Checked rule graph\n" })?
-        return 0u8
+        return 0
     }
-    let (scenarios_ok, scenario_report) = if ci && cmd == "verify" && mode == taut_syntax.RuleMode.Rules {
-        rule_scenarios(target, m, loaded, imports, snap, asts.view_of(), json)?
-    } else { (true, scenarios.to_owned()) }
+    let verify = request.command == .Verify
+    let (scenarios_ok, scenario_report) = if ci && verify && !request.preview {
+        rule_scenarios(request, files, imports, std_lib, asts.view_of())?
+    } else { (true, request.scenarios.clone()) }
     let rt = taut_interp.Interp.new_with_reports(tc.env.clone(), asts, index, tc.reports, true)
     let roots: Vec<taut_interp.RunRoot> = Vec.new()
-    let root_idx = 0u64
+    let root_idx = 0
     let rules: Vec<Vec<taut_syntax.RuleDecl>> = Vec.new()
-    i = 0u64
-    while i < tc.env.modules.len() {
-        match index.get_view_str(tc.env.modules[i].path) {
-            .Some(ai) => {
-                rules.push(asts[ai].rules.clone())
-                let j = 0u64
-                while j < asts[ai].rules.len() {
-                    let r = asts[ai].rules[j].run
-                    if !tc.env.modules[i].checked_dependency && r.root.len() > 0u64 {
-                        let entry = taut_typecheck.resolve_run_entry(tc.env, i.to_u32(), r.root)
-                        if !entry.found { return rule_error(json, preview, "Missing executable entry")? }
-                        let ei = match index.get_view_str(tc.env.modules[entry.mod_idx.to_u64()].path) {
-                            .Some(v) => v, .None => return rule_error(json, preview, "Missing entry module")?,
-                        }
-                        roots.push(taut_interp.lower_run(mut rt, i.to_u32(), asts[ai], asts[ai].rules[j], entry, asts[ei]))
-                    }
-                    j = j + 1u64
-                }
-            },
-            .None => return rule_error(json, preview, "Missing module in checked graph")?,
+    for mi in 0..tc.env.modules.len() {
+        let module = tc.env.modules[mi]
+        let ai = index.get_view_str(module.path) ?? fail rule_exit(json, preview, "Missing module in checked graph")
+        rules.push(asts[ai].rules.clone())
+        if module.checked_dependency { continue }
+        for rule in asts[ai].rules {
+            if rule.run.root.is_empty() { continue }
+            let entry = taut_typecheck.resolve_run_entry(tc.env, mi.to_u32(), rule.run.root)
+            if !entry.found { fail rule_exit(json, preview, "Missing executable entry") }
+            let ei = index.get_view_str(tc.env.modules[entry.mod_idx.to_u64()].path) ?? fail rule_exit(json, preview, "Missing entry module")
+            roots.push(taut_interp.lower_run(mut rt, mi.to_u32(), asts[ai], rule, entry, asts[ei]))
         }
-        i = i + 1u64
     }
-    let verify = cmd == "verify"
     let opts = taut_verify.VerifyOptions {
-        unfold_package: true, editor, z3_only: ci, ci_mode: ci, random_seed: 0u64, rlimit: if limit == 0u64 { 1000000u64 } else { limit },
+        unfold_package: true, editor, z3_only: ci, ci_mode: ci, random_seed: 0, rlimit: if limit == 0 { 1000000 } else { limit },
         z3_path: "", replay_counterexamples: false,
     }
     let (local, pass_keys, solver) = prepare_rule_cache(m, imports, tc.env, asts, index,
-        all_paths.view_of(), all_sources.view_of(), local_dir, std_key, !ci && !library && mode == taut_syntax.RuleMode.Rules, json, verify)
+        all.paths.view_of(), all.contents.view_of(), request.cache_dir, std_key, !ci && !library && !request.preview, json, verify)
     let plan = taut_interp.RulePlan { seed: m.sample_seed, admitted: m.sample_admitted, attempts: m.sample_attempts }
     // A proof candidate may take more steps than the quick interpreter
     // allows. Only a real proof can discharge that case. Never replace a
@@ -207,142 +194,109 @@ fn run_rule_inputs(
     let need_proof = verify
     let deferred: Vec<(u32, u32, str, u64)> = Vec.new()
     if !verify && !preview {
-        i = 0u64
-        while i < rules.len() {
-            let module = rt.env.modules[i]
-            if module.is_std || imports.includes(module.path) { i = i + 1u64; continue }
+        for mi in 0..rules.len() {
+            let module = rt.env.modules[mi]
+            if module.is_std || imports.includes(module.path) { continue }
             let name = module.name.clone()
-            let j = 0u64
-            while j < rules[i].len() {
-                let rule = rules[i][j]
-                j = j + 1u64
-                if rule.closed || rule.sampled || rule.run.root.len() > 0u64 { continue }
+            for rule in rules[mi] {
+                if rule.closed || rule.sampled || !rule.run.root.is_empty() { continue }
                 let key = "${m.name}/${name}/${rule.label}"
-                let hash = match pass_keys.get_view_str("${name}/${rule.label}") { .Some(v) => v.to_owned(), .None => "" }
-                let pk = rule_pass_key(hash, false, solver, opts.rlimit)
-                if pk.len() > 0u64 && local.prior.contains(pk) { continue }
-                let subject = if rule.subject.len() > 0u64 { rule.subject.clone() } else { "rule: ${rule.label}" }
-                let fi = match rt.modules[i].find_fn(subject) { .Some(v) => v, .None => continue }
-                let result = taut_interp.quick_rule(mut rt, i.to_u32(), fi, key, plan, rule.coverage)
+                let pass_key = rule_pass_key(pass_keys.get_view_str("${name}/${rule.label}") ?? "", false, solver, opts.rlimit)
+                if !pass_key.is_empty() && local.prior.contains(pass_key) { continue }
+                let fi = rt.modules[mi].find_fn(rule_fn_name(rule)) ?? continue
+                let result = taut_interp.quick_rule(mut rt, mi.to_u32(), fi, key, plan, rule.coverage)
                 if std_pinned && rule_budget_exhausted(result) { need_proof = true }
-                if result.status == "Deferred" { deferred.push((i.to_u32(), fi, key.clone(), rule.coverage)) }
+                if result.status == "Deferred" { deferred.push((mi.to_u32(), fi, key.clone(), rule.coverage)) }
                 quick.insert(key, result)
             }
-            i = i + 1u64
         }
     }
     // Without a proof pass, finish sampling before deciding whether a
     // later single-case limit itself needs the ordinary proof fallback.
-    for pending in deferred.view_of() {
+    for (mi, fi, key, coverage) in deferred {
         if need_proof { break }
-        let result = taut_interp.execute_rule(mut rt, pending.0, pending.1, pending.2, plan, false, pending.3, taut_interp.RuleModel.empty())
+        let result = taut_interp.execute_rule(mut rt, mi, fi, key, plan, false, coverage, taut_interp.RuleModel.empty())
         if std_pinned && rule_budget_exhausted(result) { need_proof = true }
-        quick.insert(pending.2.clone(), result)
+        quick.insert(key.clone(), result)
     }
     let deps = taut_verify.ProofDependencies.empty()
     let targets: std.Set<str> = std.Set.new()
-    if need_proof && imports.paths.len() > 0u64 {
+    if need_proof && !imports.packages.is_empty() {
         // Re-establish published relations and bodies on the exact imported sources.
-        i = 0u64
-        while i < tc.env.modules.len() {
-            let visible = !tc.env.modules[i].checked_dependency
-            let j = 0u64
-            while j < rules[i].len() && !visible {
-                if rules[i][j].is_pub { visible = true }
-                j = j + 1u64
-            }
-            j = 0u64
-            while j < tc.env.modules[i].fn_ids.len() && !visible {
-                if tc.env.fns[tc.env.modules[i].fn_ids[j].to_u64()].is_transparent { visible = true }
-                j = j + 1u64
-            }
-            if visible { targets.insert(tc.env.modules[i].name.clone()) }
-            i = i + 1u64
+        for mi in 0..tc.env.modules.len() {
+            let module = tc.env.modules[mi]
+            if !module.checked_dependency || rules[mi].any({ rule => rule.is_pub })
+                || module.fn_ids.any({ id => tc.env.fns[id.to_u64()].is_transparent }) { targets.insert(module.name.clone()) }
         }
     }
     let proof = if need_proof {
         taut_verify.verify_checked_project(move tc, move asts, move index, Vec.new(), Vec.new(), opts, targets, Vec.new(), start, mut local, mut deps)?
     } else {
-        taut_verify.ProjectVerifyReport { all_proved: false, z3_version: "", modules: Vec.new(), total_duration_ms: 0u64 }
+        taut_verify.ProjectVerifyReport { all_proved: false, z3_version: "", modules: Vec.new(), total_duration_ms: 0 }
     }
-    if proof.solver_error.len() > 0u64 {
-        return rule_error(json, preview, "SolverError ${proof.solver_error}")?
+    if proof.solver_error.len() > 0 {
+        fail rule_exit(json, preview, "SolverError ${proof.solver_error}")
     }
-    if need_proof && imports.paths.len() > 0u64 {
-        i = 0u64
-        while i < proof.modules.len() {
-            if rt.env.modules[i].checked_dependency && proof.modules[i].functions.len() == 0u64 { proof.modules[i].all_proved = false }
-            i = i + 1u64
+    if need_proof && !imports.packages.is_empty() {
+        for mi in 0..proof.modules.len() {
+            if rt.env.modules[mi].checked_dependency && proof.modules[mi].functions.is_empty() { proof.modules[mi].all_proved = false }
         }
         taut_verify.guard_imports(mut proof, deps, rt.env)
     }
     let schedules = taut_interp.SchedulePlan { seed: m.schedule_seed, completed: m.schedule_completed, steps: m.schedule_steps }
     if verify {
-        let i = 0u64
-        while i < m.require_safe.len() {
-            let found = false
-            let j = 0u64
-            while j < proof.modules.len() && !found {
-                let k = 0u64
-                while k < proof.modules[j].functions.len() {
-                    let f = proof.modules[j].functions[k]
-                    if "${f.module_name}.${f.fn_name}" == m.require_safe[i] { found = true; break }
-                    k = k + 1u64
-                }
-                j = j + 1u64
+        for required in m.require_safe {
+            if !proof.modules.any({ module => module.functions.any({ f => "${f.module_name}.${f.fn_name}" == required }) }) {
+                fail rule_exit(json, preview, "No safety evidence for ${required}")
             }
-            if !found { return rule_error(json, preview, "No safety evidence for ${m.require_safe[i]}")? }
-            i = i + 1u64
         }
     }
     let witnesses = if need_proof {
         validate_witnesses(mut rt, rules.view_of(), mut proof, deps, m.name, plan)
     } else { Vec.new() }
     let ok = scenarios_ok
-    let replay_argv = if editor { "null" } else { rule_replay(cmd, target, preview, ci, limit) }
+    let replay_argv = if editor { "null" } else { rule_replay(request.command.name(), request.target, preview, ci, limit) }
     let safety = std.bytes.Bytes.new()
     let observations = std.bytes.Bytes.new()
-    let mi: u64 = 0u64
-    while mi < rules.len() {
+    for mi in 0..rules.len() {
         // A pinned library contributes only through the proof edges
         // actually used by this package. Its unrelated declarations
         // are not release requirements for the importing package.
-        if rt.env.modules[mi].is_std && !library || imports.includes(rt.env.modules[mi].path) { mi = mi + 1u64; continue }
+        if rt.env.modules[mi].is_std && !library || imports.includes(rt.env.modules[mi].path) { continue }
         let module_name = rt.env.modules[mi].name.clone()
-        let location = init_json_escape(rt.env.modules[mi].path)
+        let location = escaped(rt.env.modules[mi].path)
         if verify {
             let (safe, error) = check_module_safety(mut rt, mut proof, mi, rules.view_of(), m, imports,
                 deps, pass_keys, replay_argv, mut safety, json, preview && !editor)?
-            if error.len() > 0u64 { return rule_error(json, preview, error)? }
+            if error.len() > 0 { fail rule_exit(json, preview, error) }
             if !safe { ok = false }
         }
-        let j = 0u64
         let search = taut_interp.ProfileSearch.empty()
-        while j < rules[mi].len() {
+        for j in 0..rules[mi].len() {
             let rule = rules[mi][j]
-            if rule.run.profile.len() == 0u64 { search = taut_interp.ProfileSearch.empty() }
-            let name = if rule.subject.len() > 0u64 { rule.subject.clone() } else { "rule: ${rule.label}" }
-            let temporal = rule.run.root.len() > 0u64
-            let fi = if temporal { 0u32 } else { match rt.modules[mi].find_fn(name) {
+            if rule.run.profile.len() == 0 { search = taut_interp.ProfileSearch.empty() }
+            let name = rule_fn_name(rule)
+            let temporal = rule.run.root.len() > 0
+            let fi = if temporal { 0 } else { match rt.modules[mi].find_fn(name) {
                 .Some(v) => v,
-                .None => return rule_error(json, preview, "Missing executable rule")?,
+                .None => fail rule_exit(json, preview, "Missing executable rule"),
             } }
             let universal = !temporal && !rule.closed && !rule.sampled
-            let requirement = if temporal && rule.sampled { "Bounded" } else if rule.run.profile.len() > 0u64 { "ModelChecked" } else if rule.closed { "Evaluated" } else if rule.sampled { "Tested" } else { "Proved" }
+            let requirement = if temporal && rule.sampled { "Bounded" } else if rule.run.profile.len() > 0 { "ModelChecked" } else if rule.closed { "Evaluated" } else if rule.sampled { "Tested" } else { "Proved" }
             let key = "${m.name}/${module_name}/${rule.label}"
             let limited = match quick.get_view_str(key) {
                 .Some(v) => need_proof && (rule_budget_exhausted(v) || v.status == "Deferred"),
                 .None => false,
             }
             let status = "Unknown"
-            let proof_idx: u64 = 0u64
+            let proof_idx: u64 = 0
             if (verify || limited) && universal {
                 while proof_idx < proof.modules[mi].functions.len() {
                     if proof.modules[mi].functions[proof_idx].fn_name == name {
                         status = taut_verify.EvidenceStatus.as_str(proof.modules[mi].functions[proof_idx].status)
                         break
                     }
-                    proof_idx = proof_idx + 1u64
+                    proof_idx = proof_idx + 1
                 }
             }
             let fingerprint = match pass_keys.get_view_str("${module_name}/${rule.label}") {
@@ -351,22 +305,22 @@ fn run_rule_inputs(
             }
             let pass_key = rule_pass_key(fingerprint, temporal, solver, opts.rlimit)
             let reusable = universal || (temporal && !rule.sampled)
-            let skip = !verify && reusable && pass_key.len() == 64u64 && local.prior.contains(pass_key.clone())
+            let skip = !verify && reusable && pass_key.len() == 64 && local.prior.contains(pass_key.clone())
             let selected = ""
-            let run = if rule.run.profile.len() > 0u64 {
-                let pi = 0u64
-                while pi < m.profiles.len() && m.profiles[pi].name != rule.run.profile { pi = pi + 1u64 }
-                if pi == m.profiles.len() { return rule_error(json, preview, "Missing profile")? }
+            let run = if rule.run.profile.len() > 0 {
+                let pi = 0
+                while pi < m.profiles.len() && m.profiles[pi].name != rule.run.profile { pi = pi + 1 }
+                if pi == m.profiles.len() { fail rule_exit(json, preview, "Missing profile") }
                 selected = taut_verify.run_profile_json(rt.env, mi.to_u32(), rule.run, m.profiles[pi])
                 let result = if skip { unchecked_rule() } else {
                     taut_interp.execute_profile(mut rt, mut search, roots[root_idx], rule.run, m.profiles[pi],
                         verify && !rule.sampled, schedules, key)
                 }
-                root_idx = root_idx + 1u64
+                root_idx = root_idx + 1
                 result
             } else if temporal {
                 let result = if skip { unchecked_rule() } else { taut_interp.execute_run(mut rt, roots[root_idx], rule.run, verify && !rule.sampled, key, schedules) }
-                root_idx = root_idx + 1u64
+                root_idx = root_idx + 1
                 result
             } else if skip { unchecked_rule() }
             else if (verify || limited && status == "Proved") && universal { witnesses[mi][j].clone() }
@@ -394,43 +348,39 @@ fn run_rule_inputs(
             else if status == "ProvedModulo" { run.detail = conditional_detail(proof.modules[mi].functions[proof_idx]) }
             else if status == "Unknown" && proof_idx < proof.modules[mi].functions.len() {
                 let why = undecided_detail(proof.modules[mi].functions[proof_idx])
-                run.detail = if run.detail.len() == 0u64 { why } else if why.len() == 0u64 { run.detail } else { "${run.detail}. ${why}" }
+                run.detail = if run.detail.len() == 0 { why } else if why.len() == 0 { run.detail } else { "${run.detail}. ${why}" }
             }
             if verify && reusable && status == requirement && (!temporal || run.exhausted) { local.keep(pass_key) }
             let passed = status == requirement || (!verify && ((universal && status == "Tested") || (temporal && status == "Bounded")))
             if !passed { ok = false }
             let premise_json = if json && verify && universal {
                 let names = deps.premises(rt.env, rules.view_of(), mi, proof_idx)
-                evidence_premises(names.view_of())
+                taut_audit.json_strs(names, ",")
             } else { "" }
             // Other packages may rely on a public summary, so it is never redundant here.
-            let restates = rule.subject.len() > 0u64 && !rule.is_pub && mi < proof.modules.len() && proof_idx < proof.modules[mi].functions.len()
+            let restates = rule.subject.len() > 0 && !rule.is_pub && mi < proof.modules.len() && proof_idx < proof.modules[mi].functions.len()
                 && proof.modules[mi].functions[proof_idx].spec_mirrors_body.mirrors_body
                 && !proof.modules[mi].functions[proof_idx].spec_mirrors_body.has_independent_ensures
             report_rule(mut observations, rule, run, module_name, location, status, requirement, selected,
                 fingerprint, premise_json, replay_argv, json, verify || limited && status == "Proved", skip, passed, restates)?
-            j = j + 1u64
         }
-        mi = mi + 1u64
     }
-    if json && (!building || !ok) {
-        let safety_json = try { safety.into_str()? } catch { _ => return 1u8 }
-        let body = try { observations.into_str()? } catch { _ => return 1u8 }
+    if json && (!request.quiet || !ok) {
         let project: Vec<taut_verify.ModuleVerifyReport> = Vec.new()
         proof.all_proved = true
-        i = 0u64
+        let mi = 0
         for item in move proof.modules {
-            let module = rt.env.modules[i]
-            i = i + 1u64
+            let module = rt.env.modules[mi]
+            mi = mi + 1
             if module.is_std && !library || imports.includes(module.path) { continue }
             if !item.all_proved { proof.all_proved = false }
             project.push(item)
         }
         proof.modules = project
-        let report = if preview && !editor && proof.modules.len() == 1u64 { taut_verify.dump_verify_report_json(proof.modules[0u64]) }
+        let report = if preview && !editor && proof.modules.len() == 1 { taut_verify.dump_verify_report_json(proof.modules[0]) }
             else if verify { taut_verify.dump_project_verify_json(proof) } else { "null" }
-        std.sys.Stdio.write_out("{\"ok\":${ok},\"semantics\":{\"compiler\":\"${taut_cache.COMPILER_CACHE_VERSION}\",\"intrinsics\":\"${taut_cache.INTRINSIC_MODEL_VERSION}\",\"std\":\"${std_key}\",\"rlimit\":${opts.rlimit}},\"cache_hits\":${local.hits},\"cache_misses\":${local.misses},\"preview\":${preview},\"scenarios\":${scenario_report},\"safety\":[${safety_json}],\"rules\":[${body}],\"plan\":{\"version\":${taut_verify.RULE_SAMPLE_VERSION},\"seed\":${plan.seed},\"admitted\":${plan.admitted},\"attempts\":${plan.attempts}},\"schedules\":{\"version\":${taut_verify.RULE_SCHEDULE_VERSION},\"seed\":${schedules.seed},\"completed\":${schedules.completed},\"steps_per_schedule\":${schedules.steps}},\"report\":${report}}\n")?
+        std.sys.Stdio.write_out("{\"ok\":${ok},\"semantics\":{\"compiler\":\"${taut_cache.COMPILER_CACHE_VERSION}\",\"intrinsics\":\"${taut_cache.INTRINSIC_MODEL_VERSION}\",\"std\":\"${std_key}\",\"rlimit\":${opts.rlimit}},\"cache_hits\":${local.hits},\"cache_misses\":${local.misses},\"preview\":${preview},\"scenarios\":${scenario_report},\"safety\":[${safety.into_str_lossy()}],\"rules\":[${observations.into_str_lossy()}],\"plan\":{\"version\":${taut_verify.RULE_SAMPLE_VERSION},\"seed\":${plan.seed},\"admitted\":${plan.admitted},\"attempts\":${plan.attempts}},\"schedules\":{\"version\":${taut_verify.RULE_SCHEDULE_VERSION},\"seed\":${schedules.seed},\"completed\":${schedules.completed},\"steps_per_schedule\":${schedules.steps}},\"report\":${report}}\n")?
     }
-    if verify && ok && !ci && local.scope.len() > 0u64 { taut_verify.ObligationCache.save(move local) }
-    if ok { 0u8 } else { 1u8 }
+    if verify && ok && !ci && local.scope.len() > 0 { taut_verify.ObligationCache.save(move local) }
+    if ok { 0 } else { 1 }
 }

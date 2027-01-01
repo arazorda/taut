@@ -31,4 +31,3 @@ const rows = await runSuite(boundaries);
 mutations.push(...rows.mutations);
 await runSuite(editor);
 await runSuite(singlePolicy);
-console.log(JSON.stringify({ status: "PASS", runtime: "bun" in process.versions ? "bun" : "node", functions, mutations, decoderChecks: rows.decoderChecks }));

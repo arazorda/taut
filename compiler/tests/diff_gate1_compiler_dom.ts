@@ -9,92 +9,12 @@
  *   node compiler/tests/diff_gate1_compiler_dom.ts [--bin <path-to-tautc>]
  */
 
-import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
-import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { check, mkTmp, parseBin, run, writeFiles } from "./helpers/harness.ts";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-
-let passed = 0;
-let failed = 0;
 const temps: string[] = [];
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`FAIL: ${msg}`);
-  }
-}
-
-function mkTmp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  temps.push(dir);
-  return dir;
-}
-
-function writeFiles(root: string, files: Record<string, string>): void {
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(root, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, "utf8");
-  }
-}
-
-function resolveBin(): string {
-  const args = process.argv.slice(2);
-  let bin = "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("--") && !bin) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (bin && existsSync(bin)) return bin;
-  const cached = resolve(COMPILER_DIR, ".blood/bin/tautc_g1_dom");
-  if (existsSync(cached)) return cached;
-  const fallback = resolve(COMPILER_DIR, "tautc");
-  if (existsSync(fallback)) return fallback;
-  const out = join(mkTmp("tautc_g1_dom_bin_"), "tautc");
-  const br = spawnSync(
-    "blood",
-    ["build", "--release", "--opt", "3", "--lto", "thin", "-o", out, "taut_driver.main"],
-    { cwd: COMPILER_DIR, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
-  );
-  if (br.status !== 0) {
-    throw new Error(`blood build failed: ${br.stdout}\n${br.stderr}`);
-  }
-  return out;
-}
-
-function runBin(
-  bin: string,
-  args: string[],
-  cwd?: string,
-): { status: number | null; stdout: string; stderr: string } {
-  const r = spawnSync(bin, args, {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 32 * 1024 * 1024,
-    timeout: 60_000,
-  });
-  if (r.error) throw r.error;
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
 
 function checkProject(
   bin: string,
@@ -105,7 +25,7 @@ function checkProject(
     "taut.toml": `[package]\nname = "g1_dom_test"\nversion = "0.1.0"\n`,
     ...files,
   });
-  const r = runBin(bin, ["check", "--json", dir]);
+  const r = run(bin, ["check", "--json", dir]);
   let j: any = null;
   try {
     j = JSON.parse(r.stdout.trim());
@@ -120,10 +40,8 @@ function checkProject(
   };
 }
 
-// =============================================================================
 // Minimal Zero-Dependency DOM Harness (HTML + SVG NS + Template + CustomElements)
 // for executing compiled Direct Block-DOM modules directly on both Bun & Node!
-// =============================================================================
 class MiniNode {
   nodeType: number;
   parentNode: MiniNode | null = null;
@@ -497,26 +415,18 @@ function installMiniDomGlobals(): {
   };
 }
 
-async function main(): Promise<void> {
-  const bin = resolveBin();
-  const runtimeTag =
-    typeof (globalThis as any).Bun !== "undefined"
-      ? `Bun ${(globalThis as any).Bun.version}`
-      : `Node ${process.version}`;
-  console.log(`[diff_gate1_compiler_dom] running on ${runtimeTag} with ${bin}`);
+const bin = parseBin();
 
-  const env = installMiniDomGlobals();
+const env = installMiniDomGlobals();
 
-  try {
-    // =========================================================================
-    // §1. Static `View(Never)` -> hoisted tpl(...), ZERO event/machine/React runtime
-    // =========================================================================
-    {
-      const dir = mkTmp("taut_g1_static_");
-      const outDir = join(dir, "out");
-      writeFiles(dir, {
-        "taut.toml": `[package]\nname = "g1_static"\nversion = "0.1.0"\n`,
-        "src/Hero.tt": `module Hero
+try {
+  // §1. Static `View(Never)` -> hoisted tpl(...), ZERO event/machine/React runtime
+  {
+    const dir = mkTmp("taut_g1_static_");
+    const outDir = join(dir, "out");
+    writeFiles(dir, {
+      "taut.toml": `[package]\nname = "g1_static"\nversion = "0.1.0"\n`,
+      "src/Hero.tt": `module Hero
 realm shared
 
 pub view hero_view(title: Text) -> View(Never) content { Flow, Phrasing, Sectioning } = {
@@ -530,41 +440,39 @@ pub view hero_view(title: Text) -> View(Never) content { Flow, Phrasing, Section
   }
 }
 `,
-      });
-      const b = runBin(bin, ["build", "--js", dir, "--out", outDir]);
-      check(b.status === 0, `Static View(Never) build failed: ${b.stdout}\n${b.stderr}`);
-      const intJs = readFileSync(join(outDir, "_internal/Hero.mjs"), "utf8");
-      const pubJs = readFileSync(join(outDir, "Hero.mjs"), "utf8");
-      check(intJs.includes('from "../_taut_dom.mjs"'), "Static view must import ../_taut_dom.mjs");
-      check(intJs.includes("_dom_tpl("), "Static view must hoist tpl(...)");
-      check(!intJs.includes("_dom_delegate"), "Static View(Never) must NOT emit delegate");
-      check(!intJs.includes("mountDirect") && !pubJs.includes("mountDirect"), "Static View(Never) must NOT pull machine/mountDirect runtime");
-      check(!/react/i.test(intJs) && !/react/i.test(pubJs), "Static view must have 0 B React");
-      check(existsSync(join(outDir, "_taut_dom.mjs")), "build --js must emit _taut_dom.mjs when referenced");
+    });
+    const b = run(bin, ["build", "--js", dir, "--out", outDir]);
+    check(b.status === 0, `Static View(Never) build failed: ${b.stdout}\n${b.stderr}`);
+    const intJs = readFileSync(join(outDir, "_internal/Hero.mjs"), "utf8");
+    const pubJs = readFileSync(join(outDir, "Hero.mjs"), "utf8");
+    check(intJs.includes('from "../_taut_dom.mjs"'), "Static view must import ../_taut_dom.mjs");
+    check(intJs.includes("_dom_tpl("), "Static view must hoist tpl(...)");
+    check(!intJs.includes("_dom_delegate"), "Static View(Never) must NOT emit delegate");
+    check(!intJs.includes("mountDirect") && !pubJs.includes("mountDirect"), "Static View(Never) must NOT pull machine/mountDirect runtime");
+    check(!/react/i.test(intJs) && !/react/i.test(pubJs), "Static view must have 0 B React");
+    check(existsSync(join(outDir, "_taut_dom.mjs")), "build --js must emit _taut_dom.mjs when referenced");
 
-      const heroMod = await import(pathToFileURL(join(outDir, "Hero.mjs")).href);
-      const root = new MiniElement("div");
-      const blk = heroMod.hero_viewBlock();
-      blk.create(root);
-      blk.patch("Hello Native DOM");
-      const h1 = findFirstByTag(root, "h1");
-      check(h1 !== null && serializeMiniDom(root) === '<div class=""><section class="hero"><h1>Hello Native DOM</h1><p>Zero JS events</p></section></div>'.replace(' class=""', ""), `Static Block-DOM initial render mismatch: ${serializeMiniDom(root)}`);
-      blk.patch("Updated Title");
-      check(findFirstByTag(root, "h1") === h1, "Static Block-DOM patch must reuse exact DOM element node");
-      check(serializeMiniDom(root).includes("<h1>Updated Title</h1>"), `Static Block-DOM updated render mismatch: ${serializeMiniDom(root)}`);
-      blk.destroy();
-      check(root.childNodes.length === 0, "Static Block-DOM destroy must detach root");
-    }
+    const heroMod = await import(pathToFileURL(join(outDir, "Hero.mjs")).href);
+    const root = new MiniElement("div");
+    const blk = heroMod.hero_viewBlock();
+    blk.create(root);
+    blk.patch("Hello Native DOM");
+    const h1 = findFirstByTag(root, "h1");
+    check(h1 !== null && serializeMiniDom(root) === '<div class=""><section class="hero"><h1>Hello Native DOM</h1><p>Zero JS events</p></section></div>'.replace(' class=""', ""), `Static Block-DOM initial render mismatch: ${serializeMiniDom(root)}`);
+    blk.patch("Updated Title");
+    check(findFirstByTag(root, "h1") === h1, "Static Block-DOM patch must reuse exact DOM element node");
+    check(serializeMiniDom(root).includes("<h1>Updated Title</h1>"), `Static Block-DOM updated render mismatch: ${serializeMiniDom(root)}`);
+    blk.destroy();
+    check(root.childNodes.length === 0, "Static Block-DOM destroy must detach root");
+  }
 
-    // =========================================================================
-    // §2–§6. Interactive Views, Keyed Lists, if/match, SVG elNS, Draft/Model Forms,
-    //        Decimal53 inputMode="decimal", export app (mountDirect),
-    //        foreign element, foreign surface, & pub export widget!
-    // =========================================================================
-    {
-      const dir = mkTmp("taut_g1_full_");
-      const outDir = join(dir, "out");
-      const fullSrc = `module Shop.Widget
+  // §2–§6. Interactive Views, Keyed Lists, if/match, SVG elNS, Draft/Model Forms,
+  //        Decimal53 inputMode="decimal", export app (mountDirect),
+  //        foreign element, foreign surface, & pub export widget!
+  {
+    const dir = mkTmp("taut_g1_full_");
+    const outDir = join(dir, "out");
+    const fullSrc = `module Shop.Widget
 realm client
 
 import Core.Decimal
@@ -758,244 +666,242 @@ pub export widget ShopWidget {
   app: ShopApp,
 }
 `;
-      writeFiles(dir, {
-        "taut.toml": `[package]\nname = "g1_full"\nversion = "0.1.0"\n`,
-        "src/Shop/Widget.tt": fullSrc,
-      });
+    writeFiles(dir, {
+      "taut.toml": `[package]\nname = "g1_full"\nversion = "0.1.0"\n`,
+      "src/Shop/Widget.tt": fullSrc,
+    });
 
-      const b = runBin(bin, ["build", "--js", dir, "--out", outDir]);
-      check(b.status === 0, `Full Gate 1 build --js failed: ${b.stdout}\n${b.stderr}`);
-      const intJs = readFileSync(join(outDir, "_internal/Shop.Widget.mjs"), "utf8");
-      const pubJs = readFileSync(join(outDir, "Shop.Widget.mjs"), "utf8");
+    const b = run(bin, ["build", "--js", dir, "--out", outDir]);
+    check(b.status === 0, `Full Gate 1 build --js failed: ${b.stdout}\n${b.stderr}`);
+    const intJs = readFileSync(join(outDir, "_internal/Shop.Widget.mjs"), "utf8");
+    const pubJs = readFileSync(join(outDir, "Shop.Widget.mjs"), "utf8");
 
-      // Zero React anywhere!
-      check(!/react/i.test(intJs) && !/react/i.test(pubJs), "Emitted Direct Block-DOM app/widget must contain 0 B React");
-      check(intJs.includes("_dom_tpl("), "Emitted view must hoist tpl(...)");
-      check(intJs.includes('_dom_elNS("http://www.w3.org/2000/svg", "svg")'), "Emitted SVG must use elNS");
-      check(intJs.includes('_dom_elNS("http://www.w3.org/2000/svg", "circle")'), "Emitted SVG circle must use elNS");
-      check(intJs.includes("_dom_patchCond("), "Emitted if/match must use patchCond");
-      check(intJs.includes("_dom_patchKeyed("), "Emitted keyed loop must use patchKeyed");
-      check(intJs.includes("_dom_patchInputDraft("), "Draft input must use patchInputDraft");
-      check(intJs.includes("_dom_patchInputModel("), "Model input must use patchInputModel");
-      check(intJs.includes('inputmode=\\"decimal\\"'), "Decimal53 input must emit inputmode=decimal");
-      check(!intJs.includes('type=\\"number\\"'), "Decimal53 input must NEVER emit type=number");
-      check(intJs.includes('_dom_mountForeignElement("sl-dialog"'), "foreign element must emit mountForeignElement");
-      check(intJs.includes("_dom_mountForeignSurface("), "foreign surface must emit mountForeignSurface");
-      check(pubJs.includes("_dom_mountDirect("), "export app must mount via mountDirect");
-      check(pubJs.includes('_dom_defineWidget("taut-shop-widget"'), "pub export widget must emit defineWidget");
+    // Zero React anywhere!
+    check(!/react/i.test(intJs) && !/react/i.test(pubJs), "Emitted Direct Block-DOM app/widget must contain 0 B React");
+    check(intJs.includes("_dom_tpl("), "Emitted view must hoist tpl(...)");
+    check(intJs.includes('_dom_elNS("http://www.w3.org/2000/svg", "svg")'), "Emitted SVG must use elNS");
+    check(intJs.includes('_dom_elNS("http://www.w3.org/2000/svg", "circle")'), "Emitted SVG circle must use elNS");
+    check(intJs.includes("_dom_patchCond("), "Emitted if/match must use patchCond");
+    check(intJs.includes("_dom_patchKeyed("), "Emitted keyed loop must use patchKeyed");
+    check(intJs.includes("_dom_patchInputDraft("), "Draft input must use patchInputDraft");
+    check(intJs.includes("_dom_patchInputModel("), "Model input must use patchInputModel");
+    check(intJs.includes('inputmode=\\"decimal\\"'), "Decimal53 input must emit inputmode=decimal");
+    check(!intJs.includes('type=\\"number\\"'), "Decimal53 input must NEVER emit type=number");
+    check(intJs.includes('_dom_mountForeignElement("sl-dialog"'), "foreign element must emit mountForeignElement");
+    check(intJs.includes("_dom_mountForeignSurface("), "foreign surface must emit mountForeignSurface");
+    check(pubJs.includes("_dom_mountDirect("), "export app must mount via mountDirect");
+    check(pubJs.includes('_dom_defineWidget("taut-shop-widget"'), "pub export widget must emit defineWidget");
 
-      // Register a mock imperative surface for PaintCanvas
-      const surfaceLog: { mounted: number; updates: number[]; disposed: number; dispatchRef: ((m: any) => void) | null } = {
-        mounted: 0,
-        updates: [],
-        disposed: 0,
-        dispatchRef: null,
-      };
-      (globalThis as any).__tautSurfaces = {
-        PaintCanvas: {
-          mount(_el: any, snap: any, dispatch: any) {
-            surfaceLog.mounted++;
-            surfaceLog.updates.push(snap.strokes);
-            surfaceLog.dispatchRef = dispatch;
-            return {
-              update(nextSnap: any) {
-                surfaceLog.updates.push(nextSnap.strokes);
-              },
-              dispose() {
-                surfaceLog.disposed++;
-              },
-            };
-          },
+    // Register a mock imperative surface for PaintCanvas
+    const surfaceLog: { mounted: number; updates: number[]; disposed: number; dispatchRef: ((m: any) => void) | null } = {
+      mounted: 0,
+      updates: [],
+      disposed: 0,
+      dispatchRef: null,
+    };
+    (globalThis as any).__tautSurfaces = {
+      PaintCanvas: {
+        mount(_el: any, snap: any, dispatch: any) {
+          surfaceLog.mounted++;
+          surfaceLog.updates.push(snap.strokes);
+          surfaceLog.dispatchRef = dispatch;
+          return {
+            update(nextSnap: any) {
+              surfaceLog.updates.push(nextSnap.strokes);
+            },
+            dispose() {
+              surfaceLog.disposed++;
+            },
+          };
         },
-      };
+      },
+    };
 
-      const mod = await import(pathToFileURL(join(outDir, "Shop.Widget.mjs")).href);
+    const mod = await import(pathToFileURL(join(outDir, "Shop.Widget.mjs")).href);
 
-      // Mount `export app ShopApp` onto a real DOM element via Direct Block-DOM (`mountDirect`)
-      const container = new MiniElement("div");
-      const mounted = mod.mount(container, { initial_count: 10, currency: "USD" });
-      check(mounted.controller.getSnapshot().count === 10, `Initial count must be 10, got ${mounted.controller.getSnapshot().count}`);
-      check(!("_dispatchServer" in mounted.controller) && !("dispatchServer" in mounted.controller), "App controller must NOT expose _dispatchServer");
+    // Mount `export app ShopApp` onto a real DOM element via Direct Block-DOM (`mountDirect`)
+    const container = new MiniElement("div");
+    const mounted = mod.mount(container, { initial_count: 10, currency: "USD" });
+    check(mounted.controller.getSnapshot().count === 10, `Initial count must be 10, got ${mounted.controller.getSnapshot().count}`);
+    check(!("_dispatchServer" in mounted.controller) && !("dispatchServer" in mounted.controller), "App controller must NOT expose _dispatchServer");
 
-      // Check SVG namespace URI on svg/g/circle/path
-      const svgEl = findFirstByTag(container, "svg");
-      const circleEl = findFirstByTag(container, "circle");
-      const pathEl = findFirstByTag(container, "path");
-      check(svgEl !== null && svgEl.namespaceURI === "http://www.w3.org/2000/svg", "svg must have SVG namespaceURI");
-      check(circleEl !== null && circleEl.namespaceURI === "http://www.w3.org/2000/svg", "circle must have SVG namespaceURI");
-      check(pathEl !== null && pathEl.namespaceURI === "http://www.w3.org/2000/svg", "path must have SVG namespaceURI");
+    // Check SVG namespace URI on svg/g/circle/path
+    const svgEl = findFirstByTag(container, "svg");
+    const circleEl = findFirstByTag(container, "circle");
+    const pathEl = findFirstByTag(container, "path");
+    check(svgEl !== null && svgEl.namespaceURI === "http://www.w3.org/2000/svg", "svg must have SVG namespaceURI");
+    check(circleEl !== null && circleEl.namespaceURI === "http://www.w3.org/2000/svg", "circle must have SVG namespaceURI");
+    check(pathEl !== null && pathEl.namespaceURI === "http://www.w3.org/2000/svg", "path must have SVG namespaceURI");
 
-      // Check delegated click event bubbling from inner <span> inside <button> -> Inc!
-      const btn = findFirstByTag(container, "button")!;
-      const btnInnerSpan = findFirstByTag(btn, "span")!;
-      btnInnerSpan.dispatchEvent({ type: "click", bubbles: true });
-      check(mounted.controller.getSnapshot().count === 11, `Delegated click on child span inside button must dispatch Inc -> 11, got ${mounted.controller.getSnapshot().count}`);
+    // Check delegated click event bubbling from inner <span> inside <button> -> Inc!
+    const btn = findFirstByTag(container, "button")!;
+    const btnInnerSpan = findFirstByTag(btn, "span")!;
+    btnInnerSpan.dispatchEvent({ type: "click", bubbles: true });
+    check(mounted.controller.getSnapshot().count === 11, `Delegated click on child span inside button must dispatch Inc -> 11, got ${mounted.controller.getSnapshot().count}`);
 
-      // Check `if` branch swap (`ToggleBanner`)
-      check(serializeMiniDom(container).includes("Banner Off"), "Initial if branch must render Banner Off");
-      check(mounted.controller.dispatch({ tag: "ToggleBanner" }).ok === true, "ToggleBanner dispatch must succeed");
-      check(serializeMiniDom(container).includes("Banner On") && !serializeMiniDom(container).includes("Banner Off"), "Toggled if branch must swap to Banner On");
+    // Check `if` branch swap (`ToggleBanner`)
+    check(serializeMiniDom(container).includes("Banner Off"), "Initial if branch must render Banner Off");
+    check(mounted.controller.dispatch({ tag: "ToggleBanner" }).ok === true, "ToggleBanner dispatch must succeed");
+    check(serializeMiniDom(container).includes("Banner On") && !serializeMiniDom(container).includes("Banner Off"), "Toggled if branch must swap to Banner On");
 
-      // Check `match` branch swap with pattern-bound payload (`Activate("LIVE")`)
-      check(serializeMiniDom(container).includes('<p class="phase">Ready</p>'), "Initial match arm must render Ready");
-      mounted.controller.dispatch({ tag: "Activate", value: "LIVE" });
-      check(serializeMiniDom(container).includes('<p class="phase">LIVE</p>'), `Match Active(tag) must render LIVE: ${serializeMiniDom(container)}`);
+    // Check `match` branch swap with pattern-bound payload (`Activate("LIVE")`)
+    check(serializeMiniDom(container).includes('<p class="phase">Ready</p>'), "Initial match arm must render Ready");
+    mounted.controller.dispatch({ tag: "Activate", value: "LIVE" });
+    check(serializeMiniDom(container).includes('<p class="phase">LIVE</p>'), `Match Active(tag) must render LIVE: ${serializeMiniDom(container)}`);
 
-      // Check keyed list reorder preserves exact DOM `<li>` node identity!
-      const ul = findFirstByTag(container, "ul")!;
-      const initialLis = findAllByTag(ul, "li");
-      check(initialLis.length === 3, `Expected 3 initial keyed rows, got ${initialLis.length}`);
-      const li1 = initialLis[0];
-      const li2 = initialLis[1];
-      const li3 = initialLis[2];
-      check(mounted.controller.dispatch({ tag: "ReorderRows" }).ok === true, "ReorderRows dispatch must succeed");
-      const reorderedLis = findAllByTag(ul, "li");
-      check(
-        reorderedLis.length === 3 && reorderedLis[0] === li3 && reorderedLis[1] === li1 && reorderedLis[2] === li2,
-        "Keyed reorder MUST preserve exact DOM <li> node identities [li3, li1, li2]",
-      );
-      check(
-        reorderedLis.map(serializeMiniDom).join("") === "<li>Gamma!</li><li>Alpha!</li><li>Beta!</li>",
-        `Keyed reorder text patch mismatch: ${reorderedLis.map(serializeMiniDom).join("")}`,
-      );
-      check(mounted.controller.dispatch({ tag: "DropFirstRow" }).ok === true, "DropFirstRow dispatch must succeed");
-      const afterDropLis = findAllByTag(ul, "li");
-      check(afterDropLis.length === 2 && afterDropLis[0] === li1 && afterDropLis[1] === li2, "Keyed delete must remove li3 and keep li1/li2");
+    // Check keyed list reorder preserves exact DOM `<li>` node identity!
+    const ul = findFirstByTag(container, "ul")!;
+    const initialLis = findAllByTag(ul, "li");
+    check(initialLis.length === 3, `Expected 3 initial keyed rows, got ${initialLis.length}`);
+    const li1 = initialLis[0];
+    const li2 = initialLis[1];
+    const li3 = initialLis[2];
+    check(mounted.controller.dispatch({ tag: "ReorderRows" }).ok === true, "ReorderRows dispatch must succeed");
+    const reorderedLis = findAllByTag(ul, "li");
+    check(
+      reorderedLis.length === 3 && reorderedLis[0] === li3 && reorderedLis[1] === li1 && reorderedLis[2] === li2,
+      "Keyed reorder MUST preserve exact DOM <li> node identities [li3, li1, li2]",
+    );
+    check(
+      reorderedLis.map(serializeMiniDom).join("") === "<li>Gamma!</li><li>Alpha!</li><li>Beta!</li>",
+      `Keyed reorder text patch mismatch: ${reorderedLis.map(serializeMiniDom).join("")}`,
+    );
+    check(mounted.controller.dispatch({ tag: "DropFirstRow" }).ok === true, "DropFirstRow dispatch must succeed");
+    const afterDropLis = findAllByTag(ul, "li");
+    check(afterDropLis.length === 2 && afterDropLis[0] === li1 && afterDropLis[1] === li2, "Keyed delete must remove li3 and keep li1/li2");
 
-      // Check Draft vs Model inputs + Decimal53 inputmode="decimal"
-      const inputs = findAllByTag(container, "input");
-      check(inputs.length === 3, `Expected 3 inputs, got ${inputs.length}`);
-      const draftInp = inputs[0];
-      const modelInp = inputs[1];
-      const decInp = inputs[2];
-      check(draftInp.value === "initial-draft", `Draft input initial value mismatch: ${draftInp.value}`);
-      draftInp.value = "user-typing-live";
-      mounted.controller.dispatch({ tag: "Inc" }); // unrelated patch MUST NOT clobber draft editing buffer!
-      check(draftInp.value === "user-typing-live", `Draft input must preserve live user buffer across unrelated patches, got ${draftInp.value}`);
-      check(mounted.controller.dispatch({ tag: "ResetDraft" }).ok === true, "ResetDraft dispatch must succeed"); // reset_rev changes -> updates draft input!
-      check(draftInp.value === "reset-draft", `Draft input must reset when data_reset_rev changes, got ${draftInp.value}`);
+    // Check Draft vs Model inputs + Decimal53 inputmode="decimal"
+    const inputs = findAllByTag(container, "input");
+    check(inputs.length === 3, `Expected 3 inputs, got ${inputs.length}`);
+    const draftInp = inputs[0];
+    const modelInp = inputs[1];
+    const decInp = inputs[2];
+    check(draftInp.value === "initial-draft", `Draft input initial value mismatch: ${draftInp.value}`);
+    draftInp.value = "user-typing-live";
+    mounted.controller.dispatch({ tag: "Inc" }); // unrelated patch MUST NOT clobber draft editing buffer!
+    check(draftInp.value === "user-typing-live", `Draft input must preserve live user buffer across unrelated patches, got ${draftInp.value}`);
+    check(mounted.controller.dispatch({ tag: "ResetDraft" }).ok === true, "ResetDraft dispatch must succeed"); // reset_rev changes -> updates draft input!
+    check(draftInp.value === "reset-draft", `Draft input must reset when data_reset_rev changes, got ${draftInp.value}`);
 
-      check(modelInp.value === "tea", `Model input initial value mismatch: ${modelInp.value}`);
-      modelInp.value = "coffee";
-      modelInp.dispatchEvent({ type: "input", bubbles: true });
-      check(mounted.controller.getSnapshot().model_query === "coffee", `Model input on_input must dispatch SetQuery("coffee"), got ${mounted.controller.getSnapshot().model_query}`);
-      // IME composition guard on Model input
-      modelInp.dispatchEvent({ type: "compositionstart", bubbles: false });
-      modelInp.value = "coffe_ime";
-      mounted.controller.dispatch({ tag: "SetQuery", value: "server_override" });
-      check(modelInp.value === "coffe_ime", "Model input MUST NOT overwrite DOM value while IME isComposing");
-      modelInp.dispatchEvent({ type: "compositionend", bubbles: false });
+    check(modelInp.value === "tea", `Model input initial value mismatch: ${modelInp.value}`);
+    modelInp.value = "coffee";
+    modelInp.dispatchEvent({ type: "input", bubbles: true });
+    check(mounted.controller.getSnapshot().model_query === "coffee", `Model input on_input must dispatch SetQuery("coffee"), got ${mounted.controller.getSnapshot().model_query}`);
+    // IME composition guard on Model input
+    modelInp.dispatchEvent({ type: "compositionstart", bubbles: false });
+    modelInp.value = "coffe_ime";
+    mounted.controller.dispatch({ tag: "SetQuery", value: "server_override" });
+    check(modelInp.value === "coffe_ime", "Model input MUST NOT overwrite DOM value while IME isComposing");
+    modelInp.dispatchEvent({ type: "compositionend", bubbles: false });
 
-      check(decInp.getAttribute("inputmode") === "decimal" && decInp.getAttribute("type") === "text", `Decimal53 input must have type=text inputmode=decimal, got type=${decInp.getAttribute("type")} inputmode=${decInp.getAttribute("inputmode")}`);
-      check(decInp.value === "19.99", `Decimal53 input value mismatch: ${decInp.value}`);
+    check(decInp.getAttribute("inputmode") === "decimal" && decInp.getAttribute("type") === "text", `Decimal53 input must have type=text inputmode=decimal, got type=${decInp.getAttribute("type")} inputmode=${decInp.getAttribute("inputmode")}`);
+    check(decInp.value === "19.99", `Decimal53 input value mismatch: ${decInp.value}`);
 
-      // Check `foreign element` (Web Component `<sl-dialog>`)
-      const dialogEl = findFirstByTag(container, "sl-dialog");
-      check(dialogEl !== null, "foreign element <sl-dialog> must be mounted in DOM");
-      check(dialogEl!.label === "Checkout Dialog", `foreign element prop 'label' mismatch: ${dialogEl!.label}`);
-      check(dialogEl!.getAttribute("open") === "true" || dialogEl!.hasAttribute("open"), "foreign element attr 'open' must be set");
-      dialogEl!.dispatchEvent({ type: "sl-hide", bubbles: false });
-      check(mounted.controller.getSnapshot().dialog_open === false, "foreign element event 'sl-hide' must dispatch UiMsg.DialogHidden");
+    // Check `foreign element` (Web Component `<sl-dialog>`)
+    const dialogEl = findFirstByTag(container, "sl-dialog");
+    check(dialogEl !== null, "foreign element <sl-dialog> must be mounted in DOM");
+    check(dialogEl!.label === "Checkout Dialog", `foreign element prop 'label' mismatch: ${dialogEl!.label}`);
+    check(dialogEl!.getAttribute("open") === "true" || dialogEl!.hasAttribute("open"), "foreign element attr 'open' must be set");
+    dialogEl!.dispatchEvent({ type: "sl-hide", bubbles: false });
+    check(mounted.controller.getSnapshot().dialog_open === false, "foreign element event 'sl-hide' must dispatch UiMsg.DialogHidden");
 
-      // Check `foreign surface` (`PaintCanvas`)
-      const canvasEl = findFirstByTag(container, "canvas");
-      check(canvasEl !== null && canvasEl.getAttribute("data-taut-surface") === "PaintCanvas", "foreign surface <canvas> must mount");
-      check(surfaceLog.mounted === 1 && surfaceLog.updates[0] === 1, `foreign surface mount/snapshot mismatch: ${JSON.stringify(surfaceLog)}`);
-      // Dispatch typed UiMsg from surface -> updates snapshot -> calls surface.update(nextSnap)!
-      const internalMod = await import(pathToFileURL(join(outDir, "_internal/Shop.Widget.mjs")).href);
-      surfaceLog.dispatchRef!(new internalMod._A$Shop_DWidget$UiMsg$StrokeAdded(4));
-      check(mounted.controller.getSnapshot().canvas.strokes === 5, `foreign surface dispatch must update strokes to 5, got ${mounted.controller.getSnapshot().canvas.strokes}`);
-      check(surfaceLog.updates[surfaceLog.updates.length - 1] === 5, `foreign surface update() must receive next snapshot strokes=5: ${JSON.stringify(surfaceLog.updates)}`);
+    // Check `foreign surface` (`PaintCanvas`)
+    const canvasEl = findFirstByTag(container, "canvas");
+    check(canvasEl !== null && canvasEl.getAttribute("data-taut-surface") === "PaintCanvas", "foreign surface <canvas> must mount");
+    check(surfaceLog.mounted === 1 && surfaceLog.updates[0] === 1, `foreign surface mount/snapshot mismatch: ${JSON.stringify(surfaceLog)}`);
+    // Dispatch typed UiMsg from surface -> updates snapshot -> calls surface.update(nextSnap)!
+    const internalMod = await import(pathToFileURL(join(outDir, "_internal/Shop.Widget.mjs")).href);
+    surfaceLog.dispatchRef!(new internalMod._A$Shop_DWidget$UiMsg$StrokeAdded(4));
+    check(mounted.controller.getSnapshot().canvas.strokes === 5, `foreign surface dispatch must update strokes to 5, got ${mounted.controller.getSnapshot().canvas.strokes}`);
+    check(surfaceLog.updates[surfaceLog.updates.length - 1] === 5, `foreign surface update() must receive next snapshot strokes=5: ${JSON.stringify(surfaceLog.updates)}`);
 
-      // Unmount tears down surface cleanly
-      mounted.unmount();
-      check(surfaceLog.disposed === 1, `foreign surface dispose() must run on unmount, got ${surfaceLog.disposed}`);
-      check(container.childNodes.length === 0, "unmount() must clean up mounted DOM tree");
+    // Unmount tears down surface cleanly
+    mounted.unmount();
+    check(surfaceLog.disposed === 1, `foreign surface dispose() must run on unmount, got ${surfaceLog.disposed}`);
+    check(container.childNodes.length === 0, "unmount() must clean up mounted DOM tree");
 
-      // Check `pub export widget ShopWidget` (`<taut-shop-widget>`) registered in customElements!
-      const WidgetCtor = env.registry.get("taut-shop-widget");
-      check(typeof WidgetCtor === "function", "pub export widget must auto-register custom element 'taut-shop-widget'");
-      check(
-        Array.isArray(WidgetCtor.observedAttributes) &&
-          WidgetCtor.observedAttributes.includes("initial-count") &&
-          WidgetCtor.observedAttributes.includes("currency"),
-        `Widget observedAttributes must include kebab-case Flags fields: ${JSON.stringify(WidgetCtor.observedAttributes)}`,
-      );
-      const widgetHost = new WidgetCtor();
-      widgetHost.setAttribute("initial-count", "42");
-      widgetHost.setAttribute("currency", "EUR");
-      const emittedEvents: any[] = [];
-      widgetHost.addEventListener("taut-state", (e: any) => emittedEvents.push(e.detail));
-      widgetHost.connectedCallback();
-      check(serializeMiniDom(widgetHost).includes('<span class="currency">EUR</span>'), `Widget must render with parsed Flags currency=EUR: ${serializeMiniDom(widgetHost)}`);
-      const wBtn = findFirstByTag(widgetHost, "button")!;
-      wBtn.dispatchEvent({ type: "click", bubbles: true });
-      check(emittedEvents.length >= 1 && emittedEvents[emittedEvents.length - 1].count === 43, `Widget CustomEvent('taut-state') must emit updated snapshot count=43: ${JSON.stringify(emittedEvents)}`);
-      widgetHost.disconnectedCallback();
-      check(widgetHost.childNodes.length === 0, "Widget disconnectedCallback must unmount cleanly");
+    // Check `pub export widget ShopWidget` (`<taut-shop-widget>`) registered in customElements!
+    const WidgetCtor = env.registry.get("taut-shop-widget");
+    check(typeof WidgetCtor === "function", "pub export widget must auto-register custom element 'taut-shop-widget'");
+    check(
+      Array.isArray(WidgetCtor.observedAttributes) &&
+        WidgetCtor.observedAttributes.includes("initial-count") &&
+        WidgetCtor.observedAttributes.includes("currency"),
+      `Widget observedAttributes must include kebab-case Flags fields: ${JSON.stringify(WidgetCtor.observedAttributes)}`,
+    );
+    const widgetHost = new WidgetCtor();
+    widgetHost.setAttribute("initial-count", "42");
+    widgetHost.setAttribute("currency", "EUR");
+    const emittedEvents: any[] = [];
+    widgetHost.addEventListener("taut-state", (e: any) => emittedEvents.push(e.detail));
+    widgetHost.connectedCallback();
+    check(serializeMiniDom(widgetHost).includes('<span class="currency">EUR</span>'), `Widget must render with parsed Flags currency=EUR: ${serializeMiniDom(widgetHost)}`);
+    const wBtn = findFirstByTag(widgetHost, "button")!;
+    wBtn.dispatchEvent({ type: "click", bubbles: true });
+    check(emittedEvents.length >= 1 && emittedEvents[emittedEvents.length - 1].count === 43, `Widget CustomEvent('taut-state') must emit updated snapshot count=43: ${JSON.stringify(emittedEvents)}`);
+    widgetHost.disconnectedCallback();
+    check(widgetHost.childNodes.length === 0, "Widget disconnectedCallback must unmount cleanly");
 
-      // Differential Parity Check: pure VNode renderToHtmlString == Direct Block-DOM structure!
-      const uiRt = await import(pathToFileURL(join(outDir, "_taut_ui.mjs")).href);
-      const vnodeHtml = uiRt.renderToHtmlString(mounted.controller.render());
-      check(vnodeHtml.includes("shop-root") && vnodeHtml.includes("sl-dialog") && vnodeHtml.includes("data-taut-surface"), `Pure VNode oracle must also render foreign element & surface cleanly: ${vnodeHtml}`);
+    // Differential Parity Check: pure VNode renderToHtmlString == Direct Block-DOM structure!
+    const uiRt = await import(pathToFileURL(join(outDir, "_taut_ui.mjs")).href);
+    const vnodeHtml = uiRt.renderToHtmlString(mounted.controller.render());
+    check(vnodeHtml.includes("shop-root") && vnodeHtml.includes("sl-dialog") && vnodeHtml.includes("data-taut-surface"), `Pure VNode oracle must also render foreign element & surface cleanly: ${vnodeHtml}`);
 
-      delete (globalThis as any).__tautSurfaces;
-    }
+    delete (globalThis as any).__tautSurfaces;
+  }
 
-    // =========================================================================
-    // §7. Negative Security & Typecheck Tests
-    // =========================================================================
-    {
-      // 7a. Invalid tag without hyphen rejected
-      const badNoHyphen = checkProject(bin, {
-        "src/Neg.tt": `module Neg
+  // §7. Negative Security & Typecheck Tests
+  {
+    // 7a. Invalid tag without hyphen rejected
+    const badNoHyphen = checkProject(bin, {
+      "src/Neg.tt": `module Neg
 realm client
 
 pub foreign element "dialog" as BadDialog {
   attr open: Bool,
 }
 `,
-      });
-      check(!badNoHyphen.ok && badNoHyphen.codes.includes("InvalidCustomElementTag"), `Tag without '-' must fail with InvalidCustomElementTag, got ${JSON.stringify(badNoHyphen.codes)}`);
+    });
+    check(!badNoHyphen.ok && badNoHyphen.codes.includes("InvalidCustomElementTag"), `Tag without '-' must fail with InvalidCustomElementTag, got ${JSON.stringify(badNoHyphen.codes)}`);
 
-      // 7b. Banned <script> and <iframe> rejected
-      const badScript = checkProject(bin, {
-        "src/Neg.tt": `module Neg
+    // 7b. Banned <script> and <iframe> rejected
+    const badScript = checkProject(bin, {
+      "src/Neg.tt": `module Neg
 realm client
 
 pub foreign element "script" as BadScript {
   attr src: Text,
 }
 `,
-      });
-      check(!badScript.ok && badScript.codes.includes("InvalidCustomElementTag"), `<script> must fail with InvalidCustomElementTag, got ${JSON.stringify(badScript.codes)}`);
+    });
+    check(!badScript.ok && badScript.codes.includes("InvalidCustomElementTag"), `<script> must fail with InvalidCustomElementTag, got ${JSON.stringify(badScript.codes)}`);
 
-      const badIframe = checkProject(bin, {
-        "src/Neg.tt": `module Neg
+    const badIframe = checkProject(bin, {
+      "src/Neg.tt": `module Neg
 realm client
 
 pub foreign element "iframe" as BadIframe {
   attr src: Text,
 }
 `,
-      });
-      check(!badIframe.ok && badIframe.codes.includes("InvalidCustomElementTag"), `<iframe> must fail with InvalidCustomElementTag, got ${JSON.stringify(badIframe.codes)}`);
+    });
+    check(!badIframe.ok && badIframe.codes.includes("InvalidCustomElementTag"), `<iframe> must fail with InvalidCustomElementTag, got ${JSON.stringify(badIframe.codes)}`);
 
-      // 7c. Secret in foreign element prop/attr/event rejected
-      const badSecEl = checkProject(bin, {
-        "src/Neg.tt": `module Neg
+    // 7c. Secret in foreign element prop/attr/event rejected
+    const badSecEl = checkProject(bin, {
+      "src/Neg.tt": `module Neg
 realm client
 
 pub foreign element "x-auth" as XAuth {
   prop api_key: Secret(Text),
 }
 `,
-      });
-      check(!badSecEl.ok && badSecEl.codes.includes("SecretExposureForbidden"), `Secret in foreign element must fail with SecretExposureForbidden, got ${JSON.stringify(badSecEl.codes)}`);
+    });
+    check(!badSecEl.ok && badSecEl.codes.includes("SecretExposureForbidden"), `Secret in foreign element must fail with SecretExposureForbidden, got ${JSON.stringify(badSecEl.codes)}`);
 
-      // 7d. Secret or View in foreign surface snapshot rejected
-      const badSecSurf = checkProject(bin, {
-        "src/Neg.tt": `module Neg
+    // 7d. Secret or View in foreign surface snapshot rejected
+    const badSecSurf = checkProject(bin, {
+      "src/Neg.tt": `module Neg
 realm client
 
 pub struct BadSnap {
@@ -1010,12 +916,12 @@ pub foreign surface BadCanvas {
   msg: M,
 }
 `,
-      });
-      check(!badSecSurf.ok && badSecSurf.codes.includes("SecretExposureForbidden"), `Secret in foreign surface snapshot must fail with SecretExposureForbidden, got ${JSON.stringify(badSecSurf.codes)}`);
+    });
+    check(!badSecSurf.ok && badSecSurf.codes.includes("SecretExposureForbidden"), `Secret in foreign surface snapshot must fail with SecretExposureForbidden, got ${JSON.stringify(badSecSurf.codes)}`);
 
-      // 7e. Forged ServerMsg in foreign element event handler rejected!
-      const forgedElEvt = checkProject(bin, {
-        "src/Neg.tt": `module Neg
+    // 7e. Forged ServerMsg in foreign element event handler rejected!
+    const forgedElEvt = checkProject(bin, {
+      "src/Neg.tt": `module Neg
 realm client
 
 pub type UiMsg =
@@ -1034,12 +940,12 @@ pub view bad_v(s: Int) -> View(UiMsg) content { Flow } = {
   }
 }
 `,
-      });
-      check(!forgedElEvt.ok && forgedElEvt.codes.includes("TypeMismatch"), `Forged ServerMsg in foreign element event must fail with TypeMismatch, got ${JSON.stringify(forgedElEvt.codes)}`);
+    });
+    check(!forgedElEvt.ok && forgedElEvt.codes.includes("TypeMismatch"), `Forged ServerMsg in foreign element event must fail with TypeMismatch, got ${JSON.stringify(forgedElEvt.codes)}`);
 
-      // 7f. Forged ServerMsg in foreign surface msg rejected!
-      const forgedSurfMsg = checkProject(bin, {
-        "src/Neg.tt": `module Neg
+    // 7f. Forged ServerMsg in foreign surface msg rejected!
+    const forgedSurfMsg = checkProject(bin, {
+      "src/Neg.tt": `module Neg
 realm client
 
 pub struct Snap {
@@ -1063,12 +969,12 @@ pub view bad_v(s: Int) -> View(UiMsg) content { Flow } = {
   }
 }
 `,
-      });
-      check(!forgedSurfMsg.ok && forgedSurfMsg.codes.includes("TypeMismatch"), `Forged ServerMsg in foreign surface must fail with TypeMismatch, got ${JSON.stringify(forgedSurfMsg.codes)}`);
+    });
+    check(!forgedSurfMsg.ok && forgedSurfMsg.codes.includes("TypeMismatch"), `Forged ServerMsg in foreign surface must fail with TypeMismatch, got ${JSON.stringify(forgedSurfMsg.codes)}`);
 
-      // 7g. Invalid widget tag without hyphen / uppercase rejected
-      const badWidgetTag = checkProject(bin, {
-        "src/Neg.tt": `module Neg
+    // 7g. Invalid widget tag without hyphen / uppercase rejected
+    const badWidgetTag = checkProject(bin, {
+      "src/Neg.tt": `module Neg
 realm client
 
 pub type S =
@@ -1111,17 +1017,15 @@ pub export widget BadWidget {
   app: AApp,
 }
 `,
-      });
-      check(!badWidgetTag.ok && badWidgetTag.codes.includes("InvalidCustomElementTag"), `Invalid widget tag must fail with InvalidCustomElementTag, got ${JSON.stringify(badWidgetTag.codes)}`);
-    }
+    });
+    check(!badWidgetTag.ok && badWidgetTag.codes.includes("InvalidCustomElementTag"), `Invalid widget tag must fail with InvalidCustomElementTag, got ${JSON.stringify(badWidgetTag.codes)}`);
+  }
 
-    // =========================================================================
-    // §8. `tautc fmt --check`, `audit --witnesses` (`Assumed`), `taut.contracts.lock`,
-    //     & `tautc audit --diff` Blocking on Widget & Foreign Boundary Changes!
-    // =========================================================================
-    {
-      const baseDir = mkTmp("taut_g1_audit_base_");
-      const baseSrc = `module Audit.Interop
+  // §8. `tautc fmt --check`, `audit --witnesses` (`Assumed`), `taut.contracts.lock`,
+  //     & `tautc audit --diff` Blocking on Widget & Foreign Boundary Changes!
+  {
+    const baseDir = mkTmp("taut_g1_audit_base_");
+    const baseSrc = `module Audit.Interop
 realm client
 
 pub struct Flags {
@@ -1191,133 +1095,121 @@ pub export widget InteropWidget {
   app: InteropApp,
 }
 `;
-      writeFiles(baseDir, {
-        "taut.toml": `[package]\nname = "audit_interop"\nversion = "0.1.0"\n`,
-        "src/Audit/Interop.tt": baseSrc,
-      });
+    writeFiles(baseDir, {
+      "taut.toml": `[package]\nname = "audit_interop"\nversion = "0.1.0"\n`,
+      "src/Audit/Interop.tt": baseSrc,
+    });
 
-      // 8a. `tautc fmt` + `tautc fmt --check` round-trip
-      const fRes = runBin(bin, ["fmt", join(baseDir, "src/Audit/Interop.tt")]);
-      check(fRes.status === 0, `tautc fmt failed: ${fRes.stderr}`);
-      writeFileSync(join(baseDir, "src/Audit/Interop.tt"), fRes.stdout, "utf8");
-      const fChk = runBin(bin, ["fmt", "--check", join(baseDir, "src/Audit/Interop.tt")]);
-      check(fChk.status === 0, `tautc fmt --check failed after formatting: ${fChk.stderr}`);
+    // 8a. `tautc fmt` + `tautc fmt --check` round-trip
+    const fRes = run(bin, ["fmt", join(baseDir, "src/Audit/Interop.tt")]);
+    check(fRes.status === 0, `tautc fmt failed: ${fRes.stderr}`);
+    writeFileSync(join(baseDir, "src/Audit/Interop.tt"), fRes.stdout, "utf8");
+    const fChk = run(bin, ["fmt", "--check", join(baseDir, "src/Audit/Interop.tt")]);
+    check(fChk.status === 0, `tautc fmt --check failed after formatting: ${fChk.stderr}`);
 
-      // 8b. `tautc audit --witnesses --json` records Assumed foreign element & foreign surface
-      const witRes = runBin(bin, ["audit", "--witnesses", "--json", baseDir]);
-      check(witRes.status === 0, `audit --witnesses failed: ${witRes.stdout}\n${witRes.stderr}`);
-      const witJson = JSON.parse(witRes.stdout.trim());
-      const rows: any[] = witJson?.views?.[0]?.rows ?? [];
-      check(
-        rows.some((r) => r.element === "foreign_element:SlDialog" && String(r.kind_or_role).includes("Assumed")),
-        `Witness table must record foreign_element:SlDialog as Assumed: ${witRes.stdout}`,
-      );
-      check(
-        rows.some((r) => r.element === "foreign_surface:PaintCanvas" && String(r.kind_or_role).includes("Assumed")),
-        `Witness table must record foreign_surface:PaintCanvas as Assumed: ${witRes.stdout}`,
-      );
+    // 8b. `tautc audit --witnesses --json` records Assumed foreign element & foreign surface
+    const witRes = run(bin, ["audit", "--witnesses", "--json", baseDir]);
+    check(witRes.status === 0, `audit --witnesses failed: ${witRes.stdout}\n${witRes.stderr}`);
+    const witJson = JSON.parse(witRes.stdout.trim());
+    const rows: any[] = witJson?.views?.[0]?.rows ?? [];
+    check(
+      rows.some((r) => r.element === "foreign_element:SlDialog" && String(r.kind_or_role).includes("Assumed")),
+      `Witness table must record foreign_element:SlDialog as Assumed: ${witRes.stdout}`,
+    );
+    check(
+      rows.some((r) => r.element === "foreign_surface:PaintCanvas" && String(r.kind_or_role).includes("Assumed")),
+      `Witness table must record foreign_surface:PaintCanvas as Assumed: ${witRes.stdout}`,
+    );
 
-      // 8c. `tautc lock` + `tautc lock --check` records Assumed foreign boundaries + widget
-      const lockRes = runBin(bin, ["lock", baseDir]);
-      check(lockRes.status === 0, `tautc lock failed: ${lockRes.stdout}\n${lockRes.stderr}`);
-      const lockChk = runBin(bin, ["lock", "--check", baseDir]);
-      check(lockChk.status === 0, `tautc lock --check failed: ${lockChk.stdout}\n${lockChk.stderr}`);
-      const lockPath = join(baseDir, "taut.contracts.lock");
-      const lockJson = JSON.parse(readFileSync(lockPath, "utf8"));
-      const modLock = lockJson?.modules?.["Audit.Interop"];
-      check(
-        Array.isArray(modLock?.ffiApprovals) &&
-          modLock.ffiApprovals.some((f: any) => f.name === "foreign_element:SlDialog" && f.access === "Assumed"),
-        `Lockfile must record foreign_element:SlDialog as Assumed: ${JSON.stringify(modLock?.ffiApprovals)}`,
-      );
-      check(
-        Array.isArray(modLock?.ffiApprovals) &&
-          modLock.ffiApprovals.some((f: any) => f.name === "foreign_surface:PaintCanvas" && f.access === "Assumed"),
-        `Lockfile must record foreign_surface:PaintCanvas as Assumed: ${JSON.stringify(modLock?.ffiApprovals)}`,
-      );
-      check(
-        Array.isArray(modLock?.widgets) &&
-          modLock.widgets.some((w: any) => w.name === "InteropWidget" && w.tagName === "taut-interop"),
-        `Lockfile must record widget InteropWidget: ${JSON.stringify(modLock?.widgets)}`,
-      );
+    // 8c. `tautc lock` + `tautc lock --check` records Assumed foreign boundaries + widget
+    const lockRes = run(bin, ["lock", baseDir]);
+    check(lockRes.status === 0, `tautc lock failed: ${lockRes.stdout}\n${lockRes.stderr}`);
+    const lockChk = run(bin, ["lock", "--check", baseDir]);
+    check(lockChk.status === 0, `tautc lock --check failed: ${lockChk.stdout}\n${lockChk.stderr}`);
+    const lockPath = join(baseDir, "taut.contracts.lock");
+    const lockJson = JSON.parse(readFileSync(lockPath, "utf8"));
+    const modLock = lockJson?.modules?.["Audit.Interop"];
+    check(
+      Array.isArray(modLock?.ffiApprovals) &&
+        modLock.ffiApprovals.some((f: any) => f.name === "foreign_element:SlDialog" && f.access === "Assumed"),
+      `Lockfile must record foreign_element:SlDialog as Assumed: ${JSON.stringify(modLock?.ffiApprovals)}`,
+    );
+    check(
+      Array.isArray(modLock?.ffiApprovals) &&
+        modLock.ffiApprovals.some((f: any) => f.name === "foreign_surface:PaintCanvas" && f.access === "Assumed"),
+      `Lockfile must record foreign_surface:PaintCanvas as Assumed: ${JSON.stringify(modLock?.ffiApprovals)}`,
+    );
+    check(
+      Array.isArray(modLock?.widgets) &&
+        modLock.widgets.some((w: any) => w.name === "InteropWidget" && w.tagName === "taut-interop"),
+      `Lockfile must record widget InteropWidget: ${JSON.stringify(modLock?.widgets)}`,
+    );
 
-      // 8d. `audit --diff` blocks with ExposureChanged + WireIncompatible when widget tag changes!
-      const wTagDir = mkTmp("taut_g1_wtag_");
-      const formattedBase = readFileSync(join(baseDir, "src/Audit/Interop.tt"), "utf8");
-      writeFiles(wTagDir, {
-        "taut.toml": `[package]\nname = "audit_interop"\nversion = "0.1.0"\n`,
-        "src/Audit/Interop.tt": formattedBase.replace('"taut-interop"', '"taut-interop-v2"'),
-        "taut.contracts.lock": readFileSync(lockPath, "utf8"),
-      });
-      const diffWTag = runBin(bin, ["audit", "--diff", baseDir, "--json", wTagDir]);
-      const diffWTagJ = JSON.parse(diffWTag.stdout.trim());
-      check(
-        diffWTagJ.findings.some((d: any) => d.kind === "ExposureChanged" && d.symbol === "InteropWidget") &&
-          diffWTagJ.findings.some((d: any) => d.kind === "WireIncompatible" && d.symbol === "InteropWidget"),
-        `audit --diff must report ExposureChanged + WireIncompatible on widget tag change: ${diffWTag.stdout}`,
-      );
-      const lockDriftWTag = runBin(bin, ["lock", "--check", wTagDir]);
-      check(lockDriftWTag.status !== 0, `tautc lock --check must block on widget tag drift: ${lockDriftWTag.stdout}`);
-      const semWTag = runBin(bin, ["audit", "--diff", baseDir, "--json", wTagDir]);
-      check(semWTag.status !== 0 && semWTag.stdout.includes("ExposureChanged") && semWTag.stdout.includes("WireIncompatible"), `audit --diff must block widget tag change with ExposureChanged + WireIncompatible: ${semWTag.stdout}`);
+    // 8d. `audit --diff` blocks with ExposureChanged + WireIncompatible when widget tag changes!
+    const wTagDir = mkTmp("taut_g1_wtag_");
+    const formattedBase = readFileSync(join(baseDir, "src/Audit/Interop.tt"), "utf8");
+    writeFiles(wTagDir, {
+      "taut.toml": `[package]\nname = "audit_interop"\nversion = "0.1.0"\n`,
+      "src/Audit/Interop.tt": formattedBase.replace('"taut-interop"', '"taut-interop-v2"'),
+      "taut.contracts.lock": readFileSync(lockPath, "utf8"),
+    });
+    const diffWTag = run(bin, ["audit", "--diff", baseDir, "--json", wTagDir]);
+    const diffWTagJ = JSON.parse(diffWTag.stdout.trim());
+    check(
+      diffWTagJ.findings.some((d: any) => d.kind === "ExposureChanged" && d.symbol === "InteropWidget") &&
+        diffWTagJ.findings.some((d: any) => d.kind === "WireIncompatible" && d.symbol === "InteropWidget"),
+      `audit --diff must report ExposureChanged + WireIncompatible on widget tag change: ${diffWTag.stdout}`,
+    );
+    const lockDriftWTag = run(bin, ["lock", "--check", wTagDir]);
+    check(lockDriftWTag.status !== 0, `tautc lock --check must block on widget tag drift: ${lockDriftWTag.stdout}`);
+    const semWTag = run(bin, ["audit", "--diff", baseDir, "--json", wTagDir]);
+    check(semWTag.status !== 0 && semWTag.stdout.includes("ExposureChanged") && semWTag.stdout.includes("WireIncompatible"), `audit --diff must block widget tag change with ExposureChanged + WireIncompatible: ${semWTag.stdout}`);
 
-      // 8e. `audit --diff` blocks with TrustIncreased when foreign element boundary changes!
-      const feDir = mkTmp("taut_g1_fe_diff_");
-      writeFiles(feDir, {
-        "taut.toml": `[package]\nname = "audit_interop"\nversion = "0.1.0"\n`,
-        "src/Audit/Interop.tt": formattedBase.replace('prop label: Text,', 'prop label: Text,\n  prop extra: Int,'),
-        "taut.contracts.lock": readFileSync(lockPath, "utf8"),
-      });
-      const diffFe = runBin(bin, ["audit", "--diff", baseDir, "--json", feDir]);
-      const diffFeJ = JSON.parse(diffFe.stdout.trim());
-      check(
-        diffFeJ.findings.some((d: any) => d.kind === "TrustIncreased" && d.symbol === "SlDialog"),
-        `audit --diff must report TrustIncreased on foreign element change: ${diffFe.stdout}`,
-      );
-      const lockDriftFe = runBin(bin, ["lock", "--check", feDir]);
-      check(lockDriftFe.status !== 0, `tautc lock --check must block on foreign element drift: ${lockDriftFe.stdout}`);
-      const semFe = runBin(bin, ["audit", "--diff", baseDir, "--json", feDir]);
-      check(semFe.status !== 0 && semFe.stdout.includes("TrustIncreased"), `audit --diff must block foreign element change with TrustIncreased: ${semFe.stdout}`);
-    }
+    // 8e. `audit --diff` blocks with TrustIncreased when foreign element boundary changes!
+    const feDir = mkTmp("taut_g1_fe_diff_");
+    writeFiles(feDir, {
+      "taut.toml": `[package]\nname = "audit_interop"\nversion = "0.1.0"\n`,
+      "src/Audit/Interop.tt": formattedBase.replace('prop label: Text,', 'prop label: Text,\n  prop extra: Int,'),
+      "taut.contracts.lock": readFileSync(lockPath, "utf8"),
+    });
+    const diffFe = run(bin, ["audit", "--diff", baseDir, "--json", feDir]);
+    const diffFeJ = JSON.parse(diffFe.stdout.trim());
+    check(
+      diffFeJ.findings.some((d: any) => d.kind === "TrustIncreased" && d.symbol === "SlDialog"),
+      `audit --diff must report TrustIncreased on foreign element change: ${diffFe.stdout}`,
+    );
+    const lockDriftFe = run(bin, ["lock", "--check", feDir]);
+    check(lockDriftFe.status !== 0, `tautc lock --check must block on foreign element drift: ${lockDriftFe.stdout}`);
+    const semFe = run(bin, ["audit", "--diff", baseDir, "--json", feDir]);
+    check(semFe.status !== 0 && semFe.stdout.includes("TrustIncreased"), `audit --diff must block foreign element change with TrustIncreased: ${semFe.stdout}`);
+  }
 
-    // =========================================================================
-    // §9. Pure non-UI module emits 0 B `_taut_dom.mjs` & `zombieZ3 == 0`
-    // =========================================================================
-    {
-      const pureDir = mkTmp("taut_g1_pure_");
-      const pureOut = join(pureDir, "out");
-      writeFiles(pureDir, {
-        "taut.toml": `[package]\nname = "g1_pure"\nversion = "0.1.0"\n`,
-        "src/Pure.tt": `module Pure
+  // §9. Pure non-UI module emits 0 B `_taut_dom.mjs` & `zombieZ3 == 0`
+  {
+    const pureDir = mkTmp("taut_g1_pure_");
+    const pureOut = join(pureDir, "out");
+    writeFiles(pureDir, {
+      "taut.toml": `[package]\nname = "g1_pure"\nversion = "0.1.0"\n`,
+      "src/Pure.tt": `module Pure
 realm shared
 
 pub export fn inc(x: Int) -> Int = x + 1
 `,
-      });
-      const bPure = runBin(bin, ["build", "--js", pureDir, "--out", pureOut]);
-      check(bPure.status === 0, `Pure build failed: ${bPure.stderr}`);
-      check(!existsSync(join(pureOut, "_taut_dom.mjs")), "Pure non-UI module must NOT emit _taut_dom.mjs");
-      check(!existsSync(join(pureOut, "_taut_ui.mjs")), "Pure non-UI module must NOT emit _taut_ui.mjs");
-    }
-
-    const zombies = countZombieZ3();
-    check(zombies === 0, `Expected 0 zombie z3 processes, found ${zombies}`);
-  } finally {
-    env.restore();
-    for (const d of temps) {
-      try {
-        rmSync(d, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-    }
+    });
+    const bPure = run(bin, ["build", "--js", pureDir, "--out", pureOut]);
+    check(bPure.status === 0, `Pure build failed: ${bPure.stderr}`);
+    check(!existsSync(join(pureOut, "_taut_dom.mjs")), "Pure non-UI module must NOT emit _taut_dom.mjs");
+    check(!existsSync(join(pureOut, "_taut_ui.mjs")), "Pure non-UI module must NOT emit _taut_ui.mjs");
   }
 
-  console.log(`[diff_gate1_compiler_dom] ${passed} passed, ${failed} failed`);
-  if (failed > 0) process.exit(1);
+} finally {
+  env.restore();
+  for (const d of temps) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});

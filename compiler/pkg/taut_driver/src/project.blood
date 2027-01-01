@@ -1,0 +1,262 @@
+namespace taut_driver
+
+// Loading a project and its packages. One in-memory snapshot serves the checker,
+// the scenario runners and the emitters.
+
+/// The text of `path`, or None if it is not UTF-8.
+fn read_utf8(path: view str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read_text(path.to_owned())?) } catch { std.Malformed { .. } => .None, _ => ? }
+}
+
+/// All of stdin, or None if it is not UTF-8.
+fn read_stdin() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    try { .Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Source files. `contents[i]` is the text of the module at `paths[i]`.
+struct TtFiles {
+    paths: Vec<str>,
+    contents: Vec<str>,
+}
+
+fn TtFiles.empty() -> TtFiles { TtFiles { paths: Vec.new(), contents: Vec.new() } }
+
+fn TtFiles.push(mut files: TtFiles, path: view str, text: view str) {
+    files.paths.push(path.to_owned())
+    files.contents.push(text.to_owned())
+}
+
+fn TtFiles.append(mut files: TtFiles, more: view TtFiles) {
+    for i in 0..more.paths.len() { files.push(more.paths[i], more.contents[i]) }
+}
+
+/// The files from index `start` on, as (path, text).
+fn TtFiles.pairs(files: view TtFiles, start: u64) -> Vec<(str, str)> {
+    [(files.paths[i].clone(), files.contents[i].clone()) for i in start..files.paths.len()]
+}
+
+fn parent_dir_of(path: view str) -> str {
+    try {
+        let dir = path.rsplit_once("/")?.before
+        if dir.is_empty() { "/" } else { dir }
+    } catch { _ => "." }
+}
+
+fn strip_trailing_slash(path: view str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end = end - 1 }
+    path[0..end]
+}
+
+/// The path the compiler gives a file of `src_dir`: every module lives under `src/`.
+fn module_path(rel: view str, src_dir: view str) -> str {
+    let dir = trim_dir(src_dir)
+    if dir == "." { return "src/${rel}" }
+    if dir.is_empty() || !rel.starts_with("${dir}/") { return rel.to_owned() }
+    "src/${rel[dir.len() + 1..rel.len()]}"
+}
+
+/// The path a single file has according to its module header, or `fallback` if it does not parse.
+fn declared_path(text: view str, fallback: view str) -> str {
+    let ast = taut_syntax.parse_module(text, false) ?? return fallback.to_owned()
+    taut_core.expected_rel_path(taut_syntax.Ast.path_str(ast, ast.header.name))
+}
+
+fn load_tt_files(target: view str, src_dir: view str) -> TtFiles needs { std.sys.Host } fails { LoadError, std.sys.IoError } {
+    let files = TtFiles.empty()
+    if target.ends_with(".tt") {
+        let text = read_utf8(target)? ?? fail LoadError { message: "file is not valid UTF-8: ${target}" }
+        files.push(declared_path(text, target), text)
+        return files
+    }
+    let dir = strip_trailing_slash(target)
+    let found = taut_core.collect_tt_files_in_src(dir, src_dir)?
+    taut_core.sort_strs(mut found)
+    for rel in found {
+        let text = read_utf8("${dir}/${rel}")? ?? fail LoadError { message: "file is not valid UTF-8: ${dir}/${rel}" }
+        files.push(module_path(rel, src_dir), text)
+    }
+    files
+}
+
+/// The one module on stdin, or None if it is not UTF-8.
+fn load_stdin_module(fallback: view str) -> Option<TtFiles> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = read_stdin()? ?? return .None
+    let files = TtFiles.empty()
+    files.push(declared_path(text, fallback), text)
+    .Some(files)
+}
+
+/// `src` with its rules blanked out and its snapshots spelled out. Rules cannot become callable
+/// helpers or affect fingerprints, and every executable declaration stays on its line.
+fn executable_source(src: view str, sources: [str]) -> str fails { taut_syntax.SyntaxDiag } {
+    let ast = taut_syntax.parse_package_module(src, false, taut_syntax.RuleMode.Rules, sources)?
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let cursor = 0
+    let i = 0
+    let j = 0
+    while i < ast.rules.len() || j < ast.snapshots.len() {
+        if j < ast.snapshots.len() && (i == ast.rules.len() || ast.snapshots[j].0.start < ast.rules[i].span.start) {
+            let (span, spelling) = ast.snapshots[j]
+            out.push_str(src[cursor..span.start.to_u64()])
+            out.push_str(spelling)
+            cursor = span.end.to_u64()
+            j = j + 1
+            continue
+        }
+        let span = ast.rules[i].span
+        out.push_str(src[cursor..span.start.to_u64()])
+        cursor = span.end.to_u64()
+        for at in span.start.to_u64()..cursor { out.push_byte(if src.byte(at) == '\n' { '\n' } else { ' ' }) }
+        i = i + 1
+    }
+    out.push_str(src[cursor..src.len()])
+    out.to_str() ?? ""
+}
+
+/// The executable sources of `files`. `place` goes before the path in an error.
+fn executable_files(files: view TtFiles, place: view str) -> TtFiles fails { LoadError } {
+    let out = TtFiles.empty()
+    for i in 0..files.paths.len() {
+        let text = try { executable_source(files.contents[i], files.contents.view_of())? } catch {
+            taut_syntax.SyntaxDiag { line, col, message, .. } =>
+                fail LoadError { message: "${place}${files.paths[i]}:${line}:${col} ${message}" },
+        }
+        out.push(files.paths[i], text)
+    }
+    out
+}
+
+/// Everything a project can import from other packages, without their rules.
+struct Dependencies {
+    packages: Vec<ResolvedDepRoot>,
+    /// The files of each package, as (path, text).
+    roots: Vec<Vec<(str, str)>>,
+    files: TtFiles,
+    /// The original text by path. Only the proof checker reads the rules of a dependency.
+    published: std.Map<str, str>,
+    /// The package names in order, as part of cache keys and the policy.
+    modes: str,
+}
+
+fn Dependencies.includes(deps: view Dependencies, path: view str) -> bool { deps.published.contains_str(path) }
+
+fn load_packages(packages: [ResolvedDepRoot]) -> Vec<TtFiles> needs { std.sys.Host } fails { LoadError, std.sys.IoError } {
+    let out: Vec<TtFiles> = Vec.with_capacity(packages.len())
+    for package in packages {
+        let files = try { load_tt_files(package.root_dir, package.src_dir)? } catch {
+            LoadError { message } => fail LoadError { message: "dependency '${package.name}': ${message}" },
+            _ => ?,
+        }
+        out.push(files)
+    }
+    out
+}
+
+/// `packages` as an importer sees them. Their sources are already loaded as `inputs[i]` for `available[i]`.
+fn select_dependencies(
+    move packages: Vec<ResolvedDepRoot>,
+    available: [ResolvedDepRoot],
+    inputs: [TtFiles],
+) -> Dependencies fails { LoadError } {
+    let deps = Dependencies { packages, roots: Vec.new(), files: TtFiles.empty(), published: std.Map.new(), modes: "" }
+    for package in deps.packages {
+        let slot = 0
+        while slot < available.len() && available[slot].root_dir != package.root_dir { slot = slot + 1 }
+        if slot == available.len() || available[slot].src_dir != package.src_dir || available[slot].version != package.version {
+            fail LoadError { message: "Dependency graph changed during verification" }
+        }
+        let files = inputs[slot]
+        for i in 0..files.paths.len() { deps.published.insert(files.paths[i].clone(), files.contents[i].clone()) }
+        let executable = executable_files(files, "${package.name}/")?
+        deps.roots.push(executable.pairs(0))
+        deps.files.append(executable)
+        deps.modes = "${deps.modes}${package.name.len()}:${package.name}\n"
+    }
+    deps
+}
+
+fn load_dependencies(root: view str, manifest: view TautManifest) -> Dependencies needs { std.sys.Host } fails { LoadError, std.sys.IoError } {
+    let packages = resolve_dependencies(root, manifest)?
+    let inputs = load_packages(packages.view_of())?
+    select_dependencies(packages.clone(), packages.view_of(), inputs.view_of())?
+}
+
+/// The whole executable program: the packages' files, then the project's own.
+/// Fails if a package or the project redefines a library or package module.
+fn link_project(files: view TtFiles, deps: view Dependencies, std_lib: view Option<taut_core.StdSnapshot>) -> TtFiles fails { LoadError } {
+    let linked = deps.files.clone()
+    linked.append(executable_files(files, "")?)
+    if deps.packages.is_empty() { return linked }
+    let library: Vec<(str, str)> = match std_lib {
+        .Some(snapshot) => taut_core.StdSnapshot.tt_file_pairs(snapshot),
+        .None => Vec.new(),
+    }
+    let graph = taut_core.resolve_files_multi_root_with_deps(library, deps.roots, linked.pairs(deps.files.paths.len()))
+    for d in graph.diagnostics {
+        if d.code == "ReservedStdNamespace" || d.code == "DuplicateDeclaration" {
+            fail LoadError { message: "[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}" }
+        }
+    }
+    linked
+}
+
+struct Project {
+    files: TtFiles,
+    deps: Dependencies,
+    linked: TtFiles,
+}
+
+fn load_project(
+    root: view str,
+    manifest: view TautManifest,
+    std_lib: view Option<taut_core.StdSnapshot>,
+) -> Project needs { std.sys.Host } fails { LoadError, std.sys.IoError } {
+    let deps = load_dependencies(root, manifest)?
+    let files = load_tt_files(root, manifest.src_dir)?
+    let linked = link_project(files, deps, std_lib)?
+    Project { files, deps, linked }
+}
+
+/// The library modules that `files` reach, as (path, text).
+fn reachable_std(files: view TtFiles, std_lib: view Option<taut_core.StdSnapshot>) -> Vec<(str, str)> {
+    match std_lib {
+        .Some(snapshot) => taut_typecheck.filter_reachable_std_pairs(files.contents, snapshot),
+        .None => Vec.new(),
+    }
+}
+
+/// `files`, then the library modules they reach.
+fn with_std(files: view TtFiles, std_lib: view Option<taut_core.StdSnapshot>) -> TtFiles {
+    let out = TtFiles { paths: files.paths.clone(), contents: files.contents.clone() }
+    for (path, text) in reachable_std(files, std_lib) { out.push(path, text) }
+    out
+}
+
+/// Where the JavaScript files named by `foreign npm` are looked up: each package, then the project.
+fn shim_roots(root: view str, manifest: view TautManifest, deps: view Dependencies, linked: view TtFiles) -> Vec<taut_cache.ShimPackageRoot> {
+    let out: Vec<taut_cache.ShimPackageRoot> = Vec.new()
+    for i in 0..deps.packages.len() {
+        let package = deps.packages[i]
+        out.push(taut_cache.ShimPackageRoot {
+            pkg_name: package.name.clone(),
+            root_dir: package.root_dir.clone(),
+            src_dir: package.src_dir.clone(),
+            is_dep: true,
+            mod_rel_paths: [path.clone() for (path, _) in deps.roots[i]],
+            mod_contents: [text.clone() for (_, text) in deps.roots[i]],
+        })
+    }
+    let own_start = deps.files.paths.len()
+    out.push(taut_cache.ShimPackageRoot {
+        pkg_name: manifest.name.clone(),
+        root_dir: if root.ends_with(".tt") { parent_dir_of(root) } else { root.to_owned() },
+        src_dir: manifest.src_dir.clone(),
+        is_dep: false,
+        mod_rel_paths: linked.paths.slice(own_start, linked.paths.len()),
+        mod_contents: linked.contents.slice(own_start, linked.contents.len()),
+    })
+    out
+}

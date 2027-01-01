@@ -1,0 +1,506 @@
+namespace taut_verify
+
+// Turns one checked declaration into solver queries and reads the answers. An obligation holds only
+// if its negation is unsatisfiable, and a proof counts only if its assumptions are satisfiable.
+
+/// Evaluates a contract clause. `quiet` leaves out the checks that the clause itself is well defined.
+fn sym_clause(mut ctx: VcCtx, id: u32, pos: ClausePos, quiet: bool) -> SymResult {
+    let saved = std.mem.replace(mut ctx.pos, pos)
+    let r = sym_exec_expr(mut ctx, id, quiet)
+    ctx.pos = saved
+    r
+}
+
+fn pool_ids(ast: taut_syntax.Ast, range: taut_syntax.SliceRange) -> Vec<u32> {
+    [ast.id_pool[(range.start + i).to_u64()] for i in 0..range.len]
+}
+
+/// Asks the solver about one collected obligation.
+fn PendingVc.solve(p: PendingVc, mut sess: Z3Session) -> VcResult needs { std.sys.Clock } {
+    let vc = p.vc.clone()
+    if p.smt_body.len() == 0u64 { return vc }
+    let answer = sess.check(vc.id, p.smt_body, true)
+    vc.passed = answer.status is .Unsat
+    vc.z3_status = answer.status
+    vc.duration_ms = answer.duration_ms
+    vc.model = answer.model
+    vc.has_model = answer.has_model
+    vc.error_message = answer.error_message
+    vc
+}
+
+/// Literal names are local to an encoder. Keep their concrete equivalents with the candidate for
+/// replay, never as additional solver assumptions.
+fn bind_model_text(enc: SmtTypeEncoder, mut model: std.Map<str, str>) {
+    for text in enc.str_lit_order {
+        let sym = enc.str_lits.get_view_str(text) ?? return
+        if model.get_view_str(sym) is .Some(atom) { model.insert(":literal:${atom}", text.clone()) }
+    }
+}
+
+/// The function's outcome as a term, after collecting the obligations of its body.
+fn sym_body(mut ctx: VcCtx, f: taut_typecheck.FnInfo, fd: taut_syntax.FnDecl) -> SmtExpr {
+    let outcome_ty = ctx.outcome_ty
+    if fd.body == taut_syntax.NO_ID {
+        let name = fresh_sym(mut ctx, "__out")
+        return ctx.declare(name, outcome_ty)
+    }
+    // A `spec fn` computes with mathematical integers, like the contracts that call it.
+    if f.is_spec { ctx.pos = CONTRACT }
+    let id = unwrap_paren_blk(ctx.asts[ctx.mi], fd.body)
+    let returns_tuple = ctx.tenv.pool.kind(f.ret_type) is taut_typecheck.TypeKind.Tuple { .. }
+    let outcome = match ctx.asts[ctx.mi].exprs[id.to_u64()].kind {
+        .Block { stmts, tail, .. } => sym_exec_block_outcome(mut ctx, stmts, 0u32, tail, true, false).expr,
+        .Tuple { elems } if returns_tuple => {
+            let r = sym_tuple(mut ctx, elems, f.ret_type, false)
+            retarget_outcome_to_ty(mut ctx, outcome_ty, r)
+        },
+        _ => {
+            let r = sym_exec_expr(mut ctx, id, false)
+            retarget_outcome_to_ty(mut ctx, outcome_ty, r)
+        },
+    }
+    ctx.pos = PROGRAM
+    let unbounded = f.is_spec && match ctx.tenv.pool.kind(f.ret_type) {
+        .Int | .Int32 | .Decimal53 { .. } => true,
+        _ => false,
+    }
+    if !f.is_proof && !f.is_proof_law && !unbounded {
+        let mark = ctx.path_conds.len()
+        ctx.path_conds.push(emit_outcome_is_ok(mut ctx, outcome))
+        let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, outcome_ty).to_u64()]
+        let success = match find_encoded_ctor(info, "Fail") {
+            .Some(ci) => successful_arm(ctx, outcome, info.ctors[ci].smt_name),
+            .None => outcome,
+        }
+        let value = emit_outcome_ok_val(mut ctx, success)
+        emit_ty_check_vcs(mut ctx, f.ret_type, value, fd.span, "return value")
+        restore_paths(mut ctx, mark)
+    }
+    outcome
+}
+
+/// `@commutative`: swapping the two arguments must preserve both the precondition and the outcome.
+fn check_commutative(mut ctx: VcCtx, f: taut_typecheck.FnInfo, fd: taut_syntax.FnDecl, outcome: SmtExpr) {
+    let (a, a_ty) = (ctx.locals[0u64].expr, ctx.locals[0u64].ty)
+    let (b, b_ty) = (ctx.locals[1u64].expr, ctx.locals[1u64].ty)
+    let mark = ctx.locals.len()
+    push_local(mut ctx, f.param_names[0u64], b, b_ty)
+    push_local(mut ctx, f.param_names[1u64], a, a_ty)
+    let swapped: Vec<SmtExpr> = [sym_clause(mut ctx, id, REQUIRES, true).expr for id in pool_ids(ctx.asts[ctx.mi], fd.req_clauses)]
+    if swapped.len() > 0u64 {
+        let claim = smt_and(mut ctx.enc.pool, swapped.view_of())
+        emit_vc(mut ctx, VcKind.Commutative, "@commutative precondition symmetry", fd.span, claim, false)
+    }
+    let r = sym_exec_expr(mut ctx, fd.body, true)
+    check_subexpr_fail(mut ctx, r)
+    let other = if r.is_fail || r.may_fail { r.expr } else { make_outcome_ok(mut ctx, r.expr) }
+    restore_locals(mut ctx, mark)
+    let claim = smt_eq(mut ctx.enc.pool, outcome, other)
+    emit_vc(mut ctx, VcKind.Commutative, "@commutative symmetry", fd.span, claim, false)
+}
+
+/// Equalities that pin the parameters to their simplest values.
+fn simplest_inputs(mut ctx: VcCtx, f: taut_typecheck.FnInfo) -> Vec<SmtExpr> {
+    let pins: Vec<SmtExpr> = Vec.new()
+    let zero = smt_int(mut ctx.enc.pool, 0i64)
+    for i in 0..f.param_names.len() {
+        let param = smt_sym(mut ctx.enc.pool, "p_${smt_safe_id(f.param_names[i])}")
+        let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, f.param_types[i]).to_u64()].clone()
+        match ctx.tenv.pool.kind(f.param_types[i]) {
+            .Int => pins.push(smt_eq(mut ctx.enc.pool, param, zero)),
+            .Text => pins.push(smt_eq(mut ctx.enc.pool, smt_app1(mut ctx.enc.pool, "taut_text_len", param), zero)),
+            .Array { .. } => pins.push(smt_eq(mut ctx.enc.pool, smt_app1(mut ctx.enc.pool, info.arr_len_acc, param), zero)),
+            _ => if info.is_adt && info.ctors.find_index(|c| c.fields.len() == 0u64) is .Some(ci) {
+                // A recursive type has a constant constructor to stop at.
+                pins.push(smt_eq(mut ctx.enc.pool, param, smt_sym(mut ctx.enc.pool, info.ctors[ci].smt_name)))
+            },
+        }
+    }
+    pins
+}
+
+/// Reports on a query that should have a model. The messages are for `sat`, `unsat` and no answer.
+fn model_report(answer: Z3QueryResult, messages: (view str, view str, view str)) -> CheckReport {
+    let message = match answer.status { .Sat => messages.0, .Unsat => messages.1, _ => messages.2 }
+    CheckReport {
+        passed: answer.status is .Sat,
+        z3_status: answer.status,
+        duration_ms: answer.duration_ms,
+        message: message.to_owned(),
+        model: answer.model.clone(),
+        has_model: answer.has_model,
+    }
+}
+
+/// Checks that the assumptions of the function, axioms included, have a model. If the solver cannot
+/// tell, the second report says whether at least the inputs do.
+fn check_vacuity(mut ctx: VcCtx, mut sess: Z3Session, f: taut_typecheck.FnInfo, entry_body: view str)
+    -> (CheckReport, CheckReport) needs { std.sys.Clock } {
+    let has_rules = ctx.asts[ctx.mi].rules.len() > 0u64
+    let anything = smt_bool(ctx.enc.pool, true)
+    let answer = sess.check("${f.name}:vacuity", build_current_smt_body(mut ctx, anything), has_rules)
+    // Nonlinear arithmetic in an implementation can make model search expensive. A model of the full
+    // context with additional equalities witnesses the original existential query. Failure of this
+    // narrower query says nothing about the original, so only consume SAT.
+    if answer.status is .Unknown && answer.error_message.len() == 0u64 {
+        let pins = simplest_inputs(mut ctx, f)
+        if pins.len() > 0u64 {
+            let pinned = smt_and(mut ctx.enc.pool, pins.view_of())
+            let witness = sess.check("${f.name}:entry-witness", build_current_smt_body(mut ctx, pinned), has_rules)
+            if witness.status is .Sat {
+                witness.duration_ms = witness.duration_ms + answer.duration_ms
+                answer = witness
+            }
+        }
+    }
+    if answer.has_model && has_rules { bind_model_text(ctx.enc, mut answer.model) }
+    let vacuity = model_report(answer, ("satisfiable", "contradictory preconditions (vacuous)", "vacuity unknown"))
+    if answer.error_message.len() > 0u64 { vacuity.message = answer.error_message.clone() }
+    let inhabitation = CheckReport.ok("inhabited")
+    if answer.status is .Unknown {
+        let entry = sess.check("${f.name}:entry", entry_body, false)
+        inhabitation.passed = entry.status is .Sat && answer.error_message.len() == 0u64
+        inhabitation.z3_status = entry.status
+        inhabitation.duration_ms = entry.duration_ms
+        if !inhabitation.passed { inhabitation.message = "No satisfiable entry established" }
+    }
+    (vacuity, inhabitation)
+}
+
+/// How much the contract says about the outcome. A partial contract can still be proved.
+fn check_determinacy(mut ctx: VcCtx, mut sess: Z3Session, fd: taut_syntax.FnDecl) -> DeterminacyStatus needs { std.sys.Clock } {
+    let ty = ctx.outcome_ty
+    let outs: Vec<SmtExpr> = [ctx.declare(name, ty) for name in ["__det_out_a", "__det_out_b"]]
+    let facts: Vec<SmtExpr> = Vec.new()
+    for out in outs { emit_type_invariants(mut ctx, ty, out, 0u32, mut facts) }
+    ctx.extra_axioms.append_move(move facts)
+    let mark = ctx.locals.len()
+    for out in outs {
+        push_local(mut ctx, "outcome", out, ty)
+        for id in pool_ids(ctx.asts[ctx.mi], fd.ens_clauses) {
+            let r = sym_clause(mut ctx, id, ENSURES, true)
+            ctx.extra_axioms.push(r.expr)
+        }
+        restore_locals(mut ctx, mark)
+    }
+    let differ = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, outs[0u64], outs[1u64]))
+    match sess.check("${ctx.fn_name}:determinacy", build_current_smt_body(mut ctx, differ), false).status {
+        .Unsat => .Complete,
+        .Sat => .Underdetermined,
+        _ => .Unknown,
+    }
+}
+
+/// Proves a function, first from the rules of the functions it calls and then from their bodies.
+fn verify_fn(mut ctx: VcCtx, mut sess: Z3Session, mut audit: BodyAudit, fn_idx: u32, fd: taut_syntax.FnDecl)
+    -> FnVerifyReport needs { std.sys.Clock } {
+    let report = attempt_fn(mut ctx, mut sess, mut audit, fn_idx, fd, !audit.enabled)
+    if ctx.try_summaries && ctx.used_summary && !(report.status is .Proved) {
+        report = attempt_fn(mut ctx, mut sess, mut audit, fn_idx, fd, false)
+    }
+    report
+}
+
+fn attempt_fn(mut ctx: VcCtx, mut sess: Z3Session, mut audit: BodyAudit, fn_idx: u32, fd: taut_syntax.FnDecl, try_summaries: bool)
+    -> FnVerifyReport needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let f = ctx.tenv.fns[fn_idx.to_u64()].clone()
+    let is_law = f.is_proof || f.is_proof_law
+    let mi = f.mod_idx.to_u64()
+    let err_ty = make_err_ty_for_fn(mut ctx.tenv, f)
+    let outcome_ty = make_outcome_ty(mut ctx.tenv, f.ret_type, err_ty)
+    ctx.begin(mi, f.name)
+    ctx.fn_info_idx = fn_idx
+    ctx.ok_ty = f.ret_type
+    ctx.err_ty = err_ty
+    ctx.outcome_ty = outcome_ty
+    ctx.try_summaries = try_summaries
+    ctx.cur_fn_uses_assume = f.has_assume
+    ctx.use_octagon = !ctx.opts.z3_only && !ctx.opts.ci_mode
+    ctx.enc.structural_map = ctx.tenv.modules[mi].is_std && ctx.tenv.modules[mi].name == "Core.Map"
+
+    for i in 0..f.param_names.len() {
+        let ty = f.param_types[i]
+        let param = ctx.declare("p_${smt_safe_id(f.param_names[i])}", ty)
+        push_local(mut ctx, f.param_names[i], param, ty)
+        ctx.typed_terms.push((param, ty))
+        // Revealing an already checked opaque value preserves the type
+        // of its representation. The converse still checks the invariant.
+        if ctx.tenv.pool.kind(ty) is taut_typecheck.TypeKind.Opaque { def, .. } && ctx.tenv.opaque_by_def.get_view(def.raw) is .Some(oi) {
+            let op = ctx.tenv.opaques[oi.to_u64()]
+            if !op.is_foreign { ctx.typed_terms.push((param, op.base_ty)) }
+        }
+        let facts: Vec<SmtExpr> = Vec.new()
+        emit_type_invariants(mut ctx, ty, param, 0u32, mut facts)
+        ctx.base_assums.append_move(move facts)
+    }
+    for id in pool_ids(ctx.asts[mi], fd.req_clauses) {
+        let r = sym_clause(mut ctx, id, REQUIRES, false)
+        ctx.base_assums.push(r.expr)
+    }
+    if fd.decreases != taut_syntax.NO_ID {
+        let r = sym_clause(mut ctx, fd.decreases, CONTRACT, true)
+        ctx.measure = .Some((r.expr, r.ty))
+    }
+    // Retain the input query separately from axioms introduced by the body.
+    // Only a satisfiable full context can establish a proof.
+    let entry_body = build_current_smt_body(mut ctx, smt_bool(ctx.enc.pool, true))
+
+    let outcome = sym_body(mut ctx, f, fd)
+    if audit.enabled { capture_body(mut audit, mut ctx, outcome) }
+    let mark = ctx.locals.len()
+    push_local(mut ctx, "outcome", outcome, outcome_ty)
+    let clauses = pool_ids(ctx.asts[mi], fd.ens_clauses)
+    for i in 0..clauses.len() {
+        let r = sym_clause(mut ctx, clauses[i], ENSURES, false)
+        let label = if f.name.starts_with("rule: ") { "the rule" } else if is_law { "ensures #${i + 1u64}" } else { "the summary rule" }
+        let span = ctx.asts[mi].exprs[clauses[i].to_u64()].span
+        emit_vc(mut ctx, if is_law { VcKind.ProofLaw } else { VcKind.Ensures }, label, span, r.expr, false)
+    }
+    restore_locals(mut ctx, mark)
+    if (f.is_commutative || fn_has_attr(ctx.asts[mi], fd, "commutative")) && f.param_names.len() == 2u64 && fd.body != taut_syntax.NO_ID {
+        check_commutative(mut ctx, f, fd, outcome)
+    }
+
+    let vcs: Vec<VcResult> = Vec.with_capacity(ctx.pending_vcs.len())
+    for pending in ctx.pending_vcs {
+        let vc = pending.solve(mut sess)
+        if vc.has_model && ctx.asts[mi].rules.len() > 0u64 { bind_model_text(ctx.enc, mut vc.model) }
+        vcs.push(vc)
+    }
+    let (vacuity, inhabitation) = check_vacuity(mut ctx, mut sess, f, entry_body)
+    let ok_reachable = CheckReport.ok("not required")
+    let determinacy: DeterminacyStatus = .Unchecked
+    if clauses.len() > 0u64 && !is_law {
+        let is_ok = emit_outcome_is_ok(mut ctx, outcome)
+        let answer = sess.check("${f.name}:ok_reachable", build_current_smt_body(mut ctx, is_ok), false)
+        ok_reachable = model_report(answer, ("Ok path reachable", "No input reaches a successful result",
+            "Successful result not reached within the solver limit"))
+        determinacy = check_determinacy(mut ctx, mut sess, fd)
+    }
+
+    let refuted = vcs.any(|vc| vc.z3_status is .Sat)
+    let unresolved = vcs.any(|vc| vc.z3_status is .Unknown || vc.z3_status is .Error)
+    if !refuted && !unresolved && ctx.assumed_deps.len() == 1u64 && ctx.assumed_deps[0u64] == "tcb:text-shrink-len"
+        && holds_without_text_law(mut sess, ctx.pending_vcs.view_of()) { ctx.assumed_deps.clear() }
+    let unbounded_recursion = f.in_recursive_scc && fd.decreases == taut_syntax.NO_ID
+    let status: EvidenceStatus = if sess.first_error.len() > 0u64 {
+        .Unknown
+    } else if vacuity.z3_status is .Unsat {
+        .Vacuous
+    } else if !vacuity.passed {
+        .Unknown
+    } else if refuted {
+        .Refuted
+    } else if unresolved || ctx.has_unknown || unbounded_recursion || !ok_reachable.passed || f.uses_names.contains("Async") {
+        .Unknown
+    } else if ctx.cur_fn_uses_assume || ctx.assumed_deps.len() + ctx.unverified_deps.len() > 0u64 {
+        .ProvedModulo
+    } else if f.uses_names.len() > 0u64 {
+        .Unknown
+    } else {
+        .Proved
+    }
+    let gaps = ctx.unknown_reasons.clone()
+    // A failed arithmetic VC cannot mask a separate unsupported operation.
+    if ctx.has_unknown && gaps.len() == 0u64 { gaps.push("Unresolved verification operation") }
+    if f.uses_names.len() > 0u64 { push_unique_str(mut gaps, "Effectful or asynchronous body") }
+    FnVerifyReport {
+        module_name: ctx.tenv.modules[mi].name.clone(),
+        fn_name: f.name,
+        status,
+        vcs,
+        vacuity,
+        ok_reachable,
+        inhabitation,
+        determinacy,
+        spec_mirrors_body: find_restated_body(ctx.asts.view_of(), fd, ctx.tenv, mi),
+        unverified_deps: ctx.unverified_deps.clone(),
+        assumed_deps: ctx.assumed_deps.clone(),
+        modular_spec_gaps: gaps,
+        total_duration_ms: (std.sys.Clock.now() - started) / 1000000u64,
+    }
+}
+
+/// What the declarations of a module other than functions fail to establish.
+struct DeclFindings {
+    uninhabited: Vec<str> = Vec.new(),
+    failed: Vec<VcResult> = Vec.new(),
+}
+
+/// Proves the obligations collected for a declaration and keeps those that fail. `at` replaces the
+/// position inside an expression by that of the declaration.
+fn DeclFindings.solve(mut found: DeclFindings, ctx: VcCtx, mut sess: Z3Session, label: view str, at: Option<taut_syntax.NodeSpan>)
+    needs { std.sys.Clock } {
+    for pending in ctx.pending_vcs {
+        let vc = pending.solve(mut sess)
+        if vc.passed { continue }
+        vc.description = "${label}: ${vc.description}"
+        if at is .Some(span) {
+            vc.line = span.line
+            vc.col = span.col
+        }
+        found.failed.push(vc)
+    }
+}
+
+/// Declarations have no evidence status of their own, so one that rests on an assumption or on an
+/// operation the verifier does not model counts as failed.
+fn DeclFindings.require_unconditional(mut found: DeclFindings, ctx: VcCtx, assumed: view str, unmodelled: view str, line: u32, col: u32) {
+    let assumes = ctx.cur_fn_uses_assume || ctx.assumed_deps.len() > 0u64
+    if !assumes && !ctx.has_unknown && ctx.unverified_deps.len() == 0u64 { return }
+    found.failed.push(VcResult {
+        id: "${ctx.fn_name}:status",
+        kind: VcKind.ContractWD,
+        description: (if assumes { assumed } else { unmodelled }).to_owned(),
+        line,
+        col,
+        discharged_by: "vcgen",
+    })
+}
+
+/// Checks that the invariants of the struct, opaque type or domain `name` are well defined, each
+/// under the earlier ones, and that some value satisfies them all.
+fn check_type_decl(mut ctx: VcCtx, mut sess: Z3Session, mut found: DeclFindings, name_id: u32, invariants: taut_syntax.SliceRange, span: taut_syntax.NodeSpan)
+    needs { std.sys.Clock } {
+    if invariants.len == 0u32 { return }
+    let mi = ctx.mi
+    let name = ctx.asts[mi].idents[name_id.to_u64()].name.clone()
+    let m = ctx.tenv.modules[mi]
+    let kind = m.name_to_kind.get_view_str(name) ?? return
+    let idx = (m.name_to_idx.get_view_str(name) ?? return).to_u64()
+    if kind == taut_typecheck.DECL_KIND_OPAQUE && ctx.tenv.opaques[idx].is_foreign { return }
+    ctx.begin(mi, "type:${name}")
+    ctx.pos = CONTRACT
+    let no_args = ctx.tenv.pool.push_ids([])
+    let ty = if kind == taut_typecheck.DECL_KIND_STRUCT {
+        ctx.tenv.pool.push_kind(taut_typecheck.TypeKind.Struct { def: ctx.tenv.structs[idx].def, args: no_args })
+    } else if kind == taut_typecheck.DECL_KIND_OPAQUE {
+        ctx.tenv.opaques[idx].base_ty
+    } else {
+        ctx.tenv.domains[idx].base_ty
+    }
+    let value = ctx.declare("self_inv", ty)
+    // The facts must leave out the invariants, which are what this checks.
+    let facts: Vec<SmtExpr> = Vec.new()
+    if kind == taut_typecheck.DECL_KIND_STRUCT {
+        let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, ty).to_u64()].clone()
+        for ctor in info.ctors {
+            for field in ctor.fields {
+                let part = smt_app1(mut ctx.enc.pool, field.accessor, value)
+                emit_type_invariants(mut ctx, field.ty, part, 0u32, mut facts)
+            }
+        }
+    } else {
+        emit_type_invariants(mut ctx, ty, value, 0u32, mut facts)
+    }
+    if kind == taut_typecheck.DECL_KIND_DOMAIN {
+        facts.push(smt_in_range_big(mut ctx.enc.pool, value, ctx.tenv.domains[idx].min_big, ctx.tenv.domains[idx].max_big))
+    }
+    ctx.base_assums.append_move(move facts)
+    push_local(mut ctx, "self", value, ty)
+    for id in pool_ids(ctx.asts[mi], invariants) {
+        let r = sym_exec_expr(mut ctx, id, false)
+        ctx.path_conds.push(r.expr)
+    }
+    let claims = std.mem.take(mut ctx.path_conds)
+    found.solve(ctx, mut sess, "type ${name} invariant WD", .Some(span))
+    let all = smt_and(mut ctx.enc.pool, claims.view_of())
+    let answer = sess.check("type:${name}:inhabitation", build_current_smt_body(mut ctx, all), false)
+    if ctx.has_unknown || !(answer.status is .Sat) { found.uninhabited.push(name) }
+}
+
+/// Runs a machine's `init` or `update` on arbitrary arguments and checks the state and commands it returns.
+fn check_machine_handler(mut ctx: VcCtx, m: taut_typecheck.MachineInfo, is_init: bool) {
+    let handler = if is_init { m.init_expr } else { m.update_expr }
+    if handler == taut_syntax.NO_ID { return }
+    let id = unwrap_paren_blk(ctx.asts[ctx.mi], handler)
+    let label = if is_init { "machine ${m.name} init" } else { "machine ${m.name} update" }
+    let locals = ctx.locals.len()
+    let paths = ctx.path_conds.len()
+    let body = match ctx.asts[ctx.mi].exprs[id.to_u64()].kind {
+        // A named handler is a reference to a separately verified function.
+        .Var { .. } | .PathExpr { .. } if ctx.tenv.pool.kind(expr_ty(ctx, id)) is taut_typecheck.TypeKind.Fn { .. } => return,
+        .Lambda { params, body, .. } => {
+            for i in 0..params.len {
+                let p = ctx.asts[ctx.mi].lambda_params[(params.start + i).to_u64()]
+                let implied = if is_init { taut_typecheck.TY_INT } else if i == 0u32 { m.state_ty } else { m.msg_ty }
+                let ty = if p.ty == taut_syntax.NO_ID { implied } else { resolve_syntax_ty_opt(mut ctx, p.ty) ?? implied }
+                let sym = fresh_sym(mut ctx, if is_init { "__m_ip" } else { "__m_up" })
+                let arg = ctx.declare(sym, ty)
+                let facts: Vec<SmtExpr> = Vec.new()
+                emit_type_invariants(mut ctx, ty, arg, 0u32, mut facts)
+                ctx.path_conds.append_move(move facts)
+                push_local(mut ctx, ctx.asts[ctx.mi].idents[p.name.to_u64()].name.clone(), arg, ty)
+            }
+            body
+        },
+        _ => handler,
+    }
+    let r = sym_exec_expr(mut ctx, body, false)
+    check_subexpr_fail(mut ctx, r)
+    if !(ctx.tenv.pool.kind(r.ty) is taut_typecheck.TypeKind.Fn { .. }) {
+        let span = ctx.asts[ctx.mi].exprs[body.to_u64()].span
+        let cmds_ty = ctx.tenv.pool.mk_array(m.cmd_ty)
+        let is_pair = (!is_init || r.ty.raw != m.state_ty.raw) && match ctx.tenv.pool.kind(r.ty) {
+            .Tuple { elems } => elems.len == 2u32 && ctx.tenv.pool.kind(ctx.tenv.pool.id_at(elems, 1u32)) is taut_typecheck.TypeKind.Array { .. },
+            _ => false,
+        }
+        if is_pair {
+            let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, r.ty).to_u64()].clone()
+            let state = smt_app1(mut ctx.enc.pool, info.ctors[0u64].fields[0u64].accessor, r.expr)
+            let cmds = smt_app1(mut ctx.enc.pool, info.ctors[0u64].fields[1u64].accessor, r.expr)
+            emit_ty_check_vcs(mut ctx, m.state_ty, state, span, "${label}.state")
+            emit_ty_check_vcs(mut ctx, cmds_ty, cmds, span, "${label}.cmds")
+        } else {
+            let ty = if is_init { m.state_ty } else { ctx.tenv.pool.mk_tuple([m.state_ty, cmds_ty]) }
+            emit_ty_check_vcs(mut ctx, ty, r.expr, span, label)
+        }
+    }
+    restore_locals(mut ctx, locals)
+    restore_paths(mut ctx, paths)
+}
+
+fn check_let(mut ctx: VcCtx, mut sess: Z3Session, mut found: DeclFindings, d: taut_syntax.LetDecl) needs { std.sys.Clock } {
+    let name = ctx.asts[ctx.mi].idents[d.name.to_u64()].name.clone()
+    ctx.begin(ctx.mi, "let:${name}")
+    let r = sym_exec_expr(mut ctx, d.value, false)
+    check_subexpr_fail(mut ctx, r)
+    if d.ty != taut_syntax.NO_ID {
+        match resolve_syntax_ty_opt(mut ctx, d.ty) {
+            .Some(ty) => emit_ty_check_vcs(mut ctx, ty, r.expr, d.span, "top-level let ${name}"),
+            .None => { ctx.has_unknown = true },
+        }
+    }
+    found.solve(ctx, mut sess, "let ${name}", .Some(d.span))
+    found.require_unconditional(ctx, "let ${name} uses assume/foreign dep", "let ${name} contains unmodelled/unverified expression", d.span.line, d.span.col)
+}
+
+/// Checks the type invariants, machines and top-level values of module `mi`.
+fn check_declarations(mut ctx: VcCtx, mut sess: Z3Session, mi: u64) -> DeclFindings needs { std.sys.Clock } {
+    let found = DeclFindings {}
+    ctx.mi = mi
+    for i in 0..ctx.asts[mi].decls.len() {
+        match ctx.asts[mi].decls[i] {
+            .Struct(d) => check_type_decl(mut ctx, mut sess, mut found, d.name, d.invariants, d.span),
+            .Opaque(d) => check_type_decl(mut ctx, mut sess, mut found, d.name, d.invariants, d.span),
+            .Domain(d) => check_type_decl(mut ctx, mut sess, mut found, d.name, d.invariants, d.span),
+            _ => {},
+        }
+    }
+    for i in 0..ctx.tenv.machines.len() {
+        let m = ctx.tenv.machines[i].clone()
+        if m.mod_idx.to_u64() != mi { continue }
+        ctx.begin(mi, "machine:${m.name}")
+        check_machine_handler(mut ctx, m, true)
+        check_machine_handler(mut ctx, m, false)
+        found.require_unconditional(ctx, "machine ${m.name} uses assume/foreign dep (not bare Proved)",
+            "machine ${m.name} contains unmodelled/unverified expression (Unknown)", 0u32, 0u32)
+        found.solve(ctx, mut sess, "machine ${m.name}", .None)
+    }
+    for i in 0..ctx.asts[mi].decls.len() {
+        if ctx.asts[mi].decls[i] is taut_syntax.TopDecl.Let(d) { check_let(mut ctx, mut sess, mut found, d) }
+    }
+    found
+}

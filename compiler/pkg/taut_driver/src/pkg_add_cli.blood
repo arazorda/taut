@@ -1,914 +1,303 @@
 namespace taut_driver
 
-// P0e — Offline Official Package Vendoring (`tautc add <pkg1> [pkg2...]`).
-//
-// Features:
-//   - Resolves `<share_taut>/packages/<pkg>` with `<repo>/packages/<pkg>` dev fallback.
-//   - Resolves transitive sibling path dependencies (e.g. `taut-mcp` -> `../taut-ai`),
-//     vendoring ALL transitive Taut packages into `.taut/vendor/<pkg>` and normalizing
-//     internal sibling paths to `../<dep>` cleanly.
-//   - Preflight hash check using `pkg_lock.compute_pkg_dir_hash`: refuses to silently
-//     overwrite locally modified vendored files before touching disk.
-//   - Idempotently updates `taut.toml` `[dependencies]` and regenerates `taut.lock`
-//     via `pkg_lock.compute_project_pkg_lockfile` + `serialize_pkg_lockfile`.
-//   - JS-only tools (`taut-devtools`, `taut-import-openapi`, no `taut.toml`) vendor into
-//     `.taut/tools/<pkg>` without modifying `[dependencies]` and print direct `node`/`bun` cmds.
+// `tautc add` copies official packages into the project, so that a build needs no network.
+// Taut packages go to `.taut/vendor` and into `taut.toml`, JavaScript tools to `.taut/tools`.
 
-struct VendoredPkgPlan {
+struct AddPlan {
     name: str,
     version: str,
-    src_dir: str,
-    dest_dir: str,
-    dest_rel: str,
-    is_tool: bool,
+    source: str,
+    /// The destination below the project directory.
+    path: str,
+    tool: bool,
+    /// Named on the command line, not only needed by another package.
     requested: bool,
-    already_synced: bool,
-    rewritten_toml: str,
-    has_rewritten_toml: bool,
+    /// Already there and unchanged.
+    synced: bool,
+    /// The text to write to `taut.toml`. Empty for a tool.
+    manifest: str,
 }
 
-@inline(never)
-fn add_is_excluded_entry(name: view str) -> bool {
-    name == "." || name == ".." || name == ".git" || name == ".blood"
-        || name == "node_modules" || name == "dist" || name == ".taut-cache"
-        || name == "taut.lock" || name == ".DS_Store"
+/// The files of a package without what belongs to a checkout of it.
+fn published_files(root: view str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = Vec.new()
+    collect_pkg_files(root, "", mut files)?
+    files.retain({ (path: str) -> bool => path != ".DS_Store" && !path.ends_with("/.DS_Store") && !path.ends_with("/taut.lock") })
+    files
 }
 
-@inline(never)
-fn add_collect_copy_files_rec(
-    abs_dir: view str,
-    rel_prefix: view str,
-    mut out: Vec<str>,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(abs_dir.to_owned())?
-    let i: u64 = 0u64
-    while i < entries.len() {
-        let e: view std.sys.DirEntry = entries[i]
-        let name: view str = e.name
-        if add_is_excluded_entry(name) {
-            i = i + 1u64
+/// The name in a `[section]` line, or "" for any other line.
+fn section_name(line: view str) -> view str {
+    let code: view str = toml_code(line) ?? return ""
+    if !code.starts_with("[") || !code.ends_with("]") || code.len() < 2 { return "" }
+    let name: view str = code[1..code.len() - 1]
+    name.trim_view()
+}
+
+/// `text` with every dependency path pointing at the copy next to this one.
+fn with_sibling_paths(text: view str, manifest: view TautManifest) -> str {
+    if manifest.dependencies.all({ dep => dep.path == "../${dep.name}" }) { return text.to_owned() }
+    let section = ""
+    let lines = std.text.split(text.to_owned(), "\n")
+    for i in 0..lines.len() {
+        let name = section_name(lines[i])
+        if !name.is_empty() { section = name.to_owned(); continue }
+        let (key, _) = toml_entry(toml_code(lines[i]) ?? "") ?? continue
+        if section == "dependencies" {
+            let dep = manifest.dependencies.find({ dep => dep.name == key }) ?? continue
+            let version = if dep.version.is_empty() { "" } else { ", version = \"${dep.version}\"" }
+            lines[i] = "${dep.name} = { path = \"../${dep.name}\"${version} }"
+        } else if section.starts_with("dependencies.") && key == "path" {
+            lines[i] = "path = \"../${section[13..section.len()].trim()}\""
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The text of `taut.toml` with every requested package under `[dependencies]`.
+fn with_dependencies(text: view str, plans: view Vec<AddPlan>) -> str fails { LoadError } {
+    let manifest = try { parse_taut_manifest(text.to_owned())? } catch {
+        ManifestError { line, message } => fail LoadError { message: "taut.toml:${line}: ${message}" },
+    }
+    let entries = ""
+    for plan in plans {
+        if plan.tool || !plan.requested { continue }
+        let dep = manifest.dependencies.find({ dep => dep.name == plan.name }) ?? {
+            entries = "${entries}${plan.name} = { path = \"${plan.path}\", version = \"${plan.version}\" }\n"
             continue
         }
-        let child_rel: str = if rel_prefix.len() == 0u64 { name.to_owned() } else { "${rel_prefix}/${name}" }
-        if e.kind == std.sys.FileKind.Dir {
-            add_collect_copy_files_rec("${abs_dir}/${name}", child_rel, mut out)?
-        } else if e.kind == std.sys.FileKind.File {
-            out.push(child_rel)
+        let declared = "taut.toml already declares dependency '${plan.name}' with"
+        if dep.path != plan.path { fail LoadError { message: "${declared} path '${dep.path}' (expected '${plan.path}')" } }
+        if !dep.version.is_empty() && dep.version != plan.version {
+            fail LoadError { message: "${declared} version '${dep.version}' (bundled official package version is '${plan.version}')" }
         }
-        i = i + 1u64
     }
+    if entries.is_empty() { return text.to_owned() }
+    let lines = std.text.split(text.to_owned(), "\n")
+    let start = lines.find_index({ line => section_name(line) == "dependencies" })
+    if start is .Some(from) {
+        for i in from + 1..lines.len() {
+            if section_name(lines[i]).is_empty() { continue }
+            return "${std.text.join(lines.slice(0, i), "\n")}\n${entries}${std.text.join(lines.slice(i, lines.len()), "\n")}"
+        }
+    }
+    let gap = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+    let header = if start.is_some() { "" } else if text.is_empty() { "[dependencies]\n" } else { "\n[dependencies]\n" }
+    "${text}${gap}${header}${entries}"
 }
 
-/// Computes canonical SHA-256 of a source package directory taking into account an optional
-/// rewritten `taut.toml` string (matches `compute_pkg_dir_hash` byte-for-byte!).
-@inline(never)
-fn add_compute_planned_src_hash(
-    src_root: view str,
-    has_rewritten_toml: bool,
-    rewritten_toml: view str,
-) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !has_rewritten_toml {
-        return compute_pkg_dir_hash(src_root, "src")?
+/// Plans the package in `source` after the packages it depends on.
+fn plan_package(name: view str, source: view str, requested: bool, mut active: Vec<str>, mut plans: Vec<AddPlan>) needs { std.sys.Host }
+    fails { LoadError, std.sys.IoError } {
+    if active.contains(name) { fail LoadError { message: "Circular official package dependency involving '${name}'" } }
+    if plans.find_index({ plan => plan.name == name }) is .Some(i) {
+        if requested { plans[i].requested = true }
+        return
     }
-    let clean_root: str = strip_trailing_slash(src_root)
-    let raw_files: Vec<str> = Vec.new()
-    if std.sys.Fs.exists(clean_root)? {
-        add_collect_copy_files_rec(clean_root, "", mut raw_files)?
+    let text = read_utf8("${source}/taut.toml")? ?? fail LoadError { message: "Official package '${name}' taut.toml is not valid UTF-8" }
+    let manifest = try { parse_taut_manifest(text.clone())? } catch {
+        ManifestError { message, .. } => fail LoadError { message: "Official package '${name}' has invalid taut.toml: ${message}" },
     }
-    taut_core.sort_strs(mut raw_files)
-    let buf = std.bytes.Bytes.new()
-    buf.push_str("taut.lock/v1\n")
-    let fi: u64 = 0u64
-    while fi < raw_files.len() {
-        let rel: view str = raw_files[fi]
-        buf.push_str(rel)
-        buf.push_byte(0u8)
-        if rel == "taut.toml" {
-            let b: [u8] = rewritten_toml
-            buf.push_u64(b.len())
-            buf.push_byte(0u8)
-            buf.push_bytes(b)
-        } else {
-            let data: Vec<u8> = std.sys.Fs.read("${clean_root}/${rel}")?
-            buf.push_u64(data.len())
-            buf.push_byte(0u8)
-            buf.push_bytes(data.view_of())
-        }
-        buf.push_byte(10u8)
-        fi = fi + 1u64
-    }
-    let digest: [u8; 32] = taut_base.sha256_bytes(buf.view_of())
-    let hex: str = try { taut_base.hex32(digest)? } catch { std.Malformed => "" }
-    (hex, raw_files.len())
-}
-
-/// Normalizes internal sibling dependency paths inside a vendored package's `taut.toml`
-/// so every resolved sibling dependency uses `path = "../<dep_name>"`.
-@inline(never)
-fn rewrite_vendored_pkg_toml(
-    raw_toml: view str,
-    manifest: view TautManifest,
-) -> (bool, str) {
-    if manifest.dependencies.len() == 0u64 {
-        return (false, raw_toml.to_owned())
-    }
-    let needs_rewrite: bool = false
-    let di: u64 = 0u64
-    while di < manifest.dependencies.len() {
-        let d: view ManifestDep = manifest.dependencies[di]
-        if d.path != "../${d.name}" {
-            needs_rewrite = true
-            break
-        }
-        di = di + 1u64
-    }
-    if !needs_rewrite {
-        return (false, raw_toml.to_owned())
-    }
-    let out = std.bytes.Bytes.with_capacity(raw_toml.len() + 64u64)
-    let pos: u64 = 0u64
-    let n: u64 = raw_toml.len()
-    let in_deps: bool = false
-    let cur_sub_dep: str = ""
-    while pos <= n {
-        let end: u64 = pos
-        while end < n && raw_toml.byte(end) != 10u8 { end = end + 1u64 }
-        let line: view str = raw_toml[pos..end]
-        let trimmed: view str = trim_ws(line)
-        let emitted: bool = false
-        if trimmed.len() >= 2u64 && trimmed.byte(0u64) == 91u8 && trimmed.byte(trimmed.len() - 1u64) == 93u8 {
-            let sec: view str = trim_ws(trimmed[1u64..(trimmed.len() - 1u64)])
-            if sec == "dependencies" {
-                in_deps = true
-                cur_sub_dep = ""
-            } else if sec.starts_with("dependencies.") {
-                in_deps = false
-                cur_sub_dep = trim_ws(sec[13u64..sec.len()]).to_owned()
-            } else {
-                in_deps = false
-                cur_sub_dep = ""
-            }
-        } else if in_deps && trimmed.len() > 0u64 && trimmed.byte(0u64) != 35u8 {
-            let eq: i64 = -1i64
-            let ki: u64 = 0u64
-            while ki < trimmed.len() {
-                if trimmed.byte(ki) == 61u8 { eq = ki.to_i64(); break }
-                ki = ki + 1u64
-            }
-            if eq > 0i64 {
-                let dep_key: view str = trim_ws(trimmed[0u64..eq.to_u64()])
-                let dj: u64 = 0u64
-                while dj < manifest.dependencies.len() {
-                    if manifest.dependencies[dj].name == dep_key {
-                        let ver: view str = manifest.dependencies[dj].version
-                        if ver.len() > 0u64 {
-                            out.push_str("${dep_key} = { path = \"../${dep_key}\", version = \"${ver}\" }")
-                        } else {
-                            out.push_str("${dep_key} = { path = \"../${dep_key}\" }")
-                        }
-                        emitted = true
-                        break
-                    }
-                    dj = dj + 1u64
-                }
-            }
-        } else if cur_sub_dep.len() > 0u64 && trimmed.starts_with("path") {
-            let eq: i64 = -1i64
-            let ki: u64 = 0u64
-            while ki < trimmed.len() {
-                if trimmed.byte(ki) == 61u8 { eq = ki.to_i64(); break }
-                ki = ki + 1u64
-            }
-            if eq > 0i64 && trim_ws(trimmed[0u64..eq.to_u64()]) == "path" {
-                out.push_str("path = \"../${cur_sub_dep}\"")
-                emitted = true
-            }
-        }
-        if !emitted {
-            out.push_str(line)
-        }
-        if end < n {
-            out.push_byte(10u8)
-        } else {
-            break
-        }
-        pos = end + 1u64
-    }
-    let res: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => raw_toml.to_owned() }
-    (true, res)
-}
-
-/// Idempotently upserts `[dependencies]` entries (`<pkg> = { path = ".taut/vendor/<pkg>", version = "<ver>" }`)
-/// into a project's `taut.toml`. Returns `(ok, err_msg, changed, new_toml)`.
-@inline(never)
-pub fn upsert_taut_toml_dependencies(
-    raw_toml: view str,
-    deps_to_add: view Vec<(str, str, str)>,
-) -> (bool, str, bool, str) {
-    let parsed = parse_taut_manifest(raw_toml)
-    if !parsed.ok {
-        return (false, "taut.toml:${parsed.error.line}: ${parsed.error.message}", false, raw_toml.to_owned())
-    }
-    let pending: Vec<(str, str, str)> = Vec.new()
-    let ai: u64 = 0u64
-    while ai < deps_to_add.len() {
-        let name: view str = deps_to_add[ai].0
-        let want_path: view str = deps_to_add[ai].1
-        let want_ver: view str = deps_to_add[ai].2
-        let found: bool = false
-        let ei: u64 = 0u64
-        while ei < parsed.manifest.dependencies.len() {
-            let ex: view ManifestDep = parsed.manifest.dependencies[ei]
-            if ex.name == name {
-                found = true
-                if ex.path != want_path {
-                    return (
-                        false,
-                        "taut.toml already declares dependency '${name}' with path '${ex.path}' (expected '${want_path}')",
-                        false,
-                        raw_toml.to_owned(),
-                    )
-                }
-                if ex.version.len() > 0u64 && ex.version != want_ver {
-                    return (
-                        false,
-                        "taut.toml already declares dependency '${name}' with version '${ex.version}' (bundled official package version is '${want_ver}')",
-                        false,
-                        raw_toml.to_owned(),
-                    )
-                }
-                break
-            }
-            ei = ei + 1u64
-        }
-        if !found {
-            pending.push((name.to_owned(), want_path.to_owned(), want_ver.to_owned()))
-        }
-        ai = ai + 1u64
-    }
-    if pending.len() == 0u64 {
-        return (true, "", false, raw_toml.to_owned())
-    }
-
-    let lines_to_insert = std.bytes.Bytes.new()
-    let pi: u64 = 0u64
-    while pi < pending.len() {
-        let nm: view str = pending[pi].0
-        let pt: view str = pending[pi].1
-        let vr: view str = pending[pi].2
-        lines_to_insert.push_str("${nm} = { path = \"${pt}\", version = \"${vr}\" }\n")
-        pi = pi + 1u64
-    }
-    let insert_block: str = try { std.bytes.Bytes.into_str(move lines_to_insert)? } catch { _ => "" }
-
-    // Find an existing `[dependencies]` section to append into cleanly.
-    let out = std.bytes.Bytes.with_capacity(raw_toml.len() + insert_block.len() + 32u64)
-    let in_deps: bool = false
-    let inserted: bool = false
-    let pos: u64 = 0u64
-    let n: u64 = raw_toml.len()
-    while pos <= n {
-        let end: u64 = pos
-        while end < n && raw_toml.byte(end) != 10u8 { end = end + 1u64 }
-        let line: view str = raw_toml[pos..end]
-        let trimmed: view str = trim_ws(line)
-        if trimmed.len() >= 2u64 && trimmed.byte(0u64) == 91u8 && trimmed.byte(trimmed.len() - 1u64) == 93u8 {
-            let sec: view str = trim_ws(trimmed[1u64..(trimmed.len() - 1u64)])
-            if in_deps && !inserted {
-                out.push_str(insert_block)
-                inserted = true
-            }
-            in_deps = (sec == "dependencies")
-        }
-        out.push_str(line)
-        if end < n {
-            out.push_byte(10u8)
-        } else {
-            break
-        }
-        pos = end + 1u64
-    }
-    if in_deps && !inserted {
-        if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != 10u8 {
-            out.push_byte(10u8)
-        }
-        out.push_str(insert_block)
-        inserted = true
-    }
-    if !inserted {
-        if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != 10u8 {
-            out.push_byte(10u8)
-        }
-        if out.len() > 0u64 {
-            out.push_byte(10u8)
-        }
-        out.push_str("[dependencies]\n")
-        out.push_str(insert_block)
-    }
-    let final_toml: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => raw_toml.to_owned() }
-    let verify_p = parse_taut_manifest(final_toml)
-    if !verify_p.ok {
-        return (false, "internal error: generated invalid taut.toml: ${verify_p.error.message}", false, raw_toml.to_owned())
-    }
-    (true, "", true, final_toml)
-}
-
-@inline(never)
-fn add_resolve_taut_pkg_dfs(
-    pkg_name: view str,
-    src_dir: view str,
-    project_dir: view str,
-    requested: bool,
-    mut visiting: Vec<str>,
-    mut visited: std.Set<str>,
-    mut plans: Vec<VendoredPkgPlan>,
-) -> Option<str> needs { std.sys.Host } fails { std.sys.IoError } {
-    let vi: u64 = 0u64
-    while vi < visiting.len() {
-        if visiting[vi] == pkg_name {
-            return Option.Some("Circular official package dependency involving '${pkg_name}'")
-        }
-        vi = vi + 1u64
-    }
-    if ts_set_has(visited, pkg_name) {
-        // Mark as requested if explicitly requested later in CLI args
-        if requested {
-            let pi: u64 = 0u64
-            while pi < plans.len() {
-                if plans[pi].name == pkg_name {
-                    plans[pi].requested = true
-                    break
-                }
-                pi = pi + 1u64
-            }
-        }
-        return Option.None
-    }
-    let toml_path: str = "${src_dir}/taut.toml"
-    let raw_toml: str = try {
-        std.sys.Fs.read_text(toml_path.clone())?
-    } catch {
-        std.Malformed { .. } => return Option.Some("Official package '${pkg_name}' taut.toml is not valid UTF-8"),
-        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-    }
-    let mres = parse_taut_manifest(raw_toml)
-    if !mres.ok {
-        return Option.Some("Official package '${pkg_name}' has invalid taut.toml: ${mres.error.message}")
-    }
-    visiting.push(pkg_name.to_owned())
-    let di: u64 = 0u64
-    while di < mres.manifest.dependencies.len() {
-        let dep: view ManifestDep = mres.manifest.dependencies[di]
+    active.push(name.to_owned())
+    for dep in manifest.dependencies {
         if !validate_package_name(dep.name) {
-            return Option.Some("Official package '${pkg_name}' declares invalid dependency name '${dep.name}'")
+            fail LoadError { message: "Official package '${name}' declares invalid dependency name '${dep.name}'" }
         }
-        let dep_src: str = join_and_normalize_dep_path(src_dir, dep.path)
-        if !std.sys.Fs.exists("${dep_src}/taut.toml")? {
-            return Option.Some("Transitive dependency '${dep.name}' of '${pkg_name}' not found at '${dep_src}'")
+        let place = std.path.normalize(if dep.path.starts_with("/") { dep.path.clone() } else { "${source}/${dep.path}" })
+        if !std.sys.Fs.exists("${place}/taut.toml")? {
+            fail LoadError { message: "Transitive dependency '${dep.name}' of '${name}' not found at '${place}'" }
         }
-        match add_resolve_taut_pkg_dfs(dep.name, dep_src, project_dir, false, mut visiting, mut visited, mut plans)? {
-            Option.Some(err) => return Option.Some(err),
-            Option.None => {},
-        }
-        di = di + 1u64
+        plan_package(dep.name, place, false, mut active, mut plans)?
     }
-    let _ = try { visiting.pop()? } catch { std.NotFound => "" }
-    ts_set_add(mut visited, pkg_name)
-    let (rewrote, rewritten_toml) = rewrite_vendored_pkg_toml(raw_toml, mres.manifest)
-    let ver: str = if mres.manifest.version.len() > 0u64 { mres.manifest.version.clone() } else { "0.1.0" }
-    let dest_rel: str = ".taut/vendor/${pkg_name}"
-    plans.push(VendoredPkgPlan {
-        name: pkg_name.to_owned(),
-        version: ver,
-        src_dir: strip_trailing_slash(src_dir),
-        dest_dir: "${project_dir}/${dest_rel}",
-        dest_rel,
-        is_tool: false,
+    active.truncate(active.len() - 1)
+    plans.push(AddPlan {
+        name: name.to_owned(),
+        version: if manifest.version.is_empty() { "0.1.0" } else { manifest.version.clone() },
+        source: strip_trailing_slash(source),
+        path: ".taut/vendor/${name}",
+        tool: false,
         requested,
-        already_synced: false,
-        rewritten_toml,
-        has_rewritten_toml: rewrote,
+        synced: false,
+        manifest: with_sibling_paths(text, manifest),
     })
-    Option.None
 }
 
-@inline(never)
-fn add_copy_pkg_to_dest(plan: view VendoredPkgPlan) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let files: Vec<str> = Vec.new()
-    add_collect_copy_files_rec(plan.src_dir, "", mut files)?
-    taut_core.sort_strs(mut files)
-    std.sys.Fs.make_dir_all(plan.dest_dir.clone())?
-    let fi: u64 = 0u64
-    while fi < files.len() {
-        let rel: view str = files[fi]
-        let dst_file: str = "${plan.dest_dir}/${rel}"
-        let dst_parent: str = parent_dir_of(dst_file)
-        if dst_parent.len() > 0u64 {
-            std.sys.Fs.make_dir_all(dst_parent)?
+fn plan_requested(names: view Vec<str>, share: view Option<str>, json: bool) -> Vec<AddPlan> needs { std.sys.Host } fails { CliExit } {
+    let plans: Vec<AddPlan> = Vec.new()
+    for name in names {
+        let (found, searched) = locate_official_package_dir(name, share)
+        let source = found ?? fail add_exit("PackageNotFound",
+            "Official package '${name}' not found (searched: ${std.text.join(searched, ", ")}). Run 'tautc docs packages' to list official packages.", json)
+        if file_exists("${source}/taut.toml") {
+            let active: Vec<str> = Vec.new()
+            try { plan_package(name, source, true, mut active, mut plans)? } catch {
+                LoadError { message } => fail add_exit("PackageResolveError", message, json),
+                std.sys.IoError { kind, path } => fail add_exit("PackageResolveError", "I/O error reading '${path}': ${kind.message()}", json),
+            }
+        } else if !plans.any({ plan => plan.name == name }) {
+            plans.push(AddPlan {
+                name: name.clone(), version: "1.0.0", source: strip_trailing_slash(source), path: ".taut/tools/${name}",
+                tool: true, requested: true, synced: false, manifest: "",
+            })
         }
-        if !plan.is_tool && plan.has_rewritten_toml && rel == "taut.toml" {
-            std.sys.Fs.write_atomic(dst_file, std.bytes.of_str(plan.rewritten_toml).view_of())?
-        } else {
-            let data: Vec<u8> = std.sys.Fs.read("${plan.src_dir}/${rel}")?
-            std.sys.Fs.write_atomic(dst_file, data.view_of())?
+    }
+    plans
+}
+
+/// Marks the plans whose copy is already there. Fails if one was edited.
+fn check_vendored(project: view str, mut plans: Vec<AddPlan>, json: bool) needs { std.sys.Fs } fails { CliExit } {
+    for i in 0..plans.len() {
+        let (name, path) = (plans[i].name.clone(), plans[i].path.clone())
+        if !file_exists("${project}/${path}") { continue }
+        plans[i].synced = try {
+            let pub_files = published_files(plans[i].source)?
+            hash_files(plans[i].source, mut pub_files, plans[i].manifest)? == hash_pkg_dir("${project}/${path}")?
+        } catch { std.sys.IoError { .. } => fail add_exit("VendorPreflightError", "Failed to hash existing directory '${path}'", json) }
+        if !plans[i].synced {
+            fail add_exit("VendorModified",
+                "Refusing to overwrite modified vendored directory '${path}' (local files differ from official '${name}'; remove or back it up first)", json)
         }
-        fi = fi + 1u64
     }
 }
 
-@inline(never)
-fn add_tool_entrypoints(tool_name: view str, dest_rel: view str) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    if tool_name == "taut-devtools" {
-        out.push(drv_cat2(dest_rel, "/mcp_server.mjs"))
-        out.push(drv_cat2(dest_rel, "/trace_inspector.mjs"))
-    } else if tool_name == "taut-import-openapi" {
-        out.push(drv_cat2(dest_rel, "/import_openapi.mjs"))
-        out.push(drv_cat2(dest_rel, "/import_graphql.mjs"))
+/// Checks the planned `taut.toml`: every other dependency must resolve, because the lockfile covers them all.
+fn check_planned_manifest(dir: view str, text: view str, plans: view Vec<AddPlan>, json: bool) needs { std.sys.Host } fails { CliExit } {
+    let manifest = try { parse_taut_manifest(text.to_owned())? } catch {
+        ManifestError { line, message } => fail add_exit("ManifestError", "taut.toml:${line}: ${message}", json),
     }
-    out
+    let others: Vec<ManifestDep> = Vec.new()
+    for dep in std.mem.take(mut manifest.dependencies) {
+        let place = std.path.normalize(if dep.path.starts_with("/") { dep.path.clone() } else { "${dir}/${dep.path}" })
+        let plan = plans.find_index({ plan => !plan.tool && std.path.normalize("${dir}/${plan.path}") == place })
+        if plan is .Some(i) {
+            if !dep.version.is_empty() && dep.version != plans[i].version {
+                fail add_exit("ManifestConflict", "taut.toml:${dep.line}: dependency '${dep.name}' declares version '${dep.version}', but bundled '${plans[i].name}' is version '${plans[i].version}'", json)
+            }
+        } else { others.push(dep.clone()) }
+    }
+    manifest.dependencies = others
+    try { let _ = resolve_dependencies(dir, manifest)? } catch {
+        LoadError { message } => fail add_exit("LockfileError", message, json),
+        std.sys.IoError { kind, path } => fail add_exit("LockfileError", "Failed to validate existing dependencies (${path}): ${kind.message()}", json),
+    }
 }
 
-@inline(never)
-fn add_dir_is_empty(dir_path: view str) -> bool needs { std.sys.Fs } {
+fn copy_package(project: view str, plan: view AddPlan) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in published_files(plan.source)? {
+        let target = "${project}/${plan.path}/${path}"
+        std.sys.Fs.make_dir_all(parent_dir_of(target))?
+        if path == "taut.toml" && !plan.tool {
+            std.sys.Fs.write_atomic(target, std.bytes.of_str(plan.manifest).view_of())?
+        } else { std.sys.Fs.write_atomic(target, std.sys.Fs.read("${plan.source}/${path}")?.view_of())? }
+    }
+}
+
+/// Copies the packages and updates `taut.toml` and `taut.lock`. Returns the hash of the new lockfile, or "" for tools alone.
+fn apply_plans(project: view str, plans: view Vec<AddPlan>, before: view str, after: view str, json: bool) -> str needs { std.sys.Host } fails { CliExit } {
+    for plan in plans {
+        if plan.synced { continue }
+        try { copy_package(project, plan)? } catch {
+            std.sys.IoError { kind, path } => fail add_exit("IoError", "Failed to copy '${plan.name}' (${path}): ${kind.message()}", json),
+        }
+    }
+    if plans.all({ plan => plan.tool }) { return "" }
+    if before != after {
+        try { std.sys.Fs.write_atomic("${project}/taut.toml", std.bytes.of_str(after).view_of())? } catch {
+            std.sys.IoError { kind, path } => fail add_exit("IoError", "Failed to write '${path}': ${kind.message()}", json),
+        }
+    }
     try {
-        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir_path.to_owned())?
-        let i: u64 = 0u64
-        while i < entries.len() {
-            if entries[i].name != "." && entries[i].name != ".." {
-                return false
-            }
-            i = i + 1u64
-        }
-        true
+        let dir = absolute_dir(project)
+        let lock = serialize_pkg_lockfile(compute_project_pkg_lockfile(dir, load_manifest(dir)?)?)
+        std.sys.Fs.write_atomic("${dir}/taut.lock", std.bytes.of_str(lock).view_of())?
+        taut_base.sha256_hex(lock) ?? ""
     } catch {
-        std.sys.IoError { .. } => false,
+        ManifestError { line, message } => fail add_exit("LockfileError", "taut.toml:${line}: ${message}", json),
+        LoadError { message } => fail add_exit("LockfileError", message, json),
+        std.sys.IoError { kind, path } => fail add_exit("LockfileError", "Failed to update taut.lock (${path}): ${kind.message()}", json),
     }
 }
 
-@inline(never)
-fn add_rollback_writes(
-    project_dir: view str,
-    toml_path: view str,
-    wrote_toml: bool,
-    orig_toml: view str,
-    copied_dests: view Vec<str>,
-    vendor_dir_existed: bool,
-    tools_dir_existed: bool,
-    taut_dir_existed: bool,
-) needs { std.sys.Fs } {
-    if wrote_toml {
-        let _ = try { std.sys.Fs.write_atomic(toml_path.to_owned(), std.bytes.of_str(orig_toml).view_of())? } catch { _ => {} }
-    }
-    let ci: u64 = 0u64
-    while ci < copied_dests.len() {
-        let _ = try { std.sys.Fs.remove_tree(copied_dests[ci].clone())? } catch { _ => {} }
-        ci = ci + 1u64
-    }
-    if !vendor_dir_existed && add_dir_is_empty("${project_dir}/.taut/vendor") {
-        let _ = try { std.sys.Fs.remove_tree("${project_dir}/.taut/vendor")? } catch { _ => {} }
-    }
-    if !tools_dir_existed && add_dir_is_empty("${project_dir}/.taut/tools") {
-        let _ = try { std.sys.Fs.remove_tree("${project_dir}/.taut/tools")? } catch { _ => {} }
-    }
-    if !taut_dir_existed && add_dir_is_empty("${project_dir}/.taut") {
-        let _ = try { std.sys.Fs.remove_tree("${project_dir}/.taut")? } catch { _ => {} }
+/// Removes what a failed `apply_plans` wrote. `created` lists the parent directories that did not exist before.
+fn undo_plans(project: view str, plans: view Vec<AddPlan>, before: view str, created: view Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !plans.all({ plan => plan.tool }) { std.sys.Fs.write_atomic("${project}/taut.toml", std.bytes.of_str(before).view_of())? }
+    for plan in plans { if !plan.synced { std.sys.Fs.remove_tree("${project}/${plan.path}")? } }
+    for dir in created {
+        if std.sys.Fs.exists(dir)? && std.sys.Fs.list(dir)?.is_empty() { std.sys.Fs.remove_tree(dir)? }
     }
 }
 
-@inline(never)
-fn add_report_error(code: view str, message: view str, emit_json: bool) needs { std.sys.Stdio } {
-    if emit_json {
-        let jb = std.bytes.Bytes.new()
-        drv_js_kv(mut jb, "{\"ok\":false,\"error\":", code)
-        drv_js_kv(mut jb, ",\"message\":", message)
-        drv_ps(mut jb, "}\n")
-        docs_write_out(drv_into_str(move jb, "{\"ok\":false}\n"))
-    } else {
-        std.sys.Stdio.eprintln("tautc add: [${code}] ${message}")
-    }
+fn add_exit(code: view str, message: view str, json: bool) -> CliExit {
+    if json { return CliExit { code: 1, message: "", json: "{\"ok\":false,${json_fields([("error", code), ("message", message)])}}\n" } }
+    failure("tautc add: [${code}] ${message}")
 }
 
-/// Entrypoint for `tautc add <pkg1> [pkg2...] [--dry-run] [--json] [--project DIR]`.
-@inline(never)
-pub fn run_add_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { std.sys.Host } {
-    let start_i: u64 = if args.len() > 0u64 && args[0u64] == "add" { 1u64 } else { 0u64 }
-    let dry_run: bool = false
-    let emit_json: bool = false
-    let project_dir: str = "."
-    let pkg_names: Vec<str> = Vec.new()
-
-    let i: u64 = start_i
-    while i < args.len() {
-        let a: view str = args[i]
-        if a == "--help" || a == "-h" {
-            docs_write_out("Usage:\n  tautc add <pkg1> [pkg2...] [--dry-run] [--json] [--project DIR]\n\nVendors official offline Taut packages into .taut/vendor/<pkg> (updating taut.toml and taut.lock),\nor standalone JS tools (taut-devtools, taut-import-openapi) into .taut/tools/<pkg>.\n")
-            return 0i32
-        } else if a == "--dry-run" {
-            dry_run = true
-        } else if a == "--json" {
-            emit_json = true
-        } else if a == "--project" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("tautc add: '--project' requires a directory path")
-                return 2i32
-            }
-            project_dir = strip_trailing_slash(args[i + 1u64])
-            i = i + 1u64
-        } else if a.starts_with("--project=") {
-            let pv: view str = a[10u64..a.len()]
-            if pv.len() == 0u64 {
-                std.sys.Stdio.eprintln("tautc add: '--project' requires a non-empty directory path")
-                return 2i32
-            }
-            project_dir = strip_trailing_slash(pv)
-        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-            std.sys.Stdio.eprintln("tautc add: unknown option '${a}'")
-            return 2i32
-        } else {
-            pkg_names.push(a.to_owned())
-        }
-        i = i + 1u64
+fn add_report_json(project: view str, plans: view Vec<AddPlan>, dry_run: bool, toml_changed: bool, lock: view str) -> str {
+    let vendored = ["{${json_fields([("name", plan.name), ("version", plan.version), ("path", plan.path)])},\"requested\":${plan.requested},\"already_synced\":${plan.synced}}"
+        for plan in plans if !plan.tool]
+    let tools: Vec<str> = Vec.new()
+    for plan in plans {
+        if !plan.tool { continue }
+        let commands = taut_audit.json_strs(["node ${script}" for script in tool_entrypoints(plan.name, plan.path)], ",")
+        tools.push("{${json_fields([("name", plan.name), ("path", plan.path)])},\"already_synced\":${plan.synced},\"commands\":[${commands}]}")
     }
-    if pkg_names.len() == 0u64 {
-        std.sys.Stdio.eprintln("tautc add: at least one package name is required (usage: tautc add <pkg1> [pkg2...])")
-        return 2i32
+    let updates = "\"taut_toml_updated\":${toml_changed && !dry_run},\"lockfile_updated\":${!lock.is_empty()},\"lock_sha256\":\"${lock}\""
+    "{\"ok\":true,\"dry_run\":${dry_run},\"project\":${taut_audit.json_str(project)},\"vendored\":[${std.text.join(vendored, ",")}],\"tools\":[${std.text.join(tools, ",")}],${updates}}\n"
+}
+
+fn add_report_text(plans: view Vec<AddPlan>, dry_run: bool, toml_changed: bool, lock: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    for plan in plans {
+        let status: view str = if plan.synced { "up-to-date" } else if plan.requested { "added" } else { "transitive dep" }
+        out.push_str("${if dry_run { "[dry-run] Would vendor" } else { "Vendored" }} ${plan.name} -> ${plan.path} (${status})\n")
+        if plan.tool { for script in tool_entrypoints(plan.name, plan.path) { out.push_str("  run: node ${script}  |  bun ${script}\n") } }
     }
+    let update: view str = if dry_run { "[dry-run] Would update" } else { "Updated" }
+    if toml_changed { out.push_str("${update} taut.toml [dependencies]\n") }
+    if !plans.all({ plan => plan.tool }) { out.push_str("${update} taut.lock${if dry_run { "" } else { " (${lock})" }}\n") }
+    out.into_str_lossy()
+}
 
-    let pi: u64 = 0u64
-    while pi < pkg_names.len() {
-        if !validate_package_name(pkg_names[pi]) {
-            add_report_error("InvalidPackageName", "Invalid package name '${pkg_names[pi]}' (must match [a-z][a-z0-9_-]*)", emit_json)
-            return 2i32
-        }
-        pi = pi + 1u64
+fn run_add(raw: view Vec<str>, share: Option<str>) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let args = CliArgs.parse("add", raw, raw.len())?
+    let (json, dry_run) = (args.has("--json"), args.has("--dry-run"))
+    let project = if args.has("--project") { strip_trailing_slash(args.text("--project")) } else { "." }
+    if args.operands.is_empty() { fail usage_error("tautc add: at least one package name is required (usage: tautc add <pkg1> [pkg2...])") }
+    for name in args.operands {
+        if validate_package_name(name) { continue }
+        let refusal = add_exit("InvalidPackageName", "Invalid package name '${name}' (must match [a-z][a-z0-9_-]*)", json)
+        refusal.code = 2
+        fail refusal
     }
-
-    let plans: Vec<VendoredPkgPlan> = Vec.new()
-    let visited_taut: std.Set<str> = std.Set.new()
-    let seen_tools: std.Set<str> = std.Set.new()
-    let has_taut_pkgs: bool = false
-
-    let ri: u64 = 0u64
-    while ri < pkg_names.len() {
-        let name: view str = pkg_names[ri]
-        let (src_opt, searched) = locate_official_package_dir(name, share_dir)
-        let src_dir: str = match src_opt {
-            Option.Some(d) => d,
-            Option.None => {
-                let sb = std.bytes.Bytes.new()
-                sb.push_str("Official package '${name}' not found (searched: ")
-                let si: u64 = 0u64
-                while si < searched.len() {
-                    if si > 0u64 { sb.push_str(", ") }
-                    sb.push_str(searched[si])
-                    si = si + 1u64
-                }
-                sb.push_str("). Run 'tautc docs packages' to list official packages.")
-                let msg: str = try { std.bytes.Bytes.into_str(move sb)? } catch { _ => "Package not found" }
-                add_report_error("PackageNotFound", msg, emit_json)
-                return 1i32
-            },
+    let plans = plan_requested(args.operands, share, json)?
+    check_vendored(project, mut plans, json)?
+    let (before, after) = ("", "")
+    if !plans.all({ plan => plan.tool }) {
+        let path = "${project}/taut.toml"
+        if !file_exists(path) {
+            fail add_exit("ManifestMissing", "No 'taut.toml' found in '${project}' (run 'tautc init' first or pass '--project <dir>')", json)
         }
-        let has_toml: bool = drv_fs_exists(drv_cat2(src_dir, "/taut.toml"))
-        if has_toml {
-            has_taut_pkgs = true
-            let visiting: Vec<str> = Vec.new()
-            let dfs_err: Option<str> = try {
-                add_resolve_taut_pkg_dfs(name, src_dir, project_dir, true, mut visiting, mut visited_taut, mut plans)?
-            } catch {
-                std.sys.IoError { kind, path } => Option.Some("I/O error reading '${path}': ${kind.message()}"),
-            }
-            match dfs_err {
-                Option.Some(em) => {
-                    add_report_error("PackageResolveError", em, emit_json)
-                    return 1i32
-                },
-                Option.None => {},
-            }
-        } else {
-            if !ts_set_has(seen_tools, name) {
-                ts_set_add(mut seen_tools, name)
-                let dest_rel: str = ".taut/tools/${name}"
-                plans.push(VendoredPkgPlan {
-                    name: name.to_owned(),
-                    version: "1.0.0",
-                    src_dir: strip_trailing_slash(src_dir),
-                    dest_dir: "${project_dir}/${dest_rel}",
-                    dest_rel,
-                    is_tool: true,
-                    requested: true,
-                    already_synced: false,
-                    rewritten_toml: "",
-                    has_rewritten_toml: false,
-                })
-            }
-        }
-        ri = ri + 1u64
+        before = try { read_utf8(path)? } catch {
+            std.sys.IoError { kind, path } => fail add_exit("IoError", "Failed to read '${path}': ${kind.message()}", json),
+        } ?? fail add_exit("ManifestError", "'${path}' is not valid UTF-8", json)
+        after = try { with_dependencies(before, plans)? } catch { LoadError { message } => fail add_exit("ManifestConflict", message, json) }
+        check_planned_manifest(absolute_dir(project), after, plans, json)?
     }
-
-    // Preflight check 1: never silently overwrite locally modified vendored directories!
-    let ci: u64 = 0u64
-    while ci < plans.len() {
-        let dest_exists: bool = drv_fs_exists(plans[ci].dest_dir)
-        if dest_exists {
-            let cmp_res: Option<bool> = try {
-                let (src_sha, src_fc) = add_compute_planned_src_hash(plans[ci].src_dir, plans[ci].has_rewritten_toml, plans[ci].rewritten_toml)?
-                let (dst_sha, dst_fc) = compute_pkg_dir_hash(plans[ci].dest_dir, "src")?
-                Option.Some(src_sha == dst_sha && src_fc == dst_fc)
-            } catch {
-                std.sys.IoError { .. } => Option.None,
-            }
-            match cmp_res {
-                Option.Some(same) => {
-                    if same {
-                        plans[ci].already_synced = true
-                    } else {
-                        add_report_error(
-                            "VendorModified",
-                            "Refusing to overwrite modified vendored directory '${plans[ci].dest_rel}' (local files differ from official '${plans[ci].name}'; remove or back it up first)",
-                            emit_json,
-                        )
-                        return 1i32
-                    }
-                },
-                Option.None => {
-                    add_report_error("VendorPreflightError", "Failed to hash existing directory '${plans[ci].dest_rel}'", emit_json)
-                    return 1i32
-                },
-            }
-        }
-        ci = ci + 1u64
-    }
-
-    // Preflight check 2: validate & plan `taut.toml` update when Taut packages are added.
-    let abs_project_dir: str = resolve_real_project_dir(project_dir)
-    let toml_path: str = "${project_dir}/taut.toml"
-    let raw_proj_toml_saved: str = ""
-    let toml_changed: bool = false
-    let updated_toml: str = ""
-    if has_taut_pkgs {
-        if !drv_fs_exists(toml_path) {
-            add_report_error("ManifestMissing", "No 'taut.toml' found in '${project_dir}' (run 'tautc init' first or pass '--project <dir>')", emit_json)
-            return 1i32
-        }
-        let raw_proj_toml: str = try {
-            std.sys.Fs.read_text(toml_path.clone())?
-        } catch {
-            std.Malformed { .. } => {
-                add_report_error("ManifestError", "'${toml_path}' is not valid UTF-8", emit_json)
-                return 1i32
-            },
-            std.sys.IoError { kind, path } => {
-                add_report_error("IoError", "Failed to read '${path}': ${kind.message()}", emit_json)
-                return 1i32
-            },
-        }
-        raw_proj_toml_saved = raw_proj_toml.clone()
-        let deps_to_add: Vec<(str, str, str)> = Vec.new()
-        let di: u64 = 0u64
-        while di < plans.len() {
-            if !plans[di].is_tool && plans[di].requested {
-                deps_to_add.push((plans[di].name.clone(), plans[di].dest_rel.clone(), plans[di].version.clone()))
-            }
-            di = di + 1u64
-        }
-        let (up_ok, up_err, up_chg, up_str) = upsert_taut_toml_dependencies(raw_proj_toml, deps_to_add)
-        if !up_ok {
-            add_report_error("ManifestConflict", up_err, emit_json)
-            return 1i32
-        }
-        toml_changed = up_chg
-        updated_toml = up_str
-
-        // Preflight check 3 (runs for BOTH `--dry-run` and real `add` BEFORE any disk writes!):
-        // Validate the entire project's existing `[dependencies]` graph so broken/missing/mismatched
-        // unrelated dependencies fail closed before touching `taut.toml` or `.taut/vendor/`.
-        let planned_mres = parse_taut_manifest(updated_toml)
-        if !planned_mres.ok {
-            add_report_error("ManifestError", "taut.toml:${planned_mres.error.line}: ${planned_mres.error.message}", emit_json)
-            return 1i32
-        }
-        let existing_deps: Vec<ManifestDep> = Vec.new()
-        let pdi: u64 = 0u64
-        while pdi < planned_mres.manifest.dependencies.len() {
-            let d: view ManifestDep = planned_mres.manifest.dependencies[pdi]
-            let dep_abs: str = join_and_normalize_dep_path(abs_project_dir, d.path)
-            let is_planned_vendor: bool = false
-            let pk: u64 = 0u64
-            while pk < plans.len() {
-                if !plans[pk].is_tool {
-                    let plan_abs: str = join_and_normalize_dep_path(abs_project_dir, plans[pk].dest_rel)
-                    if dep_abs == plan_abs {
-                        if d.version.len() > 0u64 && d.version != plans[pk].version {
-                            add_report_error(
-                                "ManifestConflict",
-                                "taut.toml:${d.line}: dependency '${d.name}' declares version '${d.version}', but bundled '${plans[pk].name}' is version '${plans[pk].version}'",
-                                emit_json,
-                            )
-                            return 1i32
-                        }
-                        is_planned_vendor = true
-                        break
-                    }
-                }
-                pk = pk + 1u64
-            }
-            if !is_planned_vendor {
-                existing_deps.push(ManifestDep {
-                    name: d.name.clone(),
-                    path: d.path.clone(),
-                    version: d.version.clone(),
-                    line: d.line,
-                })
-            }
-            pdi = pdi + 1u64
-        }
-        if existing_deps.len() > 0u64 {
-            let pre_man: TautManifest = TautManifest.defaults()
-            pre_man.has_file = true
-            pre_man.name = planned_mres.manifest.name.clone()
-            pre_man.version = planned_mres.manifest.version.clone()
-            pre_man.dependencies = existing_deps
-            let pre_err: Option<str> = try {
-                let dep_chk = resolve_manifest_dependencies(abs_project_dir, pre_man)?
-                if !dep_chk.ok {
-                    Option.Some(dep_chk.err_msg)
-                } else {
-                    Option.None
-                }
-            } catch {
-                std.sys.IoError { kind, path } => Option.Some("Failed to validate existing dependencies (${path}): ${kind.message()}"),
-            }
-            match pre_err {
-                Option.Some(em) => {
-                    add_report_error("LockfileError", em, emit_json)
-                    return 1i32
-                },
-                Option.None => {},
-            }
-        }
-    }
-
-    // Apply writes unless --dry-run (transactionally with full rollback on any error)
-    let lock_updated: bool = false
-    let lock_sha: str = ""
+    let lock = ""
     if !dry_run {
-        let taut_dir_existed: bool = drv_fs_exists("${project_dir}/.taut")
-        let vendor_dir_existed: bool = drv_fs_exists("${project_dir}/.taut/vendor")
-        let tools_dir_existed: bool = drv_fs_exists("${project_dir}/.taut/tools")
-        let copied_dests: Vec<str> = Vec.new()
-        let wrote_toml: bool = false
-
-        let wi: u64 = 0u64
-        while wi < plans.len() {
-            if !plans[wi].already_synced {
-                copied_dests.push(plans[wi].dest_dir.clone())
-                let copy_err: Option<str> = try {
-                    add_copy_pkg_to_dest(plans[wi])?
-                    Option.None
-                } catch {
-                    std.sys.IoError { kind, path } => Option.Some("Failed to copy '${plans[wi].name}' (${path}): ${kind.message()}"),
+        let created = [dir.clone() for dir in ["${project}/.taut/vendor", "${project}/.taut/tools", "${project}/.taut"] if !file_exists(dir)]
+        lock = try { apply_plans(project, plans, before, after, json)? } catch {
+            CliExit { code, message, json } => {
+                try { undo_plans(project, plans, before, created)? } catch {
+                    std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("tautc add: could not undo changes to '${path}': ${kind.message()}"),
                 }
-                match copy_err {
-                    Option.Some(em) => {
-                        add_rollback_writes(project_dir, toml_path, wrote_toml, raw_proj_toml_saved, copied_dests, vendor_dir_existed, tools_dir_existed, taut_dir_existed)
-                        add_report_error("IoError", em, emit_json)
-                        return 1i32
-                    },
-                    Option.None => {},
-                }
-            }
-            wi = wi + 1u64
-        }
-        if has_taut_pkgs {
-            if toml_changed {
-                let werr: Option<str> = try {
-                    std.sys.Fs.write_atomic(toml_path.clone(), std.bytes.of_str(updated_toml).view_of())?
-                    Option.None
-                } catch {
-                    std.sys.IoError { kind, path } => Option.Some("Failed to write '${path}': ${kind.message()}"),
-                }
-                match werr {
-                    Option.Some(em) => {
-                        add_rollback_writes(project_dir, toml_path, wrote_toml, raw_proj_toml_saved, copied_dests, vendor_dir_existed, tools_dir_existed, taut_dir_existed)
-                        add_report_error("IoError", em, emit_json)
-                        return 1i32
-                    },
-                    Option.None => { wrote_toml = true },
-                }
-            }
-            // Regenerate taut.lock using pkg_lock.blood (always pass resolved real project dir so stale PWD cannot interfere)
-            let l_err: Option<str> = try {
-                let mres2 = load_manifest_if_present(abs_project_dir)?
-                if !mres2.ok {
-                    Option.Some("taut.toml:${mres2.error.line}: ${mres2.error.message}")
-                } else {
-                    let (ok_c, err_c, actual_lf) = compute_project_pkg_lockfile(abs_project_dir, mres2.manifest)?
-                    if !ok_c {
-                        Option.Some(err_c)
-                    } else {
-                        let ser: str = serialize_pkg_lockfile(actual_lf)
-                        lock_sha = try { taut_base.sha256_hex(ser)? } catch { std.Malformed => "" }
-                        std.sys.Fs.write_atomic("${abs_project_dir}/taut.lock", std.bytes.of_str(ser).view_of())?
-                        lock_updated = true
-                        Option.None
-                    }
-                }
-            } catch {
-                std.sys.IoError { kind, path } => Option.Some("Failed to update taut.lock (${path}): ${kind.message()}"),
-            }
-            match l_err {
-                Option.Some(em) => {
-                    add_rollback_writes(project_dir, toml_path, wrote_toml, raw_proj_toml_saved, copied_dests, vendor_dir_existed, tools_dir_existed, taut_dir_existed)
-                    add_report_error("LockfileError", em, emit_json)
-                    return 1i32
-                },
-                Option.None => {},
-            }
+                fail CliExit { code, message, json }
+            },
         }
     }
-
-    if emit_json {
-        let jb = std.bytes.Bytes.new()
-        drv_js_kbool(mut jb, "{\"ok\":true,\"dry_run\":", dry_run)
-        drv_js_kv(mut jb, ",\"project\":", project_dir)
-        drv_ps(mut jb, ",\"vendored\":[")
-        let vc: u64 = 0u64
-        let vi: u64 = 0u64
-        while vi < plans.len() {
-            if !plans[vi].is_tool {
-                if vc > 0u64 { drv_pc(mut jb, 44u8) }
-                drv_js_kv(mut jb, "{\"name\":", plans[vi].name)
-                drv_js_kv(mut jb, ",\"version\":", plans[vi].version)
-                drv_js_kv(mut jb, ",\"path\":", plans[vi].dest_rel)
-                drv_js_kbool(mut jb, ",\"requested\":", plans[vi].requested)
-                drv_js_kbool(mut jb, ",\"already_synced\":", plans[vi].already_synced)
-                drv_pc(mut jb, 125u8)
-                vc = vc + 1u64
-            }
-            vi = vi + 1u64
-        }
-        drv_ps(mut jb, "],\"tools\":[")
-        let tc: u64 = 0u64
-        let ti: u64 = 0u64
-        while ti < plans.len() {
-            if plans[ti].is_tool {
-                if tc > 0u64 { drv_pc(mut jb, 44u8) }
-                let eps: Vec<str> = add_tool_entrypoints(plans[ti].name, plans[ti].dest_rel)
-                let cmds: Vec<str> = Vec.with_capacity(eps.len())
-                let ei: u64 = 0u64
-                while ei < eps.len() {
-                    cmds.push(drv_cat2("node ", eps[ei]))
-                    ei = ei + 1u64
-                }
-                drv_js_kv(mut jb, "{\"name\":", plans[ti].name)
-                drv_js_kv(mut jb, ",\"path\":", plans[ti].dest_rel)
-                drv_js_kbool(mut jb, ",\"already_synced\":", plans[ti].already_synced)
-                drv_js_karr(mut jb, ",\"commands\":", cmds)
-                drv_pc(mut jb, 125u8)
-                tc = tc + 1u64
-            }
-            ti = ti + 1u64
-        }
-        drv_js_kbool(mut jb, "],\"taut_toml_updated\":", toml_changed && !dry_run)
-        drv_js_kbool(mut jb, ",\"lockfile_updated\":", lock_updated)
-        drv_js_kv(mut jb, ",\"lock_sha256\":", lock_sha)
-        drv_ps(mut jb, "}\n")
-        docs_write_out(drv_into_str(move jb, "{\"ok\":true}\n"))
-    } else {
-        let out = std.bytes.Bytes.new()
-        let prefix: view str = if dry_run { "[dry-run] Would vendor" } else { "Vendored" }
-        let pi2: u64 = 0u64
-        while pi2 < plans.len() {
-            let p: view VendoredPkgPlan = plans[pi2]
-            let status: view str = if p.already_synced { "up-to-date" } else if p.requested { "added" } else { "transitive dep" }
-            drv_ps3(mut out, prefix, " ", p.name)
-            drv_ps3(mut out, " -> ", p.dest_rel, " (")
-            drv_ps2(mut out, status, ")\n")
-            if p.is_tool {
-                let eps: Vec<str> = add_tool_entrypoints(p.name, p.dest_rel)
-                let ei: u64 = 0u64
-                while ei < eps.len() {
-                    drv_ps3(mut out, "  run: node ", eps[ei], "  |  bun ")
-                    drv_ps2(mut out, eps[ei], "\n")
-                    ei = ei + 1u64
-                }
-            }
-            pi2 = pi2 + 1u64
-        }
-        if has_taut_pkgs {
-            if dry_run {
-                if toml_changed { drv_ps(mut out, "[dry-run] Would update taut.toml [dependencies]\n") }
-                drv_ps(mut out, "[dry-run] Would update taut.lock\n")
-            } else {
-                if toml_changed { drv_ps(mut out, "Updated taut.toml [dependencies]\n") }
-                if lock_updated { drv_ps3(mut out, "Updated taut.lock (", lock_sha, ")\n") }
-            }
-        }
-        docs_write_out(drv_into_str(move out, ""))
-    }
-    0i32
+    let changed = before != after
+    std.sys.Stdio.write_out(if json { add_report_json(project, plans, dry_run, changed, lock) } else { add_report_text(plans, dry_run, changed, lock) })?
+    0
 }
 
 test "pkg_add_cli transitive vendoring, preflight overwrite refusal, idempotency, and JS tool vendoring" {
@@ -936,61 +325,29 @@ test "pkg_add_cli transitive vendoring, preflight overwrite refusal, idempotency
             std.sys.Fs.write_atomic("${proj}/taut.toml", std.bytes.of_str("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n").view_of())?
         } catch { _ => { assert false; return } }
 
-        // 1. Dry-run writes nothing
-        let a_dry: Vec<str> = Vec.new()
-        a_dry.push("add")
-        a_dry.push("taut-mcp")
-        a_dry.push("--dry-run")
-        a_dry.push("--project")
-        a_dry.push(proj.clone())
-        assert run_add_command(a_dry, Option.Some(share.clone())) == 0i32
-        assert !(try { std.sys.Fs.exists("${proj}/.taut/vendor/taut-mcp")? } catch { _ => true })
+        assert (try { run_add(["add", "taut-mcp", "--dry-run", "--project", proj.clone()], .Some(share.clone()))? } catch { CliExit { code, .. } => code, _ => 9 }) == 0
+        assert !(std.sys.Fs.exists("${proj}/.taut/vendor/taut-mcp") ?? true)
 
-        // 2. Real add of taut-mcp vendors BOTH taut-ai and taut-mcp, updates taut.toml and taut.lock
-        let a_add: Vec<str> = Vec.new()
-        a_add.push("add")
-        a_add.push("taut-mcp")
-        a_add.push("--json")
-        a_add.push("--project")
-        a_add.push(proj.clone())
-        assert run_add_command(a_add, Option.Some(share.clone())) == 0i32
-        assert (try { std.sys.Fs.exists("${proj}/.taut/vendor/taut-ai/taut.toml")? } catch { _ => false })
-        assert (try { std.sys.Fs.exists("${proj}/.taut/vendor/taut-mcp/taut.toml")? } catch { _ => false })
-        assert (try { std.sys.Fs.exists("${proj}/taut.lock")? } catch { _ => false })
-        let toml_after: str = try { std.sys.Fs.read_text("${proj}/taut.toml")? } catch { _ => "" }
+        assert (try { run_add(["add", "taut-mcp", "--json", "--project", proj.clone()], .Some(share.clone()))? } catch { CliExit { code, .. } => code, _ => 9 }) == 0
+        assert (std.sys.Fs.exists("${proj}/.taut/vendor/taut-ai/taut.toml") ?? false)
+        assert (std.sys.Fs.exists("${proj}/.taut/vendor/taut-mcp/taut.toml") ?? false)
+        assert (std.sys.Fs.exists("${proj}/taut.lock") ?? false)
+        let toml_after: str = std.sys.Fs.read_text("${proj}/taut.toml") ?? ""
         assert toml_after.contains("taut-mcp = { path = \".taut/vendor/taut-mcp\", version = \"0.1.0\" }")
-        let lock_after: str = try { std.sys.Fs.read_text("${proj}/taut.lock")? } catch { _ => "" }
+        let lock_after: str = std.sys.Fs.read_text("${proj}/taut.lock") ?? ""
         assert lock_after.contains("name = \"taut-ai\"")
         assert lock_after.contains("name = \"taut-mcp\"")
 
-        // 3. Re-running add is idempotent
-        let a_idem: Vec<str> = Vec.new()
-        a_idem.push("add")
-        a_idem.push("taut-mcp")
-        a_idem.push("--project")
-        a_idem.push(proj.clone())
-        assert run_add_command(a_idem, Option.Some(share.clone())) == 0i32
+        assert (try { run_add(["add", "taut-mcp", "--project", proj.clone()], .Some(share.clone()))? } catch { CliExit { code, .. } => code, _ => 9 }) == 0
 
-        // 4. Modifying a vendored file causes preflight refusal (exit 1)!
         try {
             std.sys.Fs.write_atomic("${proj}/.taut/vendor/taut-ai/src/Ai/Core.tt", std.bytes.of_str("// local edit\n").view_of())?
         } catch { _ => { assert false; return } }
-        let a_mod: Vec<str> = Vec.new()
-        a_mod.push("add")
-        a_mod.push("taut-mcp")
-        a_mod.push("--project")
-        a_mod.push(proj.clone())
-        assert run_add_command(a_mod, Option.Some(share.clone())) == 1i32
+        assert (try { run_add(["add", "taut-mcp", "--project", proj.clone()], .Some(share.clone()))? } catch { CliExit { code, .. } => code, _ => 9 }) == 1
 
-        // 5. JS-only tool vendors into .taut/tools/taut-devtools without touching [dependencies]
-        let a_tool: Vec<str> = Vec.new()
-        a_tool.push("add")
-        a_tool.push("taut-devtools")
-        a_tool.push("--project")
-        a_tool.push(proj.clone())
-        assert run_add_command(a_tool, Option.Some(share.clone())) == 0i32
-        assert (try { std.sys.Fs.exists("${proj}/.taut/tools/taut-devtools/mcp_server.mjs")? } catch { _ => false })
-        let toml_final: str = try { std.sys.Fs.read_text("${proj}/taut.toml")? } catch { _ => "" }
+        assert (try { run_add(["add", "taut-devtools", "--project", proj.clone()], .Some(share.clone()))? } catch { CliExit { code, .. } => code, _ => 9 }) == 0
+        assert (std.sys.Fs.exists("${proj}/.taut/tools/taut-devtools/mcp_server.mjs") ?? false)
+        let toml_final: str = std.sys.Fs.read_text("${proj}/taut.toml") ?? ""
         assert !toml_final.contains("taut-devtools")
 
         let _ = try { std.sys.Fs.remove_tree(base)? } catch { _ => {} }

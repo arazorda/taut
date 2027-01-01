@@ -1,292 +1,122 @@
-// Taut Standard Library — Structured-Concurrency Streaming Runtime (`_taut_stream.mjs`)
-// Phase 6D: Zero-dependency, Bun/Node/Cloudflare-Workers-portable runtime backing
-// `Std.Channel`, `Std.Stream`, `Std.PubSub`, and `Std.KeyedFeed` (`Feed.snapshot_then_changes`).
-// Imported ONLY by projects using `Std.{Channel,Stream,PubSub,KeyedFeed}` (0 B when unused).
+// Channels, streams, pub/sub hubs and keyed feeds behind `Std.Channel`, `Std.Stream`, `Std.PubSub` and
+// `Std.KeyedFeed`. Only projects that use one of them load it.
 //
-// Invariants:
-// - Strictly bounded buffers (`capacity >= 1`); NO unbounded channel or buffer constructor exists.
-// - Every handle binds to a `Scope(r)` (`FiberContext` / `SimFiberContext`):
-//     * `scope.onExit(...)` runs deterministic LIFO cleanup on Ok / Fail / Interrupt / Defect.
-//     * `scope.signal` aborts wake blocked waiters immediately without leaking listeners.
-// - Every blocking async operation accepts an `AbortSignal` (via `foreign fn ... cancel AbortSignal`)
-//   and removes its waiter deterministically on cancellation.
-// - Under `_taut_sim.mjs`, timers run on virtual clock `S.t` (`S.tm`), progress bumps `S.sq`,
-//   and DPOR keys derive deterministically from per-simulation sequence numbers (`S._tautStreamSeq`)
-//   so replays and counterexample shrinks observe identical keys.
+// - Every buffer is bounded; there is no unbounded constructor.
+// - Every handle belongs to a `Scope`: aborting the scope closes it and wakes its waiters, exiting the scope frees it.
+// - In a simulation (`scope.S`) timers use the virtual clock and conflict keys are numbered per run, so a replay
+//   sees the same keys.
 
-// OverflowPolicy codes matching `Std.Channel.OverflowPolicy`
 export const POLICY_SUSPEND = 0;
 export const POLICY_DROP_OLDEST = 1;
-export const POLICY_DROP_NEWEST = 2;
+const POLICY_DROP_NEWEST = 2;
 export const POLICY_FAIL = 3;
 
-// ChannelError codes matching `Std.Channel.ChannelError`
 export const CHAN_OK = 0;
-export const CHAN_ERR_INVALID_CAPACITY = 1;
+const CHAN_ERR_INVALID_CAPACITY = 1;
 export const CHAN_ERR_FULL = 2;
-export const CHAN_ERR_CLOSED = 3;
+const CHAN_ERR_CLOSED = 3;
 
-// StreamError codes matching `Std.Stream.StreamError`
-export const STREAM_OK = 0;
-export const STREAM_ERR_INVALID_ARGUMENT = 1;
-export const STREAM_ERR_CLOSED = 2;
+const HUB_ERR_INVALID_CAPACITY = 1;
+const HUB_ERR_CLOSED = 2;
 
-// PubSubError / KeyedFeedError codes
-export const HUB_OK = 0;
-export const HUB_ERR_INVALID_CAPACITY = 1;
-export const HUB_ERR_CLOSED = 2;
+const END = Object.freeze({ ready: true, has_value: false, value: undefined });
+const NOT_READY = Object.freeze({ ready: false, has_value: false, value: undefined });
+const itemOf = (value) => ({ ready: true, has_value: true, value });
 
 // ---------------------------------------------------------------------------
-// Global Registries & Leak-Free Telemetry Counters
+// Handles, scopes, abort listeners and timers
 // ---------------------------------------------------------------------------
-
-let _nextHandleId = 1;
 
 const _channels = new Map();
 const _streams = new Map();
 const _pubsubs = new Map();
 const _feeds = new Map();
+const _abortListeners = new Set();
+const _timers = new Set();
+let _nextId = 1;
 
-let _blockedSenders = 0;
-let _blockedReceivers = 0;
-let _activeTimers = 0;
-let _activeAbortListeners = 0;
-
-function allocId() {
-  return _nextHandleId++;
+function nextDporSeq({ S: sim }) {
+  if (!sim) return _nextId++;
+  sim._tautStreamSeq = (sim._tautStreamSeq ?? 0) + 1;
+  return sim._tautStreamSeq;
 }
 
-function allocDporSeq(scope) {
-  if (scope && scope.S && typeof scope.S === "object") {
-    const next = (scope.S._tautStreamSeq ?? 0) + 1;
-    scope.S._tautStreamSeq = next;
-    return next;
-  }
-  return allocId();
+/** Tells the simulator that a blocked fiber may run again. */
+function bumpSimProgress({ S: sim }) {
+  if (sim) sim.sq++;
 }
 
-function bumpSimProgress(scope) {
-  if (scope && scope.S && typeof scope.S.sq === "number") {
-    scope.S.sq++;
-  }
-}
-
-function getScopeNow(scope) {
-  if (scope && scope.S && typeof scope.S.t === "number") {
-    return scope.S.t;
-  }
-  if (scope && typeof scope.now === "number") {
-    return scope.now;
-  }
-  return Date.now();
-}
-
-function isScopeAborted(scope) {
-  return Boolean(scope && (scope.aborted || scope.signal?.aborted));
-}
-
-function attachAbortListener(signal, fn) {
-  if (!signal || typeof signal.addEventListener !== "function") {
-    return () => {};
-  }
-  if (signal.aborted) {
-    try {
-      fn(signal.reason);
-    } catch {
-      // ignore abort callback errors
-    }
-    return () => {};
-  }
-  let active = true;
-  _activeAbortListeners++;
-  const wrapped = () => {
-    if (!active) return;
-    active = false;
-    _activeAbortListeners--;
+/** Calls `fn(reason)` when `signal` aborts, at once if it already has. Returns a function that detaches it. */
+function onAbort(signal, fn) {
+  const detach = () => {
+    if (_abortListeners.delete(listener)) signal.removeEventListener("abort", listener);
+  };
+  const listener = () => {
+    detach();
     fn(signal.reason);
   };
-  signal.addEventListener("abort", wrapped, { once: true });
+  if (signal?.aborted) {
+    fn(signal.reason);
+  } else if (signal) {
+    _abortListeners.add(listener);
+    signal.addEventListener("abort", listener);
+  }
+  return detach;
+}
+
+/** Closes a handle when its scope aborts or exits, and forgets it on exit. `close` may run twice. */
+function bindToScope(scope, close, forget) {
+  const detach = onAbort(scope.signal, close);
+  scope.onExit(() => {
+    detach();
+    close();
+    forget();
+  });
+}
+
+function startTimer({ S: sim }, ms, fn) {
+  const fire = () => {
+    if (_timers.delete(fire)) fn();
+  };
+  _timers.add(fire);
+  const timer = sim ? sim.tm(ms, fire) : setTimeout(fire, ms);
   return () => {
-    if (!active) return;
-    active = false;
-    _activeAbortListeners--;
-    signal.removeEventListener("abort", wrapped);
+    if (!_timers.delete(fire)) return;
+    if (sim) timer.o = 0;
+    else clearTimeout(timer);
   };
-}
-
-function registerScopeLifecycle(scope, onAbortImmediate, onExitCleanup) {
-  let exitRan = false;
-  const detachAbort = scope?.signal
-    ? attachAbortListener(scope.signal, () => {
-        try {
-          onAbortImmediate();
-        } catch {
-          // ignore
-        }
-      })
-    : () => {};
-
-  const runExit = () => {
-    if (exitRan) return;
-    exitRan = true;
-    detachAbort();
-    try {
-      onExitCleanup();
-    } catch {
-      // ignore
-    }
-  };
-
-  if (scope && typeof scope.onExit === "function") {
-    scope.onExit(runExit);
-  }
-  if (isScopeAborted(scope)) {
-    try {
-      onAbortImmediate();
-    } catch {
-      // ignore
-    }
-  }
-  return runExit;
-}
-
-function scheduleTimer(scope, ms, cb) {
-  const delay = ms > 0 ? Math.trunc(ms) : 0;
-  let active = true;
-  _activeTimers++;
-
-  if (scope && scope.S && typeof scope.S.tm === "function") {
-    const t = scope.S.tm(delay, () => {
-      if (!active) return;
-      active = false;
-      _activeTimers--;
-      cb();
-    });
-    return () => {
-      if (!active) return;
-      active = false;
-      _activeTimers--;
-      t.o = 0;
-    };
-  }
-
-  const handle = setTimeout(() => {
-    if (!active) return;
-    active = false;
-    _activeTimers--;
-    cb();
-  }, delay);
-  return () => {
-    if (!active) return;
-    active = false;
-    _activeTimers--;
-    clearTimeout(handle);
-  };
-}
-
-function isValidCapacity(cap) {
-  return Number.isSafeInteger(cap) && cap >= 1;
-}
-
-function isValidPolicy(policy) {
-  return (
-    policy === POLICY_SUSPEND ||
-    policy === POLICY_DROP_OLDEST ||
-    policy === POLICY_DROP_NEWEST ||
-    policy === POLICY_FAIL
-  );
-}
-
-function makeInterruptError(reason) {
-  if (reason instanceof Error) return reason;
-  const err = new Error(reason != null ? String(reason) : "Interrupt");
-  err.name = "TautInterruptError";
-  err._tautInterrupt = 1;
-  return err;
-}
-
-function canonicalKey(key) {
-  if (typeof key === "string") return `s:${key}`;
-  if (typeof key === "number") return `n:${Object.is(key, -0) ? "-0" : String(key)}`;
-  if (typeof key === "bigint") return `b:${key.toString()}`;
-  if (typeof key === "boolean") return key ? "B:1" : "B:0";
-  if (key === null) return "null";
-  if (key === undefined) return "undef";
-  if (Array.isArray(key)) {
-    return `[${key.map(canonicalKey).join(",")}]`;
-  }
-  if (typeof key === "object") {
-    const keys = Object.keys(key).sort();
-    const parts = [];
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
-      parts.push(`${JSON.stringify(k)}:${canonicalKey(key[k])}`);
-    }
-    return `{${parts.join(",")}}`;
-  }
-  return `o:${String(key)}`;
 }
 
 // ---------------------------------------------------------------------------
-// O(1) Index-Based Ring Buffer & Intrusive FIFO Waiter Queue (R0-8a)
+// Queues with O(1) operations: an array ring for items, a linked list for waiters that may leave from the middle
 // ---------------------------------------------------------------------------
 
 class RingBuffer {
-  constructor(maxCap) {
-    this.maxCap = maxCap;
-    this.buf = new Array(maxCap < 16 ? maxCap : 16);
+  constructor(capacity) {
+    this.capacity = capacity;
+    this.slots = new Array(Math.min(capacity, 16));
     this.head = 0;
-    this.tail = 0;
     this.len = 0;
   }
 
   push(item) {
-    if (this.len === this.buf.length) {
-      this._grow();
-    }
-    this.buf[this.tail] = item;
-    if (++this.tail === this.buf.length) this.tail = 0;
+    if (this.len === this.slots.length) this._grow();
+    this.slots[(this.head + this.len) % this.slots.length] = item;
     this.len++;
   }
 
   shift() {
-    if (this.len === 0) return undefined;
-    const item = this.buf[this.head];
-    this.buf[this.head] = undefined;
-    if (++this.head === this.buf.length) this.head = 0;
+    const item = this.slots[this.head];
+    this.slots[this.head] = undefined;
+    this.head = (this.head + 1) % this.slots.length;
     this.len--;
     return item;
   }
 
-  clear() {
-    if (this.len > 0) {
-      const b = this.buf;
-      const cap = b.length;
-      let i = this.head;
-      for (let n = this.len; n > 0; n--) {
-        b[i] = undefined;
-        if (++i === cap) i = 0;
-      }
-      this.head = 0;
-      this.tail = 0;
-      this.len = 0;
-    }
-  }
-
   _grow() {
-    const old = this.buf;
-    const oldCap = old.length;
-    const nextCap = Math.min(this.maxCap, oldCap * 2);
-    const next = new Array(nextCap);
-    let i = this.head;
-    for (let k = 0; k < this.len; k++) {
-      next[k] = old[i];
-      old[i] = undefined;
-      if (++i === oldCap) i = 0;
-    }
-    this.buf = next;
+    this.slots = this.slots.slice(this.head).concat(this.slots.slice(0, this.head));
+    this.slots.length = Math.min(this.capacity, this.len * 2);
     this.head = 0;
-    this.tail = this.len;
   }
 }
 
@@ -297,1225 +127,481 @@ class WaiterQueue {
     this.len = 0;
   }
 
-  push(w) {
-    w._p = this.tail;
-    w._n = null;
-    if (this.tail) this.tail._n = w;
-    else this.head = w;
-    this.tail = w;
+  push(waiter) {
+    waiter.previous = this.tail;
+    if (this.tail) this.tail.next = waiter;
+    else this.head = waiter;
+    this.tail = waiter;
     this.len++;
   }
 
   shift() {
-    const w = this.head;
-    if (!w) return undefined;
-    const next = w._n;
-    this.head = next;
-    if (next) next._p = null;
-    else this.tail = null;
-    w._p = null;
-    w._n = null;
-    this.len--;
-    return w;
+    const waiter = this.head;
+    if (waiter) this.remove(waiter);
+    return waiter;
   }
 
-  remove(w) {
-    if (w._p === null && w._n === null && this.head !== w) return;
-    if (w._p) w._p._n = w._n;
-    else this.head = w._n;
-    if (w._n) w._n._p = w._p;
-    else this.tail = w._p;
-    w._p = null;
-    w._n = null;
+  remove({ previous, next }) {
+    if (previous) previous.next = next;
+    else this.head = next;
+    if (next) next.previous = previous;
+    else this.tail = previous;
     this.len--;
   }
 }
 
+/** Waits in `queue` until someone shifts the waiter off it and calls `finish`, or until `signal` aborts. */
+function waitIn(queue, signal, item) {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const waiter = {
+      item,
+      previous: null,
+      next: null,
+      finish(result) {
+        detach();
+        resolve(result);
+      },
+    };
+    const detach = onAbort(signal, (reason) => {
+      queue.remove(waiter);
+      reject(reason);
+    });
+    queue.push(waiter);
+  });
+}
+
 // ---------------------------------------------------------------------------
-// 1. Bounded Channel (`Std.Channel`)
+// `Std.Channel`
 // ---------------------------------------------------------------------------
 
-function createChannelInternal(scope, capacity, policy) {
-  if (!isValidCapacity(capacity) || !isValidPolicy(policy)) {
-    return null;
-  }
-  const id = allocId();
-  const dporKey = `chan:${allocDporSeq(scope)}`;
+function createChannel(scope, capacity, policy) {
   const ch = {
-    id,
+    id: _nextId++,
     scope,
-    dporKey,
+    dporKey: `chan:${nextDporSeq(scope)}`,
     capacity,
     policy,
     buf: new RingBuffer(capacity),
-    closed: isScopeAborted(scope),
+    closed: false,
     sendWaiters: new WaiterQueue(),
     recvWaiters: new WaiterQueue(),
-    droppedCount: 0,
-    disposed: false,
   };
-  _channels.set(id, ch);
-
-  registerScopeLifecycle(
-    scope,
-    () => {
-      closeChannelObject(ch);
-    },
-    () => {
-      closeChannelObject(ch);
-      ch.buf.clear();
-      ch.disposed = true;
-      _channels.delete(id);
-    },
-  );
-
+  _channels.set(ch.id, ch);
+  bindToScope(scope, () => closeChannel(ch), () => _channels.delete(ch.id));
   return ch;
 }
 
-function closeChannelObject(ch) {
+/** Wakes everyone who waits. Items that are already in the buffer can still be received. */
+function closeChannel(ch) {
   if (!ch || ch.closed) return;
   ch.closed = true;
-
-  // Wake all blocked receivers cleanly with Option.None (`has_value: false`).
-  while (ch.recvWaiters.len > 0) {
-    const w = ch.recvWaiters.shift();
-    w.finish({ has_value: false, value: undefined });
-  }
-
-  // Wake all blocked senders with ChannelError.Closed (`err_code: 3`).
-  while (ch.sendWaiters.len > 0) {
-    const w = ch.sendWaiters.shift();
-    w.item = undefined;
-    w.finish(CHAN_ERR_CLOSED);
-  }
-
+  while (ch.recvWaiters.len > 0) ch.recvWaiters.shift().finish(END);
+  while (ch.sendWaiters.len > 0) ch.sendWaiters.shift().finish(CHAN_ERR_CLOSED);
   bumpSimProgress(ch.scope);
 }
 
-// Non-blocking send attempt. Returns:
-// - CHAN_OK (0): delivered or dropped per DropOldest/DropNewest
-// - CHAN_ERR_FULL (2): full under Fail or Suspend (caller decides whether to suspend)
-// - CHAN_ERR_CLOSED (3): closed
-function trySendChannelObject(ch, item) {
-  if (!ch || ch.closed) {
-    return CHAN_ERR_CLOSED;
-  }
-
-  // Direct handoff to oldest waiting receiver when buffer is empty.
-  if (ch.buf.len === 0 && ch.recvWaiters.len > 0) {
-    const w = ch.recvWaiters.shift();
-    w.finish({ has_value: true, value: item });
-    bumpSimProgress(ch.scope);
-    return CHAN_OK;
-  }
-
-  if (ch.buf.len < ch.capacity) {
-    ch.buf.push(item);
-    bumpSimProgress(ch.scope);
-    return CHAN_OK;
-  }
-
-  // Buffer is at capacity: apply explicit OverflowPolicy.
-  if (ch.policy === POLICY_DROP_OLDEST) {
-    ch.buf.shift();
-    ch.buf.push(item);
-    ch.droppedCount++;
-    bumpSimProgress(ch.scope);
-    return CHAN_OK;
-  }
-  if (ch.policy === POLICY_DROP_NEWEST) {
-    ch.droppedCount++;
-    return CHAN_OK;
-  }
-  // POLICY_FAIL or POLICY_SUSPEND (caller handles suspension for POLICY_SUSPEND)
-  return CHAN_ERR_FULL;
-}
-
-function sendChannelObjectAsync(signal, ch, item) {
-  if (!ch || ch.closed) {
-    return Promise.resolve(CHAN_ERR_CLOSED);
-  }
-  const immediate = trySendChannelObject(ch, item);
-  if (immediate !== CHAN_ERR_FULL || ch.policy !== POLICY_SUSPEND) {
-    return Promise.resolve(immediate);
-  }
-  if (signal?.aborted) {
-    return Promise.reject(makeInterruptError(signal.reason));
-  }
-
-  // Suspend until space opens, channel closes, or caller's AbortSignal fires.
-  return new Promise((resolve, reject) => {
-    let done = false;
-    _blockedSenders++;
-    const waiter = {
-      item,
-      _p: null,
-      _n: null,
-      finish(code) {
-        if (done) return;
-        done = true;
-        _blockedSenders--;
-        detachAbort();
-        resolve(code);
-      },
-      abort(reason) {
-        if (done) return;
-        done = true;
-        _blockedSenders--;
-        ch.sendWaiters.remove(waiter);
-        waiter.item = undefined;
-        detachAbort();
-        reject(makeInterruptError(reason));
-      },
-    };
-    const detachAbort = attachAbortListener(signal, (reason) => waiter.abort(reason));
-    ch.sendWaiters.push(waiter);
-  });
-}
-
-function tryRecvChannelObject(ch) {
-  if (!ch) {
-    return { ready: true, has_value: false, value: undefined };
-  }
-  if (ch.buf.len > 0) {
-    const item = ch.buf.shift();
-    // Promote oldest suspended sender into the freed buffer slot (strict FIFO).
-    if (!ch.closed && ch.sendWaiters.len > 0) {
-      const sw = ch.sendWaiters.shift();
-      const swItem = sw.item;
-      sw.item = undefined;
-      ch.buf.push(swItem);
-      sw.finish(CHAN_OK);
+function trySend(ch, item) {
+  if (!ch || ch.closed) return CHAN_ERR_CLOSED;
+  const receiver = ch.recvWaiters.shift(); // receivers wait only while the buffer is empty
+  if (receiver) {
+    receiver.finish(itemOf(item));
+  } else {
+    if (ch.buf.len === ch.capacity) {
+      if (ch.policy === POLICY_DROP_NEWEST) return CHAN_OK;
+      if (ch.policy !== POLICY_DROP_OLDEST) return CHAN_ERR_FULL;
+      ch.buf.shift();
     }
-    bumpSimProgress(ch.scope);
-    return { ready: true, has_value: true, value: item };
+    ch.buf.push(item);
   }
-  if (ch.sendWaiters.len > 0) {
-    // Should only happen if capacity was 0 (impossible) or racing; hand off directly.
-    const sw = ch.sendWaiters.shift();
-    const swItem = sw.item;
-    sw.item = undefined;
-    sw.finish(CHAN_OK);
-    bumpSimProgress(ch.scope);
-    return { ready: true, has_value: true, value: swItem };
-  }
-  if (ch.closed) {
-    return { ready: true, has_value: false, value: undefined };
-  }
-  return { ready: false, has_value: false, value: undefined };
+  bumpSimProgress(ch.scope);
+  return CHAN_OK;
 }
 
-function recvChannelObjectAsync(signal, ch) {
-  const immediate = tryRecvChannelObject(ch);
-  if (immediate.ready) {
-    return Promise.resolve({ has_value: immediate.has_value, value: immediate.value });
-  }
-  if (signal?.aborted) {
-    return Promise.reject(makeInterruptError(signal.reason));
-  }
-
-  return new Promise((resolve, reject) => {
-    let done = false;
-    _blockedReceivers++;
-    const waiter = {
-      _p: null,
-      _n: null,
-      finish(res) {
-        if (done) return;
-        done = true;
-        _blockedReceivers--;
-        detachAbort();
-        resolve(res);
-      },
-      abort(reason) {
-        if (done) return;
-        done = true;
-        _blockedReceivers--;
-        ch.recvWaiters.remove(waiter);
-        detachAbort();
-        reject(makeInterruptError(reason));
-      },
-    };
-    const detachAbort = attachAbortListener(signal, (reason) => waiter.abort(reason));
-    ch.recvWaiters.push(waiter);
-  });
+function send(signal, ch, item) {
+  const code = trySend(ch, item);
+  return code === CHAN_ERR_FULL && ch.policy === POLICY_SUSPEND ? waitIn(ch.sendWaiters, signal, item) : Promise.resolve(code);
 }
 
-// --- Channel FFI Exports ---
+function tryReceive(ch) {
+  if (!ch) return END;
+  if (ch.buf.len === 0) return ch.closed ? END : NOT_READY;
+  const item = ch.buf.shift();
+  const sender = ch.sendWaiters.shift(); // the oldest blocked sender takes the free slot
+  if (sender) {
+    ch.buf.push(sender.item);
+    sender.finish(CHAN_OK);
+  }
+  bumpSimProgress(ch.scope);
+  return itemOf(item);
+}
+
+function receive(signal, ch) {
+  const item = tryReceive(ch);
+  return item.ready ? Promise.resolve(item) : waitIn(ch.recvWaiters, signal);
+}
 
 export function chan_bounded_raw(scope, capacity, policy) {
-  if (!isValidCapacity(capacity) || !isValidPolicy(policy)) {
-    return { err_code: CHAN_ERR_INVALID_CAPACITY, id: 0, dpor_key: "" };
-  }
-  const ch = createChannelInternal(scope, capacity, policy);
-  return { err_code: CHAN_OK, id: ch.id, dpor_key: ch.dporKey };
+  if (!(capacity >= 1)) return { err_code: CHAN_ERR_INVALID_CAPACITY, id: 0, dpor_key: "" };
+  const { id, dporKey } = createChannel(scope, capacity, policy);
+  return { err_code: CHAN_OK, id, dpor_key: dporKey };
 }
 
-export function chan_try_send_raw(id, item) {
-  const ch = _channels.get(id);
-  return trySendChannelObject(ch, item);
-}
-
-export function chan_send_wait_raw(signal, id, item) {
-  const ch = _channels.get(id);
-  return sendChannelObjectAsync(signal, ch, item);
-}
-
-export function chan_try_recv_raw(id) {
-  const ch = _channels.get(id);
-  return tryRecvChannelObject(ch);
-}
-
-export function chan_recv_wait_raw(signal, id) {
-  const ch = _channels.get(id);
-  return recvChannelObjectAsync(signal, ch);
-}
-
-export function chan_close_raw(id) {
-  const ch = _channels.get(id);
-  closeChannelObject(ch);
-}
-
-export function chan_is_closed_raw(id) {
-  const ch = _channels.get(id);
-  return !ch || ch.closed;
-}
-
-export function chan_len_raw(id) {
-  const ch = _channels.get(id);
-  return ch ? ch.buf.len : 0;
-}
-
-export function chan_capacity_raw(id) {
-  const ch = _channels.get(id);
-  return ch ? ch.capacity : 0;
-}
-
-export function chan_dpor_key_raw(id) {
-  const ch = _channels.get(id);
-  return ch ? ch.dporKey : `chan:closed:${id}`;
-}
+export const chan_try_send_raw = (id, item) => trySend(_channels.get(id), item);
+export const chan_send_wait_raw = (signal, id, item) => send(signal, _channels.get(id), item);
+export const chan_try_recv_raw = (id) => tryReceive(_channels.get(id));
+export const chan_recv_wait_raw = (signal, id) => receive(signal, _channels.get(id));
+export const chan_close_raw = (id) => closeChannel(_channels.get(id));
+export const chan_is_closed_raw = (id) => _channels.get(id)?.closed ?? true;
+export const chan_len_raw = (id) => _channels.get(id)?.buf.len ?? 0;
+export const chan_capacity_raw = (id) => _channels.get(id)?.capacity ?? 0;
 
 // ---------------------------------------------------------------------------
-// 2. Pull-Based Stream (`Std.Stream`)
+// `Std.Stream`: pull-based. A stream closes when it ends, and closing it closes the streams it reads from.
 // ---------------------------------------------------------------------------
 
-function registerStreamNode(scope, dporKey, pullFn, onDownstreamDoneFn) {
-  const id = allocId();
-  const st = {
-    id,
-    scope,
-    dporKey: dporKey || `stream:${allocDporSeq(scope)}`,
-    closed: isScopeAborted(scope),
-    pullFn,
-    onDownstreamDoneFn: onDownstreamDoneFn || null,
-  };
-  _streams.set(id, st);
-
-  const finishClose = () => {
-    if (st.closed) return;
-    st.closed = true;
-    if (st.onDownstreamDoneFn) {
-      const fn = st.onDownstreamDoneFn;
-      st.onDownstreamDoneFn = null;
-      try {
-        fn();
-      } catch {
-        // ignore cleanup errors
-      }
-    }
-  };
-
-  registerScopeLifecycle(
-    scope,
-    () => {
-      finishClose();
-    },
-    () => {
-      finishClose();
-      _streams.delete(id);
-    },
-  );
-
+function createStream(scope, dporKey, pull, onClose) {
+  const st = { id: _nextId++, scope, dporKey: dporKey ?? `stream:${nextDporSeq(scope)}`, closed: false, pull, onClose };
+  _streams.set(st.id, st);
+  bindToScope(scope, () => closeStream(st), () => _streams.delete(st.id));
   return st;
 }
 
-function closeStreamById(id) {
-  const st = _streams.get(id);
+/** A stream that reads another one: `pull(next)` awaits `next()` for the items of that stream. */
+function deriveStream(scope, upstreamId, pull) {
+  const upstream = _streams.get(upstreamId);
+  return createStream(scope, upstream?.dporKey, (signal) => pull(() => pullStream(signal, upstream)), () => closeStream(upstream));
+}
+
+function closeStream(st) {
   if (!st || st.closed) return;
   st.closed = true;
-  if (st.onDownstreamDoneFn) {
-    const fn = st.onDownstreamDoneFn;
-    st.onDownstreamDoneFn = null;
-    try {
-      fn();
-    } catch {
-      // ignore
-    }
-  }
+  st.onClose?.();
 }
 
-async function pullStreamObject(signal, st) {
-  if (!st || st.closed || isScopeAborted(st.scope)) {
-    return { has_value: false, value: undefined };
-  }
-  if (signal?.aborted) {
-    throw makeInterruptError(signal.reason);
-  }
-  return await st.pullFn(signal);
+async function pullStream(signal, st) {
+  if (!st || st.closed) return END;
+  signal?.throwIfAborted();
+  const item = await st.pull(signal);
+  if (!item.has_value) closeStream(st);
+  return item;
 }
 
-// --- Stream FFI Exports ---
+const streamHandle = (st) => ({ id: st.id, dpor_key: st.dporKey });
 
 export function stream_from_channel_raw(scope, chanId) {
-  const ch = _channels.get(chanId);
-  const dporKey = ch ? ch.dporKey : `chan:${chanId}`;
-  // Closing a `from_channel` stream wrapper does NOT close the external channel itself;
-  // only the channel's own scope or explicit `Channel.close` closes the channel.
-  const st = registerStreamNode(
-    scope,
-    dporKey,
-    async (signal) => {
-      const target = _channels.get(chanId);
-      if (!target) return { has_value: false, value: undefined };
-      return await recvChannelObjectAsync(signal, target);
-    },
-    null,
-  );
-  return { id: st.id, dpor_key: st.dporKey };
+  // The channel outlives the stream: only `Channel.close` or its own scope closes it.
+  const dporKey = _channels.get(chanId)?.dporKey ?? `chan:${chanId}`;
+  return streamHandle(createStream(scope, dporKey, (signal) => receive(signal, _channels.get(chanId))));
 }
 
 export function stream_from_array_raw(scope, items) {
-  const copy = Array.isArray(items) ? items.slice() : [];
-  let idx = 0;
-  const st = registerStreamNode(
-    scope,
-    null,
-    async () => {
-      if (idx >= copy.length) {
-        st.closed = true;
-        return { has_value: false, value: undefined };
-      }
-      const value = copy[idx++];
-      return { has_value: true, value };
-    },
-    null,
-  );
-  return { id: st.id, dpor_key: st.dporKey };
+  let index = 0;
+  return streamHandle(createStream(scope, null, () => (index < items.length ? itemOf(items[index++]) : END)));
 }
 
-export function stream_empty_raw(scope) {
-  const st = registerStreamNode(
-    scope,
-    null,
-    async () => ({ has_value: false, value: undefined }),
-    null,
-  );
-  st.closed = true;
-  return { id: st.id, dpor_key: st.dporKey };
-}
+export const stream_empty_raw = (scope) => stream_from_array_raw(scope, []);
 
 export function stream_map_raw(scope, upstreamId, f) {
-  const up = _streams.get(upstreamId);
-  const st = registerStreamNode(
-    scope,
-    up ? up.dporKey : null,
-    async (signal) => {
-      if (!up) return { has_value: false, value: undefined };
-      const res = await pullStreamObject(signal, up);
-      if (!res.has_value) {
-        st.closed = true;
-        return { has_value: false, value: undefined };
-      }
-      return { has_value: true, value: f(res.value) };
-    },
-    () => {
-      closeStreamById(upstreamId);
-    },
-  );
-  return { id: st.id, dpor_key: st.dporKey };
+  return streamHandle(deriveStream(scope, upstreamId, async (next) => {
+    const item = await next();
+    return item.has_value ? itemOf(f(item.value)) : END;
+  }));
 }
 
 export function stream_filter_raw(scope, upstreamId, pred) {
-  const up = _streams.get(upstreamId);
-  const st = registerStreamNode(
-    scope,
-    up ? up.dporKey : null,
-    async (signal) => {
-      if (!up) return { has_value: false, value: undefined };
-      while (!st.closed && !isScopeAborted(scope)) {
-        const res = await pullStreamObject(signal, up);
-        if (!res.has_value) {
-          st.closed = true;
-          return { has_value: false, value: undefined };
-        }
-        if (pred(res.value)) {
-          return res;
-        }
-      }
-      return { has_value: false, value: undefined };
-    },
-    () => {
-      closeStreamById(upstreamId);
-    },
-  );
-  return { id: st.id, dpor_key: st.dporKey };
+  return streamHandle(deriveStream(scope, upstreamId, async (next) => {
+    let item = await next();
+    while (item.has_value && !pred(item.value)) item = await next();
+    return item;
+  }));
 }
 
 export function stream_take_raw(scope, upstreamId, n) {
-  const up = _streams.get(upstreamId);
-  let remaining = Number.isSafeInteger(n) && n > 0 ? n : 0;
-  const st = registerStreamNode(
-    scope,
-    up ? up.dporKey : null,
-    async (signal) => {
-      if (remaining <= 0 || !up) {
-        closeStreamById(st.id);
-        return { has_value: false, value: undefined };
-      }
-      const res = await pullStreamObject(signal, up);
-      if (!res.has_value) {
-        closeStreamById(st.id);
-        return { has_value: false, value: undefined };
-      }
-      remaining--;
-      if (remaining === 0) {
-        // Trigger downstream-done hook so any upstream merge pumps or timers tear down cleanly.
-        closeStreamById(st.id);
-      }
-      return res;
-    },
-    () => {
-      closeStreamById(upstreamId);
-    },
-  );
-  if (remaining === 0) {
-    closeStreamById(st.id);
-  }
-  return { id: st.id, dpor_key: st.dporKey };
+  let remaining = n;
+  const st = deriveStream(scope, upstreamId, async (next) => {
+    const item = await next();
+    if (--remaining === 0) closeStream(st); // with the last item, so upstream pumps and timers stop now
+    return item;
+  });
+  if (n <= 0) closeStream(st);
+  return streamHandle(st);
 }
 
 export function stream_take_until_raw(scope, upstreamId, pred) {
-  const up = _streams.get(upstreamId);
-  const st = registerStreamNode(
-    scope,
-    up ? up.dporKey : null,
-    async (signal) => {
-      if (!up) return { has_value: false, value: undefined };
-      const res = await pullStreamObject(signal, up);
-      if (!res.has_value) {
-        closeStreamById(st.id);
-        return { has_value: false, value: undefined };
-      }
-      if (pred(res.value)) {
-        closeStreamById(st.id);
-        return { has_value: false, value: undefined };
-      }
-      return res;
-    },
-    () => {
-      closeStreamById(upstreamId);
-    },
-  );
-  return { id: st.id, dpor_key: st.dporKey };
+  return streamHandle(deriveStream(scope, upstreamId, async (next) => {
+    const item = await next();
+    return item.has_value && !pred(item.value) ? item : END;
+  }));
 }
 
 export function stream_prepend_one_raw(scope, firstItem, restId) {
-  const rest = _streams.get(restId);
-  let yieldedFirst = false;
-  const st = registerStreamNode(
-    scope,
-    rest ? rest.dporKey : null,
-    async (signal) => {
-      if (!yieldedFirst) {
-        yieldedFirst = true;
-        return { has_value: true, value: firstItem };
-      }
-      if (!rest) {
-        st.closed = true;
-        return { has_value: false, value: undefined };
-      }
-      const res = await pullStreamObject(signal, rest);
-      if (!res.has_value) {
-        st.closed = true;
-      }
-      return res;
-    },
-    () => {
-      closeStreamById(restId);
-    },
-  );
-  return { id: st.id, dpor_key: st.dporKey };
+  let isFirst = true;
+  return streamHandle(deriveStream(scope, restId, (next) => {
+    if (!isFirst) return next();
+    isFirst = false;
+    return itemOf(firstItem);
+  }));
 }
 
-// Merge helper: registers a stream backed by a bounded output channel and two spawned pump tasks.
-// When downstream finishes early (e.g. `take(merge(a, b), 3)`), cancels both pump tasks and closes
-// the internal bounded channel immediately with zero leaked tasks.
+/** The output of `merge`: two tasks pump into the channel `outChanId`, and closing the stream cancels them. */
 export function stream_merge_attach_raw(scope, outChanId, taskLeft, taskRight) {
-  const ch = _channels.get(outChanId);
-  const dporKey = ch ? ch.dporKey : `merge:${allocDporSeq(scope)}`;
-  const cancelPumps = () => {
-    closeChannelObject(_channels.get(outChanId));
-    try {
-      if (taskLeft && typeof taskLeft.cancel === "function") taskLeft.cancel();
-    } catch {
-      // ignore
-    }
-    try {
-      if (taskRight && typeof taskRight.cancel === "function") taskRight.cancel();
-    } catch {
-      // ignore
-    }
-  };
-  const st = registerStreamNode(
-    scope,
-    dporKey,
-    async (signal) => {
-      const target = _channels.get(outChanId);
-      if (!target) return { has_value: false, value: undefined };
-      return await recvChannelObjectAsync(signal, target);
-    },
-    cancelPumps,
-  );
-  return { id: st.id, dpor_key: st.dporKey };
+  const out = _channels.get(outChanId);
+  return streamHandle(createStream(scope, out?.dporKey, (signal) => receive(signal, out), () => {
+    closeChannel(out);
+    taskLeft.cancel();
+    taskRight.cancel();
+  }));
 }
 
-// `batch_window(scope, stream, ms, max)`:
-// Flushes a non-empty batch on whichever trigger fires first:
-//   1. `batch.length >= max` (count trigger), OR
-//   2. `ms` elapsed since first item of the batch (timer trigger; virtual `S.t` under `--sim`), OR
-//   3. Upstream ends (`None`) -> final flush of remaining buffered items, then `None`.
-// Uses a persistent `pendingPull` promise so items arriving across a window boundary are NEVER lost.
+/** Batches of at most `max` items; a batch also ends `ms` after its first item, or with the upstream. */
 export function stream_batch_window_raw(scope, upstreamId, ms, max) {
-  if (!Number.isSafeInteger(max) || max < 1 || !Number.isSafeInteger(ms) || ms < 0) {
-    return { err_code: STREAM_ERR_INVALID_ARGUMENT, id: 0, dpor_key: "" };
-  }
-  const up = _streams.get(upstreamId);
-  let pendingPull = null;
-  let upstreamEnded = false;
-  let cancelActiveTimer = null;
+  if (!(max >= 1 && ms >= 0)) return { err_code: 1, id: 0, dpor_key: "" };
+  const upstream = _streams.get(upstreamId);
+  let pending = null; // outlives a window and an aborted pull, so the item it brings is not lost
 
-  const ensurePull = () => {
-    if (!pendingPull) {
-      pendingPull = pullStreamObject(scope?.signal ?? null, up).then(
-        (res) => ({ ok: true, res }),
-        (err) => ({ ok: false, err }),
-      );
-    }
-    return pendingPull;
-  };
-
-  const raceWithSignal = async (p, signal) => {
-    if (!signal) return await p;
-    if (signal.aborted) throw makeInterruptError(signal.reason);
-    let detach = () => {};
-    const abortP = new Promise((_, rej) => {
-      detach = attachAbortListener(signal, (reason) => rej(makeInterruptError(reason)));
-    });
+  const pullBatch = async (signal) => {
+    const batch = [];
+    let deadline = Infinity;
+    let cancelTimer = null;
+    let endWindow, detach;
+    const windowEnd = new Promise((resolve) => (endWindow = resolve));
+    const aborted = new Promise((_, reject) => (detach = onAbort(signal, reject)));
     try {
-      return await Promise.race([p, abortP]);
+      while (batch.length < max && scope.now < deadline) {
+        pending ??= pullStream(scope.signal, upstream).then((item) => ({ item }), (error) => ({ error }));
+        const settled = await Promise.race([pending, windowEnd, aborted]);
+        if (!settled) break;
+        pending = null;
+        if ("error" in settled) throw settled.error;
+        if (!settled.item.has_value) break;
+        batch.push(settled.item.value);
+        if (cancelTimer) continue;
+        deadline = scope.now + ms;
+        cancelTimer = startTimer(scope, ms, endWindow);
+      }
     } finally {
+      cancelTimer?.();
       detach();
     }
+    return batch.length > 0 ? itemOf(batch) : END;
   };
-
-  const clearPendingTimer = () => {
-    if (cancelActiveTimer) {
-      const c = cancelActiveTimer;
-      cancelActiveTimer = null;
-      c();
-    }
-  };
-
-  const st = registerStreamNode(
-    scope,
-    up ? up.dporKey : null,
-    async (signal) => {
-      if (upstreamEnded || !up || st.closed || isScopeAborted(scope)) {
-        st.closed = true;
-        return { has_value: false, value: undefined };
-      }
-
-      // 1. Wait for the first item of the batch (never emit empty batches).
-      const firstWrapped = await raceWithSignal(ensurePull(), signal);
-      pendingPull = null;
-      if (!firstWrapped.ok) {
-        throw firstWrapped.err;
-      }
-      if (!firstWrapped.res.has_value) {
-        upstreamEnded = true;
-        st.closed = true;
-        return { has_value: false, value: undefined };
-      }
-
-      const batch = [firstWrapped.res.value];
-      if (batch.length >= max) {
-        return { has_value: true, value: batch };
-      }
-
-      const deadline = getScopeNow(scope) + ms;
-
-      while (batch.length < max && !st.closed && !isScopeAborted(scope)) {
-        const remaining = deadline - getScopeNow(scope);
-        if (remaining <= 0) {
-          break;
-        }
-
-        const pullP = ensurePull();
-        let timerFired = false;
-        let resolveTimer;
-        const timerP = new Promise((res) => {
-          resolveTimer = res;
-        });
-
-        clearPendingTimer();
-        cancelActiveTimer = scheduleTimer(scope, remaining, () => {
-          timerFired = true;
-          cancelActiveTimer = null;
-          resolveTimer({ timer: true });
-        });
-
-        let detachAbort = () => {};
-        let abortP = null;
-        if (signal) {
-          abortP = new Promise((_, rej) => {
-            detachAbort = attachAbortListener(signal, (reason) => {
-              clearPendingTimer();
-              rej(makeInterruptError(reason));
-            });
-          });
-        }
-
-        let winner;
-        try {
-          const racers = abortP
-            ? [pullP.then((w) => ({ timer: false, w })), timerP, abortP]
-            : [pullP.then((w) => ({ timer: false, w })), timerP];
-          winner = await Promise.race(racers);
-        } finally {
-          clearPendingTimer();
-          detachAbort();
-        }
-
-        if (winner.timer || timerFired) {
-          // Timer fired before next item arrived; keep `pendingPull` intact for next batch!
-          break;
-        }
-
-        pendingPull = null;
-        const wrapped = winner.w;
-        if (!wrapped.ok) {
-          throw wrapped.err;
-        }
-        if (!wrapped.res.has_value) {
-          upstreamEnded = true;
-          break;
-        }
-        batch.push(wrapped.res.value);
-      }
-
-      return { has_value: true, value: batch };
-    },
-    () => {
-      clearPendingTimer();
-      upstreamEnded = true;
-      closeStreamById(upstreamId);
-    },
-  );
-
-  return { err_code: STREAM_OK, id: st.id, dpor_key: st.dporKey };
+  return { err_code: 0, ...streamHandle(createStream(scope, upstream?.dporKey, pullBatch, () => closeStream(upstream))) };
 }
 
-export function stream_next_raw(signal, id) {
-  const st = _streams.get(id);
-  return pullStreamObject(signal, st);
-}
+export const stream_next_raw = (signal, id) => pullStream(signal, _streams.get(id));
 
 export async function stream_collect_raw(signal, id) {
   const st = _streams.get(id);
-  const out = [];
-  if (!st) return out;
-  while (!st.closed && !isScopeAborted(st.scope)) {
-    const res = await pullStreamObject(signal, st);
-    if (!res.has_value) break;
-    out.push(res.value);
-  }
-  return out;
+  const items = [];
+  for (let item = await pullStream(signal, st); item.has_value; item = await pullStream(signal, st)) items.push(item.value);
+  return items;
 }
 
-export function stream_close_raw(id) {
-  closeStreamById(id);
-}
-
-export function stream_dpor_key_raw(id) {
-  const st = _streams.get(id);
-  return st ? st.dporKey : `stream:closed:${id}`;
-}
+export const stream_close_raw = (id) => closeStream(_streams.get(id));
 
 // ---------------------------------------------------------------------------
-// 3. Bounded Fan-Out PubSub (`Std.PubSub`)
+// `Std.PubSub`
 // ---------------------------------------------------------------------------
 
-export function pubsub_create_raw(scope) {
-  const id = allocId();
-  const dporKey = `pubsub:${allocDporSeq(scope)}`;
-  const ps = {
-    id,
-    scope,
-    dporKey,
-    closed: isScopeAborted(scope),
-    subscribers: new Map(), // subId -> { subId, ch, streamId }
-  };
-  _pubsubs.set(id, ps);
-
-  registerScopeLifecycle(
-    scope,
-    () => {
-      closePubSubObject(ps);
-    },
-    () => {
-      closePubSubObject(ps);
-      _pubsubs.delete(id);
-    },
-  );
-
-  return { id, dpor_key: dporKey };
-}
-
-function closePubSubObject(ps) {
-  if (!ps || ps.closed) return;
-  ps.closed = true;
-  for (const sub of ps.subscribers.values()) {
-    closeChannelObject(sub.ch);
-  }
-  ps.subscribers.clear();
-  bumpSimProgress(ps.scope);
-}
-
-export function pubsub_subscribe_raw(pubsubId, subScope, capacity, policy) {
-  const ps = _pubsubs.get(pubsubId);
-  if (!isValidCapacity(capacity) || !isValidPolicy(policy)) {
-    return { err_code: HUB_ERR_INVALID_CAPACITY, stream_id: 0, sub_id: 0 };
-  }
-  if (!ps || ps.closed) {
-    return { err_code: HUB_ERR_CLOSED, stream_id: 0, sub_id: 0 };
-  }
-
-  const ch = createChannelInternal(subScope, capacity, policy);
-  const subId = allocId();
-  const st = registerStreamNode(
-    subScope,
-    ch.dporKey,
-    async (signal) => await recvChannelObjectAsync(signal, ch),
-    () => {
-      ps.subscribers.delete(subId);
-      closeChannelObject(ch);
-    },
-  );
-  ps.subscribers.set(subId, { subId, ch, streamId: st.id });
-
-  // Deterministic unsubscribe on subscriber scope abort or exit.
-  registerScopeLifecycle(
-    subScope,
-    () => {
-      ps.subscribers.delete(subId);
-      closeChannelObject(ch);
-    },
-    () => {
-      ps.subscribers.delete(subId);
-      closeChannelObject(ch);
-    },
-  );
-
-  return { err_code: HUB_OK, stream_id: st.id, sub_id: subId };
-}
-
-export function pubsub_unsubscribe_raw(pubsubId, subId) {
-  const ps = _pubsubs.get(pubsubId);
-  if (!ps) return;
-  const sub = ps.subscribers.get(subId);
-  if (!sub) return;
-  ps.subscribers.delete(subId);
-  closeChannelObject(sub.ch);
-}
-
-export async function pubsub_publish_raw(signal, pubsubId, item) {
-  const ps = _pubsubs.get(pubsubId);
-  if (!ps || ps.closed) return 0;
-
-  // Snapshot active subscribers so one subscriber unsubscribing/failing mid-publish
-  // can never disrupt iteration or leak other subscribers.
-  const subs = Array.from(ps.subscribers.values());
+/** Delivers to each subscriber. The ones that suspend when full are awaited last, so they delay nobody else. */
+async function fanOut(signal, subscribers, item, unsubscribe) {
+  const blocked = [];
   let delivered = 0;
-  const pendingSuspend = [];
-
-  for (let i = 0; i < subs.length; i++) {
-    const sub = subs[i];
-    if (!ps.subscribers.has(sub.subId) || sub.ch.closed || isScopeAborted(sub.ch.scope)) {
-      ps.subscribers.delete(sub.subId);
-      continue;
-    }
-    const code = trySendChannelObject(sub.ch, item);
-    if (code === CHAN_OK) {
-      delivered++;
-    } else if (code === CHAN_ERR_CLOSED) {
-      ps.subscribers.delete(sub.subId);
-    } else if (code === CHAN_ERR_FULL && sub.ch.policy === POLICY_SUSPEND) {
-      pendingSuspend.push(sub);
-    }
-    // For POLICY_FAIL when full: drop for that slow subscriber without disrupting others.
+  const settle = (code, subId) => {
+    if (code === CHAN_OK) delivered++;
+    if (code === CHAN_ERR_CLOSED) unsubscribe(subId);
+  };
+  for (const [subId, ch] of [...subscribers]) {
+    const code = trySend(ch, item);
+    if (code === CHAN_ERR_FULL && ch.policy === POLICY_SUSPEND) blocked.push([subId, ch]);
+    else settle(code, subId);
   }
-
-  for (let i = 0; i < pendingSuspend.length; i++) {
-    const sub = pendingSuspend[i];
-    if (!ps.subscribers.has(sub.subId) || sub.ch.closed) continue;
-    try {
-      const code = await sendChannelObjectAsync(signal, sub.ch, item);
-      if (code === CHAN_OK) {
-        delivered++;
-      } else if (code === CHAN_ERR_CLOSED) {
-        ps.subscribers.delete(sub.subId);
-      }
-    } catch (err) {
-      // If publisher's own signal aborted, propagate interrupt; otherwise isolate slow/dead subscriber.
-      if (signal?.aborted) throw err;
-      ps.subscribers.delete(sub.subId);
-    }
-  }
-
+  for (const [subId, ch] of blocked) settle(await send(signal, ch, item), subId);
   return delivered;
 }
 
-export function pubsub_subscriber_count_raw(pubsubId) {
-  const ps = _pubsubs.get(pubsubId);
-  return ps ? ps.subscribers.size : 0;
+export function pubsub_create_raw(scope) {
+  const id = _nextId++;
+  const hub = { closed: false, subscribers: new Map() }; // subscribers: id -> channel
+  _pubsubs.set(id, hub);
+  bindToScope(scope, () => closeHub(hub), () => _pubsubs.delete(id));
+  return { id, dpor_key: `pubsub:${nextDporSeq(scope)}` };
 }
 
-export function pubsub_close_raw(pubsubId) {
-  const ps = _pubsubs.get(pubsubId);
-  closePubSubObject(ps);
+function closeHub(hub) {
+  if (!hub) return;
+  hub.closed = true;
+  for (const subId of hub.subscribers.keys()) unsubscribeHub(hub, subId);
 }
 
-export function pubsub_dpor_key_raw(pubsubId) {
-  const ps = _pubsubs.get(pubsubId);
-  return ps ? ps.dporKey : `pubsub:closed:${pubsubId}`;
+function unsubscribeHub(hub, subId) {
+  closeChannel(hub?.subscribers.get(subId));
+  hub?.subscribers.delete(subId);
+}
+
+export function pubsub_subscribe_raw(pubsubId, subScope, capacity, policy) {
+  const hub = _pubsubs.get(pubsubId);
+  if (!(capacity >= 1)) return { err_code: HUB_ERR_INVALID_CAPACITY, stream_id: 0, sub_id: 0 };
+  if (!hub || hub.closed) return { err_code: HUB_ERR_CLOSED, stream_id: 0, sub_id: 0 };
+  const ch = createChannel(subScope, capacity, policy);
+  const subId = _nextId++;
+  hub.subscribers.set(subId, ch);
+  const st = createStream(subScope, ch.dporKey, (signal) => receive(signal, ch), () => unsubscribeHub(hub, subId));
+  return { err_code: 0, stream_id: st.id, sub_id: subId };
+}
+
+export const pubsub_unsubscribe_raw = (pubsubId, subId) => unsubscribeHub(_pubsubs.get(pubsubId), subId);
+export const pubsub_subscriber_count_raw = (pubsubId) => _pubsubs.get(pubsubId)?.subscribers.size ?? 0;
+export const pubsub_close_raw = (pubsubId) => closeHub(_pubsubs.get(pubsubId));
+
+export async function pubsub_publish_raw(signal, pubsubId, item) {
+  const hub = _pubsubs.get(pubsubId);
+  return hub ? fanOut(signal, hub.subscribers, item, (subId) => unsubscribeHub(hub, subId)) : 0;
 }
 
 // ---------------------------------------------------------------------------
-// 4. Reference-Counted KeyedFeed (`Std.KeyedFeed`)
+// `Std.KeyedFeed`: a hub per key. The first subscriber of a key starts its producer and the last one stops it.
 // ---------------------------------------------------------------------------
+
+/** Text that is equal exactly for equal keys. It is part of the conflict keys that simulations print. */
+function canonicalKey(key) {
+  if (typeof key === "string") return `s:${key}`;
+  return typeof key === "object" && key !== null ? canonicalParts(key) : canonicalScalar(key);
+}
+
+function canonicalScalar(key) {
+  if (typeof key === "number") return `n:${Object.is(key, -0) ? "-0" : key}`;
+  if (typeof key === "bigint") return `b:${key}`;
+  if (typeof key === "boolean") return key ? "B:1" : "B:0";
+  return key === null ? "null" : "undef";
+}
+
+function canonicalParts(key) {
+  if (typeof key === "string") return `s:${JSON.stringify(key)}`; // quoted, or a comma could forge the next part
+  if (typeof key !== "object" || key === null) return canonicalScalar(key);
+  if (Array.isArray(key)) return `[${key.map(canonicalParts).join(",")}]`;
+  return `{${Object.keys(key).sort().map((name) => `${JSON.stringify(name)}:${canonicalParts(key[name])}`).join(",")}}`;
+}
 
 export function feed_create_raw(scope, capacity, policy, onStart, onStop) {
-  if (!isValidCapacity(capacity) || !isValidPolicy(policy)) {
-    return { err_code: HUB_ERR_INVALID_CAPACITY, id: 0, dpor_prefix: "" };
-  }
-  const id = allocId();
-  const dporPrefix = `feed:${allocDporSeq(scope)}`;
+  if (!(capacity >= 1)) return { err_code: HUB_ERR_INVALID_CAPACITY, id: 0, dpor_prefix: "" };
+  const id = _nextId++;
   const feed = {
-    id,
     scope,
-    dporPrefix,
+    dporPrefix: `feed:${nextDporSeq(scope)}`,
     capacity,
     policy,
-    onStart: typeof onStart === "function" ? onStart : null,
-    onStop: typeof onStop === "function" ? onStop : null,
-    closed: isScopeAborted(scope),
-    keys: new Map(), // canonicalKey -> { rawKey, canonical, subscribers: Map, producerActive: bool, producerTask: Task|null }
+    onStart,
+    onStop,
+    closed: false,
+    keys: new Map(), // canonical key -> { key, subscribers: id -> channel, task }
     startCounts: new Map(),
     stopCounts: new Map(),
   };
   _feeds.set(id, feed);
-
-  registerScopeLifecycle(
-    scope,
-    () => {
-      closeFeedObject(feed);
-    },
-    () => {
-      closeFeedObject(feed);
-      _feeds.delete(id);
-    },
-  );
-
-  return { err_code: HUB_OK, id, dpor_prefix: dporPrefix };
+  bindToScope(scope, () => closeFeed(feed), () => _feeds.delete(id));
+  return { err_code: 0, id, dpor_prefix: feed.dporPrefix };
 }
 
-function stopKeyEntryProducer(feed, entry) {
-  if (!entry || !entry.producerActive) return;
-  entry.producerActive = false;
-  feed.stopCounts.set(entry.canonical, (feed.stopCounts.get(entry.canonical) ?? 0) + 1);
-
-  if (entry.producerTask && typeof entry.producerTask.cancel === "function") {
-    const task = entry.producerTask;
-    entry.producerTask = null;
-    try {
-      task.cancel();
-    } catch {
-      // ignore cancellation error
-    }
-  }
-  if (feed.onStop) {
-    try {
-      feed.onStop(entry.rawKey);
-    } catch {
-      // Isolate producer teardown defects so remaining keys & cleanup always complete.
-    }
+/** Counts a start or stop. A defect in the callback is only reported: other keys still need their cleanup. */
+function notifyProducer(counts, canonical, callback, key) {
+  counts.set(canonical, (counts.get(canonical) ?? 0) + 1);
+  try {
+    callback?.(key);
+  } catch (defect) {
+    console.error("[Std.KeyedFeed] Unexpected defect in a producer callback:", defect);
   }
 }
 
-function closeFeedObject(feed) {
-  if (!feed || feed.closed) return;
+function endKey(feed, canonical) {
+  const entry = feed?.keys.get(canonical);
+  if (!entry) return;
+  feed.keys.delete(canonical);
+  for (const ch of entry.subscribers.values()) closeChannel(ch);
+  entry.task?.cancel();
+  notifyProducer(feed.stopCounts, canonical, feed.onStop, entry.key);
+}
+
+function closeFeed(feed) {
+  if (!feed) return;
   feed.closed = true;
-  const entries = Array.from(feed.keys.values());
-  feed.keys.clear();
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    for (const sub of entry.subscribers.values()) {
-      closeChannelObject(sub.ch);
-    }
-    entry.subscribers.clear();
-    stopKeyEntryProducer(feed, entry);
-  }
-  bumpSimProgress(feed.scope);
+  for (const canonical of feed.keys.keys()) endKey(feed, canonical);
 }
 
-function unsubscribeFeedKeyEntry(feed, canonical, subId) {
-  if (!feed) return false;
-  const entry = feed.keys.get(canonical);
-  if (!entry) return false;
-  const sub = entry.subscribers.get(subId);
-  if (!sub) return false;
-
-  entry.subscribers.delete(subId);
-  closeChannelObject(sub.ch);
-
-  // 1 -> 0 transition: tear down single producer and remove key entry completely (zero leak).
-  if (entry.subscribers.size === 0) {
-    feed.keys.delete(canonical);
-    stopKeyEntryProducer(feed, entry);
-    return true;
-  }
-  return false;
+/** Returns whether that was the last subscriber, which stops the producer. */
+function unsubscribeKey(feed, canonical, subId) {
+  const subscribers = feed?.keys.get(canonical)?.subscribers;
+  const ch = subscribers?.get(subId);
+  if (!ch) return false;
+  subscribers.delete(subId);
+  closeChannel(ch);
+  if (subscribers.size > 0) return false;
+  endKey(feed, canonical);
+  return true;
 }
 
-export function feed_key_dpor_raw(feedId, key) {
-  const feed = _feeds.get(feedId);
-  const prefix = feed ? feed.dporPrefix : `feed:closed:${feedId}`;
-  return `${prefix}:${canonicalKey(key)}`;
-}
+export const feed_key_dpor_raw = (feedId, key) => `${_feeds.get(feedId)?.dporPrefix ?? `feed:closed:${feedId}`}:${canonicalKey(key)}`;
 
+/** `capacityOverride` 0 and `policyOverride` -1 mean the settings of the feed. */
 export function feed_subscribe_raw(feedId, subScope, key, capacityOverride, policyOverride) {
   const feed = _feeds.get(feedId);
-  if (!feed || feed.closed) {
-    return { err_code: HUB_ERR_CLOSED, stream_id: 0, sub_id: 0, started_producer: false };
-  }
-  const cap = capacityOverride > 0 ? capacityOverride : feed.capacity;
-  const pol = policyOverride >= 0 ? policyOverride : feed.policy;
-  if (!isValidCapacity(cap) || !isValidPolicy(pol)) {
-    return { err_code: HUB_ERR_INVALID_CAPACITY, stream_id: 0, sub_id: 0, started_producer: false };
-  }
+  if (!feed || feed.closed) return { err_code: HUB_ERR_CLOSED, stream_id: 0, sub_id: 0, started_producer: false };
+  const canonical = canonicalKey(key);
+  const isFirst = !feed.keys.has(canonical);
+  if (isFirst) feed.keys.set(canonical, { key, subscribers: new Map(), task: null });
 
-  const ck = canonicalKey(key);
-  let entry = feed.keys.get(ck);
-  let startedProducer = false;
-  if (!entry) {
-    entry = {
-      rawKey: key,
-      canonical: ck,
-      subscribers: new Map(),
-      producerActive: false,
-      producerTask: null,
-    };
-    feed.keys.set(ck, entry);
-  }
-
-  const ch = createChannelInternal(subScope, cap, pol);
-  const subId = allocId();
-  const st = registerStreamNode(
-    subScope,
-    `${feed.dporPrefix}:${ck}`,
-    async (signal) => await recvChannelObjectAsync(signal, ch),
-    () => {
-      unsubscribeFeedKeyEntry(feed, ck, subId);
-    },
-  );
-  entry.subscribers.set(subId, { subId, ch, streamId: st.id });
-
-  // 0 -> 1 transition: start single producer for this key.
-  if (!entry.producerActive) {
-    entry.producerActive = true;
-    startedProducer = true;
-    feed.startCounts.set(ck, (feed.startCounts.get(ck) ?? 0) + 1);
-    if (feed.onStart) {
-      try {
-        feed.onStart(key);
-      } catch {
-        // Isolate producer start failure; subscriber remains cleanly bound to its scope.
-      }
-    }
-  }
-
-  // Deterministic unsubscribe on subscriber scope abort or exit.
-  registerScopeLifecycle(
-    subScope,
-    () => {
-      unsubscribeFeedKeyEntry(feed, ck, subId);
-    },
-    () => {
-      unsubscribeFeedKeyEntry(feed, ck, subId);
-    },
-  );
-
-  return { err_code: HUB_OK, stream_id: st.id, sub_id: subId, started_producer: startedProducer };
+  const policy = policyOverride >= 0 ? policyOverride : feed.policy;
+  const ch = createChannel(subScope, capacityOverride > 0 ? capacityOverride : feed.capacity, policy);
+  const subId = _nextId++;
+  feed.keys.get(canonical).subscribers.set(subId, ch);
+  if (isFirst) notifyProducer(feed.startCounts, canonical, feed.onStart, key);
+  // Last, because an aborted `subScope` closes the stream at once, and that unsubscribes.
+  const dporKey = `${feed.dporPrefix}:${canonical}`;
+  const st = createStream(subScope, dporKey, (signal) => receive(signal, ch), () => unsubscribeKey(feed, canonical, subId));
+  return { err_code: 0, stream_id: st.id, sub_id: subId, started_producer: isFirst };
 }
 
 export function feed_spawn_managed_producer_raw(feedId, key, runProducer) {
   const feed = _feeds.get(feedId);
-  if (!feed || feed.closed) return;
-  const ck = canonicalKey(key);
-  const entry = feed.keys.get(ck);
-  if (!entry || !entry.producerActive || entry.producerTask) return;
-  if (!feed.scope || typeof feed.scope.spawn !== "function") return;
-  const task = feed.scope.spawn(async (fc) => {
-    await runProducer(fc, key);
-  });
-  // Re-check in case entry tore down synchronously during spawn
-  if (!entry.producerActive) {
-    try {
-      if (task && typeof task.cancel === "function") task.cancel();
-    } catch {
-      // ignore
-    }
-    return;
-  }
-  entry.producerTask = task;
+  const entry = feed?.keys.get(canonicalKey(key));
+  if (entry && !entry.task) entry.task = feed.scope.spawn((fc) => runProducer(fc, key));
 }
 
-export function feed_unsubscribe_raw(feedId, key, subId) {
-  const feed = _feeds.get(feedId);
-  if (!feed) return false;
-  return unsubscribeFeedKeyEntry(feed, canonicalKey(key), subId);
-}
+export const feed_unsubscribe_raw = (feedId, key, subId) => unsubscribeKey(_feeds.get(feedId), canonicalKey(key), subId);
 
 export async function feed_publish_raw(signal, feedId, key, item) {
   const feed = _feeds.get(feedId);
-  if (!feed || feed.closed) return 0;
-  const ck = canonicalKey(key);
-  const entry = feed.keys.get(ck);
-  if (!entry) return 0;
-
-  const subs = Array.from(entry.subscribers.values());
-  let delivered = 0;
-  const pendingSuspend = [];
-
-  for (let i = 0; i < subs.length; i++) {
-    const sub = subs[i];
-    if (!entry.subscribers.has(sub.subId) || sub.ch.closed || isScopeAborted(sub.ch.scope)) {
-      unsubscribeFeedKeyEntry(feed, ck, sub.subId);
-      continue;
-    }
-    const code = trySendChannelObject(sub.ch, item);
-    if (code === CHAN_OK) {
-      delivered++;
-    } else if (code === CHAN_ERR_CLOSED) {
-      unsubscribeFeedKeyEntry(feed, ck, sub.subId);
-    } else if (code === CHAN_ERR_FULL && sub.ch.policy === POLICY_SUSPEND) {
-      pendingSuspend.push(sub);
-    }
-  }
-
-  for (let i = 0; i < pendingSuspend.length; i++) {
-    const sub = pendingSuspend[i];
-    if (!entry.subscribers.has(sub.subId) || sub.ch.closed) continue;
-    try {
-      const code = await sendChannelObjectAsync(signal, sub.ch, item);
-      if (code === CHAN_OK) {
-        delivered++;
-      } else if (code === CHAN_ERR_CLOSED) {
-        unsubscribeFeedKeyEntry(feed, ck, sub.subId);
-      }
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      unsubscribeFeedKeyEntry(feed, ck, sub.subId);
-    }
-  }
-
-  return delivered;
+  const canonical = canonicalKey(key);
+  const entry = feed?.keys.get(canonical);
+  return entry ? fanOut(signal, entry.subscribers, item, (subId) => unsubscribeKey(feed, canonical, subId)) : 0;
 }
 
-export function feed_end_raw(feedId, key) {
-  const feed = _feeds.get(feedId);
-  if (!feed) return;
-  const ck = canonicalKey(key);
-  const entry = feed.keys.get(ck);
-  if (!entry) return;
+export const feed_end_raw = (feedId, key) => endKey(_feeds.get(feedId), canonicalKey(key));
+export const feed_close_raw = (feedId) => closeFeed(_feeds.get(feedId));
 
-  feed.keys.delete(ck);
-  for (const sub of entry.subscribers.values()) {
-    closeChannelObject(sub.ch);
-  }
-  entry.subscribers.clear();
-  stopKeyEntryProducer(feed, entry);
-  bumpSimProgress(feed.scope);
-}
-
-export function feed_subscriber_count_raw(feedId, key) {
-  const feed = _feeds.get(feedId);
-  if (!feed) return 0;
-  const entry = feed.keys.get(canonicalKey(key));
-  return entry ? entry.subscribers.size : 0;
-}
-
-export function feed_active_key_count_raw(feedId) {
-  const feed = _feeds.get(feedId);
-  return feed ? feed.keys.size : 0;
-}
-
-export function feed_producer_start_count_raw(feedId, key) {
-  const feed = _feeds.get(feedId);
-  if (!feed) return 0;
-  return feed.startCounts.get(canonicalKey(key)) ?? 0;
-}
-
-export function feed_producer_stop_count_raw(feedId, key) {
-  const feed = _feeds.get(feedId);
-  if (!feed) return 0;
-  return feed.stopCounts.get(canonicalKey(key)) ?? 0;
-}
-
-export function feed_close_raw(feedId) {
-  const feed = _feeds.get(feedId);
-  closeFeedObject(feed);
-}
+export const feed_subscriber_count_raw = (feedId, key) => _feeds.get(feedId)?.keys.get(canonicalKey(key))?.subscribers.size ?? 0;
+export const feed_active_key_count_raw = (feedId) => _feeds.get(feedId)?.keys.size ?? 0;
+export const feed_producer_start_count_raw = (feedId, key) => _feeds.get(feedId)?.startCounts.get(canonicalKey(key)) ?? 0;
+export const feed_producer_stop_count_raw = (feedId, key) => _feeds.get(feedId)?.stopCounts.get(canonicalKey(key)) ?? 0;
 
 // ---------------------------------------------------------------------------
-// 5. Runtime Diagnostics & Leak Verification Helpers (Tests / Sim)
+// Leak checks
 // ---------------------------------------------------------------------------
 
 export function getStreamRuntimeStats() {
-  let activePubSubSubs = 0;
-  for (const ps of _pubsubs.values()) {
-    activePubSubSubs += ps.subscribers.size;
-  }
-  let activeFeedKeys = 0;
-  let activeFeedSubs = 0;
-  for (const f of _feeds.values()) {
-    activeFeedKeys += f.keys.size;
-    for (const e of f.keys.values()) {
-      activeFeedSubs += e.subscribers.size;
-    }
-  }
+  const sum = (map, count) => [...map.values()].reduce((total, value) => total + count(value), 0);
   return {
     activeChannels: _channels.size,
     activeStreams: _streams.size,
     activePubSubs: _pubsubs.size,
-    activePubSubSubs,
+    activePubSubSubs: sum(_pubsubs, (hub) => hub.subscribers.size),
     activeKeyedFeeds: _feeds.size,
-    activeFeedKeys,
-    activeFeedSubs,
-    blockedSenders: _blockedSenders,
-    blockedReceivers: _blockedReceivers,
-    activeTimers: _activeTimers,
-    activeAbortListeners: _activeAbortListeners,
+    activeFeedKeys: sum(_feeds, (feed) => feed.keys.size),
+    activeFeedSubs: sum(_feeds, (feed) => sum(feed.keys, (entry) => entry.subscribers.size)),
+    blockedSenders: sum(_channels, (ch) => ch.sendWaiters.len),
+    blockedReceivers: sum(_channels, (ch) => ch.recvWaiters.len),
+    activeTimers: _timers.size,
+    activeAbortListeners: _abortListeners.size,
   };
 }

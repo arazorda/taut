@@ -1,0 +1,234 @@
+namespace taut_cache
+
+// JavaScript files that Taut modules bind with `foreign npm "./shim.mjs" as Shim`: finding them, with
+// everything they import, and copying them to the output directory.
+
+pub struct ShimPackageRoot {
+    pub pkg_name: str,
+    pub root_dir: str,
+    pub src_dir: str,
+    pub is_dep: bool,
+    pub mod_rel_paths: Vec<str>,
+    pub mod_contents: Vec<str>,
+}
+
+pub struct FfiShimCopy {
+    pub src_path: str,
+    pub dest_rel: str,
+    pub pkg_root: str,
+}
+
+pub struct FfiShimPlan {
+    pub ok: bool,
+    pub copies: Vec<FfiShimCopy>,
+    pub extra_std_rt_mask: u64,
+    pub diagnostics: Vec<taut_typecheck.DeclDiag>,
+}
+
+fn join_normal(base: str, rel: str) -> str {
+    std.path.normalize(std.path.join(base, rel))
+}
+
+/// Source directory of a package as configured; an empty setting means `src`.
+fn normal_src_dir(src_dir: str) -> str {
+    if src_dir == "" { "src" } else { std.path.normalize(src_dir) }
+}
+
+/// Whether `dest` stays inside the output directory and can be listed in the output stamp.
+fn is_safe_dest(dest: str) -> bool {
+    let b: [u8] = dest
+    for c in b {
+        if c == '\\' || c == 0 || c == ',' || c == '\t' || c == '\n' || c == '\r' { return false }
+    }
+    let escapes = dest.starts_with("/") || dest.split("/").contains("..")
+    if dest == "" || escapes { return false }
+    std.path.normalize(dest) != "."
+}
+
+fn is_file_under(path: str, root: str) -> bool needs { std.sys.Fs } {
+    if !std.path.is_under_in(.Posix, path, root) { return false }
+    let kind = try { std.sys.Fs.stat(path)?.kind } catch { _ => return false }
+    kind != .Dir
+}
+
+/// Relative specifiers of the `foreign npm "./..." as Name` declarations in a `.tt` source.
+fn foreign_npm_specs(src: str) -> Vec<str> {
+    let specs: Vec<str> = []
+    // A module that does not even tokenize has no output that could need a shim.
+    let ts = try { taut_syntax.tokenize(src)? } catch { _ => return specs }
+    for i in 3..ts.tokens.len() {
+        let lit = ts.tokens[i - 1]
+        if ts.tokens[i].kind == .KwAs
+            && lit.kind == .StringLit
+            && ts.tokens[i - 3].kind == .KwForeign
+            && ts.text_of(ts.tokens[i - 2], src) == "npm"
+            && is_relative_spec(ts.strings[lit.aux.to_u64()])
+        {
+            specs.push(ts.strings[lit.aux.to_u64()].clone())
+        }
+    }
+    specs
+}
+
+struct ShimCollector {
+    /// Doubles as the worklist: the imports of every copy are followed in turn.
+    copies: Vec<FfiShimCopy> = [],
+    /// Destination -> source.
+    dests: std.Map<str, str> = std.Map.new(),
+    /// Compiler output files that no shim may replace.
+    module_files: std.Set<str>,
+    rt_mask: u64 = 0,
+    diagnostics: Vec<taut_typecheck.DeclDiag> = [],
+}
+
+fn ShimCollector.reject(mut c: ShimCollector, code: str, file: str, message: str) {
+    c.diagnostics.push(taut_typecheck.DeclDiag.new(code, file, 1, 1, message))
+}
+
+/// Plans copying `src` to `dest`; `origin` is the file that asks for it. All paths are normalized.
+fn ShimCollector.add(mut c: ShimCollector, src: str, dest: str, pkg_root: str, origin: str) {
+    if !is_safe_dest(dest) {
+        c.reject("InvalidForeignShimPath", origin, "Unsafe relative FFI shim destination '${dest}'")
+    } else if dest == "package.json" || dest == "_runtime.mjs" || dest.starts_with("_taut_") || c.module_files.contains(dest) {
+        c.reject("ShimNameCollision", origin, "FFI shim '${dest}' (from '${src}') collides with compiler-owned output file")
+    } else if c.dests.get_view_str(dest) is .Some(existing) {
+        if existing != src {
+            c.reject("ShimNameCollision", origin, "FFI shim destination '${dest}' collides between '${existing}' and '${src}'")
+        }
+    } else {
+        c.dests.insert(dest.clone(), src.clone())
+        c.copies.push(FfiShimCopy { src_path: src.clone(), dest_rel: dest.clone(), pkg_root: pkg_root.clone() })
+    }
+}
+
+/// A dependency may ship host files in `runtime/` that its users import directly.
+fn ShimCollector.add_companions(mut c: ShimCollector, pkg: view ShimPackageRoot) needs { std.sys.Fs } {
+    let root = std.path.normalize(pkg.root_dir)
+    let dir = join_normal(root, "runtime")
+    let names = [e.name.clone() for e in std.sys.Fs.list(dir) ?? [] if e.kind != .Dir && e.name.ends_with(".mjs")]
+    names.sort()
+    for name in names {
+        if name == "_runtime.mjs" || name.starts_with("_taut_") { continue }
+        c.add("${dir}/${name}", name, root, "${pkg.pkg_name}/runtime/${name}")
+    }
+}
+
+/// Resolves `foreign npm "<spec>"` in the module `mod_rel` of `pkg`. `./x` is imported by the internal
+/// half of the module, so it goes to `_internal/x`; `../x` goes next to the public half.
+fn ShimCollector.add_foreign(mut c: ShimCollector, pkg: view ShimPackageRoot, mod_rel: str, spec: str) needs { std.sys.Fs } {
+    let std_unit = rt_unit_of_spec(spec)
+    if std_unit != "" {
+        c.rt_mask = c.rt_mask | rt_bit(std_unit)
+        return
+    }
+    let root = std.path.normalize(pkg.root_dir)
+    let sibling = spec.starts_with("./")
+    let rel = spec[(if sibling { 2 } else { 3 })..].clone()
+    if !is_safe_dest(rel) {
+        c.reject("InvalidForeignShimPath", mod_rel, "Relative foreign npm path '${spec}' escapes package root '${root}' or contains invalid segments")
+        return
+    }
+    let src_rel = mod_rel.strip_prefix("src/") ?? ""
+    let mod_path = if src_rel == "" { join_normal(root, mod_rel) } else { join_normal(join_normal(root, normal_src_dir(pkg.src_dir)), src_rel) }
+    let mod_dir = std.path.parent(mod_path) ?? ""
+    let candidates = [join_normal(join_normal(root, "runtime"), rel), join_normal(mod_dir, spec), join_normal(root, rel)]
+    for path in candidates {
+        if is_file_under(path, root) {
+            c.add(path, if sibling { join_normal("_internal", rel) } else { std.path.normalize(rel) }, root, mod_rel)
+            return
+        }
+    }
+    if !sibling || pkg.is_dep {
+        let checked = "'${candidates[0]}', '${candidates[1]}', '${candidates[2]}'"
+        c.reject("MissingForeignShim", mod_rel, "Declared relative foreign npm shim '${spec}' not found on disk (checked ${checked})")
+    }
+}
+
+/// Adds the declarations next to a copied `.mjs` file and the relative modules it imports.
+fn ShimCollector.follow(mut c: ShimCollector, copy: view FfiShimCopy) needs { std.sys.Fs } {
+    let src = copy.src_path.strip_suffix(".mjs") ?? ""
+    let dest = copy.dest_rel.strip_suffix(".mjs") ?? ""
+    if src == "" || dest == "" { return }
+    if !c.dests.contains_str("${dest}.d.ts") && is_file_under("${src}.d.ts", copy.pkg_root) {
+        c.add("${src}.d.ts", "${dest}.d.ts", copy.pkg_root, copy.src_path)
+    }
+    for spec in relative_js_imports(std.sys.Fs.read_text(copy.src_path) ?? "") {
+        let std_unit = rt_unit_of_spec(spec)
+        if std_unit != "" {
+            c.rt_mask = c.rt_mask | rt_bit(std_unit)
+            continue
+        }
+        let dep = join_normal(std.path.parent(src) ?? "", spec)
+        let dep_dest = join_normal(std.path.parent(dest) ?? "", spec)
+        let inside = std.path.is_under_in(.Posix, dep, copy.pkg_root) && is_safe_dest(dep_dest)
+        if inside && is_file_under(dep, copy.pkg_root) {
+            c.add(dep, dep_dest, copy.pkg_root, copy.src_path)
+        } else if spec.starts_with("./") {
+            let importing = "Relative import '${spec}' in FFI shim '${copy.src_path}'"
+            if inside {
+                c.reject("MissingForeignShim", copy.src_path, "${importing} not found at '${dep}'")
+            } else {
+                c.reject("InvalidForeignShimPath", copy.src_path, "${importing} escapes package root '${copy.pkg_root}'")
+            }
+        }
+    }
+}
+
+/// Plans every shim copy that the modules of `pkg_roots` need next to the outputs of `mod_names`.
+@inline(never)
+pub fn collect_ffi_shim_plan(
+    pkg_roots: view Vec<ShimPackageRoot>,
+    mod_names: view Vec<str>,
+) -> FfiShimPlan needs { std.sys.Fs } {
+    let module_files: std.Set<str> = std.Set.new()
+    for name in mod_names {
+        for suffix in ["mjs", "d.ts", "d.mts", "mjs.map"] { module_files.insert("${name}.${suffix}") }
+    }
+    let c = ShimCollector { module_files }
+    for pkg in pkg_roots {
+        if pkg.is_dep { c.add_companions(pkg) }
+    }
+    for pkg in pkg_roots {
+        for i in 0..pkg.mod_contents.len() {
+            for spec in foreign_npm_specs(pkg.mod_contents[i]) { c.add_foreign(pkg, pkg.mod_rel_paths[i], spec) }
+        }
+    }
+    let next = 0u64
+    while next < c.copies.len() {
+        c.follow(c.copies[next].clone())
+        next = next + 1
+    }
+    c.copies.sort_by { a, b => a.dest_rel.cmp(b.dest_rel) }
+    FfiShimPlan {
+        ok: c.diagnostics.len() == 0,
+        copies: c.copies,
+        extra_std_rt_mask: c.rt_mask,
+        diagnostics: c.diagnostics,
+    }
+}
+
+/// Copies the planned shims to `out_dir` and removes those of the previous build that are gone.
+@inline(never)
+pub fn sync_ffi_shims(
+    out_dir: view str,
+    plan: view FfiShimPlan,
+    link_runtime: bool,
+    linked_fname: view str,
+    mut out_stamp: std.Map<str, str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for copy in plan.copies {
+        let src = std.sys.Fs.read(copy.src_path)?
+        let dest = "${out_dir}/${copy.dest_rel}"
+        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? out_dir)?
+        if link_runtime && copy.dest_rel.ends_with(".mjs") {
+            sync_file(dest, rewrite_module_rt_imports(src, linked_fname, copy.dest_rel.starts_with("_internal/")))?
+        } else {
+            sync_file(dest, src)?
+        }
+    }
+    let current = [copy.dest_rel.clone() for copy in plan.copies]
+    for old in (out_stamp.get_cloned_str("@shims") ?? "").split(",") {
+        if is_safe_dest(old) && !current.contains(old) { remove_unused("${out_dir}/${old}") }
+    }
+    out_stamp.insert("@shims", std.text.join(current, ","))
+}

@@ -39,206 +39,105 @@ pub struct OpaqueRuntime {
     pub invariants: Vec<CoreId>,
 }
 
-pub struct PrefixSumEntry {
-    pub arr_id: u32,
-    pub lam_key: u64,
-    pub sums: Vec<ValId>,
+pub struct PrefixSumEntry { pub arr_id: u32, pub lam_key: u64, pub sums: Vec<ValId> }
+
+priv fn to_contract_ids(mut vp: ValPool, r: ValRange, mut memo: std.Map<u32, u32>) -> Option<Vec<ValId>> {
+    let changed: bool = false
+    let ns: Vec<ValId> = Vec.with_capacity(r.len.to_u64())
+    for i in 0..r.len {
+        let ei = vp.id_at(r, i)
+        let ni = to_contract_val(mut vp, ei, mut memo)
+        if ni.raw != ei.raw { changed = true }
+        ns.push(ni)
+    }
+    if changed { .Some(ns) } else { .None }
+}
+
+priv fn to_contract_fields(mut vp: ValPool, r: ValRange, mut memo: std.Map<u32, u32>) -> Option<(Vec<str>, Vec<ValId>)> {
+    let changed: bool = false
+    let names: Vec<str> = Vec.with_capacity(r.len.to_u64())
+    let vals: Vec<ValId> = Vec.with_capacity(r.len.to_u64())
+    for i in 0..r.len {
+        let fname: str = vp.fields[(r.start + i).to_u64()].name.clone()
+        let fval: ValId = vp.fields[(r.start + i).to_u64()].val
+        let nv = to_contract_val(mut vp, fval, mut memo)
+        if nv.raw != fval.raw { changed = true }
+        names.push(fname); vals.push(nv)
+    }
+    if changed { .Some((names, vals)) } else { .None }
 }
 
 /// Promotes a value into unbounded contract form (`MathInt` / `MathDecimal`), preserving
 /// nominal wrappers and containers with DAG memoization.
-pub fn to_contract_val(
-    mut vp: ValPool,
-    id: ValId,
-    mut memo: std.Map<u32, u32>,
-) -> ValId {
-    match memo.get_view(id.raw) {
-        .Some(v) => return ValId { raw: v },
-        .None => {},
-    }
+pub fn to_contract_val(mut vp: ValPool, id: ValId, mut memo: std.Map<u32, u32>) -> ValId {
+    if memo.get_view(id.raw) is .Some(v) { return ValId { raw: v } }
     let kind: Value = vp.vals[id.raw.to_u64()].clone()
     let out: ValId = match kind {
-        Value.MathInt { .. } => id,
-        Value.MathDecimal { .. } => id,
-        Value.Unit => id,
-        Value.Bool { .. } => id,
-        Value.Text { .. } => id,
-        Value.Float64 { .. } => id,
-        Value.FiniteFloat { .. } => id,
-        Value.Wrap32 { .. } => id,
-        Value.RoundingMode { .. } => id,
-        Value.Closure { .. } => id,
-        Value.ArrayBuilder { .. } => id,
-        Value.Secret { .. } => id,
-        Value.Int53 { val } => vp.mk_math_int(taut_base.BigInt.from_i64(val)),
-        Value.Int32 { val } => vp.mk_math_int(taut_base.BigInt.from_i64(val)),
+        Value.Int53 { val } | Value.Int32 { val } => vp.mk_math_int(taut_base.BigInt.from_i64(val)),
         Value.BigInt { val } => vp.mk_math_int(val.clone_val()),
         Value.Dec53 { coeff, scale } => vp.mk_math_dec(taut_base.BigInt.from_i64(coeff), scale),
         Value.DecBig { coeff, scale } => vp.mk_math_dec(coeff.clone_val(), scale),
         Value.Domain { def_name, def_id, inner } => {
             let ci = to_contract_val(mut vp, inner, mut memo)
             if ci.raw == inner.raw { id } else { vp.mk_domain(def_name, def_id, ci) }
-        },
+        }
         Value.Opaque { def_name, def_id, inner } => {
             let ci = to_contract_val(mut vp, inner, mut memo)
             if ci.raw == inner.raw { id } else { vp.mk_opaque(def_name, def_id, ci) }
+        }
+        Value.Tuple { elems } => match to_contract_ids(mut vp, elems, mut memo) {
+            .Some(ns) => vp.mk_tuple(ns.view_of()), .None => id,
         },
-        Value.Tuple { elems } => {
-            let changed: bool = false
-            let ns: Vec<ValId> = Vec.with_capacity(elems.len.to_u64())
-            let i: u32 = 0u32
-            while i < elems.len {
-                let ei = vp.id_at(elems, i)
-                let ni = to_contract_val(mut vp, ei, mut memo)
-                if ni.raw != ei.raw { changed = true }
-                ns.push(ni)
-                i = i + 1u32
-            }
-            if changed { vp.mk_tuple(ns.view_of()) } else { id }
+        Value.Array { elems } => match to_contract_ids(mut vp, elems, mut memo) {
+            .Some(ns) => vp.mk_array(ns.view_of()), .None => id,
         },
-        Value.Array { elems } => {
-            let changed: bool = false
-            let ns: Vec<ValId> = Vec.with_capacity(elems.len.to_u64())
-            let i: u32 = 0u32
-            while i < elems.len {
-                let ei = vp.id_at(elems, i)
-                let ni = to_contract_val(mut vp, ei, mut memo)
-                if ni.raw != ei.raw { changed = true }
-                ns.push(ni)
-                i = i + 1u32
-            }
-            if changed { vp.mk_array(ns.view_of()) } else { id }
+        Value.Record { fields } => match to_contract_fields(mut vp, fields, mut memo) {
+            .Some((ns, vs)) => vp.mk_record(ns.view_of(), vs.view_of()), .None => id,
         },
-        Value.Record { fields } => {
-            let changed: bool = false
-            let names: Vec<str> = Vec.with_capacity(fields.len.to_u64())
-            let vals: Vec<ValId> = Vec.with_capacity(fields.len.to_u64())
-            let i: u32 = 0u32
-            while i < fields.len {
-                let f: view ValField = vp.fields[(fields.start + i).to_u64()]
-                let fname: str = f.name.clone()
-                let fval: ValId = f.val
-                let nv = to_contract_val(mut vp, fval, mut memo)
-                if nv.raw != fval.raw { changed = true }
-                names.push(fname)
-                vals.push(nv)
-                i = i + 1u32
-            }
-            if changed { vp.mk_record(names.view_of(), vals.view_of()) } else { id }
+        Value.Struct { def_name, def_id, fields } => match to_contract_fields(mut vp, fields, mut memo) {
+            .Some((ns, vs)) => vp.mk_struct(def_name, def_id, ns.view_of(), vs.view_of()), .None => id,
         },
-        Value.Struct { def_name, def_id, fields } => {
-            let changed: bool = false
-            let names: Vec<str> = Vec.with_capacity(fields.len.to_u64())
-            let vals: Vec<ValId> = Vec.with_capacity(fields.len.to_u64())
-            let i: u32 = 0u32
-            while i < fields.len {
-                let f: view ValField = vp.fields[(fields.start + i).to_u64()]
-                let fname: str = f.name.clone()
-                let fval: ValId = f.val
-                let nv = to_contract_val(mut vp, fval, mut memo)
-                if nv.raw != fval.raw { changed = true }
-                names.push(fname)
-                vals.push(nv)
-                i = i + 1u32
-            }
-            if changed { vp.mk_struct(def_name, def_id, names.view_of(), vals.view_of()) } else { id }
+        Value.Variant { owner_name, owner_id, tag, payload } => match payload {
+            VariantPayload.Nullary => id,
+            VariantPayload.Tuple { args } => match to_contract_ids(mut vp, args, mut memo) {
+                .Some(ns) => vp.mk_variant_tuple(owner_name, owner_id, tag, ns.view_of()), .None => id,
+            },
+            VariantPayload.Record { fields } => match to_contract_fields(mut vp, fields, mut memo) {
+                .Some((ns, vs)) => vp.mk_variant_record(owner_name, owner_id, tag, ns.view_of(), vs.view_of()), .None => id,
+            },
         },
-        Value.Variant { owner_name, owner_id, tag, payload } => {
-            match payload {
-                VariantPayload.Nullary => id,
-                VariantPayload.Tuple { args } => {
-                    let changed: bool = false
-                    let ns: Vec<ValId> = Vec.with_capacity(args.len.to_u64())
-                    let i: u32 = 0u32
-                    while i < args.len {
-                        let ei = vp.id_at(args, i)
-                        let ni = to_contract_val(mut vp, ei, mut memo)
-                        if ni.raw != ei.raw { changed = true }
-                        ns.push(ni)
-                        i = i + 1u32
-                    }
-                    if changed { vp.mk_variant_tuple(owner_name, owner_id, tag, ns.view_of()) } else { id }
-                },
-                VariantPayload.Record { fields } => {
-                    let changed: bool = false
-                    let names: Vec<str> = Vec.with_capacity(fields.len.to_u64())
-                    let vals: Vec<ValId> = Vec.with_capacity(fields.len.to_u64())
-                    let i: u32 = 0u32
-                    while i < fields.len {
-                        let f: view ValField = vp.fields[(fields.start + i).to_u64()]
-                        let fname: str = f.name.clone()
-                        let fval: ValId = f.val
-                        let nv = to_contract_val(mut vp, fval, mut memo)
-                        if nv.raw != fval.raw { changed = true }
-                        names.push(fname)
-                        vals.push(nv)
-                        i = i + 1u32
-                    }
-                    if changed { vp.mk_variant_record(owner_name, owner_id, tag, names.view_of(), vals.view_of()) } else { id }
-                },
-            }
-        },
+        _ => id,
     }
     memo.insert(id.raw, out.raw)
     out
 }
 
 /// Checks a domain's numeric range bounds `min_big <= val <= max_big`.
-pub fn check_domain_bounds(
-    vp: ValPool,
-    dom: DomainRuntime,
-    inner_id: ValId,
-) fails { InterpTrap } {
-    if dom.has_scale {
-        let (coeff, sc) = match val_as_math_dec(vp, inner_id) {
-            .Some(pair) => pair,
-            .None => fail InterpTrap.new(TrapKind.DomainBounds, "Expected decimal value for domain '${dom.name}'"),
-        }
+pub fn check_domain_bounds(vp: ValPool, dom: DomainRuntime, inner_id: ValId) fails { InterpTrap } {
+    let mag: taut_base.BigInt = if dom.has_scale {
+        let (coeff, sc) = val_as_math_dec(vp, inner_id)
+            ?? fail InterpTrap.new(TrapKind.DomainBounds, "Expected decimal value for domain '${dom.name}'")
         if sc != dom.scale {
             fail InterpTrap.new(TrapKind.ScaleMismatch, "Domain '${dom.name}' expects scale ${dom.scale}, got ${sc}")
         }
-        if coeff.cmp(dom.min_big) < 0i32 || coeff.cmp(dom.max_big) > 0i32 {
-            fail InterpTrap.new(TrapKind.DomainBounds, "Value out of range for domain '${dom.name}'")
-        }
+        coeff
     } else {
-        let iv = match val_as_math_int(vp, inner_id) {
-            .Some(b) => b,
-            .None => fail InterpTrap.new(TrapKind.DomainBounds, "Expected integer value for domain '${dom.name}'"),
-        }
-        if iv.cmp(dom.min_big) < 0i32 || iv.cmp(dom.max_big) > 0i32 {
-            fail InterpTrap.new(TrapKind.DomainBounds, "Value out of range for domain '${dom.name}'")
-        }
+        val_as_math_int(vp, inner_id)
+            ?? fail InterpTrap.new(TrapKind.DomainBounds, "Expected integer value for domain '${dom.name}'")
     }
-}
-
-/// Looks up a cached prefix sum for `(arr_id, lam_key)`, if previously computed.
-pub fn find_prefix_cache(cache: Vec<PrefixSumEntry>, arr_id: u32, lam_key: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < cache.len() {
-        if cache[i].arr_id == arr_id && cache[i].lam_key == lam_key {
-            return .Some(i)
-        }
-        i = i + 1u64
+    if mag.cmp(dom.min_big) < 0i32 || mag.cmp(dom.max_big) > 0i32 {
+        fail InterpTrap.new(TrapKind.DomainBounds, "Value out of range for domain '${dom.name}'")
     }
-    .None
 }
 
 /// Unwraps a `Domain` value to its underlying runtime scalar (for arithmetic / builtins).
 pub fn unwrap_domain(vp: ValPool, id: ValId) -> ValId {
     let cur: ValId = id
-    while true {
-        match vp.vals[cur.raw.to_u64()] {
-            Value.Domain { inner, .. } => { cur = inner },
-            _ => return cur,
-        }
-    }
+    while vp.vals[cur.raw.to_u64()] is Value.Domain { inner, .. } { cur = inner }
     cur
 }
 
 /// Unwraps an `Opaque` value to its underlying runtime representation (defining module only).
 pub fn unwrap_opaque(vp: ValPool, id: ValId) -> ValId {
-    match vp.vals[id.raw.to_u64()] {
-        Value.Opaque { inner, .. } => inner,
-        _ => id,
-    }
+    match vp.vals[id.raw.to_u64()] { Value.Opaque { inner, .. } => inner, _ => id }
 }

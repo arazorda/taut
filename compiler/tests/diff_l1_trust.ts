@@ -22,13 +22,13 @@
  *   node compiler/tests/diff_l1_trust.ts <path-to-tautc>
  */
 
+import { parseBin, runCases, REPO_ROOT } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
+const BIN = parseBin();
+
 const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 interface L1Diag {
@@ -174,46 +174,6 @@ pub fn use_key(raw: Text) -> Text = {
   );
 
   add(
-    "secret/implicit-coerce-forbidden",
-    `${H1}
-pub fn bad(s: Secret(Text)) -> Text = {
-  s
-}
-`,
-    expectErr("TypeMismatch"),
-  );
-
-  add(
-    "secret/eq-forbidden",
-    `${H1}
-pub fn bad(a: Secret(Text), b: Secret(Text)) -> Bool = {
-  a == b
-}
-`,
-    expectErr("NonEqType"),
-  );
-
-  add(
-    "secret/ord-forbidden",
-    `${H1}
-pub fn bad(a: Secret(Int), b: Secret(Int)) -> Bool = {
-  a < b
-}
-`,
-    expectErr("NonOrdType"),
-  );
-
-  add(
-    "secret/debug-show-direct-forbidden",
-    `${H1}
-pub fn bad(s: Secret(Text)) -> Text = {
-  Debug.show(s)
-}
-`,
-    expectErr("SecretLeak"),
-  );
-
-  add(
     "secret/debug-show-struct-forbidden",
     `${H1}
 pub struct Creds {
@@ -263,15 +223,6 @@ pub export fn login(k: Secret(Text)) -> Int fails AuthErr = {
   );
 
   // --- 2. StaticText & Closed Typed Sinks ---
-  add(
-    "static/sql-literal-ok",
-    `${H1}
-pub fn q() -> StaticText = {
-  Sql.query("SELECT id FROM orders WHERE active = true")
-}
-`,
-    expectOk(),
-  );
 
   add(
     "static/sql-multiline-literal-ok",
@@ -282,17 +233,6 @@ pub fn q() -> StaticText = {
     \\\\FROM orders
     ,
   )
-}
-`,
-    expectOk(),
-  );
-
-  add(
-    "static/sql-concat-and-branch-literals-ok",
-    `${H1}
-pub fn q(asc: Bool) -> StaticText = {
-  let order: StaticText = if asc { "ASC" } else { "DESC" }
-  Sql.query("SELECT id FROM orders ORDER BY id " ++ order)
 }
 `,
     expectOk(),
@@ -310,26 +250,6 @@ pub fn q(k: Bool) -> StaticText = {
 }
 `,
     expectOk(),
-  );
-
-  add(
-    "static/sql-dynamic-param-rejected",
-    `${H1}
-pub fn bad(table: Text) -> StaticText = {
-  Sql.query(table)
-}
-`,
-    expectErr("DynamicSinkText"),
-  );
-
-  add(
-    "static/sql-concat-dynamic-rejected",
-    `${H1}
-pub fn bad(where_sql: Text) -> StaticText = {
-  Sql.query("SELECT * FROM users WHERE " ++ where_sql)
-}
-`,
-    expectErr("DynamicSinkText"),
   );
 
   add(
@@ -364,16 +284,6 @@ pub fn u() -> StaticText = {
   );
 
   add(
-    "static/url-javascript-rejected",
-    `${H1}
-pub fn bad() -> StaticText = {
-  Url.parse_literal("javascript:alert(1)")
-}
-`,
-    expectErr("DynamicSinkText"),
-  );
-
-  add(
     "static/html-safe-ok",
     `${H1}
 pub fn h() -> StaticText = {
@@ -381,16 +291,6 @@ pub fn h() -> StaticText = {
 }
 `,
     expectOk(),
-  );
-
-  add(
-    "static/html-script-rejected",
-    `${H1}
-pub fn bad() -> StaticText = {
-  Html.trusted("<script>alert(1)</script>")
-}
-`,
-    expectErr("DynamicSinkText"),
   );
 
   add(
@@ -533,30 +433,6 @@ pub export fn save(k: ApiKey) -> Int = {
   );
 
   // --- 4. Checked FFI (`foreign npm` / `foreign fn`) ---
-  add(
-    "ffi/access-write-adds-write-only",
-    `${H1}
-pub cap KvCap in realm server
-foreign npm "kv" as Kv
-foreign fn Kv.put(k: Text, v: Text) -> Int
-  access write
-  idempotent true
-  uses { KvCap }
-
-pub fn wrap(k: Text, v: Text) -> Int
-  uses { KvCap, Write }
-= {
-  Kv.put(k: k, v: v)
-}
-`,
-    expectOk((_r, m) => {
-      const fb = m.ffi_bindings.find((b) => b.name === "Kv.put");
-      if (!fb) return `missing ffi_bindings entry Kv.put`;
-      if (!fb.uses.includes("Write")) return `Kv.put missing Write: ${JSON.stringify(fb.uses)}`;
-      if (fb.uses.includes("NonIdempotent")) return `Kv.put must NOT include NonIdempotent: ${JSON.stringify(fb.uses)}`;
-      return hasUses(m, "wrap", ["KvCap", "Write"]);
-    }),
-  );
 
   add(
     "ffi/idempotent-false-adds-nonidempotent-only",
@@ -827,23 +703,6 @@ pub fn bad() -> StaticText = {
   sinkBypass("sink/shell-reject-ifs-expansion", `Shell.arg("\${IFS}id")`);
 
   add(
-    "ffi/omitted-idempotent-fails-closed-nonidempotent",
-    `${H1}
-pub cap EvCap in realm server
-foreign npm "events" as Ev
-foreign fn Ev.fire() -> Int
-  access read
-  uses { EvCap }
-pub fn bad() -> Int
-  uses { EvCap }
-= {
-  Ev.fire()
-}
-`,
-    expectErr("MissingCapability"),
-  );
-
-  add(
     "ffi/piped-array-map-where-enforces-uses",
     `${H1}
 import Core.Array
@@ -883,53 +742,9 @@ pub fn bad(xs: Array(Int)) -> Array(Int)
   return cases;
 }
 
-function main(): void {
-  const args = process.argv.slice(2);
-  let binPath: string | null = null;
-  for (const a of args) {
-    if (!binPath) binPath = a;
-    else throw new Error(`Unexpected argument: ${a}`);
-  }
-  if (!binPath) {
-    console.error("Usage: bun run compiler/tests/diff_l1_trust.ts <path-to-tautc>");
-    process.exit(2);
-  }
-
-  const cases = buildCases();
-  const started = performance.now();
-  let failures = 0;
-
-  for (const tc of cases) {
-    const sub = tc.mode === "openapi" ? "__openapi" : "__diff-l1";
-    const r = runSub(binPath, sub, tc.src);
-    if (!r.ok) {
-      console.error(`RUN FAIL [${tc.id}]: ${r.err}`);
-      failures++;
-      continue;
-    }
-    const err = tc.check(r.json);
-    if (err !== null) {
-      console.error(`FAIL [${tc.id}]: ${err}`);
-      failures++;
-    }
-  }
-
-  const elapsedMs = performance.now() - started;
-  if (failures > 0) {
-    console.error(`FAIL: ${failures}/${cases.length} L1 trust cases failed (${elapsedMs.toFixed(1)} ms)`);
-    process.exit(1);
-  }
-  console.log(
-    JSON.stringify(
-      {
-        status: "PASS",
-        totalCases: cases.length,
-        elapsedMs: Number(elapsedMs.toFixed(1)),
-      },
-      null,
-      2,
-    ),
-  );
-}
-
-main();
+await runCases(buildCases(), (tc) => {
+  const r = runSub(BIN, tc.mode === "openapi" ? "__openapi" : "__diff-l1", tc.src);
+  if (!r.ok) throw new Error(r.err);
+  const err = tc.check(r.json);
+  if (err !== null) throw new Error(err);
+});

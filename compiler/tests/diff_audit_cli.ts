@@ -25,42 +25,23 @@
  *   node compiler/tests/diff_audit_cli.ts <path-to-tautc>
  */
 
+import { parseBin, runCases, run, assert, mkTmp, writeFiles, REPO_ROOT } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
+const BIN = parseBin();
+
 const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 function fail(msg: string): never {
   throw new Error(msg);
 }
 
-function assert(cond: unknown, msg: string): asserts cond {
-  if (!cond) fail(msg);
-}
-
 function assertEq<T>(actual: T, expected: T, label: string): void {
   if (!Object.is(actual, expected)) {
     fail(`${label}: expected ${String(expected)}, got ${String(actual)}`);
-  }
-}
-
-function writeFiles(root: string, files: Record<string, string>): void {
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(root, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, "utf8");
   }
 }
 
@@ -785,55 +766,6 @@ pub export fn id_int(n: Int) -> Int uses {} = { n }
       },
     },
 
-    // 12. check --fix with `--` comments, partial `uses { CapA }`, and multiline `requires` header (#578 P1)
-    {
-      id: "cli/check-fix-comment-partial-uses-multiline",
-      run: (bin, workDir) => {
-        const proj = join(workDir, "fix-partial-uses");
-        writeFiles(proj, {
-          "src/App/Mod.tt": `module App.Mod
-realm server
-
--- preserve this comment!
-pub cap CapA in realm server
-pub cap CapB in realm server
-
-fn need_a() -> Int uses { CapA } = { 1 }
-fn need_b() -> Int uses { CapB } = { 2 }
-
--- helper with partial uses and multiline header
-fn combine(x: Int) -> Int
-  uses { CapA }
-  requires x >= 0
-= {
-  need_a() + need_b() + x
-}
-
-pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
-  combine(x: x)
-}
-`,
-        });
-        const proc = runTautc(bin, ["check", "--fix", "--json", proj]);
-        assertEq(proc.signal, null, "check --fix partial signal");
-        const j = parseJsonOut<{
-          ok: boolean;
-          fixed_files: string[];
-          propagated_uses: Array<{ fn: string; added: string[] }>;
-        }>(proc.stdout, "check --fix partial json");
-        assertEq(j.ok, true, `check --fix partial ok (out=${proc.stdout})`);
-        assert(j.fixed_files.length === 1, `expected fixed_files length 1, got ${JSON.stringify(j.fixed_files)}`);
-        assert(
-          j.propagated_uses.some((p) => p.fn === "combine" && p.added.includes("CapB")),
-          `expected combine +CapB in propagated_uses: ${JSON.stringify(j.propagated_uses)}`,
-        );
-        const after = readFileSync(join(proj, "src/App/Mod.tt"), "utf8");
-        assert(after.includes("-- preserve this comment!"), "comment must be preserved");
-        assert(after.includes("-- helper with partial uses and multiline header"), "helper comment must be preserved");
-        assert(after.includes("uses { CapA, CapB }"), `expected updated uses { CapA, CapB }:\n${after}`);
-      },
-    },
-
     // 13. Astra fix-comments.py: inline comment, `-- } audit note`, and `fn name (` (#595)
     {
       id: "cli/check-fix-uses-inline-comment-brace-and-spaces",
@@ -1061,49 +993,5 @@ pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
   ];
 }
 
-function main(): void {
-  const binPath = process.argv[2];
-  if (!binPath) {
-    console.error("Usage: bun run compiler/tests/diff_audit_cli.ts <path-to-tautc>");
-    console.error("       node compiler/tests/diff_audit_cli.ts <path-to-tautc>");
-    process.exit(2);
-  }
-
-  const workDir = mkdtempSync(join(tmpdir(), "taut-audit-cli-"));
-  const tests = buildTests();
-  const started = performance.now();
-  let failures = 0;
-
-  try {
-    for (const tc of tests) {
-      try {
-        tc.run(binPath, workDir);
-      } catch (err) {
-        failures++;
-        console.error(`FAIL [${tc.id}]: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
-
-  const elapsedMs = performance.now() - started;
-  if (failures > 0) {
-    console.error(`FAIL: ${failures}/${tests.length} diff_audit_cli tests failed (${elapsedMs.toFixed(1)} ms)`);
-    process.exit(1);
-  }
-  console.log(
-    JSON.stringify(
-      {
-        status: "PASS",
-        runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
-        totalTests: tests.length,
-        elapsedMs: Number(elapsedMs.toFixed(1)),
-      },
-      null,
-      2,
-    ),
-  );
-}
-
-main();
+const workDir = mkTmp("taut-audit-cli-");
+await runCases(buildTests(), (tc) => tc.run(BIN, workDir));

@@ -22,27 +22,17 @@
  *   §6 Automated V8 `--trace-deopt` audit (when running under Node)
  */
 
-import { countTestZ3 } from "./helpers/process_leaks.ts";
+import { assert, check, mkTmp, TESTS_DIR, writeProjFile } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { lockContracts } from "./rulesV1.ts";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(THIS_DIR, "cores");
+const CORES_DIR = resolve(TESTS_DIR, "cores");
 const CHECKOUT_MACHINE_PATH = resolve(
-  THIS_DIR,
+  TESTS_DIR,
   "phase3b_cores/checkout_ui/src/Checkout/Machine.tt",
 );
 
@@ -78,10 +68,6 @@ type InterpOutcome =
   | { status: "fail"; error: TaggedVal }
   | { status: "trap"; kind: string; message?: string };
 
-function assert(cond: unknown, msg: string): asserts cond {
-  if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
-}
-
 function parseCli(): { bin: string; runtimeFlag: "bun" | "node" } {
   const args = process.argv.slice(2);
   let bin = process.env.TAUTC_BIN ?? "";
@@ -103,7 +89,7 @@ function parseCli(): { bin: string; runtimeFlag: "bun" | "node" } {
     }
   }
   if (!bin) {
-    const candidate = resolve(THIS_DIR, "../tautc");
+    const candidate = resolve(TESTS_DIR, "../tautc");
     if (existsSync(candidate)) bin = candidate;
   }
   if (!bin || !existsSync(bin)) {
@@ -127,12 +113,6 @@ function runBin(bin: string, args: string[], input?: string, cwd?: string): CmdR
     stdout: r.stdout ?? "",
     stderr: r.stderr ?? "",
   };
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const p = join(root, rel);
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, content, "utf8");
 }
 
 function sliceFnBody(src: string, fnHeader: string): string {
@@ -388,38 +368,22 @@ const throwingProxy = new Proxy(
   },
 );
 
-async function runSuite(): Promise<void> {
-  const { bin, runtimeFlag } = parseCli();
-  const tempDirs: string[] = [];
-  const mkTmp = (prefix: string): string => {
-    const d = mkdtempSync(join(tmpdir(), prefix));
-    tempDirs.push(d);
-    return d;
-  };
-  let importNonce = 0;
-  const importFresh = async (filePath: string): Promise<Record<string, any>> => {
-    importNonce++;
-    return (await import(`${pathToFileURL(filePath).href}?n=${importNonce}`)) as Record<string, any>;
-  };
+const { bin, runtimeFlag } = parseCli();
+let importNonce = 0;
+const importFresh = async (filePath: string): Promise<Record<string, any>> => {
+  importNonce++;
+  return (await import(`${pathToFileURL(filePath).href}?n=${importNonce}`)) as Record<string, any>;
+};
 
-  let checks = 0;
-  const check = (cond: unknown, msg: string): void => {
-    assert(cond, msg);
-    checks++;
-  };
+const ledgerSrc = readFileSync(join(CORES_DIR, "ledger.tt"), "utf8");
+const inventorySrc = readFileSync(join(CORES_DIR, "inventory.tt"), "utf8");
+const invoiceSrc = readFileSync(join(CORES_DIR, "invoice.tt"), "utf8");
+const checkoutMachineSrc = readFileSync(CHECKOUT_MACHINE_PATH, "utf8");
 
-  const ledgerSrc = readFileSync(join(CORES_DIR, "ledger.tt"), "utf8");
-  const inventorySrc = readFileSync(join(CORES_DIR, "inventory.tt"), "utf8");
-  const invoiceSrc = readFileSync(join(CORES_DIR, "invoice.tt"), "utf8");
-  const checkoutMachineSrc = readFileSync(CHECKOUT_MACHINE_PATH, "utf8");
-
-  try {
-    // =========================================================================
-    // §1 CLI & Flag Safety
-    // =========================================================================
-    {
-      const tmp = mkTmp("taut_p4_s1_");
-      const simpleSrc = `module FlagSafety
+// §1 CLI & Flag Safety
+{
+  const tmp = mkTmp("taut_p4_s1_");
+  const simpleSrc = `module FlagSafety
 realm shared
 
 import Core.Array
@@ -430,16 +394,16 @@ pub export fn proved_add(a: Int, b: Int) -> Int
   requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
 = a + b
 `;
-      // 1a. No flag removes proved checks
-      const badStdin = runBin(bin, ["build", "--js", "--erase-proved-checks", "--stdin", "--out", join(tmp, "bad1")], simpleSrc);
-      check(badStdin.status === 2, `--erase-proved-checks --stdin expected exit 2, got ${badStdin.status}`);
-      const badProj = join(tmp, "badproj");
-      writeProjFile(badProj, "src/FlagSafety.tt", simpleSrc);
-      const badProjRes = runBin(bin, ["build", "--js", "--verified", "--erase-proved-checks", badProj, "--out", join(tmp, "bad2")]);
-      check(badProjRes.status === 2, `--verified --erase-proved-checks <proj> expected exit 2, got ${badProjRes.status}`);
+  // 1a. No flag removes proved checks
+  const badStdin = runBin(bin, ["build", "--js", "--erase-proved-checks", "--stdin", "--out", join(tmp, "bad1")], simpleSrc);
+  check(badStdin.status === 2, `--erase-proved-checks --stdin expected exit 2, got ${badStdin.status}`);
+  const badProj = join(tmp, "badproj");
+  writeProjFile(badProj, "src/FlagSafety.tt", simpleSrc);
+  const badProjRes = runBin(bin, ["build", "--js", "--verified", "--erase-proved-checks", badProj, "--out", join(tmp, "bad2")]);
+  check(badProjRes.status === 2, `--verified --erase-proved-checks <proj> expected exit 2, got ${badProjRes.status}`);
 
-      // 1b. --opt keeps every check
-      const optSrc = `module OptOnlySafe
+  // 1b. --opt keeps every check
+  const optSrc = `module OptOnlySafe
 realm shared
 
 import Core.Array
@@ -461,43 +425,43 @@ pub export fn tail_sum(n: Int, acc: Int) -> Int
   decreases n
 = if n <= 0 { acc } else { tail_sum(n: n - 1, acc: acc + n) }
 `;
-      const optOut = join(tmp, "opt_only");
-      const optRes = runBin(bin, ["build", "--js", "--opt", "--stdin", "--out", optOut], optSrc);
-      check(optRes.status === 0, `build --js --opt failed: ${optRes.stderr}\n${optRes.stdout}`);
-      const optInt = readFileSync(join(optOut, "_internal/OptOnlySafe.mjs"), "utf8");
-      checkGuardsKept(check, optInt, "--opt");
-      check(optInt.includes("_i53Add("), `--opt must keep checked _i53Add(`);
-      check(optInt.includes("while (true)"), `--opt should still enable TCO while (true)`);
-      check(optInt.includes("/* taut-fused */"), `--opt should still enable certified loop fusion`);
+  const optOut = join(tmp, "opt_only");
+  const optRes = runBin(bin, ["build", "--js", "--opt", "--stdin", "--out", optOut], optSrc);
+  check(optRes.status === 0, `build --js --opt failed: ${optRes.stderr}\n${optRes.stdout}`);
+  const optInt = readFileSync(join(optOut, "_internal/OptOnlySafe.mjs"), "utf8");
+  checkGuardsKept(check, optInt, "--opt");
+  check(optInt.includes("_i53Add("), `--opt must keep checked _i53Add(`);
+  check(optInt.includes("while (true)"), `--opt should still enable TCO while (true)`);
+  check(optInt.includes("/* taut-fused */"), `--opt should still enable certified loop fusion`);
 
-      // 1c. `--verified --opt` keeps every check too, in proved and unproved functions alike
-      const mixProj = join(tmp, "mixproj");
-      writeProjFile(
-        mixProj,
-        "src/Trust/L0Util.tt",
-        `module Trust.L0Util
+  // 1c. `--verified --opt` keeps every check too, in proved and unproved functions alike
+  const mixProj = join(tmp, "mixproj");
+  writeProjFile(
+    mixProj,
+    "src/Trust/L0Util.tt",
+    `module Trust.L0Util
 realm shared
 
 pub fn l0_bump(x: Int) -> Int
   requires x >= 0 && x <= 1000
 = x + 1
 `,
-      );
-      writeProjFile(
-        mixProj,
-        "src/Trust/L1Util.tt",
-        `module Trust.L1Util
+  );
+  writeProjFile(
+    mixProj,
+    "src/Trust/L1Util.tt",
+    `module Trust.L1Util
 realm shared
 
 pub fn l1_bump(x: Int) -> Int
   requires x >= 0 && x <= 1000
 = x + 2
 `,
-      );
-      writeProjFile(
-        mixProj,
-        "src/Trust/Mixed.tt",
-        `module Trust.Mixed
+  );
+  writeProjFile(
+    mixProj,
+    "src/Trust/Mixed.tt",
+    `module Trust.Mixed
 realm shared
 
 import Trust.L1Util
@@ -521,11 +485,11 @@ pub view sample_view(a: SmallInt) -> View(Msg) content { Flow } = {
   div() { "ok" }
 }
 `,
-      );
-      writeProjFile(
-        mixProj,
-        "src/Trust/Mach.tt",
-        `module Trust.Mach
+  );
+  writeProjFile(
+    mixProj,
+    "src/Trust/Mach.tt",
+    `module Trust.Mach
 realm shared
 
 pub type St = | Idle | Done
@@ -543,110 +507,107 @@ pub export machine Flow {
   update: update,
 }
 `,
-      );
-      const mixOut = join(tmp, "mix_out");
-      lockContracts(bin, mixProj);
-      const mixRes = runBin(bin, ["build", "--js", "--verified", "--opt", mixProj, "--out", mixOut]);
-      check(mixRes.status === 0, `mixed --verified --opt failed: ${mixRes.stderr}\n${mixRes.stdout}`);
-      const mixInt = readFileSync(join(mixOut, "_internal/Trust.Mixed.mjs"), "utf8");
-      const mixPub = readFileSync(join(mixOut, "Trust.Mixed.mjs"), "utf8");
-      checkGuardsKept(check, mixInt, "Trust.Mixed");
-      const pureBody = sliceFnBody(mixInt, "function _fn$$Trust$Mixed$$pure_proved$$raw");
-      check(pureBody.includes("_i53Add("), `pure_proved must keep _i53Add(, although its sum is proved in range`);
-      for (const util of ["L0Util", "L1Util"]) {
-        const utilInt = readFileSync(join(mixOut, `_internal/Trust.${util}.mjs`), "utf8");
-        checkGuardsKept(check, utilInt, `Trust.${util}`);
-        check(utilInt.includes("_i53Add("), `Trust.${util} must keep _i53Add(`);
-      }
+  );
+  const mixOut = join(tmp, "mix_out");
+  lockContracts(bin, mixProj);
+  const mixRes = runBin(bin, ["build", "--js", "--verified", "--opt", mixProj, "--out", mixOut]);
+  check(mixRes.status === 0, `mixed --verified --opt failed: ${mixRes.stderr}\n${mixRes.stdout}`);
+  const mixInt = readFileSync(join(mixOut, "_internal/Trust.Mixed.mjs"), "utf8");
+  const mixPub = readFileSync(join(mixOut, "Trust.Mixed.mjs"), "utf8");
+  checkGuardsKept(check, mixInt, "Trust.Mixed");
+  const pureBody = sliceFnBody(mixInt, "function _fn$$Trust$Mixed$$pure_proved$$raw");
+  check(pureBody.includes("_i53Add("), `pure_proved must keep _i53Add(, although its sum is proved in range`);
+  for (const util of ["L0Util", "L1Util"]) {
+    const utilInt = readFileSync(join(mixOut, `_internal/Trust.${util}.mjs`), "utf8");
+    checkGuardsKept(check, utilInt, `Trust.${util}`);
+    check(utilInt.includes("_i53Add("), `Trust.${util} must keep _i53Add(`);
+  }
 
-      // Non-JSON `tautc verify` and `tautc build --js --verified` MUST print error to stderr on typecheck failure (`#2262`)
-      const badTcProj = join(tmp, "badtcproj");
-      writeProjFile(
-        badTcProj,
-        "src/BadTc.tt",
-        `module BadTc
+  // Non-JSON `tautc verify` and `tautc build --js --verified` MUST print error to stderr on typecheck failure (`#2262`)
+  const badTcProj = join(tmp, "badtcproj");
+  writeProjFile(
+    badTcProj,
+    "src/BadTc.tt",
+    `module BadTc
 realm shared
 
 pub export fn broken() -> Int = "not-an-int"
 `,
-      );
-      const badVer = runBin(bin, ["verify", badTcProj]);
-      check(badVer.status !== 0, `tautc verify on ill-typed project must exit non-zero`);
-      check(
-        badVer.stderr.trim().length > 0 && badVer.stderr.includes("[TypeMismatch]"),
-        `tautc verify (human) must print the type error to stderr, got stdout=${JSON.stringify(badVer.stdout)} stderr=${JSON.stringify(badVer.stderr)}`,
-      );
-      const badBld = runBin(bin, ["build", "--js", "--verified", badTcProj, "--out", join(tmp, "badtc_out")]);
-      check(badBld.status !== 0, `tautc build --js --verified on ill-typed project must exit non-zero`);
-      check(
-        badBld.stderr.trim().length > 0 && badBld.stderr.includes("[TypeMismatch]"),
-        `tautc build --js --verified (human) must print the type error to stderr, got stdout=${JSON.stringify(badBld.stdout)} stderr=${JSON.stringify(badBld.stderr)}`,
-      );
+  );
+  const badVer = runBin(bin, ["verify", badTcProj]);
+  check(badVer.status !== 0, `tautc verify on ill-typed project must exit non-zero`);
+  check(
+    badVer.stderr.trim().length > 0 && badVer.stderr.includes("[TypeMismatch]"),
+    `tautc verify (human) must print the type error to stderr, got stdout=${JSON.stringify(badVer.stdout)} stderr=${JSON.stringify(badVer.stderr)}`,
+  );
+  const badBld = runBin(bin, ["build", "--js", "--verified", badTcProj, "--out", join(tmp, "badtc_out")]);
+  check(badBld.status !== 0, `tautc build --js --verified on ill-typed project must exit non-zero`);
+  check(
+    badBld.stderr.trim().length > 0 && badBld.stderr.includes("[TypeMismatch]"),
+    `tautc build --js --verified (human) must print the type error to stderr, got stdout=${JSON.stringify(badBld.stdout)} stderr=${JSON.stringify(badBld.stderr)}`,
+  );
 
-      // An assumption outside the reviewed contract lock blocks a verified build
-      const assProj = join(tmp, "assproj");
-      writeProjFile(
-        assProj,
-        "src/Trust/AssMod.tt",
-        `module Trust.AssMod
+  // An assumption outside the reviewed contract lock blocks a verified build
+  const assProj = join(tmp, "assproj");
+  writeProjFile(
+    assProj,
+    "src/Trust/AssMod.tt",
+    `module Trust.AssMod
 realm shared
 
 pub export fn mod_assume(a: Int, b: Int) -> Int
   requires a >= 0 && a <= 100 && b >= 0 && b <= 100
 = assume("trusted-bound") a + b
 `,
-      );
-      const assRes = runBin(bin, ["build", "--js", "--verified", "--opt", assProj, "--out", join(tmp, "ass_out")]);
-      check(assRes.status !== 0, `unreviewed assumption must block --verified: ${assRes.stdout}`);
+  );
+  const assRes = runBin(bin, ["build", "--js", "--verified", "--opt", assProj, "--out", join(tmp, "ass_out")]);
+  check(assRes.status !== 0, `unreviewed assumption must block --verified: ${assRes.stdout}`);
 
-      // So does an unreviewed foreign call
-      const fgnProj = join(tmp, "fgnproj");
-      writeProjFile(
-        fgnProj,
-        "src/Trust/Fgn.tt",
-        `module Trust.Fgn
+  // So does an unreviewed foreign call
+  const fgnProj = join(tmp, "fgnproj");
+  writeProjFile(
+    fgnProj,
+    "src/Trust/Fgn.tt",
+    `module Trust.Fgn
 realm shared
 
 pub foreign fn ext_inc(x: Int) -> Int
 
 pub export fn calls_foreign(a: Int) -> Int uses { NonIdempotent } = ext_inc(x: a)
 `,
-      );
-      const fgnRes = runBin(bin, ["build", "--js", "--verified", "--opt", fgnProj, "--out", join(tmp, "fgn_out")]);
-      check(fgnRes.status !== 0, `unreviewed foreign call must block --verified: ${fgnRes.stdout}`);
+  );
+  const fgnRes = runBin(bin, ["build", "--js", "--verified", "--opt", fgnProj, "--out", join(tmp, "fgn_out")]);
+  check(fgnRes.status !== 0, `unreviewed foreign call must block --verified: ${fgnRes.stdout}`);
 
-      // Public facade MUST retain hostile-JS ingress checks
-      check(mixPub.includes("_inInt") || mixPub.includes("_inDomInt") || mixPub.includes("Taut.Boundary"), `public facade must keep boundary checks`);
-      check(mixPub.includes("export function pure_proved"), `public facade missing pure_proved export`);
+  // Public facade MUST retain hostile-JS ingress checks
+  check(mixPub.includes("_inInt") || mixPub.includes("_inDomInt") || mixPub.includes("Taut.Boundary"), `public facade must keep boundary checks`);
+  check(mixPub.includes("export function pure_proved"), `public facade missing pure_proved export`);
 
-      checkGuardsKept(check, readFileSync(join(mixOut, "_internal/Trust.Mach.mjs"), "utf8"), "Trust.Mach");
+  checkGuardsKept(check, readFileSync(join(mixOut, "_internal/Trust.Mach.mjs"), "utf8"), "Trust.Mach");
 
-      console.log(`  [§1] CLI & flag safety (guards kept under --opt and --verified --opt): OK`);
-    }
+}
 
-    // =========================================================================
-    // §2 Cache Isolation
-    // =========================================================================
-    {
-      const tmp = mkTmp("taut_p4_s2_");
-      const cacheDir = join(tmp, "cache");
-      const proj = join(tmp, "proj");
-      writeProjFile(
-        proj,
-        "src/CacheMod.tt",
-        `module CacheMod
+// §2 Cache Isolation
+{
+  const tmp = mkTmp("taut_p4_s2_");
+  const cacheDir = join(tmp, "cache");
+  const proj = join(tmp, "proj");
+  writeProjFile(
+    proj,
+    "src/CacheMod.tt",
+    `module CacheMod
 realm shared
 
 pub export fn add_pair(a: Int, b: Int) -> Int
   requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
 = a + b
 `,
-      );
-      const fuseProj = join(tmp, "fuseproj");
-      writeProjFile(
-        fuseProj,
-        "src/CacheFuse.tt",
-        `module CacheFuse
+  );
+  const fuseProj = join(tmp, "fuseproj");
+  writeProjFile(
+    fuseProj,
+    "src/CacheFuse.tt",
+    `module CacheFuse
 realm shared
 
 import Core.Array
@@ -660,262 +621,259 @@ pub struct ItemBox {
 pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
   xs |> Array.map(fn(b) => b.v) |> Array.count_by(fn(y) => y > 50)
 `,
-      );
+  );
 
-      for (const p of [proj, fuseProj]) lockContracts(bin, p);
-      const cycle = async (
-        step: string,
-        extraFlags: string[],
-        expectFused: boolean,
-      ): Promise<void> => {
-        const outDir = join(tmp, `out_${step}`);
-        const r = runBin(bin, ["build", "--js", "--cache-dir", cacheDir, ...extraFlags, proj, "--out", outDir]);
-        check(r.status === 0, `cache cycle ${step} failed: ${r.stderr}\n${r.stdout}`);
-        const ijs = readFileSync(join(outDir, "_internal/CacheMod.mjs"), "utf8");
-        checkGuardsKept(check, ijs, `cache cycle ${step}`);
-        check(ijs.includes("_i53Add("), `cache cycle ${step}: expected checked _i53Add(`);
-        {
-          const fOut = join(tmp, `fout_${step}`);
-          const fr = runBin(bin, ["build", "--js", "--cache-dir", cacheDir, ...extraFlags, fuseProj, "--out", fOut]);
-          check(fr.status === 0, `cache fuse cycle ${step} failed: ${fr.stderr}\n${fr.stdout}`);
-          const fijs = readFileSync(join(fOut, "_internal/CacheFuse.mjs"), "utf8");
-          check(
-            fijs.includes("/* taut-fused */") === expectFused,
-            `cache fuse cycle ${step}: /* taut-fused */ expected=${expectFused}`,
-          );
-        }
-      };
-
-      await cycle("1_default", [], false);
-      await cycle("2_opt", ["--opt"], true);
-      await cycle("3_vopt", ["--verified", "--opt"], true);
-      await cycle("4_specs", ["--runtime-check-specs"], false);
-      await cycle("5_default_again", [], false);
-
-      console.log(`  [§2] Cache isolation (default -> opt -> vopt -> specs -> default): OK`);
-    }
-
-    // =========================================================================
-    // §3 3-Way Differential Equivalence (taut_interp == --runtime-check-specs == --verified --opt)
-    // =========================================================================
+  for (const p of [proj, fuseProj]) lockContracts(bin, p);
+  const cycle = async (
+    step: string,
+    extraFlags: string[],
+    expectFused: boolean,
+  ): Promise<void> => {
+    const outDir = join(tmp, `out_${step}`);
+    const r = runBin(bin, ["build", "--js", "--cache-dir", cacheDir, ...extraFlags, proj, "--out", outDir]);
+    check(r.status === 0, `cache cycle ${step} failed: ${r.stderr}\n${r.stdout}`);
+    const ijs = readFileSync(join(outDir, "_internal/CacheMod.mjs"), "utf8");
+    checkGuardsKept(check, ijs, `cache cycle ${step}`);
+    check(ijs.includes("_i53Add("), `cache cycle ${step}: expected checked _i53Add(`);
     {
-      const tmp = mkTmp("taut_p4_s3_");
+      const fOut = join(tmp, `fout_${step}`);
+      const fr = runBin(bin, ["build", "--js", "--cache-dir", cacheDir, ...extraFlags, fuseProj, "--out", fOut]);
+      check(fr.status === 0, `cache fuse cycle ${step} failed: ${fr.stderr}\n${fr.stdout}`);
+      const fijs = readFileSync(join(fOut, "_internal/CacheFuse.mjs"), "utf8");
+      check(
+        fijs.includes("/* taut-fused */") === expectFused,
+        `cache fuse cycle ${step}: /* taut-fused */ expected=${expectFused}`,
+      );
+    }
+  };
 
-      const compilePair = (name: string, src: string): { proj: string; specsDir: string; voptDir: string } => {
-        const proj = join(tmp, `p_${name}`);
-        writeProjFile(proj, `src/${name}.tt`, src);
-        const specsDir = join(tmp, `specs_${name}`);
-        const voptDir = join(tmp, `vopt_${name}`);
-        const r1 = runBin(bin, ["build", "--js", "--runtime-check-specs", proj, "--out", specsDir]);
-        check(r1.status === 0, `${name} --runtime-check-specs failed: ${r1.stderr}\n${r1.stdout}`);
-        lockContracts(bin, proj);
-        const r2 = runBin(bin, ["build", "--js", "--verified", "--opt", proj, "--out", voptDir]);
-        check(r2.status === 0, `${name} --verified --opt failed: ${r2.stderr}\n${r2.stdout}`);
-        return { proj, specsDir, voptDir };
-      };
+  await cycle("1_default", [], false);
+  await cycle("2_opt", ["--opt"], true);
+  await cycle("3_vopt", ["--verified", "--opt"], true);
+  await cycle("4_specs", ["--runtime-check-specs"], false);
+  await cycle("5_default_again", [], false);
 
-      // 3a. Billing.Ledger
-      const ledger = compilePair("Billing/Ledger", ledgerSrc);
-      const ledgerSpecs = await importFresh(join(ledger.specsDir, "Billing.Ledger.mjs"));
-      const ledgerVopt = await importFresh(join(ledger.voptDir, "Billing.Ledger.mjs"));
-      const ledgerInt = readFileSync(join(ledger.voptDir, "_internal/Billing.Ledger.mjs"), "utf8");
-      checkGuardsKept(check, ledgerInt, "Billing.Ledger");
+}
 
-      const ledgerCases: Array<[string, { id: string; balance: string; frozen: boolean }, { id: string; balance: string; frozen: boolean }, string]> = [
-        ["valid_basic", { id: "a", balance: "100.00", frozen: false }, { id: "b", balance: "50.25", frozen: false }, "25.75"],
-        ["valid_drain", { id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "10.00"],
-        ["valid_max", { id: "a", balance: "100000000000.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "100000000000.00"],
-        ["fail_same", { id: "a", balance: "10.00", frozen: false }, { id: "a", balance: "10.00", frozen: false }, "1.00"],
-        ["fail_from_frozen", { id: "a", balance: "10.00", frozen: true }, { id: "b", balance: "10.00", frozen: false }, "1.00"],
-        ["fail_to_frozen", { id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "10.00", frozen: true }, "1.00"],
-        ["fail_insufficient", { id: "a", balance: "5.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "5.01"],
-        ["fail_limit", { id: "a", balance: "1.00", frozen: false }, { id: "b", balance: "100000000000.00", frozen: false }, "0.01"],
-        ["trap_zero_amt", { id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "0.00"],
-      ];
-      for (const [label, f, t, amt] of ledgerCases) {
-        const sRes = callJsSafely(ledgerSpecs.transfer, [f, t, amt]);
-        const vRes = callJsSafely(ledgerVopt.transfer, [f, t, amt]);
-        assertJsEquiv(check, `ledger/${label} specs==vopt`, sRes, vRes);
-        const iRes = runInterp(bin, ledger.proj, "Billing.Ledger.transfer", [
-          mkAccTagged(f.id, f.balance, f.frozen),
-          mkAccTagged(t.id, t.balance, t.frozen),
-          { k: "Domain", def: "Billing.Ledger.Usd", inner: { k: "Decimal53", c: parseDecToBig(amt, 2).toString(), s: 2 } },
-        ]);
-        assertInterpMatchesJs(check, `ledger/${label} interp==vopt`, iRes, vRes);
-      }
+// §3 3-Way Differential Equivalence (taut_interp == --runtime-check-specs == --verified --opt)
+{
+  const tmp = mkTmp("taut_p4_s3_");
 
-      const protoAcc = Object.create(null);
-      Object.defineProperty(protoAcc, "__proto__", { value: {}, enumerable: true });
-      protoAcc.id = "a";
-      protoAcc.balance = "10.00";
-      protoAcc.frozen = false;
-      const hostileLedgerInputs: Array<[string, any[]]> = [
-        ["proxy_from", [throwingProxy, { id: "b", balance: "0.00", frozen: false }, "1.00"]],
-        ["proto_prop", [protoAcc, { id: "b", balance: "0.00", frozen: false }, "1.00"]],
-        ["lone_surrogate_id", [{ id: "\uD800", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "1.00"]],
-        ["empty_id", [{ id: "", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "1.00"]],
-        ["neg_dec", [{ id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "-1.00"]],
-        ["wrong_scale", [{ id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "1.0"]],
-        ["nan_amt", [{ id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, Number.NaN]],
-        ["neg_zero_amt", [{ id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, -0]],
-        ["arr_as_struct", [["a", "10.00", false], { id: "b", balance: "0.00", frozen: false }, "1.00"]],
-      ];
-      for (const [label, args] of hostileLedgerInputs) {
-        const sRes = callJsSafely(ledgerSpecs.transfer, args);
-        const vRes = callJsSafely(ledgerVopt.transfer, args);
-        check(!vRes.ok, `ledger/hostile/${label} must be rejected by --verified --opt`);
-        assertJsEquiv(check, `ledger/hostile/${label}`, sRes, vRes);
-      }
+  const compilePair = (name: string, src: string): { proj: string; specsDir: string; voptDir: string } => {
+    const proj = join(tmp, `p_${name}`);
+    writeProjFile(proj, `src/${name}.tt`, src);
+    const specsDir = join(tmp, `specs_${name}`);
+    const voptDir = join(tmp, `vopt_${name}`);
+    const r1 = runBin(bin, ["build", "--js", "--runtime-check-specs", proj, "--out", specsDir]);
+    check(r1.status === 0, `${name} --runtime-check-specs failed: ${r1.stderr}\n${r1.stdout}`);
+    lockContracts(bin, proj);
+    const r2 = runBin(bin, ["build", "--js", "--verified", "--opt", proj, "--out", voptDir]);
+    check(r2.status === 0, `${name} --verified --opt failed: ${r2.stderr}\n${r2.stdout}`);
+    return { proj, specsDir, voptDir };
+  };
 
-      // 3b. Inventory.Reserve
-      const inv = compilePair("Inventory/Reserve", inventorySrc);
-      const invSpecs = await importFresh(join(inv.specsDir, "Inventory.Reserve.mjs"));
-      const invVopt = await importFresh(join(inv.voptDir, "Inventory.Reserve.mjs"));
-      const invInt = readFileSync(join(inv.voptDir, "_internal/Inventory.Reserve.mjs"), "utf8");
-      checkGuardsKept(check, invInt, "Inventory.Reserve");
+  // 3a. Billing.Ledger
+  const ledger = compilePair("Billing/Ledger", ledgerSrc);
+  const ledgerSpecs = await importFresh(join(ledger.specsDir, "Billing.Ledger.mjs"));
+  const ledgerVopt = await importFresh(join(ledger.voptDir, "Billing.Ledger.mjs"));
+  const ledgerInt = readFileSync(join(ledger.voptDir, "_internal/Billing.Ledger.mjs"), "utf8");
+  checkGuardsKept(check, ledgerInt, "Billing.Ledger");
 
-      const invCases: Array<[string, { available: number; reserved: number; version: number }, number, number]> = [
-        ["valid_basic", { available: 100, reserved: 20, version: 3 }, 3, 15],
-        ["valid_exact_drain", { available: 10, reserved: 999999990, version: 0 }, 0, 10],
-        ["fail_conflict", { available: 100, reserved: 0, version: 5 }, 4, 1],
-        ["fail_insufficient", { available: 4, reserved: 0, version: 1 }, 1, 5],
-        ["fail_ver_limit", { available: 10, reserved: 0, version: 1_000_000_000_000 }, 1_000_000_000_000, 1],
-        ["trap_qty_zero", { available: 10, reserved: 0, version: 1 }, 1, 0],
-      ];
-      for (const [label, row, ev, qty] of invCases) {
-        const sRes = callJsSafely(invSpecs.reserve, [row, ev, qty]);
-        const vRes = callJsSafely(invVopt.reserve, [row, ev, qty]);
-        assertJsEquiv(check, `inventory/${label} specs==vopt`, sRes, vRes);
-        const iRes = runInterp(bin, inv.proj, "Inventory.Reserve.reserve", [
-          mkStockTagged(row.available, row.reserved, row.version),
-          { k: "Domain", def: "Inventory.Reserve.Version", inner: { k: "Int", v: String(ev) } },
-          { k: "Domain", def: "Inventory.Reserve.Units", inner: { k: "Int", v: String(qty) } },
-        ]);
-        assertInterpMatchesJs(check, `inventory/${label} interp==vopt`, iRes, vRes);
-      }
+  const ledgerCases: Array<[string, { id: string; balance: string; frozen: boolean }, { id: string; balance: string; frozen: boolean }, string]> = [
+    ["valid_basic", { id: "a", balance: "100.00", frozen: false }, { id: "b", balance: "50.25", frozen: false }, "25.75"],
+    ["valid_drain", { id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "10.00"],
+    ["valid_max", { id: "a", balance: "100000000000.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "100000000000.00"],
+    ["fail_same", { id: "a", balance: "10.00", frozen: false }, { id: "a", balance: "10.00", frozen: false }, "1.00"],
+    ["fail_from_frozen", { id: "a", balance: "10.00", frozen: true }, { id: "b", balance: "10.00", frozen: false }, "1.00"],
+    ["fail_to_frozen", { id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "10.00", frozen: true }, "1.00"],
+    ["fail_insufficient", { id: "a", balance: "5.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "5.01"],
+    ["fail_limit", { id: "a", balance: "1.00", frozen: false }, { id: "b", balance: "100000000000.00", frozen: false }, "0.01"],
+    ["trap_zero_amt", { id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "0.00"],
+  ];
+  for (const [label, f, t, amt] of ledgerCases) {
+    const sRes = callJsSafely(ledgerSpecs.transfer, [f, t, amt]);
+    const vRes = callJsSafely(ledgerVopt.transfer, [f, t, amt]);
+    assertJsEquiv(check, `ledger/${label} specs==vopt`, sRes, vRes);
+    const iRes = runInterp(bin, ledger.proj, "Billing.Ledger.transfer", [
+      mkAccTagged(f.id, f.balance, f.frozen),
+      mkAccTagged(t.id, t.balance, t.frozen),
+      { k: "Domain", def: "Billing.Ledger.Usd", inner: { k: "Decimal53", c: parseDecToBig(amt, 2).toString(), s: 2 } },
+    ]);
+    assertInterpMatchesJs(check, `ledger/${label} interp==vopt`, iRes, vRes);
+  }
 
-      const hostileInvInputs: Array<[string, any[]]> = [
-        ["proxy", [throwingProxy, 0, 1]],
-        ["inv_overflow", [{ available: 1_000_000_000, reserved: 1, version: 0 }, 0, 1]],
-        ["float_qty", [{ available: 10, reserved: 0, version: 0 }, 0, 1.5]],
-        ["nan_avail", [{ available: Number.NaN, reserved: 0, version: 0 }, 0, 1]],
-        ["missing_field", [{ available: 10, reserved: 0 }, 0, 1]],
-      ];
-      for (const [label, args] of hostileInvInputs) {
-        const sRes = callJsSafely(invSpecs.reserve, args);
-        const vRes = callJsSafely(invVopt.reserve, args);
-        check(!vRes.ok, `inventory/hostile/${label} must be rejected`);
-        assertJsEquiv(check, `inventory/hostile/${label}`, sRes, vRes);
-      }
-      // `-0` canonicalizes cleanly to `+0` on Int ingress (matching specs == vopt)
-      const invNzS = callJsSafely(invSpecs.reserve, [{ available: 10, reserved: 0, version: 0 }, -0, 1]);
-      const invNzV = callJsSafely(invVopt.reserve, [{ available: 10, reserved: 0, version: 0 }, -0, 1]);
-      check(invNzV.ok, `inventory/neg_zero_ev should canonicalize -0 -> 0 and succeed`);
-      assertJsEquiv(check, `inventory/neg_zero_ev`, invNzS, invNzV);
+  const protoAcc = Object.create(null);
+  Object.defineProperty(protoAcc, "__proto__", { value: {}, enumerable: true });
+  protoAcc.id = "a";
+  protoAcc.balance = "10.00";
+  protoAcc.frozen = false;
+  const hostileLedgerInputs: Array<[string, any[]]> = [
+    ["proxy_from", [throwingProxy, { id: "b", balance: "0.00", frozen: false }, "1.00"]],
+    ["proto_prop", [protoAcc, { id: "b", balance: "0.00", frozen: false }, "1.00"]],
+    ["lone_surrogate_id", [{ id: "\uD800", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "1.00"]],
+    ["empty_id", [{ id: "", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "1.00"]],
+    ["neg_dec", [{ id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "-1.00"]],
+    ["wrong_scale", [{ id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, "1.0"]],
+    ["nan_amt", [{ id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, Number.NaN]],
+    ["neg_zero_amt", [{ id: "a", balance: "10.00", frozen: false }, { id: "b", balance: "0.00", frozen: false }, -0]],
+    ["arr_as_struct", [["a", "10.00", false], { id: "b", balance: "0.00", frozen: false }, "1.00"]],
+  ];
+  for (const [label, args] of hostileLedgerInputs) {
+    const sRes = callJsSafely(ledgerSpecs.transfer, args);
+    const vRes = callJsSafely(ledgerVopt.transfer, args);
+    check(!vRes.ok, `ledger/hostile/${label} must be rejected by --verified --opt`);
+    assertJsEquiv(check, `ledger/hostile/${label}`, sRes, vRes);
+  }
 
-      // 3c. Billing.Invoice (including HalfEven ties + `_d53MulHalfEven`!)
-      const invoice = compilePair("Billing/Invoice", invoiceSrc);
-      const invoiceSpecs = await importFresh(join(invoice.specsDir, "Billing.Invoice.mjs"));
-      const invoiceVopt = await importFresh(join(invoice.voptDir, "Billing.Invoice.mjs"));
-      const invoiceInt = readFileSync(join(invoice.voptDir, "_internal/Billing.Invoice.mjs"), "utf8");
-      checkGuardsKept(check, invoiceInt, "Billing.Invoice");
+  // 3b. Inventory.Reserve
+  const inv = compilePair("Inventory/Reserve", inventorySrc);
+  const invSpecs = await importFresh(join(inv.specsDir, "Inventory.Reserve.mjs"));
+  const invVopt = await importFresh(join(inv.voptDir, "Inventory.Reserve.mjs"));
+  const invInt = readFileSync(join(inv.voptDir, "_internal/Inventory.Reserve.mjs"), "utf8");
+  checkGuardsKept(check, invInt, "Inventory.Reserve");
 
-      const invItemsCases: Array<[string, Array<{ sku: string; unit_price: string; qty: number }>, string]> = [
-        ["empty", [], "0.0825"],
-        ["single_even_tie_down", [{ sku: "A", unit_price: "1.00", qty: 1 }], "0.0250"],
-        ["single_even_tie_up", [{ sku: "A", unit_price: "1.00", qty: 1 }], "0.0350"],
-        ["multi_mix", [
-          { sku: "SKU-1", unit_price: "19.99", qty: 3 },
-          { sku: "SKU-2", unit_price: "0.05", qty: 100 },
-          { sku: "SKU-3", unit_price: "1234.56", qty: 2 },
-        ], "0.0825"],
-        ["max_tax", [{ sku: "MAX", unit_price: "1000.00", qty: 10 }], "0.3000"],
-        ["large_50", Array.from({ length: 50 }, (_, i) => ({
-          sku: `S-${i}`,
-          unit_price: `${10 + (i % 40)}.${String((i * 17) % 100).padStart(2, "0")}`,
-          qty: (i % 5) + 1,
-        })), "0.0825"],
-      ];
-      for (const [label, items, taxRate] of invItemsCases) {
-        const sRes = callJsSafely(invoiceSpecs.compute_totals, [items, taxRate]);
-        const vRes = callJsSafely(invoiceVopt.compute_totals, [items, taxRate]);
-        assertJsEquiv(check, `invoice/${label} specs==vopt`, sRes, vRes);
-        const iRes = runInterp(bin, invoice.proj, "Billing.Invoice.compute_totals", [
-          { k: "Array", v: items.map((it) => mkLineItemTagged(it.sku, it.unit_price, it.qty)) },
-          { k: "Domain", def: "Billing.Invoice.TaxRate", inner: { k: "Decimal53", c: parseDecToBig(taxRate, 4).toString(), s: 4 } },
-        ]);
-        assertInterpMatchesJs(check, `invoice/${label} interp==vopt`, iRes, vRes);
-      }
+  const invCases: Array<[string, { available: number; reserved: number; version: number }, number, number]> = [
+    ["valid_basic", { available: 100, reserved: 20, version: 3 }, 3, 15],
+    ["valid_exact_drain", { available: 10, reserved: 999999990, version: 0 }, 0, 10],
+    ["fail_conflict", { available: 100, reserved: 0, version: 5 }, 4, 1],
+    ["fail_insufficient", { available: 4, reserved: 0, version: 1 }, 1, 5],
+    ["fail_ver_limit", { available: 10, reserved: 0, version: 1_000_000_000_000 }, 1_000_000_000_000, 1],
+    ["trap_qty_zero", { available: 10, reserved: 0, version: 1 }, 1, 0],
+  ];
+  for (const [label, row, ev, qty] of invCases) {
+    const sRes = callJsSafely(invSpecs.reserve, [row, ev, qty]);
+    const vRes = callJsSafely(invVopt.reserve, [row, ev, qty]);
+    assertJsEquiv(check, `inventory/${label} specs==vopt`, sRes, vRes);
+    const iRes = runInterp(bin, inv.proj, "Inventory.Reserve.reserve", [
+      mkStockTagged(row.available, row.reserved, row.version),
+      { k: "Domain", def: "Inventory.Reserve.Version", inner: { k: "Int", v: String(ev) } },
+      { k: "Domain", def: "Inventory.Reserve.Units", inner: { k: "Int", v: String(qty) } },
+    ]);
+    assertInterpMatchesJs(check, `inventory/${label} interp==vopt`, iRes, vRes);
+  }
 
-      // Hostile invoice inputs (sparse array, 501 items, lone surrogate, invalid qty/tax)
-      const sparseItems = new Array(2);
-      sparseItems[1] = { sku: "B", unit_price: "1.00", qty: 1 };
-      const tooManyItems = Array.from({ length: 501 }, (_, i) => ({ sku: `K${i}`, unit_price: "1.00", qty: 1 }));
-      const hostileInvoiceInputs: Array<[string, any[]]> = [
-        ["sparse_array", [sparseItems, "0.0825"]],
-        ["too_many_501", [tooManyItems, "0.0825"]],
-        ["lone_surrogate_sku", [[{ sku: "BAD\uD800", unit_price: "1.00", qty: 1 }], "0.0825"]],
-        ["qty_zero", [[{ sku: "A", unit_price: "1.00", qty: 0 }], "0.0825"]],
-        ["tax_too_high", [[{ sku: "A", unit_price: "1.00", qty: 1 }], "0.5000"]],
-        ["neg_price", [[{ sku: "A", unit_price: "-1.00", qty: 1 }], "0.0825"]],
-      ];
-      for (const [label, args] of hostileInvoiceInputs) {
-        const sRes = callJsSafely(invoiceSpecs.compute_totals, args);
-        const vRes = callJsSafely(invoiceVopt.compute_totals, args);
-        check(!vRes.ok, `invoice/hostile/${label} must be rejected`);
-        assertJsEquiv(check, `invoice/hostile/${label}`, sRes, vRes);
-      }
+  const hostileInvInputs: Array<[string, any[]]> = [
+    ["proxy", [throwingProxy, 0, 1]],
+    ["inv_overflow", [{ available: 1_000_000_000, reserved: 1, version: 0 }, 0, 1]],
+    ["float_qty", [{ available: 10, reserved: 0, version: 0 }, 0, 1.5]],
+    ["nan_avail", [{ available: Number.NaN, reserved: 0, version: 0 }, 0, 1]],
+    ["missing_field", [{ available: 10, reserved: 0 }, 0, 1]],
+  ];
+  for (const [label, args] of hostileInvInputs) {
+    const sRes = callJsSafely(invSpecs.reserve, args);
+    const vRes = callJsSafely(invVopt.reserve, args);
+    check(!vRes.ok, `inventory/hostile/${label} must be rejected`);
+    assertJsEquiv(check, `inventory/hostile/${label}`, sRes, vRes);
+  }
+  // `-0` canonicalizes cleanly to `+0` on Int ingress (matching specs == vopt)
+  const invNzS = callJsSafely(invSpecs.reserve, [{ available: 10, reserved: 0, version: 0 }, -0, 1]);
+  const invNzV = callJsSafely(invVopt.reserve, [{ available: 10, reserved: 0, version: 0 }, -0, 1]);
+  check(invNzV.ok, `inventory/neg_zero_ev should canonicalize -0 -> 0 and succeed`);
+  assertJsEquiv(check, `inventory/neg_zero_ev`, invNzS, invNzV);
 
-      // 3d. Checkout.Machine (pure helper fns & transition table)
-      const mach = compilePair("Checkout/Machine", checkoutMachineSrc);
-      const machSpecs = await importFresh(join(mach.specsDir, "_internal/Checkout.Machine.mjs"));
-      const machVopt = await importFresh(join(mach.voptDir, "_internal/Checkout.Machine.mjs"));
-      const machInt = readFileSync(join(mach.voptDir, "_internal/Checkout.Machine.mjs"), "utf8");
-      checkGuardsKept(check, machInt, "Checkout.Machine");
+  // 3c. Billing.Invoice (including HalfEven ties + `_d53MulHalfEven`!)
+  const invoice = compilePair("Billing/Invoice", invoiceSrc);
+  const invoiceSpecs = await importFresh(join(invoice.specsDir, "Billing.Invoice.mjs"));
+  const invoiceVopt = await importFresh(join(invoice.voptDir, "Billing.Invoice.mjs"));
+  const invoiceInt = readFileSync(join(invoice.voptDir, "_internal/Billing.Invoice.mjs"), "utf8");
+  checkGuardsKept(check, invoiceInt, "Billing.Invoice");
 
-      const intentVal: TaggedVal = {
-        k: "Struct",
-        def: "Checkout.Machine.Intent",
-        v: [
-          ["order_id", { k: "Domain", def: "Checkout.Machine.OrderId", inner: { k: "Int", v: "101" } }],
-          [
-            "attempt",
-            {
-              k: "Struct",
-              def: "Checkout.Machine.OpKey",
-              v: [
-                ["install_id", { k: "Text", v: "inst-1" }],
-                ["seq", { k: "Domain", def: "Checkout.Machine.OpSeq", inner: { k: "Int", v: "1" } }],
-              ],
-            },
+  const invItemsCases: Array<[string, Array<{ sku: string; unit_price: string; qty: number }>, string]> = [
+    ["empty", [], "0.0825"],
+    ["single_even_tie_down", [{ sku: "A", unit_price: "1.00", qty: 1 }], "0.0250"],
+    ["single_even_tie_up", [{ sku: "A", unit_price: "1.00", qty: 1 }], "0.0350"],
+    ["multi_mix", [
+      { sku: "SKU-1", unit_price: "19.99", qty: 3 },
+      { sku: "SKU-2", unit_price: "0.05", qty: 100 },
+      { sku: "SKU-3", unit_price: "1234.56", qty: 2 },
+    ], "0.0825"],
+    ["max_tax", [{ sku: "MAX", unit_price: "1000.00", qty: 10 }], "0.3000"],
+    ["large_50", Array.from({ length: 50 }, (_, i) => ({
+      sku: `S-${i}`,
+      unit_price: `${10 + (i % 40)}.${String((i * 17) % 100).padStart(2, "0")}`,
+      qty: (i % 5) + 1,
+    })), "0.0825"],
+  ];
+  for (const [label, items, taxRate] of invItemsCases) {
+    const sRes = callJsSafely(invoiceSpecs.compute_totals, [items, taxRate]);
+    const vRes = callJsSafely(invoiceVopt.compute_totals, [items, taxRate]);
+    assertJsEquiv(check, `invoice/${label} specs==vopt`, sRes, vRes);
+    const iRes = runInterp(bin, invoice.proj, "Billing.Invoice.compute_totals", [
+      { k: "Array", v: items.map((it) => mkLineItemTagged(it.sku, it.unit_price, it.qty)) },
+      { k: "Domain", def: "Billing.Invoice.TaxRate", inner: { k: "Decimal53", c: parseDecToBig(taxRate, 4).toString(), s: 4 } },
+    ]);
+    assertInterpMatchesJs(check, `invoice/${label} interp==vopt`, iRes, vRes);
+  }
+
+  // Hostile invoice inputs (sparse array, 501 items, lone surrogate, invalid qty/tax)
+  const sparseItems = new Array(2);
+  sparseItems[1] = { sku: "B", unit_price: "1.00", qty: 1 };
+  const tooManyItems = Array.from({ length: 501 }, (_, i) => ({ sku: `K${i}`, unit_price: "1.00", qty: 1 }));
+  const hostileInvoiceInputs: Array<[string, any[]]> = [
+    ["sparse_array", [sparseItems, "0.0825"]],
+    ["too_many_501", [tooManyItems, "0.0825"]],
+    ["lone_surrogate_sku", [[{ sku: "BAD\uD800", unit_price: "1.00", qty: 1 }], "0.0825"]],
+    ["qty_zero", [[{ sku: "A", unit_price: "1.00", qty: 0 }], "0.0825"]],
+    ["tax_too_high", [[{ sku: "A", unit_price: "1.00", qty: 1 }], "0.5000"]],
+    ["neg_price", [[{ sku: "A", unit_price: "-1.00", qty: 1 }], "0.0825"]],
+  ];
+  for (const [label, args] of hostileInvoiceInputs) {
+    const sRes = callJsSafely(invoiceSpecs.compute_totals, args);
+    const vRes = callJsSafely(invoiceVopt.compute_totals, args);
+    check(!vRes.ok, `invoice/hostile/${label} must be rejected`);
+    assertJsEquiv(check, `invoice/hostile/${label}`, sRes, vRes);
+  }
+
+  // 3d. Checkout.Machine (pure helper fns & transition table)
+  const mach = compilePair("Checkout/Machine", checkoutMachineSrc);
+  const machSpecs = await importFresh(join(mach.specsDir, "_internal/Checkout.Machine.mjs"));
+  const machVopt = await importFresh(join(mach.voptDir, "_internal/Checkout.Machine.mjs"));
+  const machInt = readFileSync(join(mach.voptDir, "_internal/Checkout.Machine.mjs"), "utf8");
+  checkGuardsKept(check, machInt, "Checkout.Machine");
+
+  const intentVal: TaggedVal = {
+    k: "Struct",
+    def: "Checkout.Machine.Intent",
+    v: [
+      ["order_id", { k: "Domain", def: "Checkout.Machine.OrderId", inner: { k: "Int", v: "101" } }],
+      [
+        "attempt",
+        {
+          k: "Struct",
+          def: "Checkout.Machine.OpKey",
+          v: [
+            ["install_id", { k: "Text", v: "inst-1" }],
+            ["seq", { k: "Domain", def: "Checkout.Machine.OpSeq", inner: { k: "Int", v: "1" } }],
           ],
-          ["total", { k: "Domain", def: "Checkout.Machine.AmountCents", inner: { k: "Int", v: "1999" } }],
-        ],
-      };
-      const testStates: Array<[string, TaggedVal]> = [
-        ["Ready", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Ready", payload: { k: "Tuple", v: [intentVal] } }],
-        ["Sending", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Sending", payload: { k: "Tuple", v: [intentVal] } }],
-        ["Uncertain", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Uncertain", payload: { k: "Record", v: [["intent", intentVal], ["reason", { k: "Text", v: "timeout" }]] } }],
-        ["Paid", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Paid", payload: { k: "Record", v: [["intent", intentVal], ["receipt", { k: "Text", v: "rcpt-1" }]] } }],
-        ["Declined", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Declined", payload: { k: "Record", v: [["intent", intentVal], ["reason", { k: "Text", v: "insufficient funds" }]] } }],
-      ];
-      for (const [stName, stVal] of testStates) {
-        const iRes = runInterp(bin, mach.proj, "Checkout.Machine.can_pay", [stVal]);
-        check(iRes.status === "ok" && iRes.value.k === "Bool" && iRes.value.v === (stName === "Ready"), `Checkout.Machine.can_pay(${stName}) interp mismatch`);
-      }
-      const cfSpecsFn = machSpecs._fn$Checkout_DMachine$clamp_fee$raw ?? machSpecs._fn$$Checkout$Machine$$clamp_fee$$raw;
-      const cfVoptFn = machVopt._fn$Checkout_DMachine$clamp_fee$raw ?? machVopt._fn$$Checkout$Machine$$clamp_fee$$raw;
-      const cfSpecs = callJsSafely(cfSpecsFn, [1999, 250]);
-      const cfVopt = callJsSafely(cfVoptFn, [1999, 250]);
-      assertJsEquiv(check, `Checkout.Machine.clamp_fee specs==vopt`, cfSpecs, cfVopt);
-      const cfInterp = runInterp(bin, mach.proj, "Checkout.Machine.clamp_fee", [
-        { k: "Int", v: "1999" },
-        { k: "Int", v: "250" },
-      ]);
-      assertInterpMatchesJs(check, `Checkout.Machine.clamp_fee interp==vopt`, cfInterp, cfVopt);
+        },
+      ],
+      ["total", { k: "Domain", def: "Checkout.Machine.AmountCents", inner: { k: "Int", v: "1999" } }],
+    ],
+  };
+  const testStates: Array<[string, TaggedVal]> = [
+    ["Ready", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Ready", payload: { k: "Tuple", v: [intentVal] } }],
+    ["Sending", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Sending", payload: { k: "Tuple", v: [intentVal] } }],
+    ["Uncertain", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Uncertain", payload: { k: "Record", v: [["intent", intentVal], ["reason", { k: "Text", v: "timeout" }]] } }],
+    ["Paid", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Paid", payload: { k: "Record", v: [["intent", intentVal], ["receipt", { k: "Text", v: "rcpt-1" }]] } }],
+    ["Declined", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Declined", payload: { k: "Record", v: [["intent", intentVal], ["reason", { k: "Text", v: "insufficient funds" }]] } }],
+  ];
+  for (const [stName, stVal] of testStates) {
+    const iRes = runInterp(bin, mach.proj, "Checkout.Machine.can_pay", [stVal]);
+    check(iRes.status === "ok" && iRes.value.k === "Bool" && iRes.value.v === (stName === "Ready"), `Checkout.Machine.can_pay(${stName}) interp mismatch`);
+  }
+  const cfSpecsFn = machSpecs._fn$Checkout_DMachine$clamp_fee$raw ?? machSpecs._fn$$Checkout$Machine$$clamp_fee$$raw;
+  const cfVoptFn = machVopt._fn$Checkout_DMachine$clamp_fee$raw ?? machVopt._fn$$Checkout$Machine$$clamp_fee$$raw;
+  const cfSpecs = callJsSafely(cfSpecsFn, [1999, 250]);
+  const cfVopt = callJsSafely(cfVoptFn, [1999, 250]);
+  assertJsEquiv(check, `Checkout.Machine.clamp_fee specs==vopt`, cfSpecs, cfVopt);
+  const cfInterp = runInterp(bin, mach.proj, "Checkout.Machine.clamp_fee", [
+    { k: "Int", v: "1999" },
+    { k: "Int", v: "250" },
+  ]);
+  assertInterpMatchesJs(check, `Checkout.Machine.clamp_fee interp==vopt`, cfInterp, cfVopt);
 
-      // 3e. Custom L3 Arithmetic, Int32, Decimal53, Array indexing, Struct invariants, -0 canonicalization
-      const arithSrc = `module ArithP4
+  // 3e. Custom L3 Arithmetic, Int32, Decimal53, Array indexing, Struct invariants, -0 canonicalization
+  const arithSrc = `module ArithP4
 realm shared
 
 import Core.Array
@@ -960,59 +918,56 @@ pub export fn mk_pair(a: Small, b: Small) -> Pair
   requires a <= b
 = Pair { lo: a, hi: b }
 `;
-      // Compile with valid syntax: avoid piping Decimal literal awkwardly by using plain call
-      const arithCleanSrc = arithSrc.replace(
-        `pub export fn d53_neg_zero(a: SafeUsd) -> SafeUsd = a * 0.00d |> Decimal.mul(1.00d, to: 2, round: HalfEven)`,
-        `pub export fn d53_neg_zero(a: SafeUsd) -> SafeUsd = SafeUsd.from_decimal(Decimal.mul(a, 0.00d, to: 2, round: HalfEven))`,
-      );
-      const arith = compilePair("ArithP4", arithCleanSrc);
-      const arithSpecs = await importFresh(join(arith.specsDir, "ArithP4.mjs"));
-      const arithVopt = await importFresh(join(arith.voptDir, "ArithP4.mjs"));
+  // Compile with valid syntax: avoid piping Decimal literal awkwardly by using plain call
+  const arithCleanSrc = arithSrc.replace(
+    `pub export fn d53_neg_zero(a: SafeUsd) -> SafeUsd = a * 0.00d |> Decimal.mul(1.00d, to: 2, round: HalfEven)`,
+    `pub export fn d53_neg_zero(a: SafeUsd) -> SafeUsd = SafeUsd.from_decimal(Decimal.mul(a, 0.00d, to: 2, round: HalfEven))`,
+  );
+  const arith = compilePair("ArithP4", arithCleanSrc);
+  const arithSpecs = await importFresh(join(arith.specsDir, "ArithP4.mjs"));
+  const arithVopt = await importFresh(join(arith.voptDir, "ArithP4.mjs"));
 
-      const arithCases: Array<[string, string, any[], TaggedVal[]]> = [
-        ["i53_pos", "i53_ops", [12, 7], [{ k: "Int", v: "12" }, { k: "Int", v: "7" }]],
-        ["i53_neg", "i53_ops", [-100, 100], [{ k: "Int", v: "-100" }, { k: "Int", v: "100" }]],
-        ["i53_div_neg", "i53_div_rem", [-7, 2], [{ k: "Int", v: "-7" }, { k: "Int", v: "2" }]],
-        ["i53_div_zero", "i53_div_rem", [7, 0], [{ k: "Int", v: "7" }, { k: "Int", v: "0" }]],
-        ["i32_div_norm", "i32_div_rem", [-7, 2], [{ k: "Int32", v: "-7" }, { k: "Int32", v: "2" }]],
-        ["i32_div_min_neg1", "i32_div_rem", [-2147483648, -1], [{ k: "Int32", v: "-2147483648" }, { k: "Int32", v: "-1" }]],
-        ["i32_neg_min", "i32_neg", [-2147483648], [{ k: "Int32", v: "-2147483648" }]],
-        ["i32_neg_ok", "i32_neg", [42], [{ k: "Int32", v: "42" }]],
-        ["d53_he_tie_even", "d53_mul_he", ["1.00", "0.0250"], [{ k: "Domain", def: "ArithP4.SafeUsd", inner: { k: "Decimal53", c: "100", s: 2 } }, { k: "Decimal53", c: "250", s: 4 }]],
-        ["d53_he_tie_odd", "d53_mul_he", ["1.00", "0.0350"], [{ k: "Domain", def: "ArithP4.SafeUsd", inner: { k: "Decimal53", c: "100", s: 2 } }, { k: "Decimal53", c: "350", s: 4 }]],
-        ["d53_he_neg", "d53_mul_he", ["-1.00", "0.0250"], [{ k: "Domain", def: "ArithP4.SafeUsd", inner: { k: "Decimal53", c: "-100", s: 2 } }, { k: "Decimal53", c: "250", s: 4 }]],
-        ["d53_neg_zero_canon", "d53_neg_zero", ["-12.34"], [{ k: "Domain", def: "ArithP4.SafeUsd", inner: { k: "Decimal53", c: "-1234", s: 2 } }]],
-        ["arr_get_ok", "arr_safe_get", [[false, false, true], 2], [{ k: "Array", v: [{ k: "Bool", v: false }, { k: "Bool", v: false }, { k: "Bool", v: true }] }, { k: "Int", v: "2" }]],
-        ["arr_get_oob", "arr_safe_get", [[false, false, true], 3], [{ k: "Array", v: [{ k: "Bool", v: false }, { k: "Bool", v: false }, { k: "Bool", v: true }] }, { k: "Int", v: "3" }]],
-        ["pair_ok", "mk_pair", [-5, 10], [{ k: "Domain", def: "ArithP4.Small", inner: { k: "Int", v: "-5" } }, { k: "Domain", def: "ArithP4.Small", inner: { k: "Int", v: "10" } }]],
-        ["pair_bad_inv", "mk_pair", [10, -5], [{ k: "Domain", def: "ArithP4.Small", inner: { k: "Int", v: "10" } }, { k: "Domain", def: "ArithP4.Small", inner: { k: "Int", v: "-5" } }]],
-      ];
-      for (const [label, fnName, jsArgs, tArgs] of arithCases) {
-        const sRes = callJsSafely(arithSpecs[fnName]!, jsArgs);
-        const vRes = callJsSafely(arithVopt[fnName]!, jsArgs);
-        assertJsEquiv(check, `arith/${label} specs==vopt`, sRes, vRes);
-        const iRes = runInterp(bin, arith.proj, `ArithP4.${fnName}`, tArgs);
-        assertInterpMatchesJs(check, `arith/${label} interp==vopt`, iRes, vRes);
-      }
+  const arithCases: Array<[string, string, any[], TaggedVal[]]> = [
+    ["i53_pos", "i53_ops", [12, 7], [{ k: "Int", v: "12" }, { k: "Int", v: "7" }]],
+    ["i53_neg", "i53_ops", [-100, 100], [{ k: "Int", v: "-100" }, { k: "Int", v: "100" }]],
+    ["i53_div_neg", "i53_div_rem", [-7, 2], [{ k: "Int", v: "-7" }, { k: "Int", v: "2" }]],
+    ["i53_div_zero", "i53_div_rem", [7, 0], [{ k: "Int", v: "7" }, { k: "Int", v: "0" }]],
+    ["i32_div_norm", "i32_div_rem", [-7, 2], [{ k: "Int32", v: "-7" }, { k: "Int32", v: "2" }]],
+    ["i32_div_min_neg1", "i32_div_rem", [-2147483648, -1], [{ k: "Int32", v: "-2147483648" }, { k: "Int32", v: "-1" }]],
+    ["i32_neg_min", "i32_neg", [-2147483648], [{ k: "Int32", v: "-2147483648" }]],
+    ["i32_neg_ok", "i32_neg", [42], [{ k: "Int32", v: "42" }]],
+    ["d53_he_tie_even", "d53_mul_he", ["1.00", "0.0250"], [{ k: "Domain", def: "ArithP4.SafeUsd", inner: { k: "Decimal53", c: "100", s: 2 } }, { k: "Decimal53", c: "250", s: 4 }]],
+    ["d53_he_tie_odd", "d53_mul_he", ["1.00", "0.0350"], [{ k: "Domain", def: "ArithP4.SafeUsd", inner: { k: "Decimal53", c: "100", s: 2 } }, { k: "Decimal53", c: "350", s: 4 }]],
+    ["d53_he_neg", "d53_mul_he", ["-1.00", "0.0250"], [{ k: "Domain", def: "ArithP4.SafeUsd", inner: { k: "Decimal53", c: "-100", s: 2 } }, { k: "Decimal53", c: "250", s: 4 }]],
+    ["d53_neg_zero_canon", "d53_neg_zero", ["-12.34"], [{ k: "Domain", def: "ArithP4.SafeUsd", inner: { k: "Decimal53", c: "-1234", s: 2 } }]],
+    ["arr_get_ok", "arr_safe_get", [[false, false, true], 2], [{ k: "Array", v: [{ k: "Bool", v: false }, { k: "Bool", v: false }, { k: "Bool", v: true }] }, { k: "Int", v: "2" }]],
+    ["arr_get_oob", "arr_safe_get", [[false, false, true], 3], [{ k: "Array", v: [{ k: "Bool", v: false }, { k: "Bool", v: false }, { k: "Bool", v: true }] }, { k: "Int", v: "3" }]],
+    ["pair_ok", "mk_pair", [-5, 10], [{ k: "Domain", def: "ArithP4.Small", inner: { k: "Int", v: "-5" } }, { k: "Domain", def: "ArithP4.Small", inner: { k: "Int", v: "10" } }]],
+    ["pair_bad_inv", "mk_pair", [10, -5], [{ k: "Domain", def: "ArithP4.Small", inner: { k: "Int", v: "10" } }, { k: "Domain", def: "ArithP4.Small", inner: { k: "Int", v: "-5" } }]],
+  ];
+  for (const [label, fnName, jsArgs, tArgs] of arithCases) {
+    const sRes = callJsSafely(arithSpecs[fnName]!, jsArgs);
+    const vRes = callJsSafely(arithVopt[fnName]!, jsArgs);
+    assertJsEquiv(check, `arith/${label} specs==vopt`, sRes, vRes);
+    const iRes = runInterp(bin, arith.proj, `ArithP4.${fnName}`, tArgs);
+    assertInterpMatchesJs(check, `arith/${label} interp==vopt`, iRes, vRes);
+  }
 
-      // Verify hostile -0, NaN, out-of-range domain on ArithP4
-      const nzRes = callJsSafely(arithVopt.i53_ops, [-0, 0]);
-      check(nzRes.ok && Object.is((nzRes as any).value, 0), `i53_ops(-0, 0) must canonicalize to +0`);
-      check(!callJsSafely(arithVopt.i53_ops, [101, 0]).ok, `i53_ops(101, 0) must reject out-of-range domain`);
-      check(!callJsSafely(arithVopt.i53_ops, [Number.NaN, 0]).ok, `i53_ops(NaN, 0) must reject NaN`);
-      check(!callJsSafely(arithVopt.i53_div_rem, [9007199254740992, 2]).ok, `i53_div_rem unsafe int must be rejected`);
+  // Verify hostile -0, NaN, out-of-range domain on ArithP4
+  const nzRes = callJsSafely(arithVopt.i53_ops, [-0, 0]);
+  check(nzRes.ok && Object.is((nzRes as any).value, 0), `i53_ops(-0, 0) must canonicalize to +0`);
+  check(!callJsSafely(arithVopt.i53_ops, [101, 0]).ok, `i53_ops(101, 0) must reject out-of-range domain`);
+  check(!callJsSafely(arithVopt.i53_ops, [Number.NaN, 0]).ok, `i53_ops(NaN, 0) must reject NaN`);
+  check(!callJsSafely(arithVopt.i53_div_rem, [9007199254740992, 2]).ok, `i53_div_rem unsafe int must be rejected`);
 
-      console.log(`  [§3] 3-way equivalence (Ledger, Reserve, Invoice, Checkout.Machine, ArithP4 + hostile JS): OK`);
-    }
+}
 
-    // =========================================================================
-    // §4 Composable-Effect-Certified Loop Fusion Equivalence & Negative Tests
-    // =========================================================================
-    {
-      // Note: Array.filter, Array.any, and runtime Array.sum_by are not yet wired in
-      // taut_typecheck / taut_interp; test all currently supported fusion pipelines here.
-      const tmp = mkTmp("taut_p4_s4_");
-      const fuseSrc = `module FusionP4
+// §4 Composable-Effect-Certified Loop Fusion Equivalence & Negative Tests
+{
+  // Note: Array.filter, Array.any, and runtime Array.sum_by are not yet wired in
+  // taut_typecheck / taut_interp; test all currently supported fusion pipelines here.
+  const tmp = mkTmp("taut_p4_s4_");
+  const fuseSrc = `module FusionP4
 realm shared
 
 import Core.Array
@@ -1044,81 +999,78 @@ pub export fn uncert_div_count(xs: Array(Int)) -> Int =
 pub export fn uncert_arith_fold(xs: Array(Int)) -> Int =
   xs |> Array.map(fn(x) => x * x) |> Array.fold(init: 0, step: fn(acc, y) => acc + y)
 `;
-      const proj = join(tmp, "proj");
-      writeProjFile(proj, "src/FusionP4.tt", fuseSrc);
-      const unfusedDir = join(tmp, "unfused");
-      const optDir = join(tmp, "opt");
-      check(runBin(bin, ["build", "--js", proj, "--out", unfusedDir]).status === 0, `FusionP4 unfused build failed`);
-      check(runBin(bin, ["build", "--js", "--opt", proj, "--out", optDir]).status === 0, `FusionP4 --opt build failed`);
+  const proj = join(tmp, "proj");
+  writeProjFile(proj, "src/FusionP4.tt", fuseSrc);
+  const unfusedDir = join(tmp, "unfused");
+  const optDir = join(tmp, "opt");
+  check(runBin(bin, ["build", "--js", proj, "--out", unfusedDir]).status === 0, `FusionP4 unfused build failed`);
+  check(runBin(bin, ["build", "--js", "--opt", proj, "--out", optDir]).status === 0, `FusionP4 --opt build failed`);
 
-      const unfusedInt = readFileSync(join(unfusedDir, "_internal/FusionP4.mjs"), "utf8");
-      const optInt = readFileSync(join(optDir, "_internal/FusionP4.mjs"), "utf8");
-      check(!unfusedInt.includes("/* taut-fused */"), `default build must NOT emit /* taut-fused */`);
+  const unfusedInt = readFileSync(join(unfusedDir, "_internal/FusionP4.mjs"), "utf8");
+  const optInt = readFileSync(join(optDir, "_internal/FusionP4.mjs"), "utf8");
+  check(!unfusedInt.includes("/* taut-fused */"), `default build must NOT emit /* taut-fused */`);
 
-      for (const fnName of ["pipe_map_map", "pipe_map_count", "pipe_map_all", "nested_map_count", "nested_map_all"]) {
-        const body = sliceFnBody(optInt, `function _fn$$FusionP4$$${fnName}$$raw`);
-        check(body.includes("/* taut-fused */"), `certified '${fnName}' MUST emit /* taut-fused */ under --opt`);
+  for (const fnName of ["pipe_map_map", "pipe_map_count", "pipe_map_all", "nested_map_count", "nested_map_all"]) {
+    const body = sliceFnBody(optInt, `function _fn$$FusionP4$$${fnName}$$raw`);
+    check(body.includes("/* taut-fused */"), `certified '${fnName}' MUST emit /* taut-fused */ under --opt`);
+  }
+  for (const negFn of ["uncert_div_count", "uncert_arith_fold"]) {
+    const body = sliceFnBody(optInt, `function _fn$$FusionP4$$${negFn}$$raw`);
+    check(!body.includes("/* taut-fused */"), `uncertified '${negFn}' MUST NOT emit /* taut-fused */ under --opt`);
+  }
+
+  const uMod = await importFresh(join(unfusedDir, "FusionP4.mjs"));
+  const oMod = await importFresh(join(optDir, "FusionP4.mjs"));
+
+  const arrays: Array<[string, Array<{ v: number }>]> = [
+    ["empty", []],
+    ["single_0", [{ v: 0 }]],
+    ["small", [0, 5, 10, 50, 100, 999].map((v) => ({ v }))],
+    ["len_200", Array.from({ length: 200 }, (_, i) => ({ v: (i * 7) % 1001 }))],
+  ];
+  for (const fnName of ["pipe_map_map", "pipe_map_count", "pipe_map_all", "nested_map_count", "nested_map_all"]) {
+    for (const [arrLabel, arr] of arrays) {
+      const uRes = callJsSafely(uMod[fnName]!, [arr]);
+      const oRes = callJsSafely(oMod[fnName]!, [arr]);
+      assertJsEquiv(check, `fusion/${fnName}/${arrLabel} unfused==opt`, uRes, oRes);
+      if (arr.length <= 10) {
+        const tArr: TaggedVal = {
+          k: "Array",
+          v: arr.map((it) => ({
+            k: "Struct",
+            def: "FusionP4.ItemBox",
+            v: [["v", { k: "Domain", def: "FusionP4.SmallInt", inner: { k: "Int", v: String(it.v) } }]],
+          })),
+        };
+        const iRes = runInterp(bin, proj, `FusionP4.${fnName}`, [tArr]);
+        assertInterpMatchesJs(check, `fusion/${fnName}/${arrLabel} interp==opt`, iRes, oRes);
       }
-      for (const negFn of ["uncert_div_count", "uncert_arith_fold"]) {
-        const body = sliceFnBody(optInt, `function _fn$$FusionP4$$${negFn}$$raw`);
-        check(!body.includes("/* taut-fused */"), `uncertified '${negFn}' MUST NOT emit /* taut-fused */ under --opt`);
-      }
-
-      const uMod = await importFresh(join(unfusedDir, "FusionP4.mjs"));
-      const oMod = await importFresh(join(optDir, "FusionP4.mjs"));
-
-      const arrays: Array<[string, Array<{ v: number }>]> = [
-        ["empty", []],
-        ["single_0", [{ v: 0 }]],
-        ["small", [0, 5, 10, 50, 100, 999].map((v) => ({ v }))],
-        ["len_200", Array.from({ length: 200 }, (_, i) => ({ v: (i * 7) % 1001 }))],
-      ];
-      for (const fnName of ["pipe_map_map", "pipe_map_count", "pipe_map_all", "nested_map_count", "nested_map_all"]) {
-        for (const [arrLabel, arr] of arrays) {
-          const uRes = callJsSafely(uMod[fnName]!, [arr]);
-          const oRes = callJsSafely(oMod[fnName]!, [arr]);
-          assertJsEquiv(check, `fusion/${fnName}/${arrLabel} unfused==opt`, uRes, oRes);
-          if (arr.length <= 10) {
-            const tArr: TaggedVal = {
-              k: "Array",
-              v: arr.map((it) => ({
-                k: "Struct",
-                def: "FusionP4.ItemBox",
-                v: [["v", { k: "Domain", def: "FusionP4.SmallInt", inner: { k: "Int", v: String(it.v) } }]],
-              })),
-            };
-            const iRes = runInterp(bin, proj, `FusionP4.${fnName}`, [tArr]);
-            assertInterpMatchesJs(check, `fusion/${fnName}/${arrLabel} interp==opt`, iRes, oRes);
-          }
-        }
-      }
-
-      // Negative trap ordering equivalence (`DivisionByZero` & `IntOverflow`)
-      const divTrapArr = [5, 0, 2];
-      const uDiv = callJsSafely(uMod.uncert_div_count, [divTrapArr]);
-      const oDiv = callJsSafely(oMod.uncert_div_count, [divTrapArr]);
-      check(!oDiv.ok, `uncert_div_count([5, 0, 2]) must trap`);
-      assertJsEquiv(check, `fusion/uncert_div_count trap`, uDiv, oDiv);
-      const iDiv = runInterp(bin, proj, "FusionP4.uncert_div_count", [
-        { k: "Array", v: divTrapArr.map((n) => ({ k: "Int", v: String(n) })) },
-      ]);
-      assertInterpMatchesJs(check, `fusion/uncert_div_count interp==opt`, iDiv, oDiv);
-
-      const ovfArr = [100_000_000, 1];
-      const uOvf = callJsSafely(uMod.uncert_arith_fold, [ovfArr]);
-      const oOvf = callJsSafely(oMod.uncert_arith_fold, [ovfArr]);
-      check(!oOvf.ok, `uncert_arith_fold overflow must trap`);
-      assertJsEquiv(check, `fusion/uncert_arith_fold trap`, uOvf, oOvf);
-
-      console.log(`  [§4] Certified loop fusion (positive + negative trap ordering): OK`);
     }
+  }
 
-    // =========================================================================
-    // §5 Self-Tail-Recursion Lowering (`while (true)`)
-    // =========================================================================
-    {
-      const tmp = mkTmp("taut_p4_s5_");
-      const tcoSrc = `module TcoP4
+  // Negative trap ordering equivalence (`DivisionByZero` & `IntOverflow`)
+  const divTrapArr = [5, 0, 2];
+  const uDiv = callJsSafely(uMod.uncert_div_count, [divTrapArr]);
+  const oDiv = callJsSafely(oMod.uncert_div_count, [divTrapArr]);
+  check(!oDiv.ok, `uncert_div_count([5, 0, 2]) must trap`);
+  assertJsEquiv(check, `fusion/uncert_div_count trap`, uDiv, oDiv);
+  const iDiv = runInterp(bin, proj, "FusionP4.uncert_div_count", [
+    { k: "Array", v: divTrapArr.map((n) => ({ k: "Int", v: String(n) })) },
+  ]);
+  assertInterpMatchesJs(check, `fusion/uncert_div_count interp==opt`, iDiv, oDiv);
+
+  const ovfArr = [100_000_000, 1];
+  const uOvf = callJsSafely(uMod.uncert_arith_fold, [ovfArr]);
+  const oOvf = callJsSafely(oMod.uncert_arith_fold, [ovfArr]);
+  check(!oOvf.ok, `uncert_arith_fold overflow must trap`);
+  assertJsEquiv(check, `fusion/uncert_arith_fold trap`, uOvf, oOvf);
+
+}
+
+// §5 Self-Tail-Recursion Lowering (`while (true)`)
+{
+  const tmp = mkTmp("taut_p4_s5_");
+  const tcoSrc = `module TcoP4
 realm shared
 
 pub error NegInput = | Negative
@@ -1166,76 +1118,73 @@ pub export fn catch_rec(n: Int) -> Int fails NegInput =
     }
   }
 `;
-      const proj = join(tmp, "proj");
-      writeProjFile(proj, "src/TcoP4.tt", tcoSrc);
-      const optDir = join(tmp, "opt");
-      check(runBin(bin, ["build", "--js", "--opt", proj, "--out", optDir]).status === 0, `TcoP4 --opt build failed`);
-      const optInt = readFileSync(join(optDir, "_internal/TcoP4.mjs"), "utf8");
-      check(sliceFnBody(optInt, "function _fn$$TcoP4$$sum_tail$$raw").includes("while (true)"), `sum_tail must lower to while (true)`);
-      check(sliceFnBody(optInt, "function _fn$$TcoP4$$sum_try_tail$$raw").includes("while (true)"), `sum_try_tail must lower to while (true)`);
-      const lamRecBody = sliceFnBody(optInt, "function _fn$$TcoP4$$lam_rec$$raw");
-      check(lamRecBody.includes("while (true)"), `lam_rec must lower to while (true) with per-iteration const snapshots`);
-      check(lamRecBody.includes("const n = _lp0;"), `lam_rec must snapshot param n inside while (true)`);
-      const capDirBody = sliceFnBody(optInt, "function _fn$$TcoP4$$cap_direct_loop$$raw");
-      check(capDirBody.includes("while (true)"), `cap_direct_loop must lower to while (true)`);
-      check(capDirBody.includes("const n = _lp0;"), `cap_direct_loop must snapshot param n inside while (true)`);
-      check(!sliceFnBody(optInt, "function _fn$$TcoP4$$catch_rec$$raw").includes("while (true)"), `catch_rec must NOT miscompile to while (true)`);
+  const proj = join(tmp, "proj");
+  writeProjFile(proj, "src/TcoP4.tt", tcoSrc);
+  const optDir = join(tmp, "opt");
+  check(runBin(bin, ["build", "--js", "--opt", proj, "--out", optDir]).status === 0, `TcoP4 --opt build failed`);
+  const optInt = readFileSync(join(optDir, "_internal/TcoP4.mjs"), "utf8");
+  check(sliceFnBody(optInt, "function _fn$$TcoP4$$sum_tail$$raw").includes("while (true)"), `sum_tail must lower to while (true)`);
+  check(sliceFnBody(optInt, "function _fn$$TcoP4$$sum_try_tail$$raw").includes("while (true)"), `sum_try_tail must lower to while (true)`);
+  const lamRecBody = sliceFnBody(optInt, "function _fn$$TcoP4$$lam_rec$$raw");
+  check(lamRecBody.includes("while (true)"), `lam_rec must lower to while (true) with per-iteration const snapshots`);
+  check(lamRecBody.includes("const n = _lp0;"), `lam_rec must snapshot param n inside while (true)`);
+  const capDirBody = sliceFnBody(optInt, "function _fn$$TcoP4$$cap_direct_loop$$raw");
+  check(capDirBody.includes("while (true)"), `cap_direct_loop must lower to while (true)`);
+  check(capDirBody.includes("const n = _lp0;"), `cap_direct_loop must snapshot param n inside while (true)`);
+  check(!sliceFnBody(optInt, "function _fn$$TcoP4$$catch_rec$$raw").includes("while (true)"), `catch_rec must NOT miscompile to while (true)`);
 
-      const mod = await importFresh(join(optDir, "TcoP4.mjs"));
+  const mod = await importFresh(join(optDir, "TcoP4.mjs"));
 
-      // Deep tail recursion (n = 50_000) without stack overflow!
-      const deepSum = mod.sum_tail(50_000, 0);
-      check(deepSum.ok && deepSum.value === (50_000 * 50_001) / 2, `sum_tail(50_000) mismatch: ${JSON.stringify(deepSum)}`);
-      const deepTry = mod.sum_try_tail(50_000, 0);
-      check(deepTry.ok && deepTry.value === (50_000 * 50_001) / 2, `sum_try_tail(50_000) mismatch: ${JSON.stringify(deepTry)}`);
-      const deepLam = mod.lam_rec(50_000);
-      check(deepLam.ok && deepLam.value === 0, `lam_rec(50_000) mismatch: ${JSON.stringify(deepLam)}`);
-      const deepCap = mod.cap_direct(50_000);
-      check(deepCap.ok && deepCap.value === 150_000, `cap_direct(50_000) mismatch (expected 150000): ${JSON.stringify(deepCap)}`);
-      const negTry = mod.sum_try_tail(-1, 0);
-      check(!negTry.ok, `sum_try_tail(-1) must fail`);
+  // Deep tail recursion (n = 50_000) without stack overflow!
+  const deepSum = mod.sum_tail(50_000, 0);
+  check(deepSum.ok && deepSum.value === (50_000 * 50_001) / 2, `sum_tail(50_000) mismatch: ${JSON.stringify(deepSum)}`);
+  const deepTry = mod.sum_try_tail(50_000, 0);
+  check(deepTry.ok && deepTry.value === (50_000 * 50_001) / 2, `sum_try_tail(50_000) mismatch: ${JSON.stringify(deepTry)}`);
+  const deepLam = mod.lam_rec(50_000);
+  check(deepLam.ok && deepLam.value === 0, `lam_rec(50_000) mismatch: ${JSON.stringify(deepLam)}`);
+  const deepCap = mod.cap_direct(50_000);
+  check(deepCap.ok && deepCap.value === 150_000, `cap_direct(50_000) mismatch (expected 150000): ${JSON.stringify(deepCap)}`);
+  const negTry = mod.sum_try_tail(-1, 0);
+  check(!negTry.ok, `sum_try_tail(-1) must fail`);
 
-      // Small-n equivalence with tautc run
-      for (const n of [0, 1, 10, 50]) {
-        const sJs = callJsSafely(mod.sum_tail, [n, 0]);
-        const sI = runInterp(bin, proj, "TcoP4.sum_tail", [{ k: "Int", v: String(n) }, { k: "Int", v: "0" }]);
-        assertInterpMatchesJs(check, `tco/sum_tail(${n})`, sI, sJs);
+  // Small-n equivalence with tautc run
+  for (const n of [0, 1, 10, 50]) {
+    const sJs = callJsSafely(mod.sum_tail, [n, 0]);
+    const sI = runInterp(bin, proj, "TcoP4.sum_tail", [{ k: "Int", v: String(n) }, { k: "Int", v: "0" }]);
+    assertInterpMatchesJs(check, `tco/sum_tail(${n})`, sI, sJs);
 
-        const stJs = callJsSafely(mod.sum_try_tail, [n, 0]);
-        const stI = runInterp(bin, proj, "TcoP4.sum_try_tail", [{ k: "Int", v: String(n) }, { k: "Int", v: "0" }]);
-        assertInterpMatchesJs(check, `tco/sum_try_tail(${n})`, stI, stJs);
+    const stJs = callJsSafely(mod.sum_try_tail, [n, 0]);
+    const stI = runInterp(bin, proj, "TcoP4.sum_try_tail", [{ k: "Int", v: String(n) }, { k: "Int", v: "0" }]);
+    assertInterpMatchesJs(check, `tco/sum_try_tail(${n})`, stI, stJs);
 
-        const lJs = callJsSafely(mod.lam_rec, [n]);
-        const lI = runInterp(bin, proj, "TcoP4.lam_rec", [{ k: "Int", v: String(n) }]);
-        assertInterpMatchesJs(check, `tco/lam_rec(${n})`, lI, lJs);
+    const lJs = callJsSafely(mod.lam_rec, [n]);
+    const lI = runInterp(bin, proj, "TcoP4.lam_rec", [{ k: "Int", v: String(n) }]);
+    assertInterpMatchesJs(check, `tco/lam_rec(${n})`, lI, lJs);
 
-        const cJs = callJsSafely(mod.catch_rec, [n]);
-        const cI = runInterp(bin, proj, "TcoP4.catch_rec", [{ k: "Int", v: String(n) }]);
-        assertInterpMatchesJs(check, `tco/catch_rec(${n})`, cI, cJs);
-      }
+    const cJs = callJsSafely(mod.catch_rec, [n]);
+    const cI = runInterp(bin, proj, "TcoP4.catch_rec", [{ k: "Int", v: String(n) }]);
+    assertInterpMatchesJs(check, `tco/catch_rec(${n})`, cI, cJs);
+  }
 
-      console.log(`  [§5] Self-tail-recursion lowering (n=50_000 + lambda/catch safety): OK`);
-    }
+}
 
-    // =========================================================================
-    // §6 Automated V8 `--trace-deopt` Audit (Node only)
-    // =========================================================================
-    if (runtimeFlag === "node") {
-      const tmp = mkTmp("taut_p4_s6_");
-      for (const [sub, src] of [
-        ["ledger", ledgerSrc],
-        ["inventory", inventorySrc],
-        ["invoice", invoiceSrc],
-      ] as const) {
-        const outDir = join(tmp, sub);
-        const r = runBin(bin, ["build", "--js", "--opt", "--stdin", "--out", outDir], src);
-        check(r.status === 0, `deopt audit build ${sub} failed: ${r.stderr}\n${r.stdout}`);
-      }
+// §6 Automated V8 `--trace-deopt` Audit (Node only)
+if (runtimeFlag === "node") {
+  const tmp = mkTmp("taut_p4_s6_");
+  for (const [sub, src] of [
+    ["ledger", ledgerSrc],
+    ["inventory", inventorySrc],
+    ["invoice", invoiceSrc],
+  ] as const) {
+    const outDir = join(tmp, sub);
+    const r = runBin(bin, ["build", "--js", "--opt", "--stdin", "--out", outDir], src);
+    check(r.status === 0, `deopt audit build ${sub} failed: ${r.stderr}\n${r.stdout}`);
+  }
 
-      const auditDriver = join(tmp, "deopt_audit.mjs");
-      writeFileSync(
-        auditDriver,
-        `
+  const auditDriver = join(tmp, "deopt_audit.mjs");
+  writeFileSync(
+    auditDriver,
+    `
 import { pathToFileURL } from "node:url";
 const root = ${JSON.stringify(tmp)};
 const ledger = await import(pathToFileURL(root + "/ledger/Billing.Ledger.mjs").href);
@@ -1276,45 +1225,41 @@ console.log("=== STEADY_STATE_START ===");
 const s = hot(100000);
 console.log("=== STEADY_STATE_END ===", w ^ s);
 `,
-        "utf8",
-      );
+    "utf8",
+  );
 
-      const dr = spawnSync(process.execPath, ["--trace-deopt", auditDriver], {
-        encoding: "utf8",
-        maxBuffer: 32 * 1024 * 1024,
-        timeout: 60_000,
-      });
-      check(dr.status === 0, `node --trace-deopt audit failed: ${dr.stderr}`);
-      const combined = `${dr.stdout}\n${dr.stderr}`;
-      const markerIdx = combined.indexOf("=== STEADY_STATE_START ===");
-      check(markerIdx >= 0, `missing STEADY_STATE_START marker in trace-deopt output`);
-      const steadyLog = combined.slice(markerIdx);
-      const hotTargetRe = /(_fn\$\$|_in\$|_d53|_fmtDec53|\btransfer\b|\breserve\b|\bcompute_totals\b)/;
-      const deoptRe = /\[bailout|\[deoptimizing/i;
-      const badLines = steadyLog
-        .split("\n")
-        .filter((line) => deoptRe.test(line) && hotTargetRe.test(line));
-      check(
-        badLines.length === 0,
-        `V8 steady-state deopts detected in emitted code:\n${badLines.slice(0, 10).join("\n")}`,
-      );
-      console.log(`  [§6] V8 --trace-deopt steady-state audit (ledger, inventory, invoice): 0 deopts OK`);
-    } else {
-      console.log(`  [§6] V8 --trace-deopt audit: skipped (running on ${runtimeFlag})`);
-    }
+  const dr = spawnSync(process.execPath, ["--trace-deopt", auditDriver], {
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+    timeout: 60_000,
+  });
+  check(dr.status === 0, `node --trace-deopt audit failed: ${dr.stderr}`);
+  const combined = `${dr.stdout}\n${dr.stderr}`;
+  const markerIdx = combined.indexOf("=== STEADY_STATE_START ===");
+  check(markerIdx >= 0, `missing STEADY_STATE_START marker in trace-deopt output`);
+  const steadyLog = combined.slice(markerIdx);
+  const hotTargetRe = /(_fn\$\$|_in\$|_d53|_fmtDec53|\btransfer\b|\breserve\b|\bcompute_totals\b)/;
+  const deoptRe = /\[bailout|\[deoptimizing/i;
+  const badLines = steadyLog
+    .split("\n")
+    .filter((line) => deoptRe.test(line) && hotTargetRe.test(line));
+  check(
+    badLines.length === 0,
+    `V8 steady-state deopts detected in emitted code:\n${badLines.slice(0, 10).join("\n")}`,
+  );
+} else {
+}
 
-    // =========================================================================
-    // §7 Commit 144 External-Audit Regressions (All 7 Blockers)
-    // =========================================================================
-    {
-      const tmp = mkTmp("taut_p4_s7_");
+// §7 Commit 144 External-Audit Regressions (All 7 Blockers)
+{
+  const tmp = mkTmp("taut_p4_s7_");
 
-      // 7.1 A view reaches `dv` outside its precondition: the callee keeps its checks
-      const vProj = join(tmp, "v_taint");
-      writeProjFile(
-        vProj,
-        "src/Vt/Tgt.tt",
-        `module Vt.Tgt
+  // 7.1 A view reaches `dv` outside its precondition: the callee keeps its checks
+  const vProj = join(tmp, "v_taint");
+  writeProjFile(
+    vProj,
+    "src/Vt/Tgt.tt",
+    `module Vt.Tgt
 realm shared
 
 pub type Msg = | Ping
@@ -1337,11 +1282,11 @@ pub view sv(a: Int) -> View(Msg) content { Flow } = {
   }
 }
 `,
-      );
-      writeProjFile(
-        vProj,
-        "src/Vt/LowView.tt",
-        `module Vt.LowView
+  );
+  writeProjFile(
+    vProj,
+    "src/Vt/LowView.tt",
+    `module Vt.LowView
 realm shared
 
 import Vt.Tgt
@@ -1354,29 +1299,29 @@ pub view lv(a: Int) -> View(LMsg) content { Flow } = {
   }
 }
 `,
-      );
-      const vOut = join(tmp, "v_taint_out");
-      const vDefOut = join(tmp, "v_taint_def");
-      const vRes = runBin(bin, ["build", "--js", "--opt", vProj, "--out", vOut]);
-      check(vRes.status === 0, `§7.1 view-taint --opt failed: ${vRes.stderr}\n${vRes.stdout}`);
-      check(runBin(bin, ["build", "--js", vProj, "--out", vDefOut]).status === 0, `§7.1 default build failed`);
-      const vtInt = readFileSync(join(vOut, "_internal/Vt.Tgt.mjs"), "utf8");
-      checkGuardsKept(check, vtInt, "§7.1");
-      const dvBody = sliceFnBody(vtInt, "function _fn$Vt_DTgt$dv$raw");
-      check(dvBody.includes("_i53Div("), `§7.1 dv body must keep checked _i53Div(`);
-      const vtModDef = await importFresh(join(vDefOut, "Vt.Tgt.mjs"));
-      const vtModOpt = await importFresh(join(vOut, "Vt.Tgt.mjs"));
-      assertJsEquiv(check, "§7.1 dv(10, 0) def==opt", callJsSafely(vtModDef.dv, [10, 0]), callJsSafely(vtModOpt.dv, [10, 0]));
-      const vtIntMod = await importFresh(join(vOut, "_internal/Vt.Tgt.mjs"));
-      const dvRawRes = callJsSafely(vtIntMod._fn$Vt_DTgt$dv$raw, [10, 0]);
-      check(!dvRawRes.ok && isTrapCompat(dvRawRes.kind, "PreconditionViolation"), `§7.1 raw dv(10, 0) must trap on its own precondition, got ${JSON.stringify(dvRawRes)}`);
+  );
+  const vOut = join(tmp, "v_taint_out");
+  const vDefOut = join(tmp, "v_taint_def");
+  const vRes = runBin(bin, ["build", "--js", "--opt", vProj, "--out", vOut]);
+  check(vRes.status === 0, `§7.1 view-taint --opt failed: ${vRes.stderr}\n${vRes.stdout}`);
+  check(runBin(bin, ["build", "--js", vProj, "--out", vDefOut]).status === 0, `§7.1 default build failed`);
+  const vtInt = readFileSync(join(vOut, "_internal/Vt.Tgt.mjs"), "utf8");
+  checkGuardsKept(check, vtInt, "§7.1");
+  const dvBody = sliceFnBody(vtInt, "function _fn$Vt_DTgt$dv$raw");
+  check(dvBody.includes("_i53Div("), `§7.1 dv body must keep checked _i53Div(`);
+  const vtModDef = await importFresh(join(vDefOut, "Vt.Tgt.mjs"));
+  const vtModOpt = await importFresh(join(vOut, "Vt.Tgt.mjs"));
+  assertJsEquiv(check, "§7.1 dv(10, 0) def==opt", callJsSafely(vtModDef.dv, [10, 0]), callJsSafely(vtModOpt.dv, [10, 0]));
+  const vtIntMod = await importFresh(join(vOut, "_internal/Vt.Tgt.mjs"));
+  const dvRawRes = callJsSafely(vtIntMod._fn$Vt_DTgt$dv$raw, [10, 0]);
+  check(!dvRawRes.ok && isTrapCompat(dvRawRes.kind, "PreconditionViolation"), `§7.1 raw dv(10, 0) must trap on its own precondition, got ${JSON.stringify(dvRawRes)}`);
 
-      // 7.2 Opus #2: `.await` in `Array.map` source must NOT emit unparseable JS inside non-async IIFE
-      const awProj = join(tmp, "aw_src");
-      writeProjFile(
-        awProj,
-        "src/Aw144.tt",
-        `module Aw144
+  // 7.2 Opus #2: `.await` in `Array.map` source must NOT emit unparseable JS inside non-async IIFE
+  const awProj = join(tmp, "aw_src");
+  writeProjFile(
+    awProj,
+    "src/Aw144.tt",
+    `module Aw144
 realm shared
 
 import Core.Array
@@ -1386,35 +1331,35 @@ pub fn src(n: Int) -> Array(Int) uses { Async } = [n]
 pub export fn run_map(n: Int) -> Array(Int) uses { Async } =
   Array.map(src(n: n).await, fn(x) => x + 1)
 `,
-      );
-      const awDefOut = join(tmp, "aw_def");
-      const awOptOut = join(tmp, "aw_opt");
-      check(runBin(bin, ["build", "--js", awProj, "--out", awDefOut]).status === 0, `§7.2 aw default build failed`);
-      check(runBin(bin, ["build", "--js", "--opt", awProj, "--out", awOptOut]).status === 0, `§7.2 aw --opt build failed`);
-      const awDefMod = await importFresh(join(awDefOut, "Aw144.mjs"));
-      const awOptMod = await importFresh(join(awOptOut, "Aw144.mjs"));
-      const awDefVal = await awDefMod.run_map(1);
-      const awOptVal = await awOptMod.run_map(1);
-      check(
-        awDefVal.ok === true && awOptVal.ok === true && JSON.stringify(awOptVal.value) === JSON.stringify([2]) && JSON.stringify(awDefVal.value) === JSON.stringify(awOptVal.value),
-        `§7.2 aw run_map(1) mismatch: def=${JSON.stringify(awDefVal)} opt=${JSON.stringify(awOptVal)}`,
-      );
+  );
+  const awDefOut = join(tmp, "aw_def");
+  const awOptOut = join(tmp, "aw_opt");
+  check(runBin(bin, ["build", "--js", awProj, "--out", awDefOut]).status === 0, `§7.2 aw default build failed`);
+  check(runBin(bin, ["build", "--js", "--opt", awProj, "--out", awOptOut]).status === 0, `§7.2 aw --opt build failed`);
+  const awDefMod = await importFresh(join(awDefOut, "Aw144.mjs"));
+  const awOptMod = await importFresh(join(awOptOut, "Aw144.mjs"));
+  const awDefVal = await awDefMod.run_map(1);
+  const awOptVal = await awOptMod.run_map(1);
+  check(
+    awDefVal.ok === true && awOptVal.ok === true && JSON.stringify(awOptVal.value) === JSON.stringify([2]) && JSON.stringify(awDefVal.value) === JSON.stringify(awOptVal.value),
+    `§7.2 aw run_map(1) mismatch: def=${JSON.stringify(awDefVal)} opt=${JSON.stringify(awOptVal)}`,
+  );
 
-      // 7.3 Opus #3 + Astra #1: shadowed user `My.Array.len` MUST bypass fast `requires` guard
-      const shProj = join(tmp, "shadow_arr");
-      writeProjFile(
-        shProj,
-        "src/My/Array.tt",
-        `module My.Array
+  // 7.3 Opus #3 + Astra #1: shadowed user `My.Array.len` MUST bypass fast `requires` guard
+  const shProj = join(tmp, "shadow_arr");
+  writeProjFile(
+    shProj,
+    "src/My/Array.tt",
+    `module My.Array
 realm shared
 
 pub fn len(xs: Array(Int)) -> Int = 0
 `,
-      );
-      writeProjFile(
-        shProj,
-        "src/ShG.tt",
-        `module ShG
+  );
+  writeProjFile(
+    shProj,
+    "src/ShG.tt",
+    `module ShG
 realm shared
 
 import My.Array
@@ -1427,30 +1372,30 @@ pub export fn sh0(ys: Array(Int)) -> Int
   requires Array.len(xs: ys) == 0
 = 1
 `,
-      );
-      const shDefOut = join(tmp, "sh_def");
-      const shOptOut = join(tmp, "sh_opt");
-      const shDefRes = runBin(bin, ["build", "--js", shProj, "--out", shDefOut]);
-      const shOptRes = runBin(bin, ["build", "--js", "--opt", shProj, "--out", shOptOut]);
-      check(shDefRes.status === 0, `§7.3 shadow default failed: ${shDefRes.stderr}\n${shDefRes.stdout}`);
-      check(shOptRes.status === 0, `§7.3 shadow --opt failed: ${shOptRes.stderr}\n${shOptRes.stdout}`);
-      const shDefMod = await importFresh(join(shDefOut, "ShG.mjs"));
-      const shOptMod = await importFresh(join(shOptOut, "ShG.mjs"));
-      const sh1D = callJsSafely(shDefMod.sh, [[1]]);
-      const sh1O = callJsSafely(shOptMod.sh, [[1]]);
-      check(!sh1D.ok && !sh1O.ok, `§7.3 sh([1]) must reject PreconditionViolation via My.Array.len==0`);
-      assertJsEquiv(check, "§7.3 sh([1]) def==opt", sh1D, sh1O);
-      const sh0D = callJsSafely(shDefMod.sh0, [[1]]);
-      const sh0O = callJsSafely(shOptMod.sh0, [[1]]);
-      check(sh0D.ok && sh0O.ok && (sh0O as any).value === 1, `§7.3 sh0([1]) must return 1 via My.Array.len==0`);
-      assertJsEquiv(check, "§7.3 sh0([1]) def==opt", sh0D, sh0O);
+  );
+  const shDefOut = join(tmp, "sh_def");
+  const shOptOut = join(tmp, "sh_opt");
+  const shDefRes = runBin(bin, ["build", "--js", shProj, "--out", shDefOut]);
+  const shOptRes = runBin(bin, ["build", "--js", "--opt", shProj, "--out", shOptOut]);
+  check(shDefRes.status === 0, `§7.3 shadow default failed: ${shDefRes.stderr}\n${shDefRes.stdout}`);
+  check(shOptRes.status === 0, `§7.3 shadow --opt failed: ${shOptRes.stderr}\n${shOptRes.stdout}`);
+  const shDefMod = await importFresh(join(shDefOut, "ShG.mjs"));
+  const shOptMod = await importFresh(join(shOptOut, "ShG.mjs"));
+  const sh1D = callJsSafely(shDefMod.sh, [[1]]);
+  const sh1O = callJsSafely(shOptMod.sh, [[1]]);
+  check(!sh1D.ok && !sh1O.ok, `§7.3 sh([1]) must reject PreconditionViolation via My.Array.len==0`);
+  assertJsEquiv(check, "§7.3 sh([1]) def==opt", sh1D, sh1O);
+  const sh0D = callJsSafely(shDefMod.sh0, [[1]]);
+  const sh0O = callJsSafely(shOptMod.sh0, [[1]]);
+  check(sh0D.ok && sh0O.ok && (sh0O as any).value === 1, `§7.3 sh0([1]) must return 1 via My.Array.len==0`);
+  assertJsEquiv(check, "§7.3 sh0([1]) def==opt", sh0D, sh0O);
 
-      // 7.4 Opus #4 + Neon #1 + Astra #2: annotated `Array` HOF callbacks keep Domain/Opaque/Struct checks
-      const cbProj = join(tmp, "cb_narrow");
-      writeProjFile(
-        cbProj,
-        "src/Cb144.tt",
-        `module Cb144
+  // 7.4 Opus #4 + Neon #1 + Astra #2: annotated `Array` HOF callbacks keep Domain/Opaque/Struct checks
+  const cbProj = join(tmp, "cb_narrow");
+  writeProjFile(
+    cbProj,
+    "src/Cb144.tt",
+    `module Cb144
 realm shared
 
 import Core.Array
@@ -1481,43 +1426,43 @@ pub export fn fused_opaque_all(xs: Array(Text)) -> Bool =
 pub export fn fused_fold_mid_trap(xs: Array(Pos)) -> Int =
   xs |> Array.map(fn(x) => x * 2) |> Array.count_by(fn(y: Pos) => y > 3)
 `,
-      );
-      const cbDefOut = join(tmp, "cb_def");
-      const cbOptOut = join(tmp, "cb_opt");
-      const cbDefRes = runBin(bin, ["build", "--js", cbProj, "--out", cbDefOut]);
-      const cbOptRes = runBin(bin, ["build", "--js", "--opt", cbProj, "--out", cbOptOut]);
-      check(cbDefRes.status === 0, `§7.4 cb default failed: ${cbDefRes.stderr}\n${cbDefRes.stdout}`);
-      check(cbOptRes.status === 0, `§7.4 cb --opt failed: ${cbOptRes.stderr}\n${cbOptRes.stdout}`);
-      const cbDef = await importFresh(join(cbDefOut, "Cb144.mjs"));
-      const cbOpt = await importFresh(join(cbOptOut, "Cb144.mjs"));
-      for (const [fnName, arg] of [
-        ["single_map_dom", [1]],
-        ["map_tuple_dom", [1]],
-        ["fused_dom_all", [1, 10]],
-        ["fused_rec_dom_all", [1, 10]],
-        ["single_map_opaque", [""]],
-        ["fused_opaque_all", ["", "ok"]],
-        ["fused_fold_mid_trap", [60]],
-      ] as const) {
-        const rd = callJsSafely(cbDef[fnName]!, [arg]);
-        const ro = callJsSafely(cbOpt[fnName]!, [arg]);
-        check(!rd.ok && !ro.ok, `§7.4 ${fnName}(${JSON.stringify(arg)}) must trap on def & opt (got def=${JSON.stringify(rd)} opt=${JSON.stringify(ro)})`);
-        assertJsEquiv(check, `§7.4 ${fnName} def==opt`, rd, ro);
-      }
-      // Short-circuit parity: element 0 valid (`9`), element 1 invalid (`0`) -> def & opt both return false
-      assertJsEquiv(check, "§7.4 fused_dom_all([10, 1]) short-circuit parity", callJsSafely(cbDef.fused_dom_all, [[10, 1]]), callJsSafely(cbOpt.fused_dom_all, [[10, 1]]));
-      // Confirm none of the narrowing-check callbacks fused under `--opt`
-      const cbOptInt = readFileSync(join(cbOptOut, "_internal/Cb144.mjs"), "utf8");
-      for (const fnName of ["single_map_dom", "map_tuple_dom", "fused_dom_all", "fused_rec_dom_all", "single_map_opaque", "fused_opaque_all", "fused_fold_mid_trap"]) {
-        check(!sliceFnBody(cbOptInt, `function _fn$Cb144$${fnName}$raw`).includes("/* taut-fused */"), `§7.4 ${fnName} must NOT fuse`);
-      }
+  );
+  const cbDefOut = join(tmp, "cb_def");
+  const cbOptOut = join(tmp, "cb_opt");
+  const cbDefRes = runBin(bin, ["build", "--js", cbProj, "--out", cbDefOut]);
+  const cbOptRes = runBin(bin, ["build", "--js", "--opt", cbProj, "--out", cbOptOut]);
+  check(cbDefRes.status === 0, `§7.4 cb default failed: ${cbDefRes.stderr}\n${cbDefRes.stdout}`);
+  check(cbOptRes.status === 0, `§7.4 cb --opt failed: ${cbOptRes.stderr}\n${cbOptRes.stdout}`);
+  const cbDef = await importFresh(join(cbDefOut, "Cb144.mjs"));
+  const cbOpt = await importFresh(join(cbOptOut, "Cb144.mjs"));
+  for (const [fnName, arg] of [
+    ["single_map_dom", [1]],
+    ["map_tuple_dom", [1]],
+    ["fused_dom_all", [1, 10]],
+    ["fused_rec_dom_all", [1, 10]],
+    ["single_map_opaque", [""]],
+    ["fused_opaque_all", ["", "ok"]],
+    ["fused_fold_mid_trap", [60]],
+  ] as const) {
+    const rd = callJsSafely(cbDef[fnName]!, [arg]);
+    const ro = callJsSafely(cbOpt[fnName]!, [arg]);
+    check(!rd.ok && !ro.ok, `§7.4 ${fnName}(${JSON.stringify(arg)}) must trap on def & opt (got def=${JSON.stringify(rd)} opt=${JSON.stringify(ro)})`);
+    assertJsEquiv(check, `§7.4 ${fnName} def==opt`, rd, ro);
+  }
+  // Short-circuit parity: element 0 valid (`9`), element 1 invalid (`0`) -> def & opt both return false
+  assertJsEquiv(check, "§7.4 fused_dom_all([10, 1]) short-circuit parity", callJsSafely(cbDef.fused_dom_all, [[10, 1]]), callJsSafely(cbOpt.fused_dom_all, [[10, 1]]));
+  // Confirm none of the narrowing-check callbacks fused under `--opt`
+  const cbOptInt = readFileSync(join(cbOptOut, "_internal/Cb144.mjs"), "utf8");
+  for (const fnName of ["single_map_dom", "map_tuple_dom", "fused_dom_all", "fused_rec_dom_all", "single_map_opaque", "fused_opaque_all", "fused_fold_mid_trap"]) {
+    check(!sliceFnBody(cbOptInt, `function _fn$Cb144$${fnName}$raw`).includes("/* taut-fused */"), `§7.4 ${fnName} must NOT fuse`);
+  }
 
-      // 7.5 Opus #5 + Neon #3: `fold` `init` pending `?` MUST NOT run before source `cur` trap
-      const foProj = join(tmp, "fold_ord");
-      writeProjFile(
-        foProj,
-        "src/Fo144.tt",
-        `module Fo144
+  // 7.5 Opus #5 + Neon #3: `fold` `init` pending `?` MUST NOT run before source `cur` trap
+  const foProj = join(tmp, "fold_ord");
+  writeProjFile(
+    foProj,
+    "src/Fo144.tt",
+    `module Fo144
 realm shared
 
 import Core.Array
@@ -1534,41 +1479,41 @@ pub export fn idx_before_init(xss: Array(Array(Box))) -> Int fails Boom =
 pub export fn div_before_init(n: Int) -> Int fails Boom =
   [10 / n] |> Array.fold(init: may_fail()?, step: fn(acc, y) => acc)
 `,
-      );
-      const foDefOut = join(tmp, "fo_def");
-      const foOptOut = join(tmp, "fo_opt");
-      const foDefRes = runBin(bin, ["build", "--js", foProj, "--out", foDefOut]);
-      const foOptRes = runBin(bin, ["build", "--js", "--opt", foProj, "--out", foOptOut]);
-      check(foDefRes.status === 0, `§7.5 fo default failed: ${foDefRes.stderr}\n${foDefRes.stdout}`);
-      check(foOptRes.status === 0, `§7.5 fo --opt failed: ${foOptRes.stderr}\n${foOptRes.stdout}`);
-      const foDef = await importFresh(join(foDefOut, "Fo144.mjs"));
-      const foOpt = await importFresh(join(foOptOut, "Fo144.mjs"));
-      const f1d = callJsSafely(foDef.idx_before_init, [[]]);
-      const f1o = callJsSafely(foOpt.idx_before_init, [[]]);
-      check(!f1o.ok && isTrapCompat(f1o.kind, "IndexOutOfBounds"), `§7.5 idx_before_init must trap IndexOutOfBounds before may_fail(), got ${JSON.stringify(f1o)}`);
-      assertJsEquiv(check, "§7.5 idx_before_init def==opt", f1d, f1o);
-      const f2d = callJsSafely(foDef.div_before_init, [0]);
-      const f2o = callJsSafely(foOpt.div_before_init, [0]);
-      check(!f2o.ok && isTrapCompat(f2o.kind, "DivisionByZero"), `§7.5 div_before_init must trap DivisionByZero before may_fail(), got ${JSON.stringify(f2o)}`);
-      assertJsEquiv(check, "§7.5 div_before_init def==opt", f2d, f2o);
+  );
+  const foDefOut = join(tmp, "fo_def");
+  const foOptOut = join(tmp, "fo_opt");
+  const foDefRes = runBin(bin, ["build", "--js", foProj, "--out", foDefOut]);
+  const foOptRes = runBin(bin, ["build", "--js", "--opt", foProj, "--out", foOptOut]);
+  check(foDefRes.status === 0, `§7.5 fo default failed: ${foDefRes.stderr}\n${foDefRes.stdout}`);
+  check(foOptRes.status === 0, `§7.5 fo --opt failed: ${foOptRes.stderr}\n${foOptRes.stdout}`);
+  const foDef = await importFresh(join(foDefOut, "Fo144.mjs"));
+  const foOpt = await importFresh(join(foOptOut, "Fo144.mjs"));
+  const f1d = callJsSafely(foDef.idx_before_init, [[]]);
+  const f1o = callJsSafely(foOpt.idx_before_init, [[]]);
+  check(!f1o.ok && isTrapCompat(f1o.kind, "IndexOutOfBounds"), `§7.5 idx_before_init must trap IndexOutOfBounds before may_fail(), got ${JSON.stringify(f1o)}`);
+  assertJsEquiv(check, "§7.5 idx_before_init def==opt", f1d, f1o);
+  const f2d = callJsSafely(foDef.div_before_init, [0]);
+  const f2o = callJsSafely(foOpt.div_before_init, [0]);
+  check(!f2o.ok && isTrapCompat(f2o.kind, "DivisionByZero"), `§7.5 div_before_init must trap DivisionByZero before may_fail(), got ${JSON.stringify(f2o)}`);
+  assertJsEquiv(check, "§7.5 div_before_init def==opt", f2d, f2o);
 
-      // 7.6 Same-leaf module names and an unimported top-level collision
-      const colProj = join(tmp, "col_qns");
-      writeProjFile(
-        colProj,
-        "src/C/B.tt",
-        `module C.B
+  // 7.6 Same-leaf module names and an unimported top-level collision
+  const colProj = join(tmp, "col_qns");
+  writeProjFile(
+    colProj,
+    "src/C/B.tt",
+    `module C.B
 realm shared
 
 pub fn l1_add(x: Int) -> Int
   requires x >= 0 && x <= 100
 = x + 1
 `,
-      );
-      writeProjFile(
-        colProj,
-        "src/A/B.tt",
-        `module A.B
+  );
+  writeProjFile(
+    colProj,
+    "src/A/B.tt",
+    `module A.B
 realm shared
 
 import C.B
@@ -1581,33 +1526,33 @@ pub export fn ab_pure(x: Int) -> Int
   requires x >= 0 && x <= 100
 = x + 2
 `,
-      );
-      writeProjFile(
-        colProj,
-        "src/Util.tt",
-        `module Util
+  );
+  writeProjFile(
+    colProj,
+    "src/Util.tt",
+    `module Util
 realm shared
 
 pub fn bump(x: Int) -> Int
   requires x >= 0 && x <= 100
 = x + 10
 `,
-      );
-      writeProjFile(
-        colProj,
-        "src/Low/Util.tt",
-        `module Low.Util
+  );
+  writeProjFile(
+    colProj,
+    "src/Low/Util.tt",
+    `module Low.Util
 realm shared
 
 pub fn bump(x: Int) -> Int
   requires x >= 0 && x <= 100
 = x + 1
 `,
-      );
-      writeProjFile(
-        colProj,
-        "src/Caller.tt",
-        `module Caller
+  );
+  writeProjFile(
+    colProj,
+    "src/Caller.tt",
+    `module Caller
 realm shared
 
 import Low.Util
@@ -1620,64 +1565,64 @@ pub export fn caller_pure(x: Int) -> Int
   requires x >= 0 && x <= 100
 = x + 3
 `,
-      );
-      const colOut = join(tmp, "col_out");
-      lockContracts(bin, colProj);
-      const colRes = runBin(bin, ["build", "--js", "--verified", "--opt", colProj, "--out", colOut]);
-      check(colRes.status === 0, `§7.6 col --verified --opt failed: ${colRes.stderr}\n${colRes.stdout}`);
-      const abInt = readFileSync(join(colOut, "_internal/A.B.mjs"), "utf8");
-      checkGuardsKept(check, abInt, "§7.6 A.B");
-      check(sliceFnBody(abInt, "function _fn$A_DB$call_cb$raw").includes("_i53Add("), `§7.6 A.B.call_cb must keep _i53Add(`);
+  );
+  const colOut = join(tmp, "col_out");
+  lockContracts(bin, colProj);
+  const colRes = runBin(bin, ["build", "--js", "--verified", "--opt", colProj, "--out", colOut]);
+  check(colRes.status === 0, `§7.6 col --verified --opt failed: ${colRes.stderr}\n${colRes.stdout}`);
+  const abInt = readFileSync(join(colOut, "_internal/A.B.mjs"), "utf8");
+  checkGuardsKept(check, abInt, "§7.6 A.B");
+  check(sliceFnBody(abInt, "function _fn$A_DB$call_cb$raw").includes("_i53Add("), `§7.6 A.B.call_cb must keep _i53Add(`);
 
-      const clInt = readFileSync(join(colOut, "_internal/Caller.mjs"), "utf8");
-      checkGuardsKept(check, clInt, "§7.6 Caller");
-      check(sliceFnBody(clInt, "function _fn$Caller$call_low$raw").includes("_i53Add("), `§7.6 Caller.call_low must keep _i53Add(`);
+  const clInt = readFileSync(join(colOut, "_internal/Caller.mjs"), "utf8");
+  checkGuardsKept(check, clInt, "§7.6 Caller");
+  check(sliceFnBody(clInt, "function _fn$Caller$call_low$raw").includes("_i53Add("), `§7.6 Caller.call_low must keep _i53Add(`);
 
-      // 7.7 A verified build ignores local caches, and every run emits the same checked JS
-      const wProj = join(tmp, "warm_fp7");
-      writeProjFile(
-        wProj,
-        "src/Warm3.tt",
-        `module Warm3
+  // 7.7 A verified build ignores local caches, and every run emits the same checked JS
+  const wProj = join(tmp, "warm_fp7");
+  writeProjFile(
+    wProj,
+    "src/Warm3.tt",
+    `module Warm3
 realm shared
 
 pub export fn add_ok(a: Int, b: Int) -> Int
   requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
 = a + b
 `,
-      );
-      lockContracts(bin, wProj);
-      const cA = join(tmp, "cA");
-      const oA = join(tmp, "oA");
-      let firstJs = "";
-      for (const runIdx of [1, 2, 3]) {
-        const wr = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", cA, "--json", wProj, "--out", oA]);
-        check(wr.status === 0, `§7.7a run ${runIdx} failed: ${wr.stderr}\n${wr.stdout}`);
-        const wj = JSON.parse(wr.stdout.trim()) as { cache_hits: number };
-        check(wj.cache_hits === 0, `§7.7a run ${runIdx} took a module from the local cache: ${wr.stdout}`);
-        const wijs = readFileSync(join(oA, "_internal/Warm3.mjs"), "utf8");
-        if (runIdx === 1) firstJs = wijs;
-        check(wijs === firstJs, `§7.7a run ${runIdx} emitted different JS`);
-        checkGuardsKept(check, wijs, `§7.7a run ${runIdx}`);
-        check(wijs.includes("_i53Add("), `§7.7a run ${runIdx} dropped _i53Add(`);
-      }
+  );
+  lockContracts(bin, wProj);
+  const cA = join(tmp, "cA");
+  const oA = join(tmp, "oA");
+  let firstJs = "";
+  for (const runIdx of [1, 2, 3]) {
+    const wr = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", cA, "--json", wProj, "--out", oA]);
+    check(wr.status === 0, `§7.7a run ${runIdx} failed: ${wr.stderr}\n${wr.stdout}`);
+    const wj = JSON.parse(wr.stdout.trim()) as { cache_hits: number };
+    check(wj.cache_hits === 0, `§7.7a run ${runIdx} took a module from the local cache: ${wr.stdout}`);
+    const wijs = readFileSync(join(oA, "_internal/Warm3.mjs"), "utf8");
+    if (runIdx === 1) firstJs = wijs;
+    check(wijs === firstJs, `§7.7a run ${runIdx} emitted different JS`);
+    checkGuardsKept(check, wijs, `§7.7a run ${runIdx}`);
+    check(wijs.includes("_i53Add("), `§7.7a run ${runIdx} dropped _i53Add(`);
+  }
 
-      const cB = join(tmp, "cB");
-      const oB = join(tmp, "oB");
-      const vrB = runBin(bin, ["verify", "--cache-dir", cB, "--json", wProj]);
-      check(vrB.status === 0, `§7.7b verify failed: ${vrB.stderr}\n${vrB.stdout}`);
-      const brB = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", cB, "--json", wProj, "--out", oB]);
-      check(brB.status === 0, `§7.7b build after verify failed: ${brB.stderr}\n${brB.stdout}`);
-      const bijs = readFileSync(join(oB, "_internal/Warm3.mjs"), "utf8");
-      checkGuardsKept(check, bijs, "§7.7b");
-      check(bijs.includes("_i53Add("), `§7.7b first build after verify dropped _i53Add(`);
+  const cB = join(tmp, "cB");
+  const oB = join(tmp, "oB");
+  const vrB = runBin(bin, ["verify", "--cache-dir", cB, "--json", wProj]);
+  check(vrB.status === 0, `§7.7b verify failed: ${vrB.stderr}\n${vrB.stdout}`);
+  const brB = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", cB, "--json", wProj, "--out", oB]);
+  check(brB.status === 0, `§7.7b build after verify failed: ${brB.stderr}\n${brB.stdout}`);
+  const bijs = readFileSync(join(oB, "_internal/Warm3.mjs"), "utf8");
+  checkGuardsKept(check, bijs, "§7.7b");
+  check(bijs.includes("_i53Add("), `§7.7b first build after verify dropped _i53Add(`);
 
-      // 7.8 Astra #1: TopDecl.Let function alias / chained alias / container ref called from `view`
-      const alProj = join(tmp, "fn_alias");
-      writeProjFile(
-        alProj,
-        "src/Alias145.tt",
-        `module Alias145
+  // 7.8 Astra #1: TopDecl.Let function alias / chained alias / container ref called from `view`
+  const alProj = join(tmp, "fn_alias");
+  writeProjFile(
+    alProj,
+    "src/Alias145.tt",
+    `module Alias145
 realm shared
 
 pub domain Pos = Int in 1..=100
@@ -1707,33 +1652,33 @@ pub view v_chain() -> View(Msg) content { Flow } = {
   div() { "ok" }
 }
 `,
-      );
-      const alDefOut = join(tmp, "al_def");
-      const alOptOut = join(tmp, "al_opt");
-      const alCache = join(tmp, "al_cache");
-      const alDefRes = runBin(bin, ["build", "--js", alProj, "--out", alDefOut]);
-      check(alDefRes.status === 0, `§7.8 alias default failed: ${alDefRes.stderr}\n${alDefRes.stdout}`);
-      for (const runIdx of [1, 2, 3]) {
-        const ar = runBin(bin, ["build", "--js", "--opt", "--cache-dir", alCache, "--json", alProj, "--out", alOptOut]);
-        check(ar.status === 0, `§7.8 alias run ${runIdx} failed: ${ar.stderr}\n${ar.stdout}`);
-      }
-      const alDefMod = await importFresh(join(alDefOut, "Alias145.mjs"));
-      const alOptMod = await importFresh(join(alOptOut, "Alias145.mjs"));
-      const vDef = callJsSafely(alDefMod.v, []);
-      const vOpt = callJsSafely(alOptMod.v, []);
-      check(!vDef.ok && !vOpt.ok, `§7.8 v() must trap on default & --opt (got def=${JSON.stringify(vDef)} opt=${JSON.stringify(vOpt)})`);
-      assertJsEquiv(check, "§7.8 v() def==opt", vDef, vOpt);
-      const vcDef = callJsSafely(alDefMod.v_chain, []);
-      const vcOpt = callJsSafely(alOptMod.v_chain, []);
-      check(!vcDef.ok && !vcOpt.ok, `§7.8 v_chain() must trap on default & --opt`);
-      assertJsEquiv(check, "§7.8 v_chain() def==opt", vcDef, vcOpt);
+  );
+  const alDefOut = join(tmp, "al_def");
+  const alOptOut = join(tmp, "al_opt");
+  const alCache = join(tmp, "al_cache");
+  const alDefRes = runBin(bin, ["build", "--js", alProj, "--out", alDefOut]);
+  check(alDefRes.status === 0, `§7.8 alias default failed: ${alDefRes.stderr}\n${alDefRes.stdout}`);
+  for (const runIdx of [1, 2, 3]) {
+    const ar = runBin(bin, ["build", "--js", "--opt", "--cache-dir", alCache, "--json", alProj, "--out", alOptOut]);
+    check(ar.status === 0, `§7.8 alias run ${runIdx} failed: ${ar.stderr}\n${ar.stdout}`);
+  }
+  const alDefMod = await importFresh(join(alDefOut, "Alias145.mjs"));
+  const alOptMod = await importFresh(join(alOptOut, "Alias145.mjs"));
+  const vDef = callJsSafely(alDefMod.v, []);
+  const vOpt = callJsSafely(alOptMod.v, []);
+  check(!vDef.ok && !vOpt.ok, `§7.8 v() must trap on default & --opt (got def=${JSON.stringify(vDef)} opt=${JSON.stringify(vOpt)})`);
+  assertJsEquiv(check, "§7.8 v() def==opt", vDef, vOpt);
+  const vcDef = callJsSafely(alDefMod.v_chain, []);
+  const vcOpt = callJsSafely(alOptMod.v_chain, []);
+  check(!vcDef.ok && !vcOpt.ok, `§7.8 v_chain() must trap on default & --opt`);
+  assertJsEquiv(check, "§7.8 v_chain() def==opt", vcDef, vcOpt);
 
-      // 7.9 Opus #1 + Astra #2 + Neon #2: piped / nested / `invariant` `Array.fold` `.await`
-      const faProj = join(tmp, "fold_await");
-      writeProjFile(
-        faProj,
-        "src/FoldAwait145.tt",
-        `module FoldAwait145
+  // 7.9 Opus #1 + Astra #2 + Neon #2: piped / nested / `invariant` `Array.fold` `.await`
+  const faProj = join(tmp, "fold_await");
+  writeProjFile(
+    faProj,
+    "src/FoldAwait145.tt",
+    `module FoldAwait145
 realm shared
 
 import Core.Array
@@ -1756,37 +1701,37 @@ pub export fn pipe_map_fold_await(n: Int) -> Int uses { Async } =
 pub export fn inv_fold_await(n: Int) -> Int uses { Async } =
   1 + Array.fold([1, 2, 3], init: load_init(n: n).await, invariant (i, a) => i >= 0, step: fn(acc, x) => acc + x)
 `,
-      );
-      const faDefOut = join(tmp, "fa_def");
-      const faOptOut = join(tmp, "fa_opt");
-      const faSpecOut = join(tmp, "fa_spec");
-      check(runBin(bin, ["build", "--js", faProj, "--out", faDefOut]).status === 0, `§7.9 default failed`);
-      check(runBin(bin, ["build", "--js", "--opt", faProj, "--out", faOptOut]).status === 0, `§7.9 --opt failed`);
-      check(runBin(bin, ["build", "--js", "--runtime-check-specs", faProj, "--out", faSpecOut]).status === 0, `§7.9 --runtime-check-specs failed`);
-      const faDef = await importFresh(join(faDefOut, "FoldAwait145.mjs"));
-      const faOpt = await importFresh(join(faOptOut, "FoldAwait145.mjs"));
-      const faSpec = await importFresh(join(faSpecOut, "FoldAwait145.mjs"));
-      for (const [fnName, expected] of [
-        ["pipe_init_await", 18],   // (5 + 10) + 1 + 2 = 18
-        ["pipe_src_await", 11],    // 5 + 6 = 11
-        ["expr_src_await", 12],    // 1 + 5 + 6 = 12
-        ["pipe_map_fold_await", 37], // (5 + 10) + 10 + 12 = 37
-        ["inv_fold_await", 22],    // 1 + (5 + 10) + 1 + 2 + 3 = 22
-      ] as const) {
-        const rd = await faDef[fnName]!(5);
-        const ro = await faOpt[fnName]!(5);
-        const rs = await faSpec[fnName]!(5);
-        check(rd.ok && rd.value === expected, `§7.9 ${fnName}(5) default mismatch: ${JSON.stringify(rd)}`);
-        check(ro.ok && ro.value === expected, `§7.9 ${fnName}(5) --opt mismatch: ${JSON.stringify(ro)}`);
-        check(rs.ok && rs.value === expected, `§7.9 ${fnName}(5) --runtime-check-specs mismatch: ${JSON.stringify(rs)}`);
-      }
+  );
+  const faDefOut = join(tmp, "fa_def");
+  const faOptOut = join(tmp, "fa_opt");
+  const faSpecOut = join(tmp, "fa_spec");
+  check(runBin(bin, ["build", "--js", faProj, "--out", faDefOut]).status === 0, `§7.9 default failed`);
+  check(runBin(bin, ["build", "--js", "--opt", faProj, "--out", faOptOut]).status === 0, `§7.9 --opt failed`);
+  check(runBin(bin, ["build", "--js", "--runtime-check-specs", faProj, "--out", faSpecOut]).status === 0, `§7.9 --runtime-check-specs failed`);
+  const faDef = await importFresh(join(faDefOut, "FoldAwait145.mjs"));
+  const faOpt = await importFresh(join(faOptOut, "FoldAwait145.mjs"));
+  const faSpec = await importFresh(join(faSpecOut, "FoldAwait145.mjs"));
+  for (const [fnName, expected] of [
+    ["pipe_init_await", 18],   // (5 + 10) + 1 + 2 = 18
+    ["pipe_src_await", 11],    // 5 + 6 = 11
+    ["expr_src_await", 12],    // 1 + 5 + 6 = 12
+    ["pipe_map_fold_await", 37], // (5 + 10) + 10 + 12 = 37
+    ["inv_fold_await", 22],    // 1 + (5 + 10) + 1 + 2 + 3 = 22
+  ] as const) {
+    const rd = await faDef[fnName]!(5);
+    const ro = await faOpt[fnName]!(5);
+    const rs = await faSpec[fnName]!(5);
+    check(rd.ok && rd.value === expected, `§7.9 ${fnName}(5) default mismatch: ${JSON.stringify(rd)}`);
+    check(ro.ok && ro.value === expected, `§7.9 ${fnName}(5) --opt mismatch: ${JSON.stringify(ro)}`);
+    check(rs.ok && rs.value === expected, `§7.9 ${fnName}(5) --runtime-check-specs mismatch: ${JSON.stringify(rs)}`);
+  }
 
-      // 7.10 Neon #1: unannotated fused `Array.fold` `Domain`/`Opaque`/`Tuple`/`Record` accumulators
-      const ffProj = join(tmp, "fold_unann");
-      writeProjFile(
-        ffProj,
-        "src/FoldUnann145.tt",
-        `module FoldUnann145
+  // 7.10 Neon #1: unannotated fused `Array.fold` `Domain`/`Opaque`/`Tuple`/`Record` accumulators
+  const ffProj = join(tmp, "fold_unann");
+  writeProjFile(
+    ffProj,
+    "src/FoldUnann145.tt",
+    `module FoldUnann145
 realm shared
 
 import Core.Array
@@ -1816,45 +1761,30 @@ pub export fn fused_fold_tup_bad_init(xs: Array(Box), seed: Pos) -> (Pos, Int) =
 pub export fn fused_fold_rec_bad_init(xs: Array(Box), seed: Pos) -> { v: Pos } =
   xs |> Array.map(fn(b) => b.v) |> Array.fold(init: { v: seed - 1 }, step: fn(acc, y) => { v: y })
 `,
-      );
-      const ffDefOut = join(tmp, "ff_def");
-      const ffOptOut = join(tmp, "ff_opt");
-      const ffDefRes = runBin(bin, ["build", "--js", ffProj, "--out", ffDefOut]);
-      const ffOptRes = runBin(bin, ["build", "--js", "--opt", ffProj, "--out", ffOptOut]);
-      check(ffDefRes.status === 0, `§7.10 default failed: ${ffDefRes.stderr}\n${ffDefRes.stdout}`);
-      check(ffOptRes.status === 0, `§7.10 --opt failed: ${ffOptRes.stderr}\n${ffOptRes.stdout}`);
-      const ffOptInt = readFileSync(join(ffOptOut, "_internal/FoldUnann145.mjs"), "utf8");
-      const ffDef = await importFresh(join(ffDefOut, "FoldUnann145.mjs"));
-      const ffOpt = await importFresh(join(ffOptOut, "FoldUnann145.mjs"));
-      for (const [fnName, args] of [
-        ["fused_fold_unann_bad_init", [[{ v: 5 }], 1]],
-        ["fused_fold_unann_mid_viol", [[{ v: 5 }], 5]],
-        ["fused_fold_opaque_bad_init", [[{ s: "hi" }]]],
-        ["fused_fold_opaque_mid_viol", [[{ s: "" }]]],
-        ["fused_fold_tup_bad_init", [[{ v: 5 }], 1]],
-        ["fused_fold_rec_bad_init", [[{ v: 5 }], 1]],
-      ] as const) {
-        check(!sliceFnBody(ffOptInt, `function _fn$FoldUnann145$${fnName}$raw`).includes("/* taut-fused */"), `§7.10 ${fnName} must NOT fuse`);
-        const rd = callJsSafely(ffDef[fnName]!, [...args]);
-        const ro = callJsSafely(ffOpt[fnName]!, [...args]);
-        check(!rd.ok && !ro.ok, `§7.10 ${fnName} must trap on def & --opt (got def=${JSON.stringify(rd)} opt=${JSON.stringify(ro)})`);
-        assertJsEquiv(check, `§7.10 ${fnName} def==opt`, rd, ro);
-      }
-
-      console.log(`  [§7] Commit 144/145 external-audit regressions (10/10 blockers): OK`);
-    }
-
-    const z3Left = countTestZ3();
-    check(z3Left === 0, `lingering zombie z3 processes: ${z3Left}`);
-    console.log(`PASS diff_phase4 (${runtimeFlag}): ${checks}/${checks} checks, zombieZ3=${z3Left}`);
-  } finally {
-    for (const d of tempDirs) {
-      rmSync(d, { recursive: true, force: true });
-    }
+  );
+  const ffDefOut = join(tmp, "ff_def");
+  const ffOptOut = join(tmp, "ff_opt");
+  const ffDefRes = runBin(bin, ["build", "--js", ffProj, "--out", ffDefOut]);
+  const ffOptRes = runBin(bin, ["build", "--js", "--opt", ffProj, "--out", ffOptOut]);
+  check(ffDefRes.status === 0, `§7.10 default failed: ${ffDefRes.stderr}\n${ffDefRes.stdout}`);
+  check(ffOptRes.status === 0, `§7.10 --opt failed: ${ffOptRes.stderr}\n${ffOptRes.stdout}`);
+  const ffOptInt = readFileSync(join(ffOptOut, "_internal/FoldUnann145.mjs"), "utf8");
+  const ffDef = await importFresh(join(ffDefOut, "FoldUnann145.mjs"));
+  const ffOpt = await importFresh(join(ffOptOut, "FoldUnann145.mjs"));
+  for (const [fnName, args] of [
+    ["fused_fold_unann_bad_init", [[{ v: 5 }], 1]],
+    ["fused_fold_unann_mid_viol", [[{ v: 5 }], 5]],
+    ["fused_fold_opaque_bad_init", [[{ s: "hi" }]]],
+    ["fused_fold_opaque_mid_viol", [[{ s: "" }]]],
+    ["fused_fold_tup_bad_init", [[{ v: 5 }], 1]],
+    ["fused_fold_rec_bad_init", [[{ v: 5 }], 1]],
+  ] as const) {
+    check(!sliceFnBody(ffOptInt, `function _fn$FoldUnann145$${fnName}$raw`).includes("/* taut-fused */"), `§7.10 ${fnName} must NOT fuse`);
+    const rd = callJsSafely(ffDef[fnName]!, [...args]);
+    const ro = callJsSafely(ffOpt[fnName]!, [...args]);
+    check(!rd.ok && !ro.ok, `§7.10 ${fnName} must trap on def & --opt (got def=${JSON.stringify(rd)} opt=${JSON.stringify(ro)})`);
+    assertJsEquiv(check, `§7.10 ${fnName} def==opt`, rd, ro);
   }
+
 }
 
-runSuite().catch((e) => {
-  console.error(String(e));
-  process.exit(1);
-});

@@ -16,88 +16,11 @@
  *   node compiler/tests/diff_gap_verify.ts --bin <path-to-tautc>
  */
 
+import { check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
 import { lockContracts } from "./rulesV1.ts";
-import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
-import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-const STD_DIR = resolve(REPO_ROOT, "std");
-
-const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
-const ENGINE = isBun
-  ? `Bun ${(globalThis as { Bun: { version: string } }).Bun.version}`
-  : `Node ${process.version}`;
-
-let passed = 0;
-let failed = 0;
-const tmpDirs: string[] = [];
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`  FAIL (${ENGINE}): ${msg}`);
-  }
-}
-
-function mkTmp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  tmpDirs.push(dir);
-  return dir;
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const abs = join(root, rel);
-  mkdirSync(dirname(abs), { recursive: true });
-  writeFileSync(abs, content, "utf8");
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("--") && !bin && existsSync(args[i])) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (bin && existsSync(bin)) return bin;
-  for (const cand of [
-    "/tmp/tautc-gap-verify",
-    resolve(COMPILER_DIR, ".blood/bin/tautc"),
-    resolve(COMPILER_DIR, "tautc"),
-    resolve(COMPILER_DIR, "taut_driver"),
-  ]) {
-    if (existsSync(cand)) return cand;
-  }
-  throw new Error("Missing --bin <path-to-tautc> (binary not found)");
-}
-
-function runBin(bin: string, args: string[], cwd?: string) {
-  const r = spawnSync(bin, args, {
-    cwd: cwd ?? REPO_ROOT,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-    timeout: 120_000,
-  });
-  if (r.error) throw r.error;
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 interface FnReportJson {
   name?: string;
@@ -126,7 +49,7 @@ interface VerifyJson {
 
 function verifyProjectJson(bin: string, projDir: string, target: string) {
   lockContracts(bin, projDir, ["--std-dir", STD_DIR]);
-  const res = runBin(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", projDir]);
+  const res = run(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", projDir]);
   let parsed: VerifyJson | null = null;
   try {
     parsed = JSON.parse(res.stdout).report as VerifyJson;
@@ -175,30 +98,23 @@ function findEmittedMjs(dir: string, suffix: string): string {
   return "";
 }
 
-async function main() {
-  const bin = parseBin();
-  console.log(`Running diff_gap_verify.ts on ${ENGINE} with ${bin}`);
+const bin = parseBin();
 
-  try {
-    // =========================================================================
-    // 1. P0 GAP-008: Cross-module contract closures (zero panic + soundness)
-    // =========================================================================
-    console.log("  §1. GAP-008: Cross-module contract closures...");
-    {
-      const dir = mkTmp("taut-gap008-");
-      writeProjFile(
-        dir,
-        "taut.toml",
-        `[package]\nname = "gap8"\nversion = "0.1.0"\n`,
-      );
-      // Large callee AST so its `sum_by` lambda expr_id >> caller AST size.
-      const padFns = Array.from({ length: 18 }, (_, i) =>
-        `fn pad_${i}(x: Int) -> Int\n  uses {}\n  requires -1000 <= x && x <= 1000\n= x + ${i} + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9`,
-      ).join("\n\n");
-      writeProjFile(
-        dir,
-        "src/Gap8/MathKernel.tt",
-        `module Gap8.MathKernel
+{
+  const dir = mkTmp("taut-gap008-");
+  writeProjFile(
+    dir,
+    "taut.toml",
+    `[package]\nname = "gap8"\nversion = "0.1.0"\n`,
+  );
+  // Large callee AST so its `sum_by` lambda expr_id >> caller AST size.
+  const padFns = Array.from({ length: 18 }, (_, i) =>
+    `fn pad_${i}(x: Int) -> Int\n  uses {}\n  requires -1000 <= x && x <= 1000\n= x + ${i} + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9`,
+  ).join("\n\n");
+  writeProjFile(
+    dir,
+    "src/Gap8/MathKernel.tt",
+    `module Gap8.MathKernel
 realm shared
 
 import Core.Array
@@ -221,11 +137,11 @@ summary rule "sum clamped" for sum_clamped {
   0 <= result && result <= Array.len(xs) * 1000 && result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 })
 }
 `,
-      );
-      writeProjFile(
-        dir,
-        "src/Gap8/CallerOk.tt",
-        `module Gap8.CallerOk
+  );
+  writeProjFile(
+    dir,
+    "src/Gap8/CallerOk.tt",
+    `module Gap8.CallerOk
 realm shared
 
 import Core.Array
@@ -241,19 +157,19 @@ summary rule "call sum ok" for call_sum_ok {
   result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 })
 }
 `,
-      );
-      const rOk = verifyProjectJson(bin, dir, ".");
-      check(rOk.status === 0, `GAP-008 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
-      check(rOk.json?.allProved === true, `GAP-008 allProved === true`);
-      check(findFn(rOk.json, "Gap8.CallerOk", "call_sum_ok")?.status === "Proved", "GAP-008 call_sum_ok Proved");
+  );
+  const rOk = verifyProjectJson(bin, dir, ".");
+  check(rOk.status === 0, `GAP-008 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
+  check(rOk.json?.allProved === true, `GAP-008 allProved === true`);
+  check(findFn(rOk.json, "Gap8.CallerOk", "call_sum_ok")?.status === "Proved", "GAP-008 call_sum_ok Proved");
 
-      // Negative soundness check: missing precondition + wrong ensures
-      const dirBad = mkTmp("taut-gap008-bad-");
-      writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap8bad"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dirBad,
-        "src/Gap8/MathKernel.tt",
-        `module Gap8.MathKernel
+  // Negative soundness check: missing precondition + wrong ensures
+  const dirBad = mkTmp("taut-gap008-bad-");
+  writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap8bad"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dirBad,
+    "src/Gap8/MathKernel.tt",
+    `module Gap8.MathKernel
 realm shared
 
 import Core.Array
@@ -276,11 +192,11 @@ summary rule "sum clamped" for sum_clamped {
   0 <= result && result <= Array.len(xs) * 1000 && result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 })
 }
 `,
-      );
-      writeProjFile(
-        dirBad,
-        "src/Gap8/CallerBad.tt",
-        `module Gap8.CallerBad
+  );
+  writeProjFile(
+    dirBad,
+    "src/Gap8/CallerBad.tt",
+    `module Gap8.CallerBad
 realm shared
 
 import Core.Array
@@ -301,24 +217,20 @@ summary rule "bad wrong ens" for bad_wrong_ens {
   result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }) + 1
 }
 `,
-      );
-      const rBad = verifyProjectJson(bin, dirBad, ".");
-      check(rBad.status !== 0, "GAP-008 negative verify exits non-zero");
-      check(findFn(rBad.json, "Gap8.CallerBad", "bad_missing_req")?.status === "Refuted", "GAP-008 bad_missing_req Refuted");
-      check(findFn(rBad.json, "Gap8.CallerBad", "bad_wrong_ens")?.status === "Refuted", "GAP-008 bad_wrong_ens Refuted");
-    }
+  );
+  const rBad = verifyProjectJson(bin, dirBad, ".");
+  check(rBad.status !== 0, "GAP-008 negative verify exits non-zero");
+  check(findFn(rBad.json, "Gap8.CallerBad", "bad_missing_req")?.status === "Refuted", "GAP-008 bad_missing_req Refuted");
+  check(findFn(rBad.json, "Gap8.CallerBad", "bad_wrong_ens")?.status === "Refuted", "GAP-008 bad_wrong_ens Refuted");
+}
 
-    // =========================================================================
-    // 2. P1 GAP-004: Array(Struct) Int53 element bounds & struct invariants
-    // =========================================================================
-    console.log("  §2. GAP-004: Array(Struct) bounds & struct invariants...");
-    {
-      const dir = mkTmp("taut-gap004-");
-      writeProjFile(dir, "taut.toml", `[package]\nname = "gap4"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dir,
-        "src/Gap4/Shares.tt",
-        `module Gap4.Shares
+{
+  const dir = mkTmp("taut-gap004-");
+  writeProjFile(dir, "taut.toml", `[package]\nname = "gap4"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dir,
+    "src/Gap4/Shares.tt",
+    `module Gap4.Shares
 realm shared
 
 import Core.Array
@@ -380,34 +292,34 @@ summary rule "nested first share" for nested_first_share {
   0 <= result && result <= 1_000_000_000
 }
 `,
-      );
-      const rOk = verifyProjectJson(bin, dir, "src/Gap4/Shares.tt");
-      check(rOk.status === 0, `GAP-004 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
-      check(rOk.json?.allProved === true, "GAP-004 allProved === true");
-      check(findFn(rOk.json, "Gap4.Shares", "build_shares")?.status === "Proved", "GAP-004 build_shares Proved");
-      check(findFn(rOk.json, "Gap4.Shares", "push_and_set_shares")?.status === "Proved", "GAP-004 push_and_set_shares Proved");
-      check(findFn(rOk.json, "Gap4.Shares", "nested_first_share")?.status === "Proved", "GAP-004 nested_first_share Proved");
+  );
+  const rOk = verifyProjectJson(bin, dir, "src/Gap4/Shares.tt");
+  check(rOk.status === 0, `GAP-004 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
+  check(rOk.json?.allProved === true, "GAP-004 allProved === true");
+  check(findFn(rOk.json, "Gap4.Shares", "build_shares")?.status === "Proved", "GAP-004 build_shares Proved");
+  check(findFn(rOk.json, "Gap4.Shares", "push_and_set_shares")?.status === "Proved", "GAP-004 push_and_set_shares Proved");
+  check(findFn(rOk.json, "Gap4.Shares", "nested_first_share")?.status === "Proved", "GAP-004 nested_first_share Proved");
 
-      // Build & run JS to verify runtime execution
-      const outDir = join(dir, "dist");
-      const bRes = runBin(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", "--out", outDir, "."], dir);
-      check(bRes.status === 0, `GAP-004 build exit 0: ${bRes.stderr}`);
-      const sharesMjs = findEmittedMjs(outDir, "Shares.mjs");
-      check(Boolean(sharesMjs), `GAP-004 emitted Shares.mjs exists`);
-      const mod = await import(pathToFileURL(sharesMjs).href);
-      const res = mod.push_and_set_shares(
-        [{ id: "alice", shares: 10 }, { id: "bob", shares: 20 }],
-        { id: "carol", shares: 30 },
-      );
-      check(res.ok === true && res.value.length === 3 && res.value[0].amount === 30 && res.value[2].amount === 30, "GAP-004 JS runtime result matches");
+  // Build & run JS to verify runtime execution
+  const outDir = join(dir, "dist");
+  const bRes = run(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", "--out", outDir, "."], { cwd: dir });
+  check(bRes.status === 0, `GAP-004 build exit 0: ${bRes.stderr}`);
+  const sharesMjs = findEmittedMjs(outDir, "Shares.mjs");
+  check(Boolean(sharesMjs), `GAP-004 emitted Shares.mjs exists`);
+  const mod = await import(pathToFileURL(sharesMjs).href);
+  const res = mod.push_and_set_shares(
+    [{ id: "alice", shares: 10 }, { id: "bob", shares: 20 }],
+    { id: "carol", shares: 30 },
+  );
+  check(res.ok === true && res.value.length === 3 && res.value[0].amount === 30 && res.value[2].amount === 30, "GAP-004 JS runtime result matches");
 
-      // Negative soundness
-      const dirBad = mkTmp("taut-gap004-bad-");
-      writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap4bad"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dirBad,
-        "src/Gap4/Bad.tt",
-        `module Gap4.Bad
+  // Negative soundness
+  const dirBad = mkTmp("taut-gap004-bad-");
+  writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap4bad"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dirBad,
+    "src/Gap4/Bad.tt",
+    `module Gap4.Bad
 realm shared
 
 import Core.Array
@@ -445,25 +357,21 @@ pub fn bad_concat_leak(a: Array(Int), b: Array(Int)) -> Int
   100 / (Array.len(a) - 3_000_000_000)
 }
 `,
-      );
-      const rBad = verifyProjectJson(bin, dirBad, "src/Gap4/Bad.tt");
-      check(rBad.status !== 0, "GAP-004 negative verify exits non-zero");
-      check(findFn(rBad.json, "Gap4.Bad", "bad_neg_push")?.status === "Refuted", "GAP-004 bad_neg_push Refuted");
-      check(findFn(rBad.json, "Gap4.Bad", "bad_raw_overflow")?.status === "Refuted", "GAP-004 bad_raw_overflow Refuted");
-      check(findFn(rBad.json, "Gap4.Bad", "bad_concat_leak")?.status === "Unknown", "GAP-004 bad_concat_leak is never proved: no branch leak (3e9 elements cannot be replayed)");
-    }
+  );
+  const rBad = verifyProjectJson(bin, dirBad, "src/Gap4/Bad.tt");
+  check(rBad.status !== 0, "GAP-004 negative verify exits non-zero");
+  check(findFn(rBad.json, "Gap4.Bad", "bad_neg_push")?.status === "Refuted", "GAP-004 bad_neg_push Refuted");
+  check(findFn(rBad.json, "Gap4.Bad", "bad_raw_overflow")?.status === "Refuted", "GAP-004 bad_raw_overflow Refuted");
+  check(findFn(rBad.json, "Gap4.Bad", "bad_concat_leak")?.status === "Unknown", "GAP-004 bad_concat_leak is never proved: no branch leak (3e9 elements cannot be replayed)");
+}
 
-    // =========================================================================
-    // 3. P1 GAP-007: Array.fold inside if/else & match + same-module helpers
-    // =========================================================================
-    console.log("  §3. GAP-007: Array.fold in if/else & match + same-module helpers...");
-    {
-      const dir = mkTmp("taut-gap007-");
-      writeProjFile(dir, "taut.toml", `[package]\nname = "gap7"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dir,
-        "src/Gap7/Dispatch.tt",
-        `module Gap7.Dispatch
+{
+  const dir = mkTmp("taut-gap007-");
+  writeProjFile(dir, "taut.toml", `[package]\nname = "gap7"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dir,
+    "src/Gap7/Dispatch.tt",
+    `module Gap7.Dispatch
 realm shared
 
 import Core.Array
@@ -538,21 +446,21 @@ summary rule "if same mod helpers" for if_same_mod_helpers {
   result == (if flag { 0 } else { Array.len(xs) })
 }
 `,
-      );
-      const rOk = verifyProjectJson(bin, dir, "src/Gap7/Dispatch.tt");
-      check(rOk.status === 0, `GAP-007 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
-      check(rOk.json?.allProved === true, "GAP-007 allProved === true");
-      check(findFn(rOk.json, "Gap7.Dispatch", "if_inline_fold")?.status === "Proved", "GAP-007 if_inline_fold Proved");
-      check(findFn(rOk.json, "Gap7.Dispatch", "match_inline_fold")?.status === "Proved", "GAP-007 match_inline_fold Proved");
-      check(findFn(rOk.json, "Gap7.Dispatch", "if_same_mod_helpers")?.status === "Proved", "GAP-007 if_same_mod_helpers Proved");
+  );
+  const rOk = verifyProjectJson(bin, dir, "src/Gap7/Dispatch.tt");
+  check(rOk.status === 0, `GAP-007 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
+  check(rOk.json?.allProved === true, "GAP-007 allProved === true");
+  check(findFn(rOk.json, "Gap7.Dispatch", "if_inline_fold")?.status === "Proved", "GAP-007 if_inline_fold Proved");
+  check(findFn(rOk.json, "Gap7.Dispatch", "match_inline_fold")?.status === "Proved", "GAP-007 match_inline_fold Proved");
+  check(findFn(rOk.json, "Gap7.Dispatch", "if_same_mod_helpers")?.status === "Proved", "GAP-007 if_same_mod_helpers Proved");
 
-      // Negative soundness
-      const dirBad = mkTmp("taut-gap007-bad-");
-      writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap7bad"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dirBad,
-        "src/Gap7/Bad.tt",
-        `module Gap7.Bad
+  // Negative soundness
+  const dirBad = mkTmp("taut-gap007-bad-");
+  writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap7bad"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dirBad,
+    "src/Gap7/Bad.tt",
+    `module Gap7.Bad
 realm shared
 
 import Core.Array
@@ -608,27 +516,23 @@ summary rule "helper id int53" for helper_id_int53 {
   result <= 9007199254740991
 }
 `,
-      );
-      const rBad = verifyProjectJson(bin, dirBad, "src/Gap7/Bad.tt");
-      check(rBad.status !== 0, "GAP-007 negative verify exits non-zero");
-      check(findFn(rBad.json, "Gap7.Bad", "broken_helper")?.status === "Refuted", "GAP-007 broken_helper Refuted");
-      const callerBad = findFn(rBad.json, "Gap7.Bad", "caller_of_broken");
-      check(callerBad?.status !== "Proved", `GAP-007 caller_of_broken not bare Proved (got ${callerBad?.status})`);
-      check(findFn(rBad.json, "Gap7.Bad", "bad_branch_fold")?.status === "Refuted", "GAP-007 bad_branch_fold Refuted");
-      check(findFn(rBad.json, "Gap7.Bad", "bad_branch_leak")?.status === "Refuted", "GAP-007 bad_branch_leak Refuted (no branch leak)");
-    }
+  );
+  const rBad = verifyProjectJson(bin, dirBad, "src/Gap7/Bad.tt");
+  check(rBad.status !== 0, "GAP-007 negative verify exits non-zero");
+  check(findFn(rBad.json, "Gap7.Bad", "broken_helper")?.status === "Refuted", "GAP-007 broken_helper Refuted");
+  const callerBad = findFn(rBad.json, "Gap7.Bad", "caller_of_broken");
+  check(callerBad?.status !== "Proved", `GAP-007 caller_of_broken not bare Proved (got ${callerBad?.status})`);
+  check(findFn(rBad.json, "Gap7.Bad", "bad_branch_fold")?.status === "Refuted", "GAP-007 bad_branch_fold Refuted");
+  check(findFn(rBad.json, "Gap7.Bad", "bad_branch_leak")?.status === "Refuted", "GAP-007 bad_branch_leak Refuted (no branch leak)");
+}
 
-    // =========================================================================
-    // 4. P1 GAP-003: WrapInt32.* bitvector encoding in vcgen
-    // =========================================================================
-    console.log("  §4. GAP-003: WrapInt32.* bitvector verification...");
-    {
-      const dir = mkTmp("taut-gap003-");
-      writeProjFile(dir, "taut.toml", `[package]\nname = "gap3"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dir,
-        "src/Gap3/Bitwise.tt",
-        `module Gap3.Bitwise
+{
+  const dir = mkTmp("taut-gap003-");
+  writeProjFile(dir, "taut.toml", `[package]\nname = "gap3"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dir,
+    "src/Gap3/Bitwise.tt",
+    `module Gap3.Bitwise
 realm shared
 
 import Core.WrapInt32
@@ -668,20 +572,20 @@ summary rule "de morgan" for de_morgan {
   result
 }
 `,
-      );
-      const rOk = verifyProjectJson(bin, dir, ".");
-      check(rOk.status === 0, `GAP-003 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
-      check(findFn(rOk.json, "Gap3.Bitwise", "xor_self")?.status === "Proved", "GAP-003 xor_self Proved");
-      check(findFn(rOk.json, "Gap3.Bitwise", "shift_mask_33")?.status === "Proved", "GAP-003 shift_mask_33 Proved");
-      check(findFn(rOk.json, "Gap3.Bitwise", "ushr_min_diff")?.status === "Proved", "GAP-003 ushr_min_diff Proved");
-      check(findFn(rOk.json, "Gap3.Bitwise", "de_morgan")?.status === "Proved", "GAP-003 de_morgan Proved");
+  );
+  const rOk = verifyProjectJson(bin, dir, ".");
+  check(rOk.status === 0, `GAP-003 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
+  check(findFn(rOk.json, "Gap3.Bitwise", "xor_self")?.status === "Proved", "GAP-003 xor_self Proved");
+  check(findFn(rOk.json, "Gap3.Bitwise", "shift_mask_33")?.status === "Proved", "GAP-003 shift_mask_33 Proved");
+  check(findFn(rOk.json, "Gap3.Bitwise", "ushr_min_diff")?.status === "Proved", "GAP-003 ushr_min_diff Proved");
+  check(findFn(rOk.json, "Gap3.Bitwise", "de_morgan")?.status === "Proved", "GAP-003 de_morgan Proved");
 
-      const dirBad = mkTmp("taut-gap003-bad-");
-      writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap3bad"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dirBad,
-        "src/Gap3/Bad.tt",
-        `module Gap3.Bad
+  const dirBad = mkTmp("taut-gap003-bad-");
+  writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap3bad"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dirBad,
+    "src/Gap3/Bad.tt",
+    `module Gap3.Bad
 realm shared
 
 import Core.WrapInt32
@@ -694,23 +598,19 @@ summary rule "bad ushr eq shr" for bad_ushr_eq_shr {
   result
 }
 `,
-      );
-      const rBad = verifyProjectJson(bin, dirBad, ".");
-      check(rBad.status !== 0, "GAP-003 negative verify exits non-zero");
-      check(findFn(rBad.json, "Gap3.Bad", "bad_ushr_eq_shr")?.status === "Refuted", "GAP-003 bad_ushr_eq_shr Refuted");
-    }
+  );
+  const rBad = verifyProjectJson(bin, dirBad, ".");
+  check(rBad.status !== 0, "GAP-003 negative verify exits non-zero");
+  check(findFn(rBad.json, "Gap3.Bad", "bad_ushr_eq_shr")?.status === "Refuted", "GAP-003 bad_ushr_eq_shr Refuted");
+}
 
-    // =========================================================================
-    // 5. P2 GAP-001: Sequential struct invariant WD (using real Core.Time!)
-    // =========================================================================
-    console.log("  §5. GAP-001: Sequential struct invariant WD (Core.Time.days_in_month)...");
-    {
-      const dir = mkTmp("taut-gap001-");
-      writeProjFile(dir, "taut.toml", `[package]\nname = "gap1"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dir,
-        "src/Gap1/CalDate.tt",
-        `module Gap1.CalDate
+{
+  const dir = mkTmp("taut-gap001-");
+  writeProjFile(dir, "taut.toml", `[package]\nname = "gap1"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dir,
+    "src/Gap1/CalDate.tt",
+    `module Gap1.CalDate
 realm shared
 
 import Core.Time
@@ -744,20 +644,20 @@ summary rule "make checked" for make_checked {
   result.day == d
 }
 `,
-      );
-      const rOk = verifyProjectJson(bin, dir, "src/Gap1/CalDate.tt");
-      check(rOk.status === 0, `GAP-001 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
-      check(rOk.json?.allProved === true, "GAP-001 allProved === true");
-      check(findFn(rOk.json, "Gap1.CalDate", "make_jan1")?.status === "Proved", "GAP-001 make_jan1 Proved");
-      check(findFn(rOk.json, "Gap1.CalDate", "make_checked")?.status === "Proved", "GAP-001 make_checked Proved");
+  );
+  const rOk = verifyProjectJson(bin, dir, "src/Gap1/CalDate.tt");
+  check(rOk.status === 0, `GAP-001 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
+  check(rOk.json?.allProved === true, "GAP-001 allProved === true");
+  check(findFn(rOk.json, "Gap1.CalDate", "make_jan1")?.status === "Proved", "GAP-001 make_jan1 Proved");
+  check(findFn(rOk.json, "Gap1.CalDate", "make_checked")?.status === "Proved", "GAP-001 make_checked Proved");
 
-      // Reversed order must fail WD
-      const dirBad = mkTmp("taut-gap001-bad-");
-      writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap1bad"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dirBad,
-        "src/Gap1/BadOrder.tt",
-        `module Gap1.BadOrder
+  // Reversed order must fail WD
+  const dirBad = mkTmp("taut-gap001-bad-");
+  writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap1bad"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dirBad,
+    "src/Gap1/BadOrder.tt",
+    `module Gap1.BadOrder
 realm shared
 
 import Core.Time
@@ -773,23 +673,19 @@ pub struct BadDate {
 
 pub fn get_day(d: BadDate) -> Int uses {} = d.day
 `,
-      );
-      const rBad = verifyProjectJson(bin, dirBad, "src/Gap1/BadOrder.tt");
-      check(rBad.status !== 0, "GAP-001 reversed invariant order fails WD");
-      check(rBad.json?.allProved === false, "GAP-001 reversed invariant allProved === false");
-    }
+  );
+  const rBad = verifyProjectJson(bin, dirBad, "src/Gap1/BadOrder.tt");
+  check(rBad.status !== 0, "GAP-001 reversed invariant order fails WD");
+  check(rBad.json?.allProved === false, "GAP-001 reversed invariant allProved === false");
+}
 
-    // =========================================================================
-    // 6. P2 GAP-006: Text.scalars sound model + explicit Unknown reasons
-    // =========================================================================
-    console.log("  §6. GAP-006: Text.scalars sound model + explicit Unknown reasons...");
-    {
-      const dir = mkTmp("taut-gap006-");
-      writeProjFile(dir, "taut.toml", `[package]\nname = "gap6"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dir,
-        "src/Gap6/Scalars.tt",
-        `module Gap6.Scalars
+{
+  const dir = mkTmp("taut-gap006-");
+  writeProjFile(dir, "taut.toml", `[package]\nname = "gap6"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dir,
+    "src/Gap6/Scalars.tt",
+    `module Gap6.Scalars
 realm shared
 
 import Core.Array
@@ -815,19 +711,19 @@ summary rule "scalars empty equiv" for scalars_empty_equiv {
   result
 }
 `,
-      );
-      const rOk = verifyProjectJson(bin, dir, "src/Gap6/Scalars.tt");
-      check(rOk.status === 0, `GAP-006 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
-      check(rOk.json?.allProved === true, "GAP-006 allProved === true");
-      check(findFn(rOk.json, "Gap6.Scalars", "first_scalar_valid")?.status === "Proved", "GAP-006 first_scalar_valid Proved");
-      check(findFn(rOk.json, "Gap6.Scalars", "scalars_empty_equiv")?.status === "Proved", "GAP-006 scalars_empty_equiv Proved");
+  );
+  const rOk = verifyProjectJson(bin, dir, "src/Gap6/Scalars.tt");
+  check(rOk.status === 0, `GAP-006 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
+  check(rOk.json?.allProved === true, "GAP-006 allProved === true");
+  check(findFn(rOk.json, "Gap6.Scalars", "first_scalar_valid")?.status === "Proved", "GAP-006 first_scalar_valid Proved");
+  check(findFn(rOk.json, "Gap6.Scalars", "scalars_empty_equiv")?.status === "Proved", "GAP-006 scalars_empty_equiv Proved");
 
-      const dirBad = mkTmp("taut-gap006-bad-");
-      writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap6bad"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dirBad,
-        "src/Gap6/NegAndUnk.tt",
-        `module Gap6.NegAndUnk
+  const dirBad = mkTmp("taut-gap006-bad-");
+  writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap6bad"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dirBad,
+    "src/Gap6/NegAndUnk.tt",
+    `module Gap6.NegAndUnk
 realm shared
 
 import Core.Array
@@ -846,27 +742,23 @@ summary rule "bad bmp only" for bad_bmp_only {
   result <= 65_535
 }
 `,
-      );
-      const rBad = verifyProjectJson(bin, dirBad, "src/Gap6/NegAndUnk.tt");
-      check(rBad.status !== 0, "GAP-006 negative/unknown verify exits non-zero");
-      check(findFn(rBad.json, "Gap6.NegAndUnk", "bad_bmp_only")?.status === "Refuted", "GAP-006 bad_bmp_only Refuted");
-      const unkFn = findFn(rBad.json, "Gap6.NegAndUnk", "uses_text_split");
-      check(unkFn?.status === "Unknown", "GAP-006 uses_text_split Unknown");
-      const gaps = unkFn?.modularSpecGaps ?? [];
-      check(gaps.length === 1 && gaps[0].includes("Text.split"), `GAP-006 deduplicated Unknown reason reported (got ${JSON.stringify(gaps)})`);
-    }
+  );
+  const rBad = verifyProjectJson(bin, dirBad, "src/Gap6/NegAndUnk.tt");
+  check(rBad.status !== 0, "GAP-006 negative/unknown verify exits non-zero");
+  check(findFn(rBad.json, "Gap6.NegAndUnk", "bad_bmp_only")?.status === "Refuted", "GAP-006 bad_bmp_only Refuted");
+  const unkFn = findFn(rBad.json, "Gap6.NegAndUnk", "uses_text_split");
+  check(unkFn?.status === "Unknown", "GAP-006 uses_text_split Unknown");
+  const gaps = unkFn?.modularSpecGaps ?? [];
+  check(gaps.length === 1 && gaps[0].includes("Text.split"), `GAP-006 deduplicated Unknown reason reported (got ${JSON.stringify(gaps)})`);
+}
 
-    // =========================================================================
-    // 7. P2 GAP-005: Self-recursive ensures inductive hypothesis
-    // =========================================================================
-    console.log("  §7. GAP-005: Self-recursive ensures inductive hypothesis...");
-    {
-      const dir = mkTmp("taut-gap005-");
-      writeProjFile(dir, "taut.toml", `[package]\nname = "gap5"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dir,
-        "src/Gap5/RecOk.tt",
-        `module Gap5.RecOk
+{
+  const dir = mkTmp("taut-gap005-");
+  writeProjFile(dir, "taut.toml", `[package]\nname = "gap5"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dir,
+    "src/Gap5/RecOk.tt",
+    `module Gap5.RecOk
 realm shared
 
 pub export fn sum_to(n: Int) -> Int
@@ -897,30 +789,30 @@ summary rule "add k" for add_k {
   result == start + k
 }
 `,
-      );
-      const rOk = verifyProjectJson(bin, dir, "src/Gap5/RecOk.tt");
-      check(rOk.status === 0, `GAP-005 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
-      check(rOk.json?.allProved === true, "GAP-005 allProved === true");
-      check(findFn(rOk.json, "Gap5.RecOk", "sum_to")?.status === "Proved", "GAP-005 sum_to Proved");
-      check(findFn(rOk.json, "Gap5.RecOk", "add_k")?.status === "Proved", "GAP-005 add_k Proved");
+  );
+  const rOk = verifyProjectJson(bin, dir, "src/Gap5/RecOk.tt");
+  check(rOk.status === 0, `GAP-005 positive verify exit 0 (got ${rOk.status}): ${rOk.stderr}`);
+  check(rOk.json?.allProved === true, "GAP-005 allProved === true");
+  check(findFn(rOk.json, "Gap5.RecOk", "sum_to")?.status === "Proved", "GAP-005 sum_to Proved");
+  check(findFn(rOk.json, "Gap5.RecOk", "add_k")?.status === "Proved", "GAP-005 add_k Proved");
 
-      // JS runtime parity check
-      const outDir = join(dir, "dist");
-      const bRes = runBin(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", "--out", outDir, "."], dir);
-      check(bRes.status === 0, `GAP-005 build exit 0: ${bRes.stderr}`);
-      const recMjs = findEmittedMjs(outDir, "RecOk.mjs");
-      check(Boolean(recMjs), `GAP-005 emitted RecOk.mjs exists`);
-      const mod = await import(pathToFileURL(recMjs).href);
-      check(mod.sum_to(10).value === 55, "GAP-005 JS sum_to(10) === 55");
-      check(mod.add_k(7, 35).value === 42, "GAP-005 JS add_k(7, 35) === 42");
+  // JS runtime parity check
+  const outDir = join(dir, "dist");
+  const bRes = run(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", "--out", outDir, "."], { cwd: dir });
+  check(bRes.status === 0, `GAP-005 build exit 0: ${bRes.stderr}`);
+  const recMjs = findEmittedMjs(outDir, "RecOk.mjs");
+  check(Boolean(recMjs), `GAP-005 emitted RecOk.mjs exists`);
+  const mod = await import(pathToFileURL(recMjs).href);
+  check(mod.sum_to(10).value === 55, "GAP-005 JS sum_to(10) === 55");
+  check(mod.add_k(7, 35).value === 42, "GAP-005 JS add_k(7, 35) === 42");
 
-      // Negative soundness (zero unsound circularity!)
-      const dirBad = mkTmp("taut-gap005-bad-");
-      writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap5bad"\nversion = "0.1.0"\n`);
-      writeProjFile(
-        dirBad,
-        "src/Gap5/RecBad.tt",
-        `module Gap5.RecBad
+  // Negative soundness (zero unsound circularity!)
+  const dirBad = mkTmp("taut-gap005-bad-");
+  writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap5bad"\nversion = "0.1.0"\n`);
+  writeProjFile(
+    dirBad,
+    "src/Gap5/RecBad.tt",
+    `module Gap5.RecBad
 realm shared
 
 pub fn bad_base(n: Int) -> Int
@@ -973,32 +865,13 @@ summary rule "bad branch false" for bad_branch_false {
   false
 }
 `,
-      );
-      const rBad = verifyProjectJson(bin, dirBad, "src/Gap5/RecBad.tt");
-      check(rBad.status !== 0, "GAP-005 negative verify exits non-zero");
-      check(findFn(rBad.json, "Gap5.RecBad", "bad_base")?.status === "Refuted", "GAP-005 bad_base Refuted");
-      check(findFn(rBad.json, "Gap5.RecBad", "bad_step")?.status === "Refuted", "GAP-005 bad_step Refuted");
-      check(findFn(rBad.json, "Gap5.RecBad", "bad_non_dec")?.status === "Refuted", "GAP-005 bad_non_dec Refuted");
-      check(findFn(rBad.json, "Gap5.RecBad", "bad_false_ens")?.status === "Refuted", "GAP-005 bad_false_ens Refuted");
-      check(findFn(rBad.json, "Gap5.RecBad", "bad_branch_false")?.status === "Refuted", "GAP-005 bad_branch_false Refuted");
-    }
-
-    // =========================================================================
-    // 8. Process Hygiene
-    // =========================================================================
-    const zombies = countZombieZ3();
-    check(zombies === 0, `zombieZ3 == 0 (found ${zombies})`);
-  } finally {
-    for (const d of tmpDirs) {
-      rmSync(d, { recursive: true, force: true });
-    }
-  }
-
-  console.log(`\ndiff_gap_verify.ts (${ENGINE}): ${passed} passed, ${failed} failed`);
-  if (failed > 0) process.exit(1);
+  );
+  const rBad = verifyProjectJson(bin, dirBad, "src/Gap5/RecBad.tt");
+  check(rBad.status !== 0, "GAP-005 negative verify exits non-zero");
+  check(findFn(rBad.json, "Gap5.RecBad", "bad_base")?.status === "Refuted", "GAP-005 bad_base Refuted");
+  check(findFn(rBad.json, "Gap5.RecBad", "bad_step")?.status === "Refuted", "GAP-005 bad_step Refuted");
+  check(findFn(rBad.json, "Gap5.RecBad", "bad_non_dec")?.status === "Refuted", "GAP-005 bad_non_dec Refuted");
+  check(findFn(rBad.json, "Gap5.RecBad", "bad_false_ens")?.status === "Refuted", "GAP-005 bad_false_ens Refuted");
+  check(findFn(rBad.json, "Gap5.RecBad", "bad_branch_false")?.status === "Refuted", "GAP-005 bad_branch_false Refuted");
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});

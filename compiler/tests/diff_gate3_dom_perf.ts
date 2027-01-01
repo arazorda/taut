@@ -7,66 +7,16 @@
  *   node compiler/tests/diff_gate3_dom_perf.ts [--bin <path-to-tautc>]
  */
 
+import { assert, mkTmp, parseBin, RT_DIR, STD_DIR, TESTS_DIR, TSC } from "./helpers/harness.ts";
 import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const STD_DIR = resolve(REPO_ROOT, "std");
-const STD_RT_DIR = resolve(STD_DIR, "runtime");
-const HELPERS_DIR = resolve(__dirname, "helpers");
-
-let checks = 0;
-function check(cond: unknown, msg: string): asserts cond {
-  if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
-  checks++;
-}
-
-function findTsc(): string | null {
-  const candidates = [
-    "/Users/givigelashvili/Library/pnpm/tsc",
-    resolve(REPO_ROOT, "node_modules/.bin/tsc"),
-  ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  const w = spawnSync("which", ["tsc"], { encoding: "utf8" });
-  return w.status === 0 && w.stdout.trim() ? w.stdout.trim() : null;
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    }
-  }
-  if (!bin) {
-    for (const candidate of [
-      "/tmp/tautc-g2-gate-ver",
-      "/tmp/tautc-g3-dom-perf",
-      resolve(__dirname, "../tautc"),
-      resolve(__dirname, "../taut_driver"),
-    ]) {
-      if (existsSync(candidate)) {
-        bin = candidate;
-        break;
-      }
-    }
-  }
-  if (!bin || !existsSync(bin)) {
-    throw new Error("Missing --bin <path-to-tautc> (tautc binary not found)");
-  }
-  return bin;
-}
+const HELPERS_DIR = resolve(TESTS_DIR, "helpers");
 
 function isProcessAlive(pid: number): boolean {
   if (!pid || pid <= 0) return false;
@@ -78,111 +28,49 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-/**
- * Builds a hash-pinned baseline stdlib matching the binary's `PINNED_STD_SHA256`
- * for `tautc verify --ci` (which forbids `--allow-unpinned-std`).
- */
-function createPinnedCiStd(baseTmp: string): string {
-  const pinStd = join(baseTmp, "pin_ci_std");
-  mkdirSync(pinStd, { recursive: true });
-  const manifestPath = join(STD_DIR, "manifest.json");
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-    files: Array<{ path: string; sha256: string }>;
-  };
-  cpSync(manifestPath, join(pinStd, "manifest.json"));
-  for (const entry of manifest.files) {
-    const dst = join(pinStd, entry.path);
-    mkdirSync(dirname(dst), { recursive: true });
-    const livePath = join(STD_DIR, entry.path);
-    const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
-    const liveHash = liveBuf ? createHash("sha256").update(liveBuf).digest("hex") : "";
-    if (liveBuf && liveHash === entry.sha256) {
-      writeFileSync(dst, liveBuf);
-      continue;
-    }
-    const revList = spawnSync("git", ["rev-list", "-n", "20", "HEAD", "--", `std/${entry.path}`], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
-    const commits = revList.status === 0 ? revList.stdout.trim().split(/\s+/).filter(Boolean) : [];
-    let matchedBuf: Buffer | null = null;
-    for (const sha of commits) {
-      const blob = spawnSync("git", ["show", `${sha}:std/${entry.path}`], {
-        cwd: REPO_ROOT,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-      if (blob.status === 0 && blob.stdout) {
-        const h = createHash("sha256").update(blob.stdout).digest("hex");
-        if (h === entry.sha256) {
-          matchedBuf = blob.stdout;
-          break;
-        }
-      }
-    }
-    if (!matchedBuf) {
-      throw new Error(`Unable to locate pinned baseline blob for std/${entry.path} (sha256=${entry.sha256})`);
-    }
-    writeFileSync(dst, matchedBuf);
+const bin = parseBin();
+
+const tempDirs: string[] = [];
+
+let unhandledRejections = 0;
+const onUnhandled = (reason: unknown) => {
+  unhandledRejections++;
+  console.error("UNHANDLED REJECTION:", reason);
+};
+process.on("unhandledRejection", onUnhandled);
+
+let server: Awaited<ReturnType<typeof startTestServer>> | null = null;
+let browser: CdpBrowser | null = null;
+let browserPid = 0;
+
+try {
+  // §1. `_taut_dom.mjs` Size Budget & Zero-React Hygiene
+  {
+    const domPath = join(RT_DIR, "_taut_dom.mjs");
+    const rawBuf = readFileSync(domPath);
+    const src = rawBuf.toString("utf8");
+    const nodeGz = gzipSync(rawBuf, { level: 9 }).length;
+    const cliRes = spawnSync("gzip", ["-9", "-c", domPath]);
+    assert(cliRes.status === 0, "gzip -9 failed on _taut_dom.mjs");
+    const cliGz = cliRes.stdout.length;
+    assert(!/\breact\b/i.test(src), "_taut_dom.mjs must contain 0 B React references");
+    assert(src.includes("patchKeyedSelect"), "_taut_dom.mjs must export patchKeyedSelect");
+    assert(src.includes("Int32Array"), "_taut_dom.mjs must use pooled Int32Array buffers for LIS");
+    assert(
+      cliGz <= 4096 && nodeGz <= 4096,
+      `_taut_dom.mjs exceeded 4,096 B gz9 cap: cli=${cliGz} B, node=${nodeGz} B`,
+    );
   }
-  return pinStd;
-}
 
-async function runSuite(): Promise<void> {
-  const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
-  const bin = parseBin();
-  console.log(`=== Gate 3 Track 1: _taut_dom.mjs Reconciler & Std.Ui.VirtualList (${engine}, bin=${bin}) ===`);
-
-  const tempDirs: string[] = [];
-  const mkTmp = (prefix: string): string => {
-    const d = mkdtempSync(join(tmpdir(), prefix));
-    tempDirs.push(d);
-    return d;
-  };
-
-  let unhandledRejections = 0;
-  const onUnhandled = (reason: unknown) => {
-    unhandledRejections++;
-    console.error("UNHANDLED REJECTION:", reason);
-  };
-  process.on("unhandledRejection", onUnhandled);
-
-  let server: Awaited<ReturnType<typeof startTestServer>> | null = null;
-  let browser: CdpBrowser | null = null;
-  let browserPid = 0;
-
-  try {
-    // =========================================================================
-    // §1. `_taut_dom.mjs` Size Budget & Zero-React Hygiene
-    // =========================================================================
-    {
-      const domPath = join(STD_RT_DIR, "_taut_dom.mjs");
-      const rawBuf = readFileSync(domPath);
-      const src = rawBuf.toString("utf8");
-      const nodeGz = gzipSync(rawBuf, { level: 9 }).length;
-      const cliRes = spawnSync("gzip", ["-9", "-c", domPath]);
-      check(cliRes.status === 0, "gzip -9 failed on _taut_dom.mjs");
-      const cliGz = cliRes.stdout.length;
-      check(!/\breact\b/i.test(src), "_taut_dom.mjs must contain 0 B React references");
-      check(src.includes("patchKeyedSelect"), "_taut_dom.mjs must export patchKeyedSelect");
-      check(src.includes("Int32Array"), "_taut_dom.mjs must use pooled Int32Array buffers for LIS");
-      check(
-        cliGz <= 4096 && nodeGz <= 4096,
-        `_taut_dom.mjs exceeded 4,096 B gz9 cap: cli=${cliGz} B, node=${nodeGz} B`,
-      );
-      console.log(`  [§1] _taut_dom.mjs size (${engine}): raw=${rawBuf.length} B | cliGz9=${cliGz} B | nodeGz9=${nodeGz} B`);
-    }
-
-    // =========================================================================
-    // §2. Strict TypeScript `.d.ts` Verification (`tsc --noEmit --strict`)
-    // =========================================================================
-    {
-      const tscBin = findTsc();
-      check(tscBin !== null, "Could not locate tsc for strict .d.ts check");
-      const tsDir = mkTmp("taut_g3_dom_dts_");
-      const domMod = join(STD_RT_DIR, "_taut_dom");
-      writeFileSync(
-        join(tsDir, "check_gate3_dts.ts"),
-        `import {
+  // §2. Strict TypeScript `.d.ts` Verification (`tsc --noEmit --strict`)
+  {
+    const tscBin = TSC;
+    assert(tscBin !== null, "Could not locate tsc for strict .d.ts check");
+    const tsDir = mkTmp("taut_g3_dom_dts_");
+    const domMod = join(RT_DIR, "_taut_dom");
+    writeFileSync(
+      join(tsDir, "check_gate3_dts.ts"),
+      `import {
   patchKeyed,
   patchKeyedSelect,
   type DomBlock,
@@ -217,173 +105,162 @@ const n1: number = patchKeyedSelect<Row, RowBlock>(map, 1, 2, (blk, item, idx) =
 const n2: number = patchKeyedSelect(map, null, undefined);
 void [n1, n2];
 `,
-        "utf8",
-      );
-      const tc = spawnSync(
-        tscBin,
-        [
-          "--noEmit",
-          "--strict",
-          "--target",
-          "ES2022",
-          "--module",
-          "ESNext",
-          "--moduleResolution",
-          "Bundler",
-          join(tsDir, "check_gate3_dts.ts"),
-        ],
-        { encoding: "utf8", cwd: tsDir },
-      );
-      check(tc.status === 0, `strict tsc --noEmit failed on _taut_dom.d.ts:\n${tc.stdout}\n${tc.stderr}`);
-      console.log(`  [§2] Strict tsc --noEmit on _taut_dom.d.ts (incl. patchKeyedSelect) (${engine}): OK`);
-    }
+      "utf8",
+    );
+    const tc = spawnSync(
+      tscBin,
+      [
+        "--noEmit",
+        "--strict",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "Bundler",
+        join(tsDir, "check_gate3_dts.ts"),
+      ],
+      { encoding: "utf8", cwd: tsDir },
+    );
+    assert(tc.status === 0, `strict tsc --noEmit failed on _taut_dom.d.ts:\n${tc.stdout}\n${tc.stderr}`);
+  }
 
-    // =========================================================================
-    // §3. Pure L3 `Std.Ui.VirtualList` — fmt, Z3 `verify --ci`, & 100k-Row Runtime
-    // =========================================================================
-    let compiledVirtualListPath = "";
-    {
-      const vlFile = join(STD_DIR, "Std/Ui/VirtualList.tt");
-      check(existsSync(vlFile), "Missing std/Std/Ui/VirtualList.tt");
+  // §3. Pure L3 `Std.Ui.VirtualList` — fmt, Z3 `verify --ci`, & 100k-Row Runtime
+  let compiledVirtualListPath = "";
+  {
+    const vlFile = join(STD_DIR, "Std/Ui/VirtualList.tt");
+    assert(existsSync(vlFile), "Missing std/Std/Ui/VirtualList.tt");
 
-      // 3a. `tautc fmt --check`
-      const fmtRes = spawnSync(bin, ["fmt", "--check", vlFile], { encoding: "utf8" });
-      check(fmtRes.status === 0, `tautc fmt --check failed on VirtualList.tt:\n${fmtRes.stdout}\n${fmtRes.stderr}`);
+    // 3a. `tautc fmt --check`
+    const fmtRes = spawnSync(bin, ["fmt", "--check", vlFile], { encoding: "utf8" });
+    assert(fmtRes.status === 0, `tautc fmt --check failed on VirtualList.tt:\n${fmtRes.stdout}\n${fmtRes.stderr}`);
 
-      // 3b. `tautc verify --ci --json`
-      const baseTmp = mkTmp("taut_g3_vl_");
-      const pinCiStd = createPinnedCiStd(baseTmp);
-      const vProj = join(baseTmp, "verify_proj");
-      mkdirSync(join(vProj, "src/VerifyUi"), { recursive: true });
-      const vlSrc = readFileSync(vlFile, "utf8").replace("module Std.Ui.VirtualList", "module VerifyUi.VirtualList");
-      writeFileSync(join(vProj, "src/VerifyUi/VirtualList.tt"), vlSrc, "utf8");
+    // 3b. `tautc verify --ci --json`
+    const baseTmp = mkTmp("taut_g3_vl_");
+    const pinCiStd = STD_DIR;
+    const vProj = join(baseTmp, "verify_proj");
+    mkdirSync(join(vProj, "src/VerifyUi"), { recursive: true });
+    const vlSrc = readFileSync(vlFile, "utf8").replace("module Std.Ui.VirtualList", "module VerifyUi.VirtualList");
+    writeFileSync(join(vProj, "src/VerifyUi/VirtualList.tt"), vlSrc, "utf8");
 
-      lockContracts(bin, vProj, ["--std-dir", pinCiStd]);
-      const verRes = spawnSync(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", vProj], {
-        encoding: "utf8",
-        maxBuffer: 32 * 1024 * 1024,
-      });
-      check(verRes.status === 0, `tautc verify --ci failed on VirtualList.tt:\n${verRes.stdout}\n${verRes.stderr}`);
-      const verJson = JSON.parse(verRes.stdout.trim()).report as {
+    lockContracts(bin, vProj, ["--std-dir", pinCiStd]);
+    const verRes = spawnSync(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", vProj], {
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    assert(verRes.status === 0, `tautc verify --ci failed on VirtualList.tt:\n${verRes.stdout}\n${verRes.stderr}`);
+    const verJson = JSON.parse(verRes.stdout.trim()).report as {
+      allProved: boolean;
+      z3Version: string;
+      zombieZ3?: number;
+      modules: Array<{
+        module: string;
         allProved: boolean;
-        z3Version: string;
-        zombieZ3?: number;
-        modules: Array<{
-          module: string;
-          allProved: boolean;
-          functions: Array<{
-            fnName: string;
-            status: string;
-            determinacy?: { status: string };
-            vcs: Array<{ id: string; passed: boolean }>;
-          }>;
+        functions: Array<{
+          fnName: string;
+          status: string;
+          determinacy?: { status: string };
+          vcs: Array<{ id: string; passed: boolean }>;
         }>;
-      };
-      check(verJson.allProved === true, "VirtualList verify --ci must have allProved=true");
-      check(verJson.z3Version.includes("Z3"), `Expected real Z3, got ${verJson.z3Version}`);
-      check((verJson.zombieZ3 ?? 0) === 0, `Expected zombieZ3=0, got ${verJson.zombieZ3}`);
-      let totalVcs = 0;
-      const fnNames: string[] = [];
-      for (const m of verJson.modules) {
-        check(m.allProved === true, `Module ${m.module} must be allProved=true`);
-        for (const fn of m.functions) {
-          fnNames.push(fn.fnName);
-          check(fn.status === "Proved", `${fn.fnName} must be Proved, got ${fn.status}`);
-          check(["Complete", "Unchecked"].includes(fn.determinacy?.status ?? ""), `${fn.fnName}'s claim must determine its result, got ${fn.determinacy?.status}`);
-          totalVcs += fn.vcs.length;
-          check(fn.vcs.every((v) => v.passed), `${fn.fnName} has failed VCs`);
-        }
+      }>;
+    };
+    assert(verJson.allProved === true, "VirtualList verify --ci must have allProved=true");
+    assert(verJson.z3Version.includes("Z3"), `Expected real Z3, got ${verJson.z3Version}`);
+    assert((verJson.zombieZ3 ?? 0) === 0, `Expected zombieZ3=0, got ${verJson.zombieZ3}`);
+    let totalVcs = 0;
+    const fnNames: string[] = [];
+    for (const m of verJson.modules) {
+      assert(m.allProved === true, `Module ${m.module} must be allProved=true`);
+      for (const fn of m.functions) {
+        fnNames.push(fn.fnName);
+        assert(fn.status === "Proved", `${fn.fnName} must be Proved, got ${fn.status}`);
+        assert(["Complete", "Unchecked"].includes(fn.determinacy?.status ?? ""), `${fn.fnName}'s claim must determine its result, got ${fn.determinacy?.status}`);
+        totalVcs += fn.vcs.length;
+        assert(fn.vcs.every((v) => v.passed), `${fn.fnName} has failed VCs`);
       }
-      check(fnNames.includes("compute_window"), "VirtualList must prove compute_window");
-      check(totalVcs >= 70, `Expected >= 70 proved VCs for VirtualList, got ${totalVcs}`);
-
-      // 3c. Compile `VirtualList.tt` to JS and run 100,000-row runtime tests!
-      const buildOut = join(baseTmp, "out_js");
-      const buildRes = spawnSync(bin, ["--std-dir", pinCiStd, "build", "--js", "--out", buildOut, vProj], {
-        encoding: "utf8",
-      });
-      check(buildRes.status === 0, `tautc build failed on VirtualList.tt:\n${buildRes.stdout}\n${buildRes.stderr}`);
-      compiledVirtualListPath = join(buildOut, "_internal", "VerifyUi.VirtualList.mjs");
-      check(existsSync(compiledVirtualListPath), `Compiled VirtualList.mjs not found at ${compiledVirtualListPath}`);
-
-      const vlMod = await import(pathToFileURL(compiledVirtualListPath).href);
-      const cfg100k = { total_count: 100_000, viewport_px: 600, row_height_px: 36, overscan: 5 };
-      const budget100k: number = vlMod.visible_row_budget(cfg100k);
-      // ceil(600/36)=17, +1=18, +2*5=28
-      check(budget100k === 28, `Expected budget=28 for 600px/36px/overscan=5, got ${budget100k}`);
-
-      const scrollTests = [-500, 0, 15, 36, 180, 1_800_000, 3_599_400, 3_600_000, 99_999_999];
-      for (const st of scrollTests) {
-        const w = vlMod.compute_window(cfg100k, st);
-        check(0 <= w.start_idx && w.start_idx <= w.end_idx && w.end_idx <= 100_000, `bounds violated at scroll=${st}`);
-        check(w.total_height_px === 3_600_000, `total_height_px mismatch at scroll=${st}: ${w.total_height_px}`);
-        check(w.top_spacer_px === w.start_idx * 36, `top_spacer_px mismatch at scroll=${st}`);
-        check(w.bottom_spacer_px === (100_000 - w.end_idx) * 36, `bottom_spacer_px mismatch at scroll=${st}`);
-        check(
-          w.top_spacer_px + (w.end_idx - w.start_idx) * 36 + w.bottom_spacer_px === w.total_height_px,
-          `spacer conservation law violated at scroll=${st}`,
-        );
-        check(w.end_idx - w.start_idx <= budget100k, `rendered count exceeded budget at scroll=${st}`);
-        check(vlMod.window_count(w) === w.end_idx - w.start_idx, `window_count mismatch at scroll=${st}`);
-      }
-      // Exact spot checks:
-      const wTop = vlMod.compute_window(cfg100k, 0);
-      check(wTop.start_idx === 0 && wTop.end_idx === 23 && wTop.top_spacer_px === 0, `wTop mismatch: ${JSON.stringify(wTop)}`);
-      const wMid = vlMod.compute_window(cfg100k, 1_800_000); // row 50,000
-      check(wMid.start_idx === 49_995 && wMid.end_idx === 50_023 && wMid.top_spacer_px === 49_995 * 36, `wMid mismatch: ${JSON.stringify(wMid)}`);
-      const wEnd = vlMod.compute_window(cfg100k, 99_999_999);
-      check(wEnd.start_idx === 99_995 && wEnd.end_idx === 100_000 && wEnd.bottom_spacer_px === 0, `wEnd mismatch: ${JSON.stringify(wEnd)}`);
-      // Empty list edge case:
-      const wEmpty = vlMod.compute_window({ total_count: 0, viewport_px: 600, row_height_px: 36, overscan: 5 }, 500);
-      check(
-        wEmpty.start_idx === 0 && wEmpty.end_idx === 0 && wEmpty.top_spacer_px === 0 && wEmpty.bottom_spacer_px === 0 && wEmpty.total_height_px === 0,
-        `wEmpty mismatch: ${JSON.stringify(wEmpty)}`,
-      );
-      // Scroll-to-index helper:
-      check(vlMod.scroll_offset_for_index(cfg100k, -5) === 0, "scroll_offset_for_index(-5) must clamp to 0");
-      check(vlMod.scroll_offset_for_index(cfg100k, 50_000) === 1_800_000, "scroll_offset_for_index(50000) mismatch");
-      check(vlMod.scroll_offset_for_index(cfg100k, 200_000) === 3_600_000, "scroll_offset_for_index(200000) must clamp to total_height");
-
-      console.log(
-        `  [§3] Std.Ui.VirtualList (${engine}): fmt OK | Z3 verify --ci ${fnNames.length}/${fnNames.length} Proved (${totalVcs} VCs, zombieZ3=0) | 100,000-row runtime OK`,
-      );
-
-      // Start HTTP server including compiled VirtualList directory for real-Chromium tests
-      server = await startTestServer({
-        "/rt/": STD_RT_DIR,
-        "/helpers/": HELPERS_DIR,
-        "/vl/": buildOut,
-      });
     }
+    assert(fnNames.includes("compute_window"), "VirtualList must prove compute_window");
+    assert(totalVcs >= 70, `Expected >= 70 proved VCs for VirtualList, got ${totalVcs}`);
 
-    // =========================================================================
-    // §4. REAL HEADLESS CHROMIUM CDP TESTS & LIS BENCHMARKS
-    // =========================================================================
-    browser = await CdpBrowser.launch();
-    browserPid = browser.pid;
-    await browser.navigate(`${server!.url}/`);
+    // 3c. Compile `VirtualList.tt` to JS and run 100,000-row runtime tests!
+    const buildOut = join(baseTmp, "out_js");
+    const buildRes = spawnSync(bin, ["--std-dir", pinCiStd, "build", "--js", "--out", buildOut, vProj], {
+      encoding: "utf8",
+    });
+    assert(buildRes.status === 0, `tautc build failed on VirtualList.tt:\n${buildRes.stdout}\n${buildRes.stderr}`);
+    compiledVirtualListPath = join(buildOut, "_internal", "VerifyUi.VirtualList.mjs");
+    assert(existsSync(compiledVirtualListPath), `Compiled VirtualList.mjs not found at ${compiledVirtualListPath}`);
 
-    // -------------------------------------------------------------------------
-    // §4a. 10,000-Row `patchKeyedSelect` O(1) Fast Path (< 1 ms, <= 2 rows!)
-    // -------------------------------------------------------------------------
-    const selRes = await browser.evaluate<{
-      initialRows: number;
-      allMetaStored: boolean;
-      nullTo5000Patched: number;
-      sel5000To9999Patched: number;
-      sameKeyPatched: number;
-      sel9999ToNullPatched: number;
-      nullToUndefPatched: number;
-      missingKeyPatched: number;
-      fallbackMethodPatched: number;
-      structKeyNoopPatched: number;
-      structKeySwitchPatched: number;
-      totalPatchedIn100Ops: number;
-      maxPatchedInSingleOp: number;
-      medianMs10k: number;
-      p95Ms10k: number;
-      domMatchesSelected: boolean;
-    }>(`(async () => {
+    const vlMod = await import(pathToFileURL(compiledVirtualListPath).href);
+    const cfg100k = { total_count: 100_000, viewport_px: 600, row_height_px: 36, overscan: 5 };
+    const budget100k: number = vlMod.visible_row_budget(cfg100k);
+    // ceil(600/36)=17, +1=18, +2*5=28
+    assert(budget100k === 28, `Expected budget=28 for 600px/36px/overscan=5, got ${budget100k}`);
+
+    const scrollTests = [-500, 0, 15, 36, 180, 1_800_000, 3_599_400, 3_600_000, 99_999_999];
+    for (const st of scrollTests) {
+      const w = vlMod.compute_window(cfg100k, st);
+      assert(0 <= w.start_idx && w.start_idx <= w.end_idx && w.end_idx <= 100_000, `bounds violated at scroll=${st}`);
+      assert(w.total_height_px === 3_600_000, `total_height_px mismatch at scroll=${st}: ${w.total_height_px}`);
+      assert(w.top_spacer_px === w.start_idx * 36, `top_spacer_px mismatch at scroll=${st}`);
+      assert(w.bottom_spacer_px === (100_000 - w.end_idx) * 36, `bottom_spacer_px mismatch at scroll=${st}`);
+      assert(
+        w.top_spacer_px + (w.end_idx - w.start_idx) * 36 + w.bottom_spacer_px === w.total_height_px,
+        `spacer conservation law violated at scroll=${st}`,
+      );
+      assert(w.end_idx - w.start_idx <= budget100k, `rendered count exceeded budget at scroll=${st}`);
+      assert(vlMod.window_count(w) === w.end_idx - w.start_idx, `window_count mismatch at scroll=${st}`);
+    }
+    // Exact spot checks:
+    const wTop = vlMod.compute_window(cfg100k, 0);
+    assert(wTop.start_idx === 0 && wTop.end_idx === 23 && wTop.top_spacer_px === 0, `wTop mismatch: ${JSON.stringify(wTop)}`);
+    const wMid = vlMod.compute_window(cfg100k, 1_800_000); // row 50,000
+    assert(wMid.start_idx === 49_995 && wMid.end_idx === 50_023 && wMid.top_spacer_px === 49_995 * 36, `wMid mismatch: ${JSON.stringify(wMid)}`);
+    const wEnd = vlMod.compute_window(cfg100k, 99_999_999);
+    assert(wEnd.start_idx === 99_995 && wEnd.end_idx === 100_000 && wEnd.bottom_spacer_px === 0, `wEnd mismatch: ${JSON.stringify(wEnd)}`);
+    // Empty list edge case:
+    const wEmpty = vlMod.compute_window({ total_count: 0, viewport_px: 600, row_height_px: 36, overscan: 5 }, 500);
+    assert(
+      wEmpty.start_idx === 0 && wEmpty.end_idx === 0 && wEmpty.top_spacer_px === 0 && wEmpty.bottom_spacer_px === 0 && wEmpty.total_height_px === 0,
+      `wEmpty mismatch: ${JSON.stringify(wEmpty)}`,
+    );
+    // Scroll-to-index helper:
+    assert(vlMod.scroll_offset_for_index(cfg100k, -5) === 0, "scroll_offset_for_index(-5) must clamp to 0");
+    assert(vlMod.scroll_offset_for_index(cfg100k, 50_000) === 1_800_000, "scroll_offset_for_index(50000) mismatch");
+    assert(vlMod.scroll_offset_for_index(cfg100k, 200_000) === 3_600_000, "scroll_offset_for_index(200000) must clamp to total_height");
+
+    // Start HTTP server including compiled VirtualList directory for real-Chromium tests
+    server = await startTestServer({
+      "/rt/": RT_DIR,
+      "/helpers/": HELPERS_DIR,
+      "/vl/": buildOut,
+    });
+  }
+
+  // §4. REAL HEADLESS CHROMIUM CDP TESTS & LIS BENCHMARKS
+  browser = await CdpBrowser.launch();
+  browserPid = browser.pid;
+  await browser.navigate(`${server!.url}/`);
+
+  // §4a. 10,000-Row `patchKeyedSelect` O(1) Fast Path (< 1 ms, <= 2 rows!)
+  const selRes = await browser.evaluate<{
+    initialRows: number;
+    allMetaStored: boolean;
+    nullTo5000Patched: number;
+    sel5000To9999Patched: number;
+    sameKeyPatched: number;
+    sel9999ToNullPatched: number;
+    nullToUndefPatched: number;
+    missingKeyPatched: number;
+    fallbackMethodPatched: number;
+    structKeyNoopPatched: number;
+    structKeySwitchPatched: number;
+    totalPatchedIn100Ops: number;
+    maxPatchedInSingleOp: number;
+    medianMs10k: number;
+    p95Ms10k: number;
+    domMatchesSelected: boolean;
+  }>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
       const tbody = document.createElement("tbody");
       const table = document.createElement("table");
@@ -545,47 +422,42 @@ void [n1, n2];
       };
     })()`);
 
-    check(selRes.initialRows === 10_000, `Expected 10,000 rows, got ${selRes.initialRows}`);
-    check(selRes.allMetaStored, "patchKeyed MUST store blk._item and blk._idx on every row in stateMap");
-    check(selRes.nullTo5000Patched === 1, `Expected 1 patched for null->5000, got ${selRes.nullTo5000Patched}`);
-    check(selRes.sel5000To9999Patched === 2, `Expected 2 patched for 5000->9999, got ${selRes.sel5000To9999Patched}`);
-    check(selRes.sameKeyPatched === 0, `Expected 0 patched for same key, got ${selRes.sameKeyPatched}`);
-    check(selRes.sel9999ToNullPatched === 1, `Expected 1 patched for 9999->null, got ${selRes.sel9999ToNullPatched}`);
-    check(selRes.nullToUndefPatched === 0, `Expected 0 patched for null->undefined, got ${selRes.nullToUndefPatched}`);
-    check(selRes.missingKeyPatched === 0, `Expected 0 patched for missing key, got ${selRes.missingKeyPatched}`);
-    check(selRes.fallbackMethodPatched === 2, "patchKeyedSelect fallback to blk.patch failed");
-    check(selRes.structKeyNoopPatched === 0, "Structurally equal DAG keys must return 0");
-    check(selRes.structKeySwitchPatched === 2, "Structurally distinct DAG keys must patch 2");
-    check(selRes.maxPatchedInSingleOp <= 2 && selRes.totalPatchedIn100Ops === 200, `Expected 200 total patches across 100 switches, got ${selRes.totalPatchedIn100Ops}`);
-    check(selRes.medianMs10k < 1.0, `10,000-row patchKeyedSelect must be < 1 ms, got median=${selRes.medianMs10k.toFixed(4)} ms`);
-    check(selRes.domMatchesSelected, "10,000-row DOM selected class mismatch");
-    console.log(
-      `  [§4a] Real Chromium 10,000-row patchKeyedSelect (${engine}): <=2 rows patched (200/100 ops, 0 unaffected), median=${selRes.medianMs10k.toFixed(4)} ms, p95=${selRes.p95Ms10k.toFixed(4)} ms: OK`,
-    );
+  assert(selRes.initialRows === 10_000, `Expected 10,000 rows, got ${selRes.initialRows}`);
+  assert(selRes.allMetaStored, "patchKeyed MUST store blk._item and blk._idx on every row in stateMap");
+  assert(selRes.nullTo5000Patched === 1, `Expected 1 patched for null->5000, got ${selRes.nullTo5000Patched}`);
+  assert(selRes.sel5000To9999Patched === 2, `Expected 2 patched for 5000->9999, got ${selRes.sel5000To9999Patched}`);
+  assert(selRes.sameKeyPatched === 0, `Expected 0 patched for same key, got ${selRes.sameKeyPatched}`);
+  assert(selRes.sel9999ToNullPatched === 1, `Expected 1 patched for 9999->null, got ${selRes.sel9999ToNullPatched}`);
+  assert(selRes.nullToUndefPatched === 0, `Expected 0 patched for null->undefined, got ${selRes.nullToUndefPatched}`);
+  assert(selRes.missingKeyPatched === 0, `Expected 0 patched for missing key, got ${selRes.missingKeyPatched}`);
+  assert(selRes.fallbackMethodPatched === 2, "patchKeyedSelect fallback to blk.patch failed");
+  assert(selRes.structKeyNoopPatched === 0, "Structurally equal DAG keys must return 0");
+  assert(selRes.structKeySwitchPatched === 2, "Structurally distinct DAG keys must patch 2");
+  assert(selRes.maxPatchedInSingleOp <= 2 && selRes.totalPatchedIn100Ops === 200, `Expected 200 total patches across 100 switches, got ${selRes.totalPatchedIn100Ops}`);
+  assert(selRes.medianMs10k < 1.0, `10,000-row patchKeyedSelect must be < 1 ms, got median=${selRes.medianMs10k.toFixed(4)} ms`);
+  assert(selRes.domMatchesSelected, "10,000-row DOM selected class mismatch");
 
-    // -------------------------------------------------------------------------
-    // §4b. Pooled-`Int32Array` LIS: Exact Minimal `insertBefore`, Zero Per-Patch
-    //      Allocations, Nested Re-entrancy, Multi-Node Fragments, Focus + 100
-    //      Randomized Differential Parity Checks vs `vnode_oracle.mjs`!
-    // -------------------------------------------------------------------------
-    const lisRes = await browser.evaluate<{
-      moveLastToFirstMoves: number;
-      moveFirstToLastMoves: number;
-      moveMidMoves: number;
-      swap1And998Moves: number;
-      adjSwapMoves: number;
-      insertMidMoves: number;
-      deleteMidMoves: number;
-      reverseMoves: number;
-      int32AllocsAfterWarmup: number;
-      nestedReentrantOk: boolean;
-      multiNodeFragOk: boolean;
-      diffSteps: number;
-      diffMismatches: string[];
-      focusPreservedCount: number;
-      liveNodeReuseCount: number;
-      metaVerifiedSteps: number;
-    }>(`(async () => {
+  // §4b. Pooled-`Int32Array` LIS: Exact Minimal `insertBefore`, Zero Per-Patch
+  //      Allocations, Nested Re-entrancy, Multi-Node Fragments, Focus + 100
+  //      Randomized Differential Parity Checks vs `vnode_oracle.mjs`!
+  const lisRes = await browser.evaluate<{
+    moveLastToFirstMoves: number;
+    moveFirstToLastMoves: number;
+    moveMidMoves: number;
+    swap1And998Moves: number;
+    adjSwapMoves: number;
+    insertMidMoves: number;
+    deleteMidMoves: number;
+    reverseMoves: number;
+    int32AllocsAfterWarmup: number;
+    nestedReentrantOk: boolean;
+    multiNodeFragOk: boolean;
+    diffSteps: number;
+    diffMismatches: string[];
+    focusPreservedCount: number;
+    liveNodeReuseCount: number;
+    metaVerifiedSteps: number;
+  }>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
       const oracle = await import("/helpers/vnode_oracle.mjs");
       const ui = await import("/rt/_taut_ui.mjs");
@@ -933,38 +805,33 @@ void [n1, n2];
       };
     })()`);
 
-    check(lisRes.moveLastToFirstMoves === 1, `Move last->first in 1,000 must do 1 insertBefore, got ${lisRes.moveLastToFirstMoves}`);
-    check(lisRes.moveFirstToLastMoves === 1, `Move first->last in 1,000 must do 1 insertBefore, got ${lisRes.moveFirstToLastMoves}`);
-    check(lisRes.moveMidMoves === 1, `Move 750->250 in 1,000 must do 1 insertBefore, got ${lisRes.moveMidMoves}`);
-    check(lisRes.swap1And998Moves === 2, `Swap 1<->998 in 1,000 must do 2 insertBefores, got ${lisRes.swap1And998Moves}`);
-    check(lisRes.adjSwapMoves === 1, `Adjacent 2-row swap must do 1 insertBefore, got ${lisRes.adjSwapMoves}`);
-    check(lisRes.insertMidMoves === 1, `Insert 1 row in middle of 1,000 must do 1 insertBefore, got ${lisRes.insertMidMoves}`);
-    check(lisRes.deleteMidMoves === 0, `Delete 1 row in middle of 1,000 must do 0 insertBefores, got ${lisRes.deleteMidMoves}`);
-    check(lisRes.reverseMoves === 999, `Reverse 1,000 rows must do 999 insertBefores, got ${lisRes.reverseMoves}`);
-    check(lisRes.int32AllocsAfterWarmup === 0, `Pooled LIS must do 0 Int32Array allocations after warmup, got ${lisRes.int32AllocsAfterWarmup}`);
-    check(lisRes.nestedReentrantOk, "Nested re-entrant patchKeyed inside patchRow failed!");
-    check(lisRes.multiNodeFragOk, "Multi-node DocumentFragment row blocks failed in LIS reorder!");
-    check(lisRes.diffMismatches.length === 0, `LIS differential parity mismatches:\n${lisRes.diffMismatches.join("\n")}`);
-    check(lisRes.focusPreservedCount >= 70, `Expected >= 70 focus-preserved moves, got ${lisRes.focusPreservedCount}`);
-    check(lisRes.liveNodeReuseCount >= 500, `Expected >= 500 live DOM node reuses, got ${lisRes.liveNodeReuseCount}`);
-    check(lisRes.metaVerifiedSteps === 100, `Expected 100/100 _item/_idx verified steps, got ${lisRes.metaVerifiedSteps}`);
-    console.log(
-      `  [§4b] Real Chromium Pooled-Int32Array LIS (${engine}): move1=1 IB, swap1<->998=2 IB, 0 post-warmup allocs, re-entrant+frag OK, 100/100 oracle parity (${lisRes.focusPreservedCount} focus preserved, ${lisRes.liveNodeReuseCount} node reuses): OK`,
-    );
+  assert(lisRes.moveLastToFirstMoves === 1, `Move last->first in 1,000 must do 1 insertBefore, got ${lisRes.moveLastToFirstMoves}`);
+  assert(lisRes.moveFirstToLastMoves === 1, `Move first->last in 1,000 must do 1 insertBefore, got ${lisRes.moveFirstToLastMoves}`);
+  assert(lisRes.moveMidMoves === 1, `Move 750->250 in 1,000 must do 1 insertBefore, got ${lisRes.moveMidMoves}`);
+  assert(lisRes.swap1And998Moves === 2, `Swap 1<->998 in 1,000 must do 2 insertBefores, got ${lisRes.swap1And998Moves}`);
+  assert(lisRes.adjSwapMoves === 1, `Adjacent 2-row swap must do 1 insertBefore, got ${lisRes.adjSwapMoves}`);
+  assert(lisRes.insertMidMoves === 1, `Insert 1 row in middle of 1,000 must do 1 insertBefore, got ${lisRes.insertMidMoves}`);
+  assert(lisRes.deleteMidMoves === 0, `Delete 1 row in middle of 1,000 must do 0 insertBefores, got ${lisRes.deleteMidMoves}`);
+  assert(lisRes.reverseMoves === 999, `Reverse 1,000 rows must do 999 insertBefores, got ${lisRes.reverseMoves}`);
+  assert(lisRes.int32AllocsAfterWarmup === 0, `Pooled LIS must do 0 Int32Array allocations after warmup, got ${lisRes.int32AllocsAfterWarmup}`);
+  assert(lisRes.nestedReentrantOk, "Nested re-entrant patchKeyed inside patchRow failed!");
+  assert(lisRes.multiNodeFragOk, "Multi-node DocumentFragment row blocks failed in LIS reorder!");
+  assert(lisRes.diffMismatches.length === 0, `LIS differential parity mismatches:\n${lisRes.diffMismatches.join("\n")}`);
+  assert(lisRes.focusPreservedCount >= 70, `Expected >= 70 focus-preserved moves, got ${lisRes.focusPreservedCount}`);
+  assert(lisRes.liveNodeReuseCount >= 500, `Expected >= 500 live DOM node reuses, got ${lisRes.liveNodeReuseCount}`);
+  assert(lisRes.metaVerifiedSteps === 100, `Expected 100/100 _item/_idx verified steps, got ${lisRes.metaVerifiedSteps}`);
 
-    // -------------------------------------------------------------------------
-    // §4c. Real Chromium Head-to-Head Benchmark: Pooled-`Int32Array` LIS vs.
-    //      Pre-Gate-3 Naive Move-All (RFC §11 Gate 3: Prove LIS Pays For Itself!)
-    // -------------------------------------------------------------------------
-    interface BenchRow {
-      workload: string;
-      naiveIB: number;
-      lisIB: number;
-      naiveMs: number;
-      lisMs: number;
-      speedup: number;
-    }
-    const benchRows = await browser.evaluate<BenchRow[]>(`(async () => {
+  // §4c. Real Chromium Head-to-Head Benchmark: Pooled-`Int32Array` LIS vs.
+  //      Pre-Gate-3 Naive Move-All (RFC §11 Gate 3: Prove LIS Pays For Itself!)
+  interface BenchRow {
+    workload: string;
+    naiveIB: number;
+    lisIB: number;
+    naiveMs: number;
+    lisMs: number;
+    speedup: number;
+  }
+  const benchRows = await browser.evaluate<BenchRow[]>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
 
       // Exact pre-Gate-3 naive right-to-left reconciler (for honest A/B comparison)
@@ -1098,30 +965,24 @@ void [n1, n2];
       return out;
     })()`);
 
-    console.log(`  [§4c] Real Chromium LIS vs. Naive Move-All Benchmark (N=1,000, median of 9 + layout flush, ${engine}):`);
-    for (const r of benchRows) {
-      console.log(
-        `        ${r.workload.padEnd(24)} | IB: naive=${String(r.naiveIB).padStart(4)} vs LIS=${String(r.lisIB).padStart(4)} | ms: naive=${r.naiveMs.toFixed(3)} vs LIS=${r.lisMs.toFixed(3)} (${r.speedup.toFixed(2)}x)`,
-      );
-    }
-    const byName = new Map(benchRows.map((r) => [r.workload, r]));
-    check(byName.get("move_single_in_1000")!.lisIB === 1 && byName.get("move_single_in_1000")!.naiveIB >= 990, "move_single_in_1000 LIS IB win check failed");
-    check(byName.get("swap_1_and_998_in_1000")!.lisIB === 2 && byName.get("swap_1_and_998_in_1000")!.naiveIB >= 990, "swap_1_and_998 LIS IB win check failed");
-    check(byName.get("insert_10_middle_1000")!.lisIB === 10, `insert_10_middle_1000 must do 10 IB, got ${byName.get("insert_10_middle_1000")!.lisIB}`);
-    check(byName.get("random_shuffle_1000")!.lisIB < byName.get("random_shuffle_1000")!.naiveIB, "random_shuffle_1000 LIS must do fewer IB than naive");
-    check(byName.get("adjacent_2row_swap")!.lisIB === 1, "adjacent_2row_swap must do 1 IB");
+  for (const r of benchRows) {
+  }
+  const byName = new Map(benchRows.map((r) => [r.workload, r]));
+  assert(byName.get("move_single_in_1000")!.lisIB === 1 && byName.get("move_single_in_1000")!.naiveIB >= 990, "move_single_in_1000 LIS IB win check failed");
+  assert(byName.get("swap_1_and_998_in_1000")!.lisIB === 2 && byName.get("swap_1_and_998_in_1000")!.naiveIB >= 990, "swap_1_and_998 LIS IB win check failed");
+  assert(byName.get("insert_10_middle_1000")!.lisIB === 10, `insert_10_middle_1000 must do 10 IB, got ${byName.get("insert_10_middle_1000")!.lisIB}`);
+  assert(byName.get("random_shuffle_1000")!.lisIB < byName.get("random_shuffle_1000")!.naiveIB, "random_shuffle_1000 LIS must do fewer IB than naive");
+  assert(byName.get("adjacent_2row_swap")!.lisIB === 1, "adjacent_2row_swap must do 1 IB");
 
-    // -------------------------------------------------------------------------
-    // §4d. Real Chromium Virtualized 100,000-Row Table (`VirtualList` + `patchKeyed` + `patchKeyedSelect`)
-    // -------------------------------------------------------------------------
-    const virtDomRes = await browser.evaluate<{
-      maxDomRows: number;
-      scrollWindowsChecked: number;
-      selPatchedCount: number;
-      topSpacerAtMid: string;
-      bottomSpacerAtMid: string;
-      selectedRowVisible: boolean;
-    }>(`(async () => {
+  // §4d. Real Chromium Virtualized 100,000-Row Table (`VirtualList` + `patchKeyed` + `patchKeyedSelect`)
+  const virtDomRes = await browser.evaluate<{
+    maxDomRows: number;
+    scrollWindowsChecked: number;
+    selPatchedCount: number;
+    topSpacerAtMid: string;
+    bottomSpacerAtMid: string;
+    selectedRowVisible: boolean;
+  }>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
       const vl = await import("/vl/_internal/VerifyUi.VirtualList.mjs");
 
@@ -1190,32 +1051,23 @@ void [n1, n2];
       };
     })()`);
 
-    check(virtDomRes.maxDomRows <= 26, `100k virtualized list should render <= 26 DOM rows, got ${virtDomRes.maxDomRows}`);
-    check(virtDomRes.selPatchedCount === 2, `VirtualList + patchKeyedSelect must patch 2 rows, got ${virtDomRes.selPatchedCount}`);
-    check(virtDomRes.selectedRowVisible, "VirtualList selected row class mismatch");
-    check(virtDomRes.topSpacerAtMid === `${49_996 * 36}px`, `topSpacerAtMid mismatch: ${virtDomRes.topSpacerAtMid}`);
-    console.log(
-      `  [§4d] Real Chromium 100,000-row VirtualList + patchKeyed + patchKeyedSelect (${engine}): maxDomRows=${virtDomRes.maxDomRows}, selPatched=${virtDomRes.selPatchedCount}: OK`,
-    );
+  assert(virtDomRes.maxDomRows <= 26, `100k virtualized list should render <= 26 DOM rows, got ${virtDomRes.maxDomRows}`);
+  assert(virtDomRes.selPatchedCount === 2, `VirtualList + patchKeyedSelect must patch 2 rows, got ${virtDomRes.selPatchedCount}`);
+  assert(virtDomRes.selectedRowVisible, "VirtualList selected row class mismatch");
+  assert(virtDomRes.topSpacerAtMid === `${49_996 * 36}px`, `topSpacerAtMid mismatch: ${virtDomRes.topSpacerAtMid}`);
 
-    const browserErrors = browser.getErrors();
-    check(browserErrors.length === 0, `Browser reported uncaught/console errors:\n${browserErrors.join("\n")}`);
+  const browserErrors = browser.getErrors();
+  assert(browserErrors.length === 0, `Browser reported uncaught/console errors:\n${browserErrors.join("\n")}`);
 
-    await browser.close();
-    browser = null;
-    check(!isProcessAlive(browserPid), `Orphan Chromium process still alive (pid=${browserPid})!`);
-    check(unhandledRejections === 0, `Detected ${unhandledRejections} unhandled Promise rejections!`);
+  await browser.close();
+  browser = null;
+  assert(!isProcessAlive(browserPid), `Orphan Chromium process still alive (pid=${browserPid})!`);
+  assert(unhandledRejections === 0, `Detected ${unhandledRejections} unhandled Promise rejections!`);
 
-    console.log(`PASS diff_gate3_dom_perf (${engine}): ${checks}/${checks} checks (0 browser errors, 0 orphan Chromium)`);
-  } finally {
-    process.off("unhandledRejection", onUnhandled);
-    if (browser) await browser.close();
-    if (server) await server.close();
-    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
-  }
+} finally {
+  process.off("unhandledRejection", onUnhandled);
+  if (browser) await browser.close();
+  if (server) await server.close();
+  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
 }
 
-runSuite().catch((err) => {
-  console.error(String(err?.stack || err));
-  process.exit(1);
-});

@@ -7,92 +7,12 @@
  *   node compiler/tests/diff_rfc2_s4_cache.ts --bin <path-to-tautc>
  */
 
-import { spawnSync } from "node:child_process";
+import { assert, check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
 import { createHash } from "node:crypto";
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const STD_DIR = resolve(REPO_ROOT, "std");
-
-interface CmdResult {
-  status: number | null;
-  stdout: string;
-  stderr: string;
-}
-
-let passed = 0;
-let failed = 0;
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`  FAIL: ${msg}`);
-  }
-}
-
-function assert(cond: unknown, msg: string): asserts cond {
-  if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    }
-  }
-  if (!bin) {
-    for (const cand of [
-      resolve(__dirname, "../tautc"),
-      resolve(__dirname, "../taut_driver"),
-      "/tmp/tautc-s1b",
-      "/tmp/tautc_s0_opt3",
-      "/tmp/tautc-s0-rfc2",
-    ]) {
-      if (existsSync(cand)) {
-        bin = cand;
-        break;
-      }
-    }
-  }
-  if (!bin || !existsSync(bin)) {
-    throw new Error("Missing --bin <path-to-tautc> (binary not found)");
-  }
-  return bin;
-}
-
-function runBin(bin: string, args: string[], cwd?: string): CmdResult {
-  const r = spawnSync(bin, args, {
-    encoding: "utf8",
-    cwd,
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const p = join(root, rel);
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, content, "utf8");
-}
 
 function collectStdFiles(root: string, dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {
@@ -136,81 +56,68 @@ function errKind(res: any): string {
   return String(res?.error?.kind ?? res?.error?.message ?? res?.failure ?? "");
 }
 
-async function main(): Promise<void> {
-  const bin = parseBin();
-  const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
-  console.log(`=== RFC-0002 Stage 4 Std.Cache Suite (${engine}, bin=${bin}) ===`);
+const bin = parseBin();
 
-  const tmpDirs: string[] = [];
-  const mkTmp = (prefix: string): string => {
-    const d = mkdtempSync(join(tmpdir(), prefix));
-    tmpDirs.push(d);
-    return d;
-  };
+const baseTmp = mkTmp("taut_s4_cache_");
+const stdDir = createStage4StdSidecar(baseTmp);
 
-  const baseTmp = mkTmp("taut_s4_cache_");
-  const stdDir = createStage4StdSidecar(baseTmp);
+// §0. Format, tsc --strict, Gzip-9 Budget, 0 shift(), 0 B Unused & Realm
+{
+  const cacheTt = join(STD_DIR, "Std/Cache.tt");
+  const cacheMjs = join(STD_DIR, "runtime/_taut_cache.mjs");
+  const cacheDts = join(STD_DIR, "runtime/_taut_cache.d.ts");
 
-  try {
-    // -------------------------------------------------------------------------
-    // §0. Format, tsc --strict, Gzip-9 Budget, 0 shift(), 0 B Unused & Realm
-    // -------------------------------------------------------------------------
-    {
-      const cacheTt = join(STD_DIR, "Std/Cache.tt");
-      const cacheMjs = join(STD_DIR, "runtime/_taut_cache.mjs");
-      const cacheDts = join(STD_DIR, "runtime/_taut_cache.d.ts");
+  check(existsSync(cacheTt), "§0 missing std/Std/Cache.tt");
+  check(existsSync(cacheMjs), "§0 missing std/runtime/_taut_cache.mjs");
+  check(existsSync(cacheDts), "§0 missing std/runtime/_taut_cache.d.ts");
 
-      check(existsSync(cacheTt), "§0 missing std/Std/Cache.tt");
-      check(existsSync(cacheMjs), "§0 missing std/runtime/_taut_cache.mjs");
-      check(existsSync(cacheDts), "§0 missing std/runtime/_taut_cache.d.ts");
+  const fmt = run(bin, ["fmt", "--check", cacheTt]);
+  check(fmt.status === 0, `§0 tautc fmt --check failed on std/Std/Cache.tt: ${fmt.stdout}\n${fmt.stderr}`);
 
-      const fmt = runBin(bin, ["fmt", "--check", cacheTt]);
-      check(fmt.status === 0, `§0 tautc fmt --check failed on std/Std/Cache.tt: ${fmt.stdout}\n${fmt.stderr}`);
+  const tsc = run("tsc", ["--noEmit", "--strict", cacheDts]);
+  check(tsc.status === 0, `§0 tsc --noEmit --strict failed on _taut_cache.d.ts: ${tsc.stdout}\n${tsc.stderr}`);
 
-      const tsc = runBin("tsc", ["--noEmit", "--strict", cacheDts]);
-      check(tsc.status === 0, `§0 tsc --noEmit --strict failed on _taut_cache.d.ts: ${tsc.stdout}\n${tsc.stderr}`);
+  const cacheBytes = readFileSync(cacheMjs);
+  const cacheGz9 = gzipSync(cacheBytes, { level: 9 }).length;
+  check(
+    cacheGz9 <= 2253,
+    `§0 _taut_cache.mjs gzip-9 ${cacheGz9} B exceeds 2,253 B (2.2 KiB) budget (raw=${cacheBytes.length} B)`,
+  );
 
-      const cacheBytes = readFileSync(cacheMjs);
-      const cacheGz9 = gzipSync(cacheBytes, { level: 9 }).length;
-      check(
-        cacheGz9 <= 2253,
-        `§0 _taut_cache.mjs gzip-9 ${cacheGz9} B exceeds 2,253 B (2.2 KiB) budget (raw=${cacheBytes.length} B)`,
-      );
+  const cacheSrc = cacheBytes.toString("utf8");
+  check(!/\.shift\s*\(/.test(cacheSrc), "§0 _taut_cache.mjs must have ZERO Array.shift() calls");
+  check(!/\bimport\b|\brequire\s*\(/.test(cacheSrc), "§0 _taut_cache.mjs must have ZERO external dependencies");
 
-      const cacheSrc = cacheBytes.toString("utf8");
-      check(!/\.shift\s*\(/.test(cacheSrc), "§0 _taut_cache.mjs must have ZERO Array.shift() calls");
-      check(!/\bimport\b|\brequire\s*\(/.test(cacheSrc), "§0 _taut_cache.mjs must have ZERO external dependencies");
+  const ttSrc = readFileSync(cacheTt, "utf8");
+  check(ttSrc.includes("module Std.Cache"), "§0 Std/Cache.tt must declare module Std.Cache");
 
-      const ttSrc = readFileSync(cacheTt, "utf8");
-      check(ttSrc.includes("module Std.Cache"), "§0 Std/Cache.tt must declare module Std.Cache");
+  check(ttSrc.includes("realm shared"), "§0 Std/Cache.tt must declare realm shared");
 
-      check(ttSrc.includes("realm shared"), "§0 Std/Cache.tt must declare realm shared");
-
-      // Pure module emits 0 B of `_taut_cache.mjs`
-      const pureProj = mkTmp("taut_s4_pure_");
-      const pureOut = join(pureProj, "out");
-      writeProjFile(
-        pureProj,
-        "src/App/Pure.tt",
-        `module App.Pure
+  // Pure module emits 0 B of `_taut_cache.mjs`
+  const pureProj = mkTmp("taut_s4_pure_");
+  const pureOut = join(pureProj, "out");
+  writeProjFile(
+    pureProj,
+    "src/App/Pure.tt",
+    `module App.Pure
 realm shared
 pub export fn inc(x: Int) -> Int
   requires x >= -1000 && x <= 1000
 = x + 1
 `,
-      );
-      const bp = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "build", "--js", "--no-cache", pureProj, "--out", pureOut]);
-      check(bp.status === 0, `§0 pure build failed: ${bp.stderr}`);
-      const pureJs = readFileSync(join(pureOut, "_internal/App.Pure.mjs"), "utf8");
-      check(!pureJs.includes("_taut_cache.mjs"), "§0 pure project must NOT import _taut_cache.mjs (0 B unused)");
-      check(!existsSync(join(pureOut, "_taut_cache.mjs")), "§0 pure project must NOT emit _taut_cache.mjs");
+  );
+  const bp = run(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "build", "--js", "--no-cache", pureProj, "--out", pureOut]);
+  check(bp.status === 0, `§0 pure build failed: ${bp.stderr}`);
+  const pureJs = readFileSync(join(pureOut, "_internal/App.Pure.mjs"), "utf8");
+  check(!pureJs.includes("_taut_cache.mjs"), "§0 pure project must NOT import _taut_cache.mjs (0 B unused)");
+  check(!existsSync(join(pureOut, "_taut_cache.mjs")), "§0 pure project must NOT emit _taut_cache.mjs");
 
-      // Client-realm compatibility (`realm shared` usable in `realm client`)
-      const clientProj = mkTmp("taut_s4_client_");
-      writeProjFile(
-        clientProj,
-        "src/App/ClientUse.tt",
-        `module App.ClientUse
+  // Client-realm compatibility (`realm shared` usable in `realm client`)
+  const clientProj = mkTmp("taut_s4_client_");
+  writeProjFile(
+    clientProj,
+    "src/App/ClientUse.tt",
+    `module App.ClientUse
 realm client
 import Std.Cache
 pub fn lookup() -> Int fails Std.Cache.CacheError uses { Async } = {
@@ -227,40 +134,35 @@ pub fn lookup() -> Int fails Std.Cache.CacheError uses { Async } = {
   }).await
 }
 `,
-      );
-      const cChk = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", clientProj]);
-      check(cChk.status === 0, `§0 realm client must be allowed to import Std.Cache: ${cChk.stdout}`);
+  );
+  const cChk = run(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", clientProj]);
+  check(cChk.status === 0, `§0 realm client must be allowed to import Std.Cache: ${cChk.stdout}`);
 
-      console.log(
-        `  [§0] fmt --check, tsc --strict, gzip-9 (${cacheGz9} B <= 2,253 B, raw=${cacheBytes.length} B), 0 shift(), 0 B unused, realm shared (${engine}): OK`,
-      );
+}
+
+// §1. Static Region Safety (ScopeEscapeForbidden) & Effect Charging
+{
+  const runNeg = (name: string, src: string, expectedCodes: string[]): void => {
+    const negProj = mkTmp(`taut_s4_neg_${name}_`);
+    writeProjFile(negProj, "src/App/Neg.tt", src);
+    const r = run(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", negProj]);
+    check(r.status !== 0, `§1 negative '${name}' must fail tautc check`);
+    let codes: string[] = [];
+    try {
+      const parsed = JSON.parse(r.stdout.trim()) as { diagnostics?: Array<{ code: string }> };
+      codes = (parsed.diagnostics ?? []).map((d) => d.code);
+    } catch {
+      codes = [];
     }
+    check(
+      expectedCodes.some((c) => codes.includes(c)),
+      `§1 negative '${name}' expected one of [${expectedCodes.join(", ")}], got [${codes.join(", ")}]\n${r.stdout}`,
+    );
+  };
 
-    // -------------------------------------------------------------------------
-    // §1. Static Region Safety (ScopeEscapeForbidden) & Effect Charging
-    // -------------------------------------------------------------------------
-    {
-      const runNeg = (name: string, src: string, expectedCodes: string[]): void => {
-        const negProj = mkTmp(`taut_s4_neg_${name}_`);
-        writeProjFile(negProj, "src/App/Neg.tt", src);
-        const r = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", negProj]);
-        check(r.status !== 0, `§1 negative '${name}' must fail tautc check`);
-        let codes: string[] = [];
-        try {
-          const parsed = JSON.parse(r.stdout.trim()) as { diagnostics?: Array<{ code: string }> };
-          codes = (parsed.diagnostics ?? []).map((d) => d.code);
-        } catch {
-          codes = [];
-        }
-        check(
-          expectedCodes.some((c) => codes.includes(c)),
-          `§1 negative '${name}' expected one of [${expectedCodes.join(", ")}], got [${codes.join(", ")}]\n${r.stdout}`,
-        );
-      };
-
-      runNeg(
-        "cache_escape_sync",
-        `module App.Neg
+  runNeg(
+    "cache_escape_sync",
+    `module App.Neg
 realm server
 import Std.Cache
 pub fn leak() -> Std.Cache.Cache(StaticText, Int, StaticText) fails Std.Cache.CacheError uses { Async } = {
@@ -273,12 +175,12 @@ pub fn leak() -> Std.Cache.Cache(StaticText, Int, StaticText) fails Std.Cache.Ca
   }).await
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      runNeg(
-        "cache_escape_async",
-        `module App.Neg
+  runNeg(
+    "cache_escape_async",
+    `module App.Neg
 realm server
 import Std.Cache
 pub fn leak() -> Std.Cache.Cache(StaticText, Int, StaticText) fails Std.Cache.CacheError uses { Async } = {
@@ -294,12 +196,12 @@ pub fn leak() -> Std.Cache.Cache(StaticText, Int, StaticText) fails Std.Cache.Ca
   }).await
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      runNeg(
-        "cache_escape_ref",
-        `module App.Neg
+  runNeg(
+    "cache_escape_ref",
+    `module App.Neg
 realm server
 import Core.Option
 import Std.Cache
@@ -315,12 +217,12 @@ pub fn leak() -> Unit fails Std.Cache.CacheError uses { Async } = {
   }).await
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      runNeg(
-        "cache_escape_outer_spawn",
-        `module App.Neg
+  runNeg(
+    "cache_escape_outer_spawn",
+    `module App.Neg
 realm server
 import Std.Cache
 pub fn leak() -> Unit fails Std.Cache.CacheError uses { Async } = {
@@ -340,12 +242,12 @@ pub fn leak() -> Unit fails Std.Cache.CacheError uses { Async } = {
   }).await
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      runNeg(
-        "cache_escape_option_wrap",
-        `module App.Neg
+  runNeg(
+    "cache_escape_option_wrap",
+    `module App.Neg
 realm server
 import Core.Option
 import Std.Cache
@@ -360,13 +262,13 @@ pub fn leak() -> Core.Option.Option(Std.Cache.Cache(StaticText, Int, StaticText)
   }).await
 }
 `,
-        ["ScopeEscapeForbidden", "RegionEscape"],
-      );
+    ["ScopeEscapeForbidden", "RegionEscape"],
+  );
 
-      // Effect charging: loader uses `Backend` cap, caller omits `Backend` -> rejected!
-      runNeg(
-        "cache_missing_loader_cap",
-        `module App.Neg
+  // Effect charging: loader uses `Backend` cap, caller omits `Backend` -> rejected!
+  runNeg(
+    "cache_missing_loader_cap",
+    `module App.Neg
 realm server
 import Std.Cache
 pub cap Backend in realm server {
@@ -383,22 +285,19 @@ pub fn bad_make() -> Unit fails Std.Cache.CacheError uses { Async } = {
   }).await
 }
 `,
-        ["MissingCapability", "EffectViolation", "UnhandledEffect", "CapabilityNotInScope"],
-      );
+    ["MissingCapability", "EffectViolation", "UnhandledEffect", "CapabilityNotInScope"],
+  );
 
-      console.log(`  [§1] Static region safety (5 ScopeEscapeForbidden vectors + effect charging, ${engine}): OK`);
-    }
+}
 
-    // -------------------------------------------------------------------------
-    // Build Full Integrated Cache Harness (`App.CacheHarness`)
-    // -------------------------------------------------------------------------
-    const proj = mkTmp("taut_s4_full_");
-    const outDir = join(proj, "out");
+// Build Full Integrated Cache Harness (`App.CacheHarness`)
+const proj = mkTmp("taut_s4_full_");
+const outDir = join(proj, "out");
 
-    writeProjFile(
-      proj,
-      "src/App/CacheHarness.tt",
-      `module App.CacheHarness
+writeProjFile(
+  proj,
+  "src/App/CacheHarness.tt",
+  `module App.CacheHarness
 realm server
 
 import Core.Array
@@ -1174,543 +1073,509 @@ pub export fn exact_stats_all_counters() -> (Int, Int, Int, Int, Int, Int, Int, 
   }).await
 }
 `,
-    );
+);
 
-    const chk = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", proj]);
-    check(chk.status === 0, `full cache harness check failed:\n${chk.stdout}\n${chk.stderr}`);
-    assert(chk.status === 0, "Cannot continue without passing tautc check");
+const chk = run(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", proj]);
+check(chk.status === 0, `full cache harness check failed:\n${chk.stdout}\n${chk.stderr}`);
+assert(chk.status === 0, "Cannot continue without passing tautc check");
 
-    const bld = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "build", "--js", "--no-cache", proj, "--out", outDir]);
-    check(bld.status === 0, `full cache harness build failed:\n${bld.stdout}\n${bld.stderr}`);
-    assert(bld.status === 0, "Cannot continue without passing tautc build");
+const bld = run(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "build", "--js", "--no-cache", proj, "--out", outDir]);
+check(bld.status === 0, `full cache harness build failed:\n${bld.stdout}\n${bld.stderr}`);
+assert(bld.status === 0, "Cannot continue without passing tautc build");
 
-    cpSync(join(STD_DIR, "runtime/_taut_cache.mjs"), join(outDir, "_taut_cache.mjs"));
-    cpSync(join(STD_DIR, "runtime/_taut_coord.mjs"), join(outDir, "_taut_coord.mjs"));
+cpSync(join(STD_DIR, "runtime/_taut_cache.mjs"), join(outDir, "_taut_cache.mjs"));
+cpSync(join(STD_DIR, "runtime/_taut_coord.mjs"), join(outDir, "_taut_coord.mjs"));
 
-    const mod = await import(pathToFileURL(join(outDir, "App.CacheHarness.mjs")).href);
-    const internalMod = await import(pathToFileURL(join(outDir, "_internal/App.CacheHarness.mjs")).href);
-    const cacheRt = await import(pathToFileURL(join(outDir, "_taut_cache.mjs")).href);
-    const asyncRt = await import(pathToFileURL(join(STD_DIR, "runtime/_taut_async.mjs")).href);
-    const simRt = await import(pathToFileURL(join(STD_DIR, "runtime/_taut_sim.mjs")).href);
+const mod = await import(pathToFileURL(join(outDir, "App.CacheHarness.mjs")).href);
+const internalMod = await import(pathToFileURL(join(outDir, "_internal/App.CacheHarness.mjs")).href);
+const cacheRt = await import(pathToFileURL(join(outDir, "_taut_cache.mjs")).href);
+const asyncRt = await import(pathToFileURL(join(STD_DIR, "runtime/_taut_async.mjs")).href);
+const simRt = await import(pathToFileURL(join(STD_DIR, "runtime/_taut_sim.mjs")).href);
 
-    // -------------------------------------------------------------------------
-    // §2. Config validation, sync/async/cap loaders, key_of, peek, set, inv
-    // -------------------------------------------------------------------------
-    {
-      for (const [me, ttl, nttl, mi] of [
-        [0, 0, 0, 0],
-        [-1, 0, 0, 0],
-        [4, -1, 0, 0],
-        [4, 0, -5, 0],
-        [4, 0, 0, -1],
-      ]) {
-        const r = await mod.cfg_bad(me, ttl, nttl, mi);
-        check(!r.ok && errKind(r).includes("InvalidConfig"), `§2 cfg_bad(${me},${ttl},${nttl},${mi}) must fail InvalidConfig: ${JSON.stringify(r)}`);
-      }
+// §2. Config validation, sync/async/cap loaders, key_of, peek, set, inv
+{
+  for (const [me, ttl, nttl, mi] of [
+    [0, 0, 0, 0],
+    [-1, 0, 0, 0],
+    [4, -1, 0, 0],
+    [4, 0, -5, 0],
+    [4, 0, 0, -1],
+  ]) {
+    const r = await mod.cfg_bad(me, ttl, nttl, mi);
+    check(!r.ok && errKind(r).includes("InvalidConfig"), `§2 cfg_bad(${me},${ttl},${nttl},${mi}) must fail InvalidConfig: ${JSON.stringify(r)}`);
+  }
 
-      const sc = await mod.sync_and_cap_loaders();
-      check(
-        sc.ok &&
-          sc.value[0] === -1 &&
-          sc.value[1] === 50 &&
-          sc.value[2] === 50 &&
-          sc.value[3] === 111 &&
-          sc.value[4] === 10 &&
-          sc.value[5] === 17,
-        `§2 sync_and_cap_loaders (incl. cross-tenant cap isolation & make_sync_with_key) mismatch: ${JSON.stringify(sc)}`,
+  const sc = await mod.sync_and_cap_loaders();
+  check(
+    sc.ok &&
+      sc.value[0] === -1 &&
+      sc.value[1] === 50 &&
+      sc.value[2] === 50 &&
+      sc.value[3] === 111 &&
+      sc.value[4] === 10 &&
+      sc.value[5] === 17,
+    `§2 sync_and_cap_loaders (incl. cross-tenant cap isolation & make_sync_with_key) mismatch: ${JSON.stringify(sc)}`,
+  );
+
+  const ko = await mod.custom_key_of_coalesces();
+  check(
+    ko.ok && ko.value[0] === 1 && ko.value[1] === ko.value[2] && ko.value[3] === 1,
+    `§2 custom_key_of_coalesces mismatch: ${JSON.stringify(ko)}`,
+  );
+
+  const si = await mod.set_invalidate_and_epoch();
+  check(
+    si.ok &&
+      si.value[0] === 999 &&
+      si.value[1] === true &&
+      si.value[2] === false &&
+      si.value[3] === -1 &&
+      si.value[4] === 0 &&
+      si.value[5] === 200,
+    `§2 set_invalidate_and_epoch mismatch: ${JSON.stringify(si)}`,
+  );
+
+  const miRes = await mod.max_inflight_bounds_distinct_misses();
+  check(
+    miRes.ok && miRes.value[0] === true && miRes.value[1] === 10 && miRes.value[2] === 10,
+    `§2 max_inflight_bounds_distinct_misses mismatch: ${JSON.stringify(miRes)}`,
+  );
+
+}
+
+// §3. Singleflight 100 Concurrent Waiters -> 1 Loader Call (Live & --sim)
+{
+  const sfLive = await mod.singleflight_100_waiters();
+  check(
+    sfLive.ok &&
+      sfLive.value[0] === 1 &&
+      sfLive.value[1] === 4200 &&
+      sfLive.value[2] === 0 &&
+      sfLive.value[3] === 100 &&
+      sfLive.value[4] === 1 &&
+      sfLive.value[5] === 0 &&
+      sfLive.value[6] === 42 &&
+      sfLive.value[7] === 1,
+    `§3 singleflight_100_waiters (live) mismatch: ${JSON.stringify(sfLive)}`,
+  );
+
+  const sfSim = await simRt.runSimulation(
+    async (ctx: unknown) => {
+      const r = await internalMod._fn$App_DCacheHarness$singleflight_100_waiters$raw(ctx);
+      return (
+        r[0] === 1 &&
+        r[1] === 4200 &&
+        r[2] === 0 &&
+        r[3] === 100 &&
+        r[4] === 1 &&
+        r[5] === 0 &&
+        r[6] === 42 &&
+        r[7] === 1
       );
+    },
+    { seed: 7, maxSchedules: 4, dpor: false },
+  );
+  check(sfSim.ok === true, `§3 singleflight_100_waiters (--sim) failed: ${JSON.stringify(sfSim)}`);
 
-      const ko = await mod.custom_key_of_coalesces();
-      check(
-        ko.ok && ko.value[0] === 1 && ko.value[1] === ko.value[2] && ko.value[3] === 1,
-        `§2 custom_key_of_coalesces mismatch: ${JSON.stringify(ko)}`,
-      );
+}
 
-      const si = await mod.set_invalidate_and_epoch();
-      check(
-        si.ok &&
-          si.value[0] === 999 &&
-          si.value[1] === true &&
-          si.value[2] === false &&
-          si.value[3] === -1 &&
-          si.value[4] === 0 &&
-          si.value[5] === 200,
-        `§2 set_invalidate_and_epoch mismatch: ${JSON.stringify(si)}`,
-      );
+// §4. Exhaustive Cancel-Order & Stale-Generation Tests (Live & --sim)
+{
+  const c1 = await mod.cancel_1_of_100_continues();
+  check(
+    c1.ok &&
+      c1.value[0] === 1 &&
+      c1.value[1] === 77 * 99 &&
+      c1.value[2] === 0 &&
+      c1.value[3] === 0 &&
+      c1.value[4] === 0,
+    `§4 cancel_1_of_100_continues mismatch: ${JSON.stringify(c1)}`,
+  );
 
-      const miRes = await mod.max_inflight_bounds_distinct_misses();
-      check(
-        miRes.ok && miRes.value[0] === true && miRes.value[1] === 10 && miRes.value[2] === 10,
-        `§2 max_inflight_bounds_distinct_misses mismatch: ${JSON.stringify(miRes)}`,
-      );
+  const c99 = await mod.cancel_99_of_100_survivor_wins();
+  check(
+    c99.ok &&
+      c99.value[0] === 1 &&
+      c99.value[1] === 88 &&
+      c99.value[2] === 0 &&
+      c99.value[3] === 0 &&
+      c99.value[4] === 1,
+    `§4 cancel_99_of_100_survivor_wins mismatch: ${JSON.stringify(c99)}`,
+  );
 
-      console.log(`  [§2] Config validation, sync/async/cap loaders, key_of, peek/set/invalidate, max_inflight (${engine}): OK`);
-    }
+  const c100 = await mod.cancel_all_100_aborts_loader_and_fresh_gen_wins();
+  check(
+    c100.ok &&
+      c100.value[0] === 2 &&
+      c100.value[1] === true &&
+      c100.value[2] === 0 &&
+      c100.value[3] === 1 &&
+      c100.value[4] === 222 &&
+      c100.value[5] === 1,
+    `§4 cancel_all_100_aborts_loader_and_fresh_gen_wins mismatch: ${JSON.stringify(c100)}`,
+  );
 
-    // -------------------------------------------------------------------------
-    // §3. Singleflight 100 Concurrent Waiters -> 1 Loader Call (Live & --sim)
-    // -------------------------------------------------------------------------
-    {
-      const sfLive = await mod.singleflight_100_waiters();
-      check(
-        sfLive.ok &&
-          sfLive.value[0] === 1 &&
-          sfLive.value[1] === 4200 &&
-          sfLive.value[2] === 0 &&
-          sfLive.value[3] === 100 &&
-          sfLive.value[4] === 1 &&
-          sfLive.value[5] === 0 &&
-          sfLive.value[6] === 42 &&
-          sfLive.value[7] === 1,
-        `§3 singleflight_100_waiters (live) mismatch: ${JSON.stringify(sfLive)}`,
-      );
+  const simCancel100 = await mod.simultaneous_timeout_100_aborts_loader();
+  check(
+    simCancel100.ok &&
+      simCancel100.value[0] === true &&
+      simCancel100.value[1] === 0 &&
+      simCancel100.value[2] === 1 &&
+      simCancel100.value[3] === 0,
+    `§4 simultaneous_timeout_100_aborts_loader mismatch: ${JSON.stringify(simCancel100)}`,
+  );
 
-      const sfSim = await simRt.runSimulation(
-        async (ctx: unknown) => {
-          const r = await internalMod._fn$App_DCacheHarness$singleflight_100_waiters$raw(ctx);
-          return (
-            r[0] === 1 &&
-            r[1] === 4200 &&
-            r[2] === 0 &&
-            r[3] === 100 &&
-            r[4] === 1 &&
-            r[5] === 0 &&
-            r[6] === 42 &&
-            r[7] === 1
-          );
-        },
-        { seed: 7, maxSchedules: 4, dpor: false },
-      );
-      check(sfSim.ok === true, `§3 singleflight_100_waiters (--sim) failed: ${JSON.stringify(sfSim)}`);
+  const invRace = await mod.invalidate_during_inflight_gen2_wins();
+  check(
+    invRace.ok &&
+      invRace.value[0] === 101 &&
+      invRace.value[1] === 202 &&
+      invRace.value[2] === 202 &&
+      invRace.value[3] === 0,
+    `§4 invalidate_during_inflight_gen2_wins mismatch: ${JSON.stringify(invRace)}`,
+  );
 
-      console.log(`  [§3] Singleflight 100 concurrent waiters -> 1 loader call (Live + --sim, ${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §4. Exhaustive Cancel-Order & Stale-Generation Tests (Live & --sim)
-    // -------------------------------------------------------------------------
-    {
-      const c1 = await mod.cancel_1_of_100_continues();
-      check(
-        c1.ok &&
-          c1.value[0] === 1 &&
-          c1.value[1] === 77 * 99 &&
-          c1.value[2] === 0 &&
-          c1.value[3] === 0 &&
-          c1.value[4] === 0,
-        `§4 cancel_1_of_100_continues mismatch: ${JSON.stringify(c1)}`,
-      );
-
-      const c99 = await mod.cancel_99_of_100_survivor_wins();
-      check(
-        c99.ok &&
-          c99.value[0] === 1 &&
-          c99.value[1] === 88 &&
-          c99.value[2] === 0 &&
-          c99.value[3] === 0 &&
-          c99.value[4] === 1,
-        `§4 cancel_99_of_100_survivor_wins mismatch: ${JSON.stringify(c99)}`,
-      );
-
-      const c100 = await mod.cancel_all_100_aborts_loader_and_fresh_gen_wins();
-      check(
-        c100.ok &&
-          c100.value[0] === 2 &&
-          c100.value[1] === true &&
-          c100.value[2] === 0 &&
-          c100.value[3] === 1 &&
-          c100.value[4] === 222 &&
-          c100.value[5] === 1,
-        `§4 cancel_all_100_aborts_loader_and_fresh_gen_wins mismatch: ${JSON.stringify(c100)}`,
-      );
-
-      const simCancel100 = await mod.simultaneous_timeout_100_aborts_loader();
-      check(
-        simCancel100.ok &&
-          simCancel100.value[0] === true &&
-          simCancel100.value[1] === 0 &&
-          simCancel100.value[2] === 1 &&
-          simCancel100.value[3] === 0,
-        `§4 simultaneous_timeout_100_aborts_loader mismatch: ${JSON.stringify(simCancel100)}`,
-      );
-
-      const invRace = await mod.invalidate_during_inflight_gen2_wins();
-      check(
-        invRace.ok &&
-          invRace.value[0] === 101 &&
-          invRace.value[1] === 202 &&
-          invRace.value[2] === 202 &&
-          invRace.value[3] === 0,
-        `§4 invalidate_during_inflight_gen2_wins mismatch: ${JSON.stringify(invRace)}`,
-      );
-
-      // Adversarial stale-generation test:
-      // Gen 1 loader IGNORES abort signal and resolves with "STALE_G1" AFTER
-      // all gen-1 waiters cancelled and gen-2 already started/finished with "FRESH_G2"!
-      for (const mode of ["live", "sim"] as const) {
-        const runScenario = async (root: any): Promise<boolean> => {
-          let gen = 0;
-          let resolveStale!: () => void;
-          const staleReady = new Promise<void>((r) => {
-            resolveStale = r;
-          });
-          let releaseGen1!: () => void;
-          const gen1Gate = new Promise<void>((r) => {
-            releaseGen1 = r;
-          });
-          let gen1Aborted = false;
-
-          const [cid] = cacheRt.c_mk(
-            root,
-            8,
-            0,
-            0,
-            0,
-            false,
-            undefined,
-            async (fc: any, _k: string) => {
-              const myGen = ++gen;
-              if (myGen === 1) {
-                fc.signal.addEventListener("abort", () => {
-                  gen1Aborted = true;
-                });
-                resolveStale();
-                await gen1Gate;
-                // Deliberately ignore abort and return a stale value!
-                return { ok: true, value: "STALE_G1" };
-              }
-              return { ok: true, value: "FRESH_G2" };
-            },
-          );
-
-          // Waiter 1 & 2 start gen 1, then cancel BOTH in order
-          const t1 = root.spawn((c: any) => cacheRt.c_get(c, cid, "same"));
-          const t2 = root.spawn((c: any) => cacheRt.c_get(c, cid, "same"));
-          await staleReady;
-          // Cancel waiter 1 -> gen 1 MUST still be inflight & NOT aborted yet!
-          t1.cancel("w1");
-          await t1.join().catch(() => {});
-          const midStats1 = cacheRt.c_stats(cid);
-          if (midStats1[2] !== 1 || midStats1[7] !== 0 || gen1Aborted) return false;
-
-          // Cancel last waiter 2 -> gen 1 retired IMMEDIATELY & aborted!
-          t2.cancel("w2");
-          await t2.join().catch(() => {});
-          const midStats2 = cacheRt.c_stats(cid);
-          if (midStats2[2] !== 0 || midStats2[7] !== 1 || !gen1Aborted) return false;
-
-          // Start gen 2 immediately BEFORE gen 1 returns its stale value!
-          const g2Res = await cacheRt.c_get(root, cid, "same");
-          if (g2Res[0] !== 3 || g2Res[2]?.value !== "FRESH_G2") return false;
-
-          // Now release stale gen 1! It MUST be discarded and NEVER overwrite "FRESH_G2"!
-          releaseGen1();
-          await Promise.resolve();
-          await Promise.resolve();
-          if (mode === "live") await new Promise((r) => setTimeout(r, 5));
-
-          const pk = cacheRt.c_peek(cid, "same");
-          const endStats = cacheRt.c_stats(cid);
-          return pk[0] === true && pk[1] === "FRESH_G2" && endStats[2] === 0 && endStats[3] === 1;
-        };
-
-        if (mode === "live") {
-          const ok = await asyncRt.runAsync(runScenario);
-          check(ok === true, "§4 stale-generation discard (live) failed");
-        } else {
-          const sr = await simRt.runSimulation(runScenario, { seed: 13, maxSchedules: 4, dpor: false });
-          check(sr.ok === true, `§4 stale-generation discard (sim) failed: ${JSON.stringify(sr)}`);
-        }
-      }
-
-      // Abort-during-handoff + pre-aborted waiter + scope-close during inflight
-      for (const mode of ["live", "sim"] as const) {
-        const runEdge = async (root: any): Promise<boolean> => {
-          let calls = 0;
-          const [cid] = cacheRt.c_mk(
-            root,
-            4,
-            0,
-            0,
-            0,
-            false,
-            undefined,
-            async (fc: any, k: string) => {
-              calls++;
-              await fc.sleep(10);
-              return { ok: true, value: k + ":" + calls };
-            },
-          );
-
-          // 1) Pre-aborted caller must NOT start a load or leak waiters
-          let preAbortedErr = false;
-          await root.withScope(async (sc: any) => {
-            sc.scope.abort ? sc.scope.abort("pre") : sc.scope.ab("pre");
-            try {
-              await cacheRt.c_get(sc, cid, "never");
-            } catch (e: any) {
-              preAbortedErr = Boolean(e?._tautInterrupt);
-            }
-          });
-          if (!preAbortedErr || calls !== 0) return false;
-
-          // 2) Cancel simultaneously at handoff: 3 waiters, cancel 2 at t=5ms, 1 survives
-          const w1 = root.spawn((c: any) => cacheRt.c_get(c, cid, "handoff"));
-          const w2 = root.spawn((c: any) => cacheRt.c_get(c, cid, "handoff"));
-          const w3 = root.spawn((c: any) => cacheRt.c_get(c, cid, "handoff"));
-          await root.sleep(5);
-          w1.cancel("c1");
-          w2.cancel("c2");
-          await w1.join().catch(() => {});
-          await w2.join().catch(() => {});
-          const r3 = await w3.join();
-          if (r3[0] !== 3 || r3[2]?.value !== "handoff:1") return false;
-
-          // 3) Owning inner scope aborts while external waiter is waiting -> waiter wakes with Interrupt & 0 leaks
-          let innerCid = 0;
-          const innerTask = root.spawn(async (isc: any) => {
-            [innerCid] = cacheRt.c_mk(
-              isc,
-              4,
-              0,
-              0,
-              0,
-              false,
-              undefined,
-              async (fc: any) => {
-                await fc.sleep(500);
-                return { ok: true, value: "never" };
-              },
-            );
-            await isc.sleep(500);
-          });
-          await root.sleep(1);
-          const extWait = root.spawn((c: any) => cacheRt.c_get(c, innerCid, "k"));
-          await root.sleep(5);
-          innerTask.cancel("close_cache");
-          let extInterrupted = false;
-          try {
-            await extWait.join();
-          } catch (e: any) {
-            extInterrupted = Boolean(e?._tautInterrupt);
-          }
-          await innerTask.join().catch(() => {});
-          return extInterrupted;
-        };
-
-        if (mode === "live") {
-          const ok = await asyncRt.runAsync(runEdge);
-          check(ok === true, "§4 abort-during-handoff & scope-close (live) failed");
-        } else {
-          const sr = await simRt.runSimulation(runEdge, { seed: 19, maxSchedules: 8, dpor: true });
-          check(sr.ok === true, `§4 abort-during-handoff & scope-close (sim+DPOR) failed: ${JSON.stringify(sr)}`);
-        }
-      }
-
-      console.log(`  [§4] Exhaustive cancel orders (1/100, 99/100, 100/100, stale-gen discard, handoff, scope-close, Live + --sim, ${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §5. CLOCK (Second-Chance) Eviction & 10,000-Insert Bounded Memory
-    // -------------------------------------------------------------------------
-    {
-      const clk = await mod.clock_second_chance_eviction();
-      check(
-        clk.ok &&
-          clk.value[0] === 1 && // k1 kept (hot second-chance!)
-          clk.value[1] === 0 && // k2 evicted (cold; peek did NOT mark hot!)
-          clk.value[2] === 3 && // k3 kept (hot second-chance!)
-          clk.value[3] === 0 && // k4 evicted (cold!)
-          clk.value[4] === 5 && // k5 kept
-          clk.value[5] === 6 && // k6 kept
-          clk.value[6] === 4 && // entries == 4
-          clk.value[7] === 2, // evictions == 2
-        `§5 clock_second_chance_eviction mismatch: ${JSON.stringify(clk)}`,
-      );
-
-      const bulk = await mod.clock_10000_inserts_bounded();
-      check(
-        bulk.ok && bulk.value[0] === 4 && bulk.value[1] === 9996 && bulk.value[2] === 29997,
-        `§5 clock_10000_inserts_bounded mismatch: ${JSON.stringify(bulk)}`,
-      );
-
-      console.log(`  [§5] CLOCK second-chance eviction (hot kept, cold evicted, 10,000 inserts -> entries=4, ${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §6. Deterministic Virtual-Clock TTL & Negative Caching (--sim)
-    // -------------------------------------------------------------------------
-    {
-      const simTtl = await simRt.runSimulation(
-        (ctx: unknown) => internalMod._fn$App_DCacheHarness$sim_virtual_clock_ttl$raw(ctx),
-        { seed: 23, maxSchedules: 4, dpor: false },
-      );
-      check(simTtl.ok === true, `§6 sim_virtual_clock_ttl failed: ${JSON.stringify(simTtl)}`);
-
-      const simNeg = await simRt.runSimulation(
-        (ctx: unknown) => internalMod._fn$App_DCacheHarness$sim_negative_caching_ttl$raw(ctx),
-        { seed: 29, maxSchedules: 4, dpor: false },
-      );
-      check(simNeg.ok === true, `§6 sim_negative_caching_ttl failed: ${JSON.stringify(simNeg)}`);
-
-      // Defect/Interrupt NEVER cached even with negative_ttl_ms > 0!
-      const simNoCacheDefect = await simRt.runSimulation(
-        async (root: any) => {
-          let calls = 0;
-          const [cid] = cacheRt.c_mk(
-            root,
-            4,
-            100,
-            100,
-            0,
-            false,
-            undefined,
-            async () => {
-              calls++;
-              if (calls === 1) throw new simRt.TautDefect("TransientBoom");
-              return { ok: true, value: 999 };
-            },
-          );
-          let caughtDefect = false;
-          try {
-            await cacheRt.c_get(root, cid, "d");
-          } catch (e: any) {
-            caughtDefect = Boolean(e?._tautDefect);
-          }
-          const r2 = await cacheRt.c_get(root, cid, "d");
-          const st = cacheRt.c_stats(cid);
-          return caughtDefect && calls === 2 && r2[0] === 3 && r2[2]?.value === 999 && st[6] === 1 && st[0] === 0;
-        },
-        { seed: 31, maxSchedules: 4, dpor: false },
-      );
-      check(simNoCacheDefect.ok === true, `§6 defect must never be negatively cached: ${JSON.stringify(simNoCacheDefect)}`);
-
-      console.log(`  [§6] Virtual-clock TTL expiration + negative caching TTL + defect non-caching (--sim, ${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §7. Exact CacheStats Accounting & Global Zero-Leak Invariant
-    // -------------------------------------------------------------------------
-    {
-      const st = await mod.exact_stats_all_counters();
-      // Expected: hits=2, misses=7 (3+1+1+2), inflight=0, entries=2, evictions=1, loads=5 (1+1+1+2), load_failures=1, cancelled_loads=1
-      check(
-        st.ok &&
-          st.value[0] === 2 &&
-          st.value[1] === 7 &&
-          st.value[2] === 0 &&
-          st.value[3] === 2 &&
-          st.value[4] === 1 &&
-          st.value[5] === 5 &&
-          st.value[6] === 1 &&
-          st.value[7] === 1,
-        `§7 exact_stats_all_counters mismatch (expected [2,7,0,2,1,5,1,1]): ${JSON.stringify(st)}`,
-      );
-
-      // Strict ZERO-LEAK check across §2..§7!
-      const rtStats = cacheRt.getCacheRuntimeStats();
-      check(
-        rtStats.handles === 0 &&
-          rtStats.waiters === 0 &&
-          rtStats.listeners === 0 &&
-          rtStats.inflight === 0,
-        `§7 ZERO-LEAK invariant violated: ${JSON.stringify(rtStats)}`,
-      );
-
-      console.log(`  [§7] Exact CacheStats ([2,7,0,2,1,5,1,1]) & global 0-leak check (${JSON.stringify(rtStats)}, ${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §8. Opus P1-10 Regression: Special-Float & Bytes Key Canonicalization
-    // -------------------------------------------------------------------------
-    {
-      const bytesRt = await import(pathToFileURL(join(STD_DIR, "runtime/_taut_bytes.mjs")).href);
-      const p110Ok = await asyncRt.runAsync(async (root: any) => {
-        let seq = 0;
-        const [cid] = cacheRt.c_mk(
-          root,
-          64,
-          0,
-          0,
-          0,
-          true,
-          undefined,
-          (_k: unknown) => ({ ok: true, value: ++seq }),
-        );
-
-        // 1. Top-level special floats & null must all produce distinct cache entries
-        const topKeys: unknown[] = [NaN, Infinity, -Infinity, -0, 0, null];
-        const topVals: number[] = [];
-        for (const k of topKeys) {
-          const r = await cacheRt.c_get(root, cid, k);
-          topVals.push(r[0] === 0 ? r[1] : r[2]?.value);
-        }
-        if (new Set(topVals).size !== 6) return false;
-
-        // Re-fetching each special float must hit its exact entry!
-        for (let i = 0; i < topKeys.length; i++) {
-          const r = await cacheRt.c_get(root, cid, topKeys[i]);
-          if (r[0] !== 0 || r[1] !== topVals[i]) return false;
-        }
-
-        // 2. Nested struct & array special floats must NEVER collapse to "null"/"0"!
-        const objKeys = [{ x: NaN }, { x: Infinity }, { x: -Infinity }, { x: -0 }, { x: 0 }, { x: null }];
-        const objVals: number[] = [];
-        for (const k of objKeys) {
-          const r = await cacheRt.c_get(root, cid, k);
-          objVals.push(r[0] === 0 ? r[1] : r[2]?.value);
-        }
-        if (new Set(objVals).size !== 6) return false;
-
-        const arrKeys = [[NaN], [Infinity], [-Infinity], [-0], [0], [null]];
-        const arrVals: number[] = [];
-        for (const k of arrKeys) {
-          const r = await cacheRt.c_get(root, cid, k);
-          arrVals.push(r[0] === 0 ? r[1] : r[2]?.value);
-        }
-        if (new Set(arrVals).size !== 6) return false;
-
-        // 3. Core.Bytes cross-rep keys (TautBytes vs Uint8Array vs { data: [...] }) MUST hit same key!
-        const tb = bytesRt.from_utf8("ab");
-        const u8 = new Uint8Array([97, 98]);
-        const objB = { data: [97, 98] };
-        const b1 = await cacheRt.c_get(root, cid, tb);
-        const b1v = b1[2]?.value;
-        const b2 = await cacheRt.c_get(root, cid, u8);
-        const b3 = await cacheRt.c_get(root, cid, objB);
-        if (b2[0] !== 0 || b2[1] !== b1v || b3[0] !== 0 || b3[1] !== b1v) return false;
-
-        // Nested Bytes inside structs must also normalize identically
-        const nb1 = await cacheRt.c_get(root, cid, { k: tb, n: 1 });
-        const nb2 = await cacheRt.c_get(root, cid, { n: 1, k: objB });
-        if (nb2[0] !== 0 || nb2[1] !== nb1[2]?.value) return false;
-
-        // Non-byte structs with `data` must NOT collide with Uint8Array
-        const notB = await cacheRt.c_get(root, cid, { data: [97, 98], extra: 1 });
-        if (notB[0] === 0) return false;
-
-        return true;
+  // Adversarial stale-generation test:
+  // Gen 1 loader IGNORES abort signal and resolves with "STALE_G1" AFTER
+  // all gen-1 waiters cancelled and gen-2 already started/finished with "FRESH_G2"!
+  for (const mode of ["live", "sim"] as const) {
+    const runScenario = async (root: any): Promise<boolean> => {
+      let gen = 0;
+      let resolveStale!: () => void;
+      const staleReady = new Promise<void>((r) => {
+        resolveStale = r;
       });
-      check(p110Ok === true, "§8 P1-10 Cache special-float (NaN/±Inf/-0/+0/null) & Bytes cross-rep key canonicalization failed");
+      let releaseGen1!: () => void;
+      const gen1Gate = new Promise<void>((r) => {
+        releaseGen1 = r;
+      });
+      let gen1Aborted = false;
 
-      const rtAfter = cacheRt.getCacheRuntimeStats();
-      check(
-        rtAfter.handles === 0 && rtAfter.waiters === 0 && rtAfter.listeners === 0 && rtAfter.inflight === 0,
-        `§8 ZERO-LEAK invariant violated after P1-10 checks: ${JSON.stringify(rtAfter)}`,
+      const [cid] = cacheRt.c_mk(
+        root,
+        8,
+        0,
+        0,
+        0,
+        false,
+        undefined,
+        async (fc: any, _k: string) => {
+          const myGen = ++gen;
+          if (myGen === 1) {
+            fc.signal.addEventListener("abort", () => {
+              gen1Aborted = true;
+            });
+            resolveStale();
+            await gen1Gate;
+            // Deliberately ignore abort and return a stale value!
+            return { ok: true, value: "STALE_G1" };
+          }
+          return { ok: true, value: "FRESH_G2" };
+        },
       );
-      console.log(`  [§8] P1-10 Cache key canonicalization (NaN/±Inf/-0/+0/null distinct + Bytes cross-rep normalized, ${engine}): OK`);
-    }
-  } finally {
-    for (const d of tmpDirs) {
-      rmSync(d, { recursive: true, force: true });
+
+      // Waiter 1 & 2 start gen 1, then cancel BOTH in order
+      const t1 = root.spawn((c: any) => cacheRt.c_get(c, cid, "same"));
+      const t2 = root.spawn((c: any) => cacheRt.c_get(c, cid, "same"));
+      await staleReady;
+      // Cancel waiter 1 -> gen 1 MUST still be inflight & NOT aborted yet!
+      t1.cancel("w1");
+      await t1.join().catch(() => {});
+      const midStats1 = cacheRt.c_stats(cid);
+      if (midStats1[2] !== 1 || midStats1[7] !== 0 || gen1Aborted) return false;
+
+      // Cancel last waiter 2 -> gen 1 retired IMMEDIATELY & aborted!
+      t2.cancel("w2");
+      await t2.join().catch(() => {});
+      const midStats2 = cacheRt.c_stats(cid);
+      if (midStats2[2] !== 0 || midStats2[7] !== 1 || !gen1Aborted) return false;
+
+      // Start gen 2 immediately BEFORE gen 1 returns its stale value!
+      const g2Res = await cacheRt.c_get(root, cid, "same");
+      if (g2Res[0] !== 3 || g2Res[2]?.value !== "FRESH_G2") return false;
+
+      // Now release stale gen 1! It MUST be discarded and NEVER overwrite "FRESH_G2"!
+      releaseGen1();
+      await Promise.resolve();
+      await Promise.resolve();
+      if (mode === "live") await new Promise((r) => setTimeout(r, 5));
+
+      const pk = cacheRt.c_peek(cid, "same");
+      const endStats = cacheRt.c_stats(cid);
+      return pk[0] === true && pk[1] === "FRESH_G2" && endStats[2] === 0 && endStats[3] === 1;
+    };
+
+    if (mode === "live") {
+      const ok = await asyncRt.runAsync(runScenario);
+      check(ok === true, "§4 stale-generation discard (live) failed");
+    } else {
+      const sr = await simRt.runSimulation(runScenario, { seed: 13, maxSchedules: 4, dpor: false });
+      check(sr.ok === true, `§4 stale-generation discard (sim) failed: ${JSON.stringify(sr)}`);
     }
   }
 
-  console.log(`\nSummary (${engine}): ${passed} passed, ${failed} failed`);
-  if (failed > 0) process.exit(1);
+  // Abort-during-handoff + pre-aborted waiter + scope-close during inflight
+  for (const mode of ["live", "sim"] as const) {
+    const runEdge = async (root: any): Promise<boolean> => {
+      let calls = 0;
+      const [cid] = cacheRt.c_mk(
+        root,
+        4,
+        0,
+        0,
+        0,
+        false,
+        undefined,
+        async (fc: any, k: string) => {
+          calls++;
+          await fc.sleep(10);
+          return { ok: true, value: k + ":" + calls };
+        },
+      );
+
+      // 1) Pre-aborted caller must NOT start a load or leak waiters
+      let preAbortedErr = false;
+      await root.withScope(async (sc: any) => {
+        sc.scope.abort ? sc.scope.abort("pre") : sc.scope.ab("pre");
+        try {
+          await cacheRt.c_get(sc, cid, "never");
+        } catch (e: any) {
+          preAbortedErr = Boolean(e?._tautInterrupt);
+        }
+      });
+      if (!preAbortedErr || calls !== 0) return false;
+
+      // 2) Cancel simultaneously at handoff: 3 waiters, cancel 2 at t=5ms, 1 survives
+      const w1 = root.spawn((c: any) => cacheRt.c_get(c, cid, "handoff"));
+      const w2 = root.spawn((c: any) => cacheRt.c_get(c, cid, "handoff"));
+      const w3 = root.spawn((c: any) => cacheRt.c_get(c, cid, "handoff"));
+      await root.sleep(5);
+      w1.cancel("c1");
+      w2.cancel("c2");
+      await w1.join().catch(() => {});
+      await w2.join().catch(() => {});
+      const r3 = await w3.join();
+      if (r3[0] !== 3 || r3[2]?.value !== "handoff:1") return false;
+
+      // 3) Owning inner scope aborts while external waiter is waiting -> waiter wakes with Interrupt & 0 leaks
+      let innerCid = 0;
+      const innerTask = root.spawn(async (isc: any) => {
+        [innerCid] = cacheRt.c_mk(
+          isc,
+          4,
+          0,
+          0,
+          0,
+          false,
+          undefined,
+          async (fc: any) => {
+            await fc.sleep(500);
+            return { ok: true, value: "never" };
+          },
+        );
+        await isc.sleep(500);
+      });
+      await root.sleep(1);
+      const extWait = root.spawn((c: any) => cacheRt.c_get(c, innerCid, "k"));
+      await root.sleep(5);
+      innerTask.cancel("close_cache");
+      let extInterrupted = false;
+      try {
+        await extWait.join();
+      } catch (e: any) {
+        extInterrupted = Boolean(e?._tautInterrupt);
+      }
+      await innerTask.join().catch(() => {});
+      return extInterrupted;
+    };
+
+    if (mode === "live") {
+      const ok = await asyncRt.runAsync(runEdge);
+      check(ok === true, "§4 abort-during-handoff & scope-close (live) failed");
+    } else {
+      const sr = await simRt.runSimulation(runEdge, { seed: 19, maxSchedules: 8, dpor: true });
+      check(sr.ok === true, `§4 abort-during-handoff & scope-close (sim+DPOR) failed: ${JSON.stringify(sr)}`);
+    }
+  }
+
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// §5. CLOCK (Second-Chance) Eviction & 10,000-Insert Bounded Memory
+{
+  const clk = await mod.clock_second_chance_eviction();
+  check(
+    clk.ok &&
+      clk.value[0] === 1 && // k1 kept (hot second-chance!)
+      clk.value[1] === 0 && // k2 evicted (cold; peek did NOT mark hot!)
+      clk.value[2] === 3 && // k3 kept (hot second-chance!)
+      clk.value[3] === 0 && // k4 evicted (cold!)
+      clk.value[4] === 5 && // k5 kept
+      clk.value[5] === 6 && // k6 kept
+      clk.value[6] === 4 && // entries == 4
+      clk.value[7] === 2, // evictions == 2
+    `§5 clock_second_chance_eviction mismatch: ${JSON.stringify(clk)}`,
+  );
+
+  const bulk = await mod.clock_10000_inserts_bounded();
+  check(
+    bulk.ok && bulk.value[0] === 4 && bulk.value[1] === 9996 && bulk.value[2] === 29997,
+    `§5 clock_10000_inserts_bounded mismatch: ${JSON.stringify(bulk)}`,
+  );
+
+}
+
+// §6. Deterministic Virtual-Clock TTL & Negative Caching (--sim)
+{
+  const simTtl = await simRt.runSimulation(
+    (ctx: unknown) => internalMod._fn$App_DCacheHarness$sim_virtual_clock_ttl$raw(ctx),
+    { seed: 23, maxSchedules: 4, dpor: false },
+  );
+  check(simTtl.ok === true, `§6 sim_virtual_clock_ttl failed: ${JSON.stringify(simTtl)}`);
+
+  const simNeg = await simRt.runSimulation(
+    (ctx: unknown) => internalMod._fn$App_DCacheHarness$sim_negative_caching_ttl$raw(ctx),
+    { seed: 29, maxSchedules: 4, dpor: false },
+  );
+  check(simNeg.ok === true, `§6 sim_negative_caching_ttl failed: ${JSON.stringify(simNeg)}`);
+
+  // Defect/Interrupt NEVER cached even with negative_ttl_ms > 0!
+  const simNoCacheDefect = await simRt.runSimulation(
+    async (root: any) => {
+      let calls = 0;
+      const [cid] = cacheRt.c_mk(
+        root,
+        4,
+        100,
+        100,
+        0,
+        false,
+        undefined,
+        async () => {
+          calls++;
+          if (calls === 1) throw new simRt.TautDefect("TransientBoom");
+          return { ok: true, value: 999 };
+        },
+      );
+      let caughtDefect = false;
+      try {
+        await cacheRt.c_get(root, cid, "d");
+      } catch (e: any) {
+        caughtDefect = Boolean(e?._tautDefect);
+      }
+      const r2 = await cacheRt.c_get(root, cid, "d");
+      const st = cacheRt.c_stats(cid);
+      return caughtDefect && calls === 2 && r2[0] === 3 && r2[2]?.value === 999 && st[6] === 1 && st[0] === 0;
+    },
+    { seed: 31, maxSchedules: 4, dpor: false },
+  );
+  check(simNoCacheDefect.ok === true, `§6 defect must never be negatively cached: ${JSON.stringify(simNoCacheDefect)}`);
+
+}
+
+// §7. Exact CacheStats Accounting & Global Zero-Leak Invariant
+{
+  const st = await mod.exact_stats_all_counters();
+  // Expected: hits=2, misses=7 (3+1+1+2), inflight=0, entries=2, evictions=1, loads=5 (1+1+1+2), load_failures=1, cancelled_loads=1
+  check(
+    st.ok &&
+      st.value[0] === 2 &&
+      st.value[1] === 7 &&
+      st.value[2] === 0 &&
+      st.value[3] === 2 &&
+      st.value[4] === 1 &&
+      st.value[5] === 5 &&
+      st.value[6] === 1 &&
+      st.value[7] === 1,
+    `§7 exact_stats_all_counters mismatch (expected [2,7,0,2,1,5,1,1]): ${JSON.stringify(st)}`,
+  );
+
+  // Strict ZERO-LEAK check across §2..§7!
+  const rtStats = cacheRt.getCacheRuntimeStats();
+  check(
+    rtStats.handles === 0 &&
+      rtStats.waiters === 0 &&
+      rtStats.listeners === 0 &&
+      rtStats.inflight === 0,
+    `§7 ZERO-LEAK invariant violated: ${JSON.stringify(rtStats)}`,
+  );
+
+}
+
+// §8. Opus P1-10 Regression: Special-Float & Bytes Key Canonicalization
+{
+  const bytesRt = await import(pathToFileURL(join(STD_DIR, "runtime/_taut_bytes.mjs")).href);
+  const p110Ok = await asyncRt.runAsync(async (root: any) => {
+    let seq = 0;
+    const [cid] = cacheRt.c_mk(
+      root,
+      64,
+      0,
+      0,
+      0,
+      true,
+      undefined,
+      (_k: unknown) => ({ ok: true, value: ++seq }),
+    );
+
+    // 1. Top-level special floats & null must all produce distinct cache entries
+    const topKeys: unknown[] = [NaN, Infinity, -Infinity, -0, 0, null];
+    const topVals: number[] = [];
+    for (const k of topKeys) {
+      const r = await cacheRt.c_get(root, cid, k);
+      topVals.push(r[0] === 0 ? r[1] : r[2]?.value);
+    }
+    if (new Set(topVals).size !== 6) return false;
+
+    // Re-fetching each special float must hit its exact entry!
+    for (let i = 0; i < topKeys.length; i++) {
+      const r = await cacheRt.c_get(root, cid, topKeys[i]);
+      if (r[0] !== 0 || r[1] !== topVals[i]) return false;
+    }
+
+    // 2. Nested struct & array special floats must NEVER collapse to "null"/"0"!
+    const objKeys = [{ x: NaN }, { x: Infinity }, { x: -Infinity }, { x: -0 }, { x: 0 }, { x: null }];
+    const objVals: number[] = [];
+    for (const k of objKeys) {
+      const r = await cacheRt.c_get(root, cid, k);
+      objVals.push(r[0] === 0 ? r[1] : r[2]?.value);
+    }
+    if (new Set(objVals).size !== 6) return false;
+
+    const arrKeys = [[NaN], [Infinity], [-Infinity], [-0], [0], [null]];
+    const arrVals: number[] = [];
+    for (const k of arrKeys) {
+      const r = await cacheRt.c_get(root, cid, k);
+      arrVals.push(r[0] === 0 ? r[1] : r[2]?.value);
+    }
+    if (new Set(arrVals).size !== 6) return false;
+
+    // 3. Core.Bytes cross-rep keys (TautBytes vs Uint8Array vs { data: [...] }) MUST hit same key!
+    const tb = bytesRt.from_utf8("ab");
+    const u8 = new Uint8Array([97, 98]);
+    const objB = { data: [97, 98] };
+    const b1 = await cacheRt.c_get(root, cid, tb);
+    const b1v = b1[2]?.value;
+    const b2 = await cacheRt.c_get(root, cid, u8);
+    const b3 = await cacheRt.c_get(root, cid, objB);
+    if (b2[0] !== 0 || b2[1] !== b1v || b3[0] !== 0 || b3[1] !== b1v) return false;
+
+    // Nested Bytes inside structs must also normalize identically
+    const nb1 = await cacheRt.c_get(root, cid, { k: tb, n: 1 });
+    const nb2 = await cacheRt.c_get(root, cid, { n: 1, k: objB });
+    if (nb2[0] !== 0 || nb2[1] !== nb1[2]?.value) return false;
+
+    // Non-byte structs with `data` must NOT collide with Uint8Array
+    const notB = await cacheRt.c_get(root, cid, { data: [97, 98], extra: 1 });
+    if (notB[0] === 0) return false;
+
+    return true;
+  });
+  check(p110Ok === true, "§8 P1-10 Cache special-float (NaN/±Inf/-0/+0/null) & Bytes cross-rep key canonicalization failed");
+
+  const rtAfter = cacheRt.getCacheRuntimeStats();
+  check(
+    rtAfter.handles === 0 && rtAfter.waiters === 0 && rtAfter.listeners === 0 && rtAfter.inflight === 0,
+    `§8 ZERO-LEAK invariant violated after P1-10 checks: ${JSON.stringify(rtAfter)}`,
+  );
+}
+

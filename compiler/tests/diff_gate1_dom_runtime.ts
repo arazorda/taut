@@ -7,36 +7,15 @@
  *   node compiler/tests/diff_gate1_dom_runtime.ts
  */
 
+import { assert, mkTmp, RT_DIR, TESTS_DIR, TSC } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const STD_RT_DIR = resolve(REPO_ROOT, "std/runtime");
-const HELPERS_DIR = resolve(__dirname, "helpers");
-
-let checks = 0;
-function check(cond: unknown, msg: string): asserts cond {
-  if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
-  checks++;
-}
-
-function findTsc(): string | null {
-  const candidates = [
-    "/Users/givigelashvili/Library/pnpm/tsc",
-    resolve(REPO_ROOT, "node_modules/.bin/tsc"),
-  ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  const w = spawnSync("which", ["tsc"], { encoding: "utf8" });
-  return w.status === 0 && w.stdout.trim() ? w.stdout.trim() : null;
-}
+const HELPERS_DIR = resolve(TESTS_DIR, "helpers");
 
 function isProcessAlive(pid: number): boolean {
   if (!pid || pid <= 0) return false;
@@ -48,73 +27,61 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-async function runSuite(): Promise<void> {
-  const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
-  const tempDirs: string[] = [];
-  const mkTmp = (prefix: string): string => {
-    const d = mkdtempSync(join(tmpdir(), prefix));
-    tempDirs.push(d);
-    return d;
-  };
+const tempDirs: string[] = [];
 
-  let unhandledRejections = 0;
-  const onUnhandled = (reason: unknown) => {
-    unhandledRejections++;
-    console.error("UNHANDLED REJECTION:", reason);
-  };
-  process.on("unhandledRejection", onUnhandled);
+let unhandledRejections = 0;
+const onUnhandled = (reason: unknown) => {
+  unhandledRejections++;
+  console.error("UNHANDLED REJECTION:", reason);
+};
+process.on("unhandledRejection", onUnhandled);
 
-  let server: Awaited<ReturnType<typeof startTestServer>> | null = null;
-  let browser: CdpBrowser | null = null;
-  let browserPid = 0;
-  const slowTimers: ReturnType<typeof setTimeout>[] = [];
+let server: Awaited<ReturnType<typeof startTestServer>> | null = null;
+let browser: CdpBrowser | null = null;
+let browserPid = 0;
+const slowTimers: ReturnType<typeof setTimeout>[] = [];
 
-  try {
-    // =========================================================================
-    // §1 Hard Size Caps (<= 3.5 KiB gz9) & Zero-React Hygiene
-    // =========================================================================
-    {
-      const runtimes = ["_taut_dom.mjs", "_taut_http.mjs", "_taut_router.mjs", "_taut_storage.mjs"];
-      const sizeSummary: string[] = [];
-      for (const name of runtimes) {
-        const fullPath = join(STD_RT_DIR, name);
-        check(existsSync(fullPath), `Missing runtime file ${name}`);
-        const rawBuf = readFileSync(fullPath);
-        const src = rawBuf.toString("utf8");
-        const nodeGz = gzipSync(rawBuf, { level: 9 }).length;
-        const cliRes = spawnSync("gzip", ["-9", "-c", fullPath]);
-        check(cliRes.status === 0, `gzip -9 failed on ${name}`);
-        const cliGz = cliRes.stdout.length;
-        check(!/\breact\b/i.test(src), `${name} must contain 0 B React references`);
-        sizeSummary.push(`${name}: raw=${rawBuf.length}B gz9=${cliGz}B(node=${nodeGz}B)`);
-        if (name === "_taut_dom.mjs") {
-          check(
-            cliGz <= 4096 && nodeGz <= 4096,
-            `_taut_dom.mjs exceeded 4,096 B (4.0 KiB) gz9 cap: cli=${cliGz} B, node=${nodeGz} B`,
-          );
-        }
+try {
+  // §1 Hard Size Caps (<= 3.5 KiB gz9) & Zero-React Hygiene
+  {
+    const runtimes = ["_taut_dom.mjs", "_taut_http.mjs", "_taut_router.mjs", "_taut_storage.mjs"];
+    const sizeSummary: string[] = [];
+    for (const name of runtimes) {
+      const fullPath = join(RT_DIR, name);
+      assert(existsSync(fullPath), `Missing runtime file ${name}`);
+      const rawBuf = readFileSync(fullPath);
+      const src = rawBuf.toString("utf8");
+      const nodeGz = gzipSync(rawBuf, { level: 9 }).length;
+      const cliRes = spawnSync("gzip", ["-9", "-c", fullPath]);
+      assert(cliRes.status === 0, `gzip -9 failed on ${name}`);
+      const cliGz = cliRes.stdout.length;
+      assert(!/\breact\b/i.test(src), `${name} must contain 0 B React references`);
+      sizeSummary.push(`${name}: raw=${rawBuf.length}B gz9=${cliGz}B(node=${nodeGz}B)`);
+      if (name === "_taut_dom.mjs") {
+        assert(
+          cliGz <= 4096 && nodeGz <= 4096,
+          `_taut_dom.mjs exceeded 4,096 B (4.0 KiB) gz9 cap: cli=${cliGz} B, node=${nodeGz} B`,
+        );
       }
-      const oracleSrc = readFileSync(join(HELPERS_DIR, "vnode_oracle.mjs"), "utf8");
-      const oracleLoc = oracleSrc.split("\n").filter((l) => l.trim().length > 0).length;
-      check(oracleLoc <= 85, `vnode_oracle.mjs should stay tiny (~60 LOC), got ${oracleLoc} non-empty lines`);
-      console.log(`  [§1] Sizes & 0B React (${engine}): ${sizeSummary.join(" | ")}`);
     }
+    const oracleSrc = readFileSync(join(HELPERS_DIR, "vnode_oracle.mjs"), "utf8");
+    const oracleLoc = oracleSrc.split("\n").filter((l) => l.trim().length > 0).length;
+    assert(oracleLoc <= 85, `vnode_oracle.mjs should stay tiny (~60 LOC), got ${oracleLoc} non-empty lines`);
+  }
 
-    // =========================================================================
-    // §2 Strict TypeScript `.d.ts` Verification (`tsc --noEmit --strict`)
-    // =========================================================================
-    {
-      const tscBin = findTsc();
-      check(tscBin !== null, "Could not locate tsc for strict .d.ts check");
-      const tsDir = mkTmp("taut_g1_dom_dts_");
-      const domMod = join(STD_RT_DIR, "_taut_dom");
-      const httpMod = join(STD_RT_DIR, "_taut_http");
-      const routerMod = join(STD_RT_DIR, "_taut_router");
-      const storageMod = join(STD_RT_DIR, "_taut_storage");
+  // §2 Strict TypeScript `.d.ts` Verification (`tsc --noEmit --strict`)
+  {
+    const tscBin = TSC;
+    assert(tscBin !== null, "Could not locate tsc for strict .d.ts check");
+    const tsDir = mkTmp("taut_g1_dom_dts_");
+    const domMod = join(RT_DIR, "_taut_dom");
+    const httpMod = join(RT_DIR, "_taut_http");
+    const routerMod = join(RT_DIR, "_taut_router");
+    const storageMod = join(RT_DIR, "_taut_storage");
 
-      writeFileSync(
-        join(tsDir, "check_gate1_dts.ts"),
-        `import {
+    writeFileSync(
+      join(tsDir, "check_gate1_dts.ts"),
+      `import {
   tpl,
   elNS,
   patchText,
@@ -227,267 +194,259 @@ async function checkAsyncApis(): Promise<void> {
 }
 void checkAsyncApis;
 `,
-        "utf8",
-      );
-
-      const tc = spawnSync(
-        tscBin,
-        [
-          "--noEmit",
-          "--strict",
-          "--target",
-          "ES2022",
-          "--module",
-          "ESNext",
-          "--moduleResolution",
-          "Bundler",
-          join(tsDir, "check_gate1_dts.ts"),
-        ],
-        { encoding: "utf8", cwd: tsDir },
-      );
-      check(tc.status === 0, `strict tsc check failed on Gate 1 .d.ts files:\n${tc.stdout}\n${tc.stderr}`);
-      console.log(`  [§2] Strict tsc --noEmit on all 4 .d.ts files (${engine}): OK`);
-    }
-
-    // =========================================================================
-    // Start Ephemeral Localhost HTTP Server (used by Node/Bun HTTP + Real Browser!)
-    // =========================================================================
-    server = await startTestServer(
-      {
-        "/rt/": STD_RT_DIR,
-        "/helpers/": HELPERS_DIR,
-      },
-      async (req, res) => {
-        const u = new URL(req.url || "/", "http://127.0.0.1");
-        if (u.pathname === "/api/ok") {
-          const chunks: Buffer[] = [];
-          for await (const ch of req) chunks.push(Buffer.from(ch));
-          const body = Buffer.concat(chunks).toString("utf8");
-          res.writeHead(200, {
-            "content-type": "application/json",
-            "x-taut-echo": String(req.headers["x-custom"] || ""),
-            "x-idemp": String(req.headers["idempotency-key"] || ""),
-          });
-          res.end(JSON.stringify({ method: req.method, body, idemp: req.headers["idempotency-key"] || null }));
-          return true;
-        }
-        if (u.pathname === "/api/not-found") {
-          res.writeHead(404, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "TaskGone" }));
-          return true;
-        }
-        if (u.pathname === "/api/slow") {
-          const ms = Number(u.searchParams.get("ms") || "2000");
-          await new Promise<void>((resolveDelay) => {
-            const t = setTimeout(resolveDelay, ms);
-            slowTimers.push(t);
-            req.once("close", () => {
-              clearTimeout(t);
-              resolveDelay();
-            });
-          });
-          if (!res.writableEnded) {
-            res.writeHead(200, { "content-type": "text/plain" });
-            res.end("finally");
-          }
-          return true;
-        }
-        if (u.pathname === "/api/drop") {
-          req.socket.destroy();
-          return true;
-        }
-        return false;
-      },
+      "utf8",
     );
 
-    // =========================================================================
-    // §3 Node/Bun Tests for `_taut_http`, `_taut_router`, `_taut_storage`
-    // =========================================================================
+    const tc = spawnSync(
+      tscBin,
+      [
+        "--noEmit",
+        "--strict",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "Bundler",
+        join(tsDir, "check_gate1_dts.ts"),
+      ],
+      { encoding: "utf8", cwd: tsDir },
+    );
+    assert(tc.status === 0, `strict tsc check failed on Gate 1 .d.ts files:\n${tc.stdout}\n${tc.stderr}`);
+  }
+
+  // Start Ephemeral Localhost HTTP Server (used by Node/Bun HTTP + Real Browser!)
+  server = await startTestServer(
     {
-      const httpRt = await import(pathToFileURL(join(STD_RT_DIR, "_taut_http.mjs")).href);
-      const routerRt = await import(pathToFileURL(join(STD_RT_DIR, "_taut_router.mjs")).href);
-      const storageRt = await import(pathToFileURL(join(STD_RT_DIR, "_taut_storage.mjs")).href);
-
-      // 3a. liveHttpRequest: 200 OK with Idempotency-Key + tuple headers
-      const r200 = await httpRt.liveHttpRequest({
-        method: "POST",
-        url: `${server.url}/api/ok`,
-        headers: [["X-Custom", "hello-taut"]],
-        body: '{"title":"Ship"}',
-        idempotencyKey: "inst1:7",
-      });
-      check(r200.ok === true && r200.status === 200, `expected 200 OK, got ${JSON.stringify(r200)}`);
-      check(r200.headers["x-taut-echo"] === "hello-taut", `missing echoed header: ${JSON.stringify(r200.headers)}`);
-      check(r200.headers["x-idemp"] === "inst1:7", `missing Idempotency-Key header: ${JSON.stringify(r200.headers)}`);
-      check(Array.isArray(r200.headerList) && r200.headerList.some(([k]: [string, string]) => k === "x-idemp"), "headerList missing x-idemp");
-      const parsed200 = httpRt.parseJsonBounded(r200.bodyText) as { method: string; body: string; idemp: string };
-      check(parsed200.method === "POST" && parsed200.idemp === "inst1:7", `bad body echo: ${r200.bodyText}`);
-
-      // 3b. Empty idempotencyKey omitted + hasBody: false omits body
-      const rNoBody = await httpRt.liveHttpRequest({
-        method: "POST",
-        url: `${server.url}/api/ok`,
-        body: "should-not-send",
-        hasBody: false,
-        idempotencyKey: "",
-      });
-      check(rNoBody.ok === true && rNoBody.status === 200, `hasBody:false request failed: ${JSON.stringify(rNoBody)}`);
-      const pNoBody = JSON.parse(rNoBody.bodyText) as { body: string; idemp: string | null };
-      check(pNoBody.body === "" && pNoBody.idemp === null, `expected empty body & null idemp, got ${rNoBody.bodyText}`);
-
-      // 3c. 404 returns ok: true, status: 404 (never throws)
-      const r404 = await httpRt.liveHttpRequest({ method: "GET", url: `${server.url}/api/not-found` });
-      check(r404.ok === true && r404.status === 404 && r404.bodyText.includes("TaskGone"), `bad 404 response: ${JSON.stringify(r404)}`);
-
-      // 3d. Timeout returns { ok: false, kind: "timeout" } (never rejects!)
-      const rTimeout = await httpRt.liveHttpRequest({
-        method: "GET",
-        url: `${server.url}/api/slow?ms=3000`,
-        timeoutMs: 60,
-      });
-      check(rTimeout.ok === false && rTimeout.kind === "timeout", `expected timeout, got ${JSON.stringify(rTimeout)}`);
-
-      // 3e. Pre-aborted and mid-flight abort return { ok: false, kind: "aborted" }
-      const acPre = new AbortController();
-      acPre.abort();
-      const rAbortPre = await httpRt.liveHttpRequest({ url: `${server.url}/api/ok`, signal: acPre.signal });
-      check(rAbortPre.ok === false && rAbortPre.kind === "aborted", `expected pre-abort, got ${JSON.stringify(rAbortPre)}`);
-
-      const acMid = new AbortController();
-      setTimeout(() => acMid.abort(), 40);
-      const rAbortMid = await httpRt.liveHttpRequest({ url: `${server.url}/api/slow?ms=3000`, signal: acMid.signal });
-      check(rAbortMid.ok === false && rAbortMid.kind === "aborted", `expected mid-flight abort, got ${JSON.stringify(rAbortMid)}`);
-
-      // 3f. Transport error (socket drop + invalid request) never throws
-      const rDrop = await httpRt.liveHttpRequest({ url: `${server.url}/api/drop` });
-      check(rDrop.ok === false && rDrop.kind === "transport", `expected transport error on drop, got ${JSON.stringify(rDrop)}`);
-      const rBad = await httpRt.liveHttpRequest({ url: "" });
-      check(rBad.ok === false && rBad.kind === "transport", `expected transport error on empty url, got ${JSON.stringify(rBad)}`);
-
-      // 3g. simHttpRequest / setSimHttpHandler / resetSimHttp
-      httpRt.resetSimHttp();
-      const rSimUnreg = await httpRt.simHttpRequest({ url: "/v1/tasks" });
-      check(rSimUnreg.ok === false && rSimUnreg.kind === "transport", "unregistered simHttp must return transport error");
-      httpRt.setSimHttpHandler((req: any) => ({
-        ok: true,
-        status: 201,
-        headers: { "x-sim": req.headers["Idempotency-Key"] || "none" },
-        bodyText: JSON.stringify({ url: req.url, method: req.method }),
-      }));
-      const rSimOk = await httpRt.simHttpRequest({ method: "PATCH", url: "/v1/tasks/1", idempotencyKey: "k99" });
-      check(rSimOk.ok === true && rSimOk.status === 201 && rSimOk.headers["x-sim"] === "k99", `simHttp ok mismatch: ${JSON.stringify(rSimOk)}`);
-      httpRt.setSimHttpHandler(() => {
-        throw new Error("boom");
-      });
-      const rSimThrow = await httpRt.simHttpRequest({ url: "/v1/fail" });
-      check(rSimThrow.ok === false && rSimThrow.kind === "transport" && rSimThrow.message.includes("boom"), "simHttp must catch thrown errors");
-      httpRt.resetSimHttp();
-
-      // 3h. parseJsonBounded + httpDecodeJsonCheck/Take/Encode
-      const wn = httpRt.parseJsonBounded("9007199254740991.4") as { kind: string; lexeme: string };
-      check(wn && wn.kind === "decimal" && wn.lexeme === "9007199254740991.4", "parseJsonBounded must preserve decimal lexeme");
-      let protoRejected = false;
-      try {
-        httpRt.parseJsonBounded('{"__proto__":{"polluted":true}}');
-      } catch {
-        protoRejected = true;
+      "/rt/": RT_DIR,
+      "/helpers/": HELPERS_DIR,
+    },
+    async (req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (u.pathname === "/api/ok") {
+        const chunks: Buffer[] = [];
+        for await (const ch of req) chunks.push(Buffer.from(ch));
+        const body = Buffer.concat(chunks).toString("utf8");
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "x-taut-echo": String(req.headers["x-custom"] || ""),
+          "x-idemp": String(req.headers["idempotency-key"] || ""),
+        });
+        res.end(JSON.stringify({ method: req.method, body, idemp: req.headers["idempotency-key"] || null }));
+        return true;
       }
-      check(protoRejected, "parseJsonBounded must reject __proto__");
-      const mockSchema = {
-        _decode(raw: any) {
-          if (raw && typeof raw === "object" && typeof raw.id === "number") return { ok: true, value: { id: raw.id } };
-          return { ok: false, errors: [{ path: ["id"], message: "expected int" }] };
-        },
-        _encode(v: any) {
-          return { id: v.id };
-        },
-      };
-      const chkBadJson = httpRt.httpDecodeJsonCheck(mockSchema, "{bad");
-      check(chkBadJson.errCode === 1, `expected errCode 1 for malformed json, got ${JSON.stringify(chkBadJson)}`);
-      const chkMismatch = httpRt.httpDecodeJsonCheck(mockSchema, '{"id":"nope"}');
-      check(chkMismatch.errCode === 2 && chkMismatch.message.includes("id"), `expected errCode 2 for mismatch, got ${JSON.stringify(chkMismatch)}`);
-      const chkOk = httpRt.httpDecodeJsonCheck(mockSchema, '{"id":42}');
-      check(chkOk.errCode === 0, `expected errCode 0, got ${JSON.stringify(chkOk)}`);
-      const taken = httpRt.httpDecodeJsonTake() as { id: number };
-      check(taken.id === 42 && httpRt.httpDecodeJsonTake() === undefined, "httpDecodeJsonTake must return value once and clear");
-      check(httpRt.httpEncodeJson(mockSchema, { id: 9 }) === '{"id":9}', "httpEncodeJson mismatch");
+      if (u.pathname === "/api/not-found") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "TaskGone" }));
+        return true;
+      }
+      if (u.pathname === "/api/slow") {
+        const ms = Number(u.searchParams.get("ms") || "2000");
+        await new Promise<void>((resolveDelay) => {
+          const t = setTimeout(resolveDelay, ms);
+          slowTimers.push(t);
+          req.once("close", () => {
+            clearTimeout(t);
+            resolveDelay();
+          });
+        });
+        if (!res.writableEnded) {
+          res.writeHead(200, { "content-type": "text/plain" });
+          res.end("finally");
+        }
+        return true;
+      }
+      if (u.pathname === "/api/drop") {
+        req.socket.destroy();
+        return true;
+      }
+      return false;
+    },
+  );
 
-      // 3i. _taut_router.mjs memory mode
-      const navEvents: string[] = [];
-      const rt = routerRt.createRouter({
-        mode: "auto",
-        basePath: "/app",
-        onNavigate: (p: string, info: { source: string }) => navEvents.push(`${info.source}:${p}`),
-      });
-      check(rt.mode === "memory" && rt.currentPath() === "/", `unexpected router init: ${rt.mode} ${rt.currentPath()}`);
-      rt.push("/tasks?tab=open");
-      check(rt.currentPath() === "/tasks?tab=open", `push path mismatch: ${rt.currentPath()}`);
-      rt.replace("/done");
-      check(rt.currentPath() === "/done", `replace path mismatch: ${rt.currentPath()}`);
-      rt.destroy();
-      rt.push("/after-destroy");
-      check(JSON.stringify(navEvents) === '["push:/tasks?tab=open","replace:/done"]', `unexpected navEvents: ${JSON.stringify(navEvents)}`);
+  // §3 Node/Bun Tests for `_taut_http`, `_taut_router`, `_taut_storage`
+  {
+    const httpRt = await import(pathToFileURL(join(RT_DIR, "_taut_http.mjs")).href);
+    const routerRt = await import(pathToFileURL(join(RT_DIR, "_taut_router.mjs")).href);
+    const storageRt = await import(pathToFileURL(join(RT_DIR, "_taut_storage.mjs")).href);
 
-      // 3j. _taut_storage.mjs deterministic memory driver (snapshot, outbox, mismatch, migrate)
-      const dbName = `taut_mem_test_${Date.now()}`;
-      const st1 = storageRt.createVersionedStore({ dbName, schemaVersion: 1, driver: "memory" });
-      check(st1.driver === "memory", "expected memory driver");
-      check((await st1.loadSnapshot()).status === "empty", "expected empty initial snapshot");
-      check((await st1.saveSnapshot({ count: 3 })).ok === true, "saveSnapshot failed");
-      const loaded1 = await st1.loadSnapshot();
-      check(loaded1.status === "ok" && loaded1.snapshot.count === 3 && loaded1.migrated === false, "loadSnapshot v1 failed");
-      const ob1 = await st1.enqueueOutbox({ key: "op:1", payload: { kind: "Rename", title: "A" } });
-      const ob1Dup = await st1.enqueueOutbox({ key: "op:1", payload: { kind: "Rename", title: "DUP" } });
-      check(ob1.seq === ob1Dup.seq && ob1Dup.payload.title === "A", "enqueueOutbox must deduplicate by OpKey");
-      await st1.enqueueOutbox({ key: "op:2", payload: { kind: "Rename", title: "B" } });
-      const obs = await st1.listOutbox();
-      check(obs.length === 2 && obs[0].key === "op:1" && obs[1].key === "op:2", "outbox FIFO order wrong");
-      check((await st1.ackOutbox("op:1")) === true && (await st1.ackOutbox("op:1")) === false, "ackOutbox return wrong");
-      check((await st1.listOutbox()).length === 1, "outbox count after ack wrong");
-      check((await st1.durabilityTier()) === "best-effort", "memory durabilityTier must be best-effort");
+    // 3a. liveHttpRequest: 200 OK with Idempotency-Key + tuple headers
+    const r200 = await httpRt.liveHttpRequest({
+      method: "POST",
+      url: `${server.url}/api/ok`,
+      headers: [["X-Custom", "hello-taut"]],
+      body: '{"title":"Ship"}',
+      idempotencyKey: "inst1:7",
+    });
+    assert(r200.ok === true && r200.status === 200, `expected 200 OK, got ${JSON.stringify(r200)}`);
+    assert(r200.headers["x-taut-echo"] === "hello-taut", `missing echoed header: ${JSON.stringify(r200.headers)}`);
+    assert(r200.headers["x-idemp"] === "inst1:7", `missing Idempotency-Key header: ${JSON.stringify(r200.headers)}`);
+    assert(Array.isArray(r200.headerList) && r200.headerList.some(([k]: [string, string]) => k === "x-idemp"), "headerList missing x-idemp");
+    const parsed200 = httpRt.parseJsonBounded(r200.bodyText) as { method: string; body: string; idemp: string };
+    assert(parsed200.method === "POST" && parsed200.idemp === "inst1:7", `bad body echo: ${r200.bodyText}`);
 
-      // Schema version mismatch without migrate
-      const st2NoMig = storageRt.createVersionedStore({ dbName, schemaVersion: 2, driver: "memory" });
-      const mis = await st2NoMig.loadSnapshot();
-      check(mis.status === "mismatch" && mis.storedVersion === 1 && mis.expectedVersion === 2, `expected mismatch, got ${JSON.stringify(mis)}`);
+    // 3b. Empty idempotencyKey omitted + hasBody: false omits body
+    const rNoBody = await httpRt.liveHttpRequest({
+      method: "POST",
+      url: `${server.url}/api/ok`,
+      body: "should-not-send",
+      hasBody: false,
+      idempotencyKey: "",
+    });
+    assert(rNoBody.ok === true && rNoBody.status === 200, `hasBody:false request failed: ${JSON.stringify(rNoBody)}`);
+    const pNoBody = JSON.parse(rNoBody.bodyText) as { body: string; idemp: string | null };
+    assert(pNoBody.body === "" && pNoBody.idemp === null, `expected empty body & null idemp, got ${rNoBody.bodyText}`);
 
-      // Schema version upgrade WITH migrate
-      const st2Mig = storageRt.createVersionedStore({
-        dbName,
-        schemaVersion: 2,
-        driver: "memory",
-        migrate: (from: number, to: number, env: any) =>
-          from === 1 && to === 2 ? { snapshot: { count: env.snapshot.count * 10, v2: true }, outbox: env.outbox } : null,
-      });
-      const migRes = await st2Mig.loadSnapshot();
-      check(
-        migRes.status === "ok" && migRes.migrated === true && migRes.fromVersion === 1 && migRes.snapshot.count === 30 && migRes.snapshot.v2 === true,
-        `migration failed: ${JSON.stringify(migRes)}`,
-      );
-      const exported = JSON.parse(await st2Mig.exportJson());
-      check(exported.schemaVersion === 2 && exported.snapshot.count === 30 && exported.outbox.length === 1, "exportJson mismatch");
-      await st2Mig.clear();
-      check((await st2Mig.loadSnapshot()).status === "empty" && (await st2Mig.listOutbox()).length === 0, "clear failed");
+    // 3c. 404 returns ok: true, status: 404 (never throws)
+    const r404 = await httpRt.liveHttpRequest({ method: "GET", url: `${server.url}/api/not-found` });
+    assert(r404.ok === true && r404.status === 404 && r404.bodyText.includes("TaskGone"), `bad 404 response: ${JSON.stringify(r404)}`);
 
-      console.log(`  [§3] Node/Bun _taut_http + _taut_router + _taut_storage (${engine}): OK`);
+    // 3d. Timeout returns { ok: false, kind: "timeout" } (never rejects!)
+    const rTimeout = await httpRt.liveHttpRequest({
+      method: "GET",
+      url: `${server.url}/api/slow?ms=3000`,
+      timeoutMs: 60,
+    });
+    assert(rTimeout.ok === false && rTimeout.kind === "timeout", `expected timeout, got ${JSON.stringify(rTimeout)}`);
+
+    // 3e. Pre-aborted and mid-flight abort return { ok: false, kind: "aborted" }
+    const acPre = new AbortController();
+    acPre.abort();
+    const rAbortPre = await httpRt.liveHttpRequest({ url: `${server.url}/api/ok`, signal: acPre.signal });
+    assert(rAbortPre.ok === false && rAbortPre.kind === "aborted", `expected pre-abort, got ${JSON.stringify(rAbortPre)}`);
+
+    const acMid = new AbortController();
+    setTimeout(() => acMid.abort(), 40);
+    const rAbortMid = await httpRt.liveHttpRequest({ url: `${server.url}/api/slow?ms=3000`, signal: acMid.signal });
+    assert(rAbortMid.ok === false && rAbortMid.kind === "aborted", `expected mid-flight abort, got ${JSON.stringify(rAbortMid)}`);
+
+    // 3f. Transport error (socket drop + invalid request) never throws
+    const rDrop = await httpRt.liveHttpRequest({ url: `${server.url}/api/drop` });
+    assert(rDrop.ok === false && rDrop.kind === "transport", `expected transport error on drop, got ${JSON.stringify(rDrop)}`);
+    const rBad = await httpRt.liveHttpRequest({ url: "" });
+    assert(rBad.ok === false && rBad.kind === "transport", `expected transport error on empty url, got ${JSON.stringify(rBad)}`);
+
+    // 3g. simHttpRequest / setSimHttpHandler / resetSimHttp
+    httpRt.resetSimHttp();
+    const rSimUnreg = await httpRt.simHttpRequest({ url: "/v1/tasks" });
+    assert(rSimUnreg.ok === false && rSimUnreg.kind === "transport", "unregistered simHttp must return transport error");
+    httpRt.setSimHttpHandler((req: any) => ({
+      ok: true,
+      status: 201,
+      headers: { "x-sim": req.headers["Idempotency-Key"] || "none" },
+      bodyText: JSON.stringify({ url: req.url, method: req.method }),
+    }));
+    const rSimOk = await httpRt.simHttpRequest({ method: "PATCH", url: "/v1/tasks/1", idempotencyKey: "k99" });
+    assert(rSimOk.ok === true && rSimOk.status === 201 && rSimOk.headers["x-sim"] === "k99", `simHttp ok mismatch: ${JSON.stringify(rSimOk)}`);
+    httpRt.setSimHttpHandler(() => {
+      throw new Error("boom");
+    });
+    const rSimThrow = await httpRt.simHttpRequest({ url: "/v1/fail" });
+    assert(rSimThrow.ok === false && rSimThrow.kind === "transport" && rSimThrow.message.includes("boom"), "simHttp must catch thrown errors");
+    httpRt.resetSimHttp();
+
+    // 3h. parseJsonBounded + httpDecodeJsonCheck/Take/Encode
+    const wn = httpRt.parseJsonBounded("9007199254740991.4") as { kind: string; lexeme: string };
+    assert(wn && wn.kind === "decimal" && wn.lexeme === "9007199254740991.4", "parseJsonBounded must preserve decimal lexeme");
+    let protoRejected = false;
+    try {
+      httpRt.parseJsonBounded('{"__proto__":{"polluted":true}}');
+    } catch {
+      protoRejected = true;
     }
+    assert(protoRejected, "parseJsonBounded must reject __proto__");
+    const mockSchema = {
+      _decode(raw: any) {
+        if (raw && typeof raw === "object" && typeof raw.id === "number") return { ok: true, value: { id: raw.id } };
+        return { ok: false, errors: [{ path: ["id"], message: "expected int" }] };
+      },
+      _encode(v: any) {
+        return { id: v.id };
+      },
+    };
+    const chkBadJson = httpRt.httpDecodeJsonCheck(mockSchema, "{bad");
+    assert(chkBadJson.errCode === 1, `expected errCode 1 for malformed json, got ${JSON.stringify(chkBadJson)}`);
+    const chkMismatch = httpRt.httpDecodeJsonCheck(mockSchema, '{"id":"nope"}');
+    assert(chkMismatch.errCode === 2 && chkMismatch.message.includes("id"), `expected errCode 2 for mismatch, got ${JSON.stringify(chkMismatch)}`);
+    const chkOk = httpRt.httpDecodeJsonCheck(mockSchema, '{"id":42}');
+    assert(chkOk.errCode === 0, `expected errCode 0, got ${JSON.stringify(chkOk)}`);
+    const taken = httpRt.httpDecodeJsonTake() as { id: number };
+    assert(taken.id === 42 && httpRt.httpDecodeJsonTake() === undefined, "httpDecodeJsonTake must return value once and clear");
+    assert(httpRt.httpEncodeJson(mockSchema, { id: 9 }) === '{"id":9}', "httpEncodeJson mismatch");
 
-    // =========================================================================
-    // §4 REAL HEADLESS CHROMIUM BROWSER TESTS via CDP
-    // =========================================================================
-    browser = await CdpBrowser.launch();
-    browserPid = browser.pid;
-    await browser.navigate(`${server.url}/`);
+    // 3i. _taut_router.mjs memory mode
+    const navEvents: string[] = [];
+    const rt = routerRt.createRouter({
+      mode: "auto",
+      basePath: "/app",
+      onNavigate: (p: string, info: { source: string }) => navEvents.push(`${info.source}:${p}`),
+    });
+    assert(rt.mode === "memory" && rt.currentPath() === "/", `unexpected router init: ${rt.mode} ${rt.currentPath()}`);
+    rt.push("/tasks?tab=open");
+    assert(rt.currentPath() === "/tasks?tab=open", `push path mismatch: ${rt.currentPath()}`);
+    rt.replace("/done");
+    assert(rt.currentPath() === "/done", `replace path mismatch: ${rt.currentPath()}`);
+    rt.destroy();
+    rt.push("/after-destroy");
+    assert(JSON.stringify(navEvents) === '["push:/tasks?tab=open","replace:/done"]', `unexpected navEvents: ${JSON.stringify(navEvents)}`);
 
-    // 4a. Randomized Differential Parity: `_taut_dom.mjs` Block-DOM vs `vnode_oracle.mjs` (80 steps!)
-    const diffResult = await browser.evaluate<{
-      steps: number;
-      mismatches: string[];
-      reusedChecks: number;
-      emptyFastPathOk: boolean;
-      dupKeyThrown: boolean;
-      structKeyReused: boolean;
-    }>(`(async () => {
+    // 3j. _taut_storage.mjs deterministic memory driver (snapshot, outbox, mismatch, migrate)
+    const dbName = `taut_mem_test_${Date.now()}`;
+    const st1 = storageRt.createVersionedStore({ dbName, schemaVersion: 1, driver: "memory" });
+    assert(st1.driver === "memory", "expected memory driver");
+    assert((await st1.loadSnapshot()).status === "empty", "expected empty initial snapshot");
+    assert((await st1.saveSnapshot({ count: 3 })).ok === true, "saveSnapshot failed");
+    const loaded1 = await st1.loadSnapshot();
+    assert(loaded1.status === "ok" && loaded1.snapshot.count === 3 && loaded1.migrated === false, "loadSnapshot v1 failed");
+    const ob1 = await st1.enqueueOutbox({ key: "op:1", payload: { kind: "Rename", title: "A" } });
+    const ob1Dup = await st1.enqueueOutbox({ key: "op:1", payload: { kind: "Rename", title: "DUP" } });
+    assert(ob1.seq === ob1Dup.seq && ob1Dup.payload.title === "A", "enqueueOutbox must deduplicate by OpKey");
+    await st1.enqueueOutbox({ key: "op:2", payload: { kind: "Rename", title: "B" } });
+    const obs = await st1.listOutbox();
+    assert(obs.length === 2 && obs[0].key === "op:1" && obs[1].key === "op:2", "outbox FIFO order wrong");
+    assert((await st1.ackOutbox("op:1")) === true && (await st1.ackOutbox("op:1")) === false, "ackOutbox return wrong");
+    assert((await st1.listOutbox()).length === 1, "outbox count after ack wrong");
+    assert((await st1.durabilityTier()) === "best-effort", "memory durabilityTier must be best-effort");
+
+    // Schema version mismatch without migrate
+    const st2NoMig = storageRt.createVersionedStore({ dbName, schemaVersion: 2, driver: "memory" });
+    const mis = await st2NoMig.loadSnapshot();
+    assert(mis.status === "mismatch" && mis.storedVersion === 1 && mis.expectedVersion === 2, `expected mismatch, got ${JSON.stringify(mis)}`);
+
+    // Schema version upgrade WITH migrate
+    const st2Mig = storageRt.createVersionedStore({
+      dbName,
+      schemaVersion: 2,
+      driver: "memory",
+      migrate: (from: number, to: number, env: any) =>
+        from === 1 && to === 2 ? { snapshot: { count: env.snapshot.count * 10, v2: true }, outbox: env.outbox } : null,
+    });
+    const migRes = await st2Mig.loadSnapshot();
+    assert(
+      migRes.status === "ok" && migRes.migrated === true && migRes.fromVersion === 1 && migRes.snapshot.count === 30 && migRes.snapshot.v2 === true,
+      `migration failed: ${JSON.stringify(migRes)}`,
+    );
+    const exported = JSON.parse(await st2Mig.exportJson());
+    assert(exported.schemaVersion === 2 && exported.snapshot.count === 30 && exported.outbox.length === 1, "exportJson mismatch");
+    await st2Mig.clear();
+    assert((await st2Mig.loadSnapshot()).status === "empty" && (await st2Mig.listOutbox()).length === 0, "clear failed");
+
+  }
+
+  // §4 REAL HEADLESS CHROMIUM BROWSER TESTS via CDP
+  browser = await CdpBrowser.launch();
+  browserPid = browser.pid;
+  await browser.navigate(`${server.url}/`);
+
+  // 4a. Randomized Differential Parity: `_taut_dom.mjs` Block-DOM vs `vnode_oracle.mjs` (80 steps!)
+  const diffResult = await browser.evaluate<{
+    steps: number;
+    mismatches: string[];
+    reusedChecks: number;
+    emptyFastPathOk: boolean;
+    dupKeyThrown: boolean;
+    structKeyReused: boolean;
+  }>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
       const oracle = await import("/helpers/vnode_oracle.mjs");
       const ui = await import("/rt/_taut_ui.mjs");
@@ -767,24 +726,23 @@ void checkAsyncApis;
       return { steps: 80, mismatches, reusedChecks, emptyFastPathOk, dupKeyThrown, structKeyReused };
     })()`);
 
-    check(diffResult.mismatches.length === 0, `Differential parity mismatches:\n${diffResult.mismatches.join("\n")}`);
-    check(diffResult.reusedChecks > 40, `Expected >40 live DOM node reuse checks, got ${diffResult.reusedChecks}`);
-    check(diffResult.structKeyReused, "Structural Eq key (DAG vs fresh) MUST reuse live DOM node!");
-    check(diffResult.emptyFastPathOk, "Empty clear fast path failed");
-    check(diffResult.dupKeyThrown, "Duplicate structural keys MUST throw TautDefect(DuplicateKey)");
-    console.log(`  [§4a] Real Chromium differential parity vs vnode_oracle (80 random traces, ${diffResult.reusedChecks} live node reuses, ${engine}): OK`);
+  assert(diffResult.mismatches.length === 0, `Differential parity mismatches:\n${diffResult.mismatches.join("\n")}`);
+  assert(diffResult.reusedChecks > 40, `Expected >40 live DOM node reuse checks, got ${diffResult.reusedChecks}`);
+  assert(diffResult.structKeyReused, "Structural Eq key (DAG vs fresh) MUST reuse live DOM node!");
+  assert(diffResult.emptyFastPathOk, "Empty clear fast path failed");
+  assert(diffResult.dupKeyThrown, "Duplicate structural keys MUST throw TautDefect(DuplicateKey)");
 
-    // 4b. Template cloning, SVG createElementNS, Popover, <dialog>, aria_live & Security Guards
-    const primRes = await browser.evaluate<{
-      tplClonesDistinct: boolean;
-      svgNsOk: boolean;
-      popoverOk: boolean;
-      dialogOk: boolean;
-      ariaLiveOk: boolean;
-      unsafeUrlBlocked: boolean;
-      unsafeAttrBlocked: boolean;
-      unsafePropBlocked: boolean;
-    }>(`(async () => {
+  // 4b. Template cloning, SVG createElementNS, Popover, <dialog>, aria_live & Security Guards
+  const primRes = await browser.evaluate<{
+    tplClonesDistinct: boolean;
+    svgNsOk: boolean;
+    popoverOk: boolean;
+    dialogOk: boolean;
+    ariaLiveOk: boolean;
+    unsafeUrlBlocked: boolean;
+    unsafeAttrBlocked: boolean;
+    unsafePropBlocked: boolean;
+  }>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
       const makeCard = dom.tpl('<div class="card"><span>hi</span></div>');
       const c1 = makeCard().firstElementChild;
@@ -842,29 +800,28 @@ void checkAsyncApis;
       svg.remove(); pop.remove(); dlg.remove();
       return { tplClonesDistinct, svgNsOk, popoverOk, dialogOk, ariaLiveOk, unsafeUrlBlocked, unsafeAttrBlocked, unsafePropBlocked };
     })()`);
-    check(primRes.tplClonesDistinct, "tpl() failed to return independent cloned fragments");
-    check(primRes.svgNsOk, "SVG elNS / SVGElement check failed");
-    check(primRes.popoverOk, "Native Popover API check failed");
-    check(primRes.dialogOk, "Native <dialog> open toggle failed");
-    check(primRes.ariaLiveOk, "aria_live attribute normalization failed");
-    check(primRes.unsafeUrlBlocked, "javascript: URL must be blocked");
-    check(primRes.unsafeAttrBlocked, "onclick attribute must be blocked");
-    check(primRes.unsafePropBlocked, "innerHTML prop must be blocked");
-    console.log(`  [§4b] Real Chromium tpl, SVG elNS, Popover, <dialog>, aria_live & XSS guards (${engine}): OK`);
+  assert(primRes.tplClonesDistinct, "tpl() failed to return independent cloned fragments");
+  assert(primRes.svgNsOk, "SVG elNS / SVGElement check failed");
+  assert(primRes.popoverOk, "Native Popover API check failed");
+  assert(primRes.dialogOk, "Native <dialog> open toggle failed");
+  assert(primRes.ariaLiveOk, "aria_live attribute normalization failed");
+  assert(primRes.unsafeUrlBlocked, "javascript: URL must be blocked");
+  assert(primRes.unsafeAttrBlocked, "onclick attribute must be blocked");
+  assert(primRes.unsafePropBlocked, "innerHTML prop must be blocked");
 
-    // 4c. Draft Form vs Model Form (IME composition + caret restoration + autofill) + Safari #165004 Gate!
-    const formRes = await browser.evaluate<{
-      draftPreservedLiveEdit: boolean;
-      draftResetOnRevBump: boolean;
-      draftAutofillReadback: boolean;
-      modelBlockedDuringIme: boolean;
-      modelReconciledAfterIme: boolean;
-      modelCaretRestored: boolean;
-      safari229Blocked: boolean;
-      imeComposingEnterBlocked: boolean;
-      normalEnterAllowed: boolean;
-      delegationScopedOk: boolean;
-    }>(`(async () => {
+  // 4c. Draft Form vs Model Form (IME composition + caret restoration + autofill) + Safari #165004 Gate!
+  const formRes = await browser.evaluate<{
+    draftPreservedLiveEdit: boolean;
+    draftResetOnRevBump: boolean;
+    draftAutofillReadback: boolean;
+    modelBlockedDuringIme: boolean;
+    modelReconciledAfterIme: boolean;
+    modelCaretRestored: boolean;
+    safari229Blocked: boolean;
+    imeComposingEnterBlocked: boolean;
+    normalEnterAllowed: boolean;
+    delegationScopedOk: boolean;
+  }>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
       const wrap = document.createElement("div");
       document.body.appendChild(wrap);
@@ -960,24 +917,23 @@ void checkAsyncApis;
         delegationScopedOk,
       };
     })()`);
-    check(formRes.draftPreservedLiveEdit, "Draft input clobbered live edit on same resetRev");
-    check(formRes.draftResetOnRevBump, "Draft input failed to reset on new resetRev");
-    check(formRes.draftAutofillReadback, "Draft input autofill animationstart did not emit input readback");
-    check(formRes.modelBlockedDuringIme, "Model input clobbered active IME composition!");
-    check(formRes.modelReconciledAfterIme, "Model input failed to reconcile after compositionend");
-    check(formRes.modelCaretRestored, "Model input failed logical caret restoration (12|34 -> 1,2|34)");
-    check(formRes.safari229Blocked, "Safari #165004 keyCode=229 Enter was NOT blocked!");
-    check(formRes.imeComposingEnterBlocked, "isComposing Enter was NOT blocked!");
-    check(formRes.normalEnterAllowed, "Normal Enter was incorrectly blocked");
-    check(formRes.delegationScopedOk, "Target-scoped root delegation failed");
-    console.log(`  [§4c] Real Chromium Draft/Model forms, IME, caret & Safari #165004 gate (${engine}): OK`);
+  assert(formRes.draftPreservedLiveEdit, "Draft input clobbered live edit on same resetRev");
+  assert(formRes.draftResetOnRevBump, "Draft input failed to reset on new resetRev");
+  assert(formRes.draftAutofillReadback, "Draft input autofill animationstart did not emit input readback");
+  assert(formRes.modelBlockedDuringIme, "Model input clobbered active IME composition!");
+  assert(formRes.modelReconciledAfterIme, "Model input failed to reconcile after compositionend");
+  assert(formRes.modelCaretRestored, "Model input failed logical caret restoration (12|34 -> 1,2|34)");
+  assert(formRes.safari229Blocked, "Safari #165004 keyCode=229 Enter was NOT blocked!");
+  assert(formRes.imeComposingEnterBlocked, "isComposing Enter was NOT blocked!");
+  assert(formRes.normalEnterAllowed, "Normal Enter was incorrectly blocked");
+  assert(formRes.delegationScopedOk, "Target-scoped root delegation failed");
 
-    // 4d. Focus + Selection Restoration Across Keyed Row Moves/Reorders
-    const focusRes = await browser.evaluate<{
-      afterReverseOk: boolean;
-      afterSwapOk: boolean;
-      sameNodeIdentity: boolean;
-    }>(`(async () => {
+  // 4d. Focus + Selection Restoration Across Keyed Row Moves/Reorders
+  const focusRes = await browser.evaluate<{
+    afterReverseOk: boolean;
+    afterSwapOk: boolean;
+    sameNodeIdentity: boolean;
+  }>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
       const ul = document.createElement("ul");
       document.body.appendChild(ul);
@@ -1025,20 +981,19 @@ void checkAsyncApis;
       ul.remove();
       return { afterReverseOk, afterSwapOk, sameNodeIdentity };
     })()`);
-    check(focusRes.afterReverseOk, "Focus + selection lost on keyed reverse reorder!");
-    check(focusRes.afterSwapOk, "Focus + selection lost on keyed 2-row swap!");
-    check(focusRes.sameNodeIdentity, "Keyed row input node was not preserved!");
-    console.log(`  [§4d] Real Chromium focus + selection restoration across keyed moves (${engine}): OK`);
+  assert(focusRes.afterReverseOk, "Focus + selection lost on keyed reverse reorder!");
+  assert(focusRes.afterSwapOk, "Focus + selection lost on keyed 2-row swap!");
+  assert(focusRes.sameNodeIdentity, "Keyed row input node was not preserved!");
 
-    // 4e. Gesture.drag (`bindGestureDrag`) Pointer Capture + CSS Custom Property + Single Drop Msg
-    const dragRes = await browser.evaluate<{
-      cssDuringDrag: string;
-      dropsDuringDrag: number;
-      cssAfterDrop: string;
-      dropsAfterDrop: number[];
-      cancelHandled: boolean;
-      afterTeardownSilent: boolean;
-    }>(`(async () => {
+  // 4e. Gesture.drag (`bindGestureDrag`) Pointer Capture + CSS Custom Property + Single Drop Msg
+  const dragRes = await browser.evaluate<{
+    cssDuringDrag: string;
+    dropsDuringDrag: number;
+    cssAfterDrop: string;
+    dropsAfterDrop: number[];
+    cancelHandled: boolean;
+    afterTeardownSilent: boolean;
+  }>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
       const card = document.createElement("div");
       document.body.appendChild(card);
@@ -1071,24 +1026,23 @@ void checkAsyncApis;
       card.remove();
       return { cssDuringDrag, dropsDuringDrag, cssAfterDrop, dropsAfterDrop, cancelHandled, afterTeardownSilent };
     })()`);
-    check(dragRes.cssDuringDrag === "50px" && dragRes.dropsDuringDrag === 0, `drag mid-move failed: ${JSON.stringify(dragRes)}`);
-    check(dragRes.cssAfterDrop === "65px" && JSON.stringify(dragRes.dropsAfterDrop) === "[65]", `drag drop failed: ${JSON.stringify(dragRes)}`);
-    check(dragRes.cancelHandled, "pointercancel drop handling failed");
-    check(dragRes.afterTeardownSilent, "bindGestureDrag teardown leaked listeners");
-    console.log(`  [§4e] Real Chromium bindGestureDrag CSS custom var + single drop msg (${engine}): OK`);
+  assert(dragRes.cssDuringDrag === "50px" && dragRes.dropsDuringDrag === 0, `drag mid-move failed: ${JSON.stringify(dragRes)}`);
+  assert(dragRes.cssAfterDrop === "65px" && JSON.stringify(dragRes.dropsAfterDrop) === "[65]", `drag drop failed: ${JSON.stringify(dragRes)}`);
+  assert(dragRes.cancelHandled, "pointercancel drop handling failed");
+  assert(dragRes.afterTeardownSilent, "bindGestureDrag teardown leaked listeners");
 
-    // 4f. Foreign Element (Web Component), Foreign Surface (<canvas>), mountDirect, & defineWidget (<taut-counter>)
-    const interopRes = await browser.evaluate<{
-      foreignElOk: boolean;
-      badTagRejected: boolean;
-      canvasSurfaceOk: boolean;
-      mountDirectOk: boolean;
-      widgetMountedText: string;
-      widgetClickedText: string;
-      widgetEventDetails: number[];
-      widgetAttrRebootText: string;
-      widgetDestroyedOnRemove: boolean;
-    }>(`(async () => {
+  // 4f. Foreign Element (Web Component), Foreign Surface (<canvas>), mountDirect, & defineWidget (<taut-counter>)
+  const interopRes = await browser.evaluate<{
+    foreignElOk: boolean;
+    badTagRejected: boolean;
+    canvasSurfaceOk: boolean;
+    mountDirectOk: boolean;
+    widgetMountedText: string;
+    widgetClickedText: string;
+    widgetEventDetails: number[];
+    widgetAttrRebootText: string;
+    widgetDestroyedOnRemove: boolean;
+  }>(`(async () => {
       const dom = await import("/rt/_taut_dom.mjs");
       const ui = await import("/rt/_taut_ui.mjs");
 
@@ -1257,31 +1211,30 @@ void checkAsyncApis;
         widgetDestroyedOnRemove,
       };
     })()`);
-    check(interopRes.foreignElOk, "mountForeignElement Web Component check failed");
-    check(interopRes.badTagRejected, "mountForeignElement must reject non-custom-element tags");
-    check(interopRes.canvasSurfaceOk, "mountForeignSurface <canvas> Scope lifecycle failed");
-    check(interopRes.mountDirectOk, "mountDirect lifecycle failed");
-    check(interopRes.widgetMountedText === "5", `widget initial render wrong: ${interopRes.widgetMountedText}`);
-    check(interopRes.widgetClickedText === "6", `widget click render wrong: ${interopRes.widgetClickedText}`);
-    check(JSON.stringify(interopRes.widgetEventDetails) === "[6,25]", `widget CustomEvent wrong: ${JSON.stringify(interopRes.widgetEventDetails)}`);
-    check(interopRes.widgetAttrRebootText === "25", `widget attr+prop update wrong: ${interopRes.widgetAttrRebootText}`);
-    check(interopRes.widgetDestroyedOnRemove, "widget disconnectedCallback did not destroy controller");
-    console.log(`  [§4f] Real Chromium foreign element, canvas surface, mountDirect & <taut-counter> widget (${engine}): OK`);
+  assert(interopRes.foreignElOk, "mountForeignElement Web Component check failed");
+  assert(interopRes.badTagRejected, "mountForeignElement must reject non-custom-element tags");
+  assert(interopRes.canvasSurfaceOk, "mountForeignSurface <canvas> Scope lifecycle failed");
+  assert(interopRes.mountDirectOk, "mountDirect lifecycle failed");
+  assert(interopRes.widgetMountedText === "5", `widget initial render wrong: ${interopRes.widgetMountedText}`);
+  assert(interopRes.widgetClickedText === "6", `widget click render wrong: ${interopRes.widgetClickedText}`);
+  assert(JSON.stringify(interopRes.widgetEventDetails) === "[6,25]", `widget CustomEvent wrong: ${JSON.stringify(interopRes.widgetEventDetails)}`);
+  assert(interopRes.widgetAttrRebootText === "25", `widget attr+prop update wrong: ${interopRes.widgetAttrRebootText}`);
+  assert(interopRes.widgetDestroyedOnRemove, "widget disconnectedCallback did not destroy controller");
 
-    // 4g. Real Browser Router (Navigation API + History + Hash), IndexedDB Storage & Browser liveHttpRequest!
-    const clientRtRes = await browser.evaluate<{
-      navMode: string;
-      navOk: boolean;
-      histOk: boolean;
-      hashOk: boolean;
-      idbDriver: string;
-      idbOk: boolean;
-      idbMismatchOk: boolean;
-      idbMigrateOk: boolean;
-      idbOutboxOk: boolean;
-      idbDurability: string;
-      httpOk: boolean;
-    }>(`(async () => {
+  // 4g. Real Browser Router (Navigation API + History + Hash), IndexedDB Storage & Browser liveHttpRequest!
+  const clientRtRes = await browser.evaluate<{
+    navMode: string;
+    navOk: boolean;
+    histOk: boolean;
+    hashOk: boolean;
+    idbDriver: string;
+    idbOk: boolean;
+    idbMismatchOk: boolean;
+    idbMigrateOk: boolean;
+    idbOutboxOk: boolean;
+    idbDurability: string;
+    httpOk: boolean;
+  }>(`(async () => {
       const { createRouter } = await import("/rt/_taut_router.mjs");
       const { createVersionedStore } = await import("/rt/_taut_storage.mjs");
       const { liveHttpRequest } = await import("/rt/_taut_http.mjs");
@@ -1397,42 +1350,33 @@ void checkAsyncApis;
       };
     })()`);
 
-    check(clientRtRes.navMode === "navigation" && clientRtRes.navOk, `Chromium Navigation API router failed: ${JSON.stringify(clientRtRes)}`);
-    check(clientRtRes.histOk, "Browser History router failed");
-    check(clientRtRes.hashOk, "Browser Hash router failed");
-    check(clientRtRes.idbDriver === "indexeddb" && clientRtRes.idbOk, `Browser IndexedDB driver failed: ${JSON.stringify(clientRtRes)}`);
-    check(clientRtRes.idbMismatchOk, "Browser IndexedDB schema mismatch detection failed");
-    check(clientRtRes.idbMigrateOk, "Browser IndexedDB schema migration failed");
-    check(clientRtRes.idbOutboxOk, "Browser IndexedDB transactional outbox failed");
-    check(
-      clientRtRes.idbDurability === "best-effort" || clientRtRes.idbDurability === "persistent",
-      `Unexpected durabilityTier: ${clientRtRes.idbDurability}`,
-    );
-    check(clientRtRes.httpOk, "Browser liveHttpRequest suite failed");
-    console.log(
-      `  [§4g] Real Chromium Router (${clientRtRes.navMode}+history+hash), IndexedDB (${clientRtRes.idbDurability}) & liveHttpRequest (${engine}): OK`,
-    );
+  assert(clientRtRes.navMode === "navigation" && clientRtRes.navOk, `Chromium Navigation API router failed: ${JSON.stringify(clientRtRes)}`);
+  assert(clientRtRes.histOk, "Browser History router failed");
+  assert(clientRtRes.hashOk, "Browser Hash router failed");
+  assert(clientRtRes.idbDriver === "indexeddb" && clientRtRes.idbOk, `Browser IndexedDB driver failed: ${JSON.stringify(clientRtRes)}`);
+  assert(clientRtRes.idbMismatchOk, "Browser IndexedDB schema mismatch detection failed");
+  assert(clientRtRes.idbMigrateOk, "Browser IndexedDB schema migration failed");
+  assert(clientRtRes.idbOutboxOk, "Browser IndexedDB transactional outbox failed");
+  assert(
+    clientRtRes.idbDurability === "best-effort" || clientRtRes.idbDurability === "persistent",
+    `Unexpected durabilityTier: ${clientRtRes.idbDurability}`,
+  );
+  assert(clientRtRes.httpOk, "Browser liveHttpRequest suite failed");
 
-    const browserErrors = browser.getErrors();
-    check(browserErrors.length === 0, `Browser reported uncaught/console errors:\n${browserErrors.join("\n")}`);
+  const browserErrors = browser.getErrors();
+  assert(browserErrors.length === 0, `Browser reported uncaught/console errors:\n${browserErrors.join("\n")}`);
 
-    // Cleanly close browser & assert zero orphan Chromium process!
-    await browser.close();
-    browser = null;
-    check(!isProcessAlive(browserPid), `Orphan Chromium process still alive (pid=${browserPid})!`);
-    check(unhandledRejections === 0, `Detected ${unhandledRejections} unhandled Promise rejections!`);
+  // Cleanly close browser & assert zero orphan Chromium process!
+  await browser.close();
+  browser = null;
+  assert(!isProcessAlive(browserPid), `Orphan Chromium process still alive (pid=${browserPid})!`);
+  assert(unhandledRejections === 0, `Detected ${unhandledRejections} unhandled Promise rejections!`);
 
-    console.log(`PASS diff_gate1_dom_runtime (${engine}): ${checks}/${checks} checks (0 browser errors, 0 orphan Chromium)`);
-  } finally {
-    process.off("unhandledRejection", onUnhandled);
-    for (const t of slowTimers) clearTimeout(t);
-    if (browser) await browser.close();
-    if (server) await server.close();
-    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
-  }
+} finally {
+  process.off("unhandledRejection", onUnhandled);
+  for (const t of slowTimers) clearTimeout(t);
+  if (browser) await browser.close();
+  if (server) await server.close();
+  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
 }
 
-runSuite().catch((err) => {
-  console.error(String(err?.stack || err));
-  process.exit(1);
-});

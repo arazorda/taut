@@ -1,986 +1,283 @@
 namespace taut_typecheck
 
-// Scoped `ArrayBuilder` region-set soundness engine (Commit 45, exact Phase 0A parity).
-//
-// Preserves:
-// - Implicit region `0u32` reserved for parameter builders (#214).
-// - `u64` inline fast-path bitset for region IDs `< 64`, spilling cleanly to sorted `Vec<u32>`.
-// - `merge_regions_into_expected` with `#214` `expected == actual` guard.
-// - `join_branch_regions` merging nominal + `Fn.regions` symmetrically.
-// - DAG-memoized `collect_sink_regions` / `assert_no_inner_outer_region_args` (60-level DAG < 1ms).
-// - `fail` / `fails` payload region escape checks terminating on `(kind, DefId)`.
+// Regions of scoped values. A region is the scope that a builder, `Scope`, `Task` or captured
+// value belongs to, and a set of regions is the provenance of a value that can hold several.
 
-/// Region ID reserved for parameter builders (always outlives any local `Array.build` region `>= 1`).
+/// The region of everything that outlives the function: parameters and top-level values.
 pub const IMPLICIT_PARAM_REGION: u32 = 0u32
 
 pub fn region_set_from_single(mut pool: TypePool, reg: u32) -> RegionSetId {
-    let arr: [u32; 1] = [reg]
-    pool.intern_region_set(arr)
-}
-
-pub fn region_set_is_empty(rs: RegionSetId) -> bool {
-    rs.raw == 0u32
+    pool.intern_region_set([reg])
 }
 
 pub fn region_set_max(pool: TypePool, rs: RegionSetId) -> Option<u32> {
-    if rs.raw == 0u32 {
-        return .None
-    }
-    let slice: [u32] = pool.region_sets[rs.raw.to_u64()].view_of()
-    if slice.len() == 0u64 {
-        .None
-    } else {
-        .Some(slice[slice.len() - 1u64])
-    }
+    let regions: view Vec<u32> = pool.region_sets[rs.raw.to_u64()]
+    if regions.is_empty() { Option.None } else { Option.Some(regions[regions.len() - 1u64]) }
 }
 
 pub fn region_set_has_gt(pool: TypePool, rs: RegionSetId, bound: u32) -> bool {
-    match region_set_max(pool, rs) {
-        .Some(m) => m > bound,
-        .None => false,
-    }
+    pool.region_sets[rs.raw.to_u64()].any { reg => reg > bound }
 }
 
-/// True if `rs_a` contains any region strictly greater than `min_b` (inner region vs outer sink).
+/// Returns whether `inner` has a region that ends before the outermost region of `outer_sink`.
 pub fn region_set_has_inner_than(pool: TypePool, inner: RegionSetId, outer_sink: RegionSetId) -> bool {
-    if inner.raw == 0u32 || outer_sink.raw == 0u32 {
-        return false
-    }
-    let outer_slice: [u32] = pool.region_sets[outer_sink.raw.to_u64()].view_of()
-    if outer_slice.len() == 0u64 {
-        return false
-    }
-    let min_outer: u32 = outer_slice[0u64]
-    region_set_has_gt(pool, inner, min_outer)
+    outer_sink.raw != 0u32 && region_set_has_gt(pool, inner, pool.region_sets[outer_sink.raw.to_u64()][0u64])
 }
 
-/// Collects all `ArrayBuilder`, `Fn.regions`, and `nominal_regions` anywhere inside `ty` (DAG-memoized).
+/// Returns the region that a builder, scope or task belongs to.
+fn region_of(kind: TypeKind) -> Option<u32> {
+    match kind {
+        TypeKind.ArrayBuilder { reg, .. } | TypeKind.Scope { reg } | TypeKind.Task { reg, .. } => Option.Some(reg),
+        _ => Option.None,
+    }
+}
+
+/// Returns the regions of `ty` itself, without those of its parts.
+fn own_regions(mut pool: TypePool, ty: TypeId) -> RegionSetId {
+    let kind: TypeKind = pool.kind(ty)
+    let nominal: RegionSetId = pool.get_nominal_regions(ty)
+    if kind is TypeKind.Fn { regions, .. } { return regions }
+    if region_of(kind) is Option.Some(reg) { return pool.union_regions(region_set_from_single(mut pool, reg), nominal) }
+    nominal
+}
+
+/// Adds the types that a value of type `ty` holds, for each type that `enter` accepts.
+/// The error types of a schema are not held.
+fn held_types(pool: TypePool, ty: TypeId, enter: (TypeKind) -> bool) -> Vec<TypeId> {
+    let seen: std.Set<u32> = std.Set.new()
+    seen.insert(ty.raw)
+    let out: Vec<TypeId> = [ty]
+    let next: u64 = 0u64
+    while next < out.len() {
+        let cur: TypeId = out[next]
+        next = next + 1u64
+        let kind: TypeKind = pool.kind(cur)
+        if !enter(kind) { continue }
+        let parts: Vec<TypeId> = if kind is TypeKind.Schema { inner, .. } { [inner] } else { pool.parts(cur) }
+        for part in parts {
+            if seen.insert(part.raw) { out.push(part) }
+        }
+    }
+    out
+}
+
+/// Collects the regions of everything that a value of type `ty` can hold.
 pub fn collect_ty_regions(mut pool: TypePool, ty: TypeId) -> RegionSetId {
-    let seen: std.Set<u32> = std.Set.new()
-    collect_ty_regions_rec(mut pool, ty, mut seen)
-}
-
-fn collect_ty_regions_range(
-    mut pool: TypePool,
-    r: TyRange,
-    mut seen: std.Set<u32>,
-) -> RegionSetId {
     let acc = RegionSetId { raw: 0u32 }
-    let i: u32 = 0u32
-    while i < r.len {
-        let sub = collect_ty_regions_rec(mut pool, pool.id_at(r, i), mut seen)
-        acc = pool.union_regions(acc, sub)
-        i = i + 1u32
-    }
+    for t in held_types(pool, ty, { _ => true }) { acc = pool.union_regions(acc, own_regions(mut pool, t)) }
     acc
 }
 
-fn collect_ty_regions_rec(
-    mut pool: TypePool,
-    ty: TypeId,
-    mut seen: std.Set<u32>,
-) -> RegionSetId {
-    if seen.contains(ty.raw) {
-        return RegionSetId { raw: 0u32 }
-    }
-    seen.insert(ty.raw)
-    match pool.kind(ty) {
-        TypeKind.ArrayBuilder { elem, reg } => {
-            let self_r = region_set_from_single(mut pool, reg)
-            let nom = pool.get_nominal_regions(ty)
-            let acc = pool.union_regions(self_r, nom)
-            let er = collect_ty_regions_rec(mut pool, elem, mut seen)
-            pool.union_regions(acc, er)
-        }
-        TypeKind.Scope { reg } => {
-            let self_r = region_set_from_single(mut pool, reg)
-            let nom = pool.get_nominal_regions(ty)
-            pool.union_regions(self_r, nom)
-        }
-        TypeKind.Task { elem, reg } => {
-            let self_r = region_set_from_single(mut pool, reg)
-            let nom = pool.get_nominal_regions(ty)
-            let acc = pool.union_regions(self_r, nom)
-            let er = collect_ty_regions_rec(mut pool, elem, mut seen)
-            pool.union_regions(acc, er)
-        }
-        TypeKind.Ref { elem } => {
-            let er = collect_ty_regions_rec(mut pool, elem, mut seen)
-            let nom = pool.get_nominal_regions(ty)
-            pool.union_regions(nom, er)
-        },
-        TypeKind.View { msg, .. } => collect_ty_regions_rec(mut pool, msg, mut seen),
-        TypeKind.Array { elem } => collect_ty_regions_rec(mut pool, elem, mut seen),
-        TypeKind.Tuple { elems } => collect_ty_regions_range(mut pool, elems, mut seen),
-        TypeKind.Record { fields } => {
-            let acc = RegionSetId { raw: 0u32 }
-            let i: u32 = 0u32
-            while i < fields.len {
-                let fr = collect_ty_regions_rec(mut pool, pool.field_at(fields, i).ty, mut seen)
-                acc = pool.union_regions(acc, fr)
-                i = i + 1u32
-            }
-            acc
-        }
-        TypeKind.Fn { params, ret, regions, .. } => {
-            let acc = regions
-            let pr = collect_ty_regions_range(mut pool, params, mut seen)
-            acc = pool.union_regions(acc, pr)
-            let rr = collect_ty_regions_rec(mut pool, ret, mut seen)
-            pool.union_regions(acc, rr)
-        }
-        TypeKind.Struct { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_ty_regions_range(mut pool, args, mut seen)
-            pool.union_regions(nom, ar)
-        }
-        TypeKind.Adt { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_ty_regions_range(mut pool, args, mut seen)
-            pool.union_regions(nom, ar)
-        }
-        TypeKind.Opaque { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_ty_regions_range(mut pool, args, mut seen)
-            pool.union_regions(nom, ar)
-        }
-        TypeKind.Error { .. } => pool.get_nominal_regions(ty),
-        TypeKind.ErrorSet { errs } => collect_ty_regions_range(mut pool, errs, mut seen),
-        TypeKind.Secret { inner } => collect_ty_regions_rec(mut pool, inner, mut seen),
-        TypeKind.Schema { inner, .. } => collect_ty_regions_rec(mut pool, inner, mut seen),
-        _ => RegionSetId { raw: 0u32 },
-    }
-}
-
-/// Collects ONLY `nominal_regions` recursively (for `match`/`let` destructuring without tainting unrelated sibling `Fn`s).
+/// Collects the regions that the payloads of nominal types and references captured. A pattern that takes
+/// a value apart uses these, so that a function in one field does not affect the other fields.
 pub fn collect_nominal_captured_regions(mut pool: TypePool, ty: TypeId) -> RegionSetId {
-    let seen: std.Set<u32> = std.Set.new()
-    collect_nom_rec(mut pool, ty, mut seen)
-}
-
-fn collect_nom_range(mut pool: TypePool, r: TyRange, mut seen: std.Set<u32>) -> RegionSetId {
     let acc = RegionSetId { raw: 0u32 }
-    let i: u32 = 0u32
-    while i < r.len {
-        let sub = collect_nom_rec(mut pool, pool.id_at(r, i), mut seen)
-        acc = pool.union_regions(acc, sub)
-        i = i + 1u32
+    for t in held_types(pool, ty, { kind => !(kind is TypeKind.Fn { .. } | TypeKind.ErrorSet { .. }) }) {
+        acc = pool.union_regions(acc, pool.get_nominal_regions(t))
     }
     acc
 }
 
-fn collect_nom_rec(mut pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> RegionSetId {
-    if seen.contains(ty.raw) {
-        return RegionSetId { raw: 0u32 }
-    }
-    seen.insert(ty.raw)
-    match pool.kind(ty) {
-        TypeKind.Struct { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_nom_range(mut pool, args, mut seen)
-            pool.union_regions(nom, ar)
-        }
-        TypeKind.Adt { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_nom_range(mut pool, args, mut seen)
-            pool.union_regions(nom, ar)
-        }
-        TypeKind.Opaque { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_nom_range(mut pool, args, mut seen)
-            pool.union_regions(nom, ar)
-        }
-        TypeKind.Error { .. } => pool.get_nominal_regions(ty),
-        TypeKind.Array { elem } => collect_nom_rec(mut pool, elem, mut seen),
-        TypeKind.ArrayBuilder { elem, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let er = collect_nom_rec(mut pool, elem, mut seen)
-            pool.union_regions(nom, er)
-        }
-        TypeKind.Scope { .. } => pool.get_nominal_regions(ty),
-        TypeKind.Task { elem, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let er = collect_nom_rec(mut pool, elem, mut seen)
-            pool.union_regions(nom, er)
-        }
-        TypeKind.Ref { elem } => {
-            let er = collect_nom_rec(mut pool, elem, mut seen)
-            let nom = pool.get_nominal_regions(ty)
-            pool.union_regions(nom, er)
-        },
-        TypeKind.View { msg, .. } => collect_nom_rec(mut pool, msg, mut seen),
-        TypeKind.Tuple { elems } => collect_nom_range(mut pool, elems, mut seen),
-        TypeKind.Record { fields } => {
-            let acc = RegionSetId { raw: 0u32 }
-            let i: u32 = 0u32
-            while i < fields.len {
-                let fr = collect_nom_rec(mut pool, pool.field_at(fields, i).ty, mut seen)
-                acc = pool.union_regions(acc, fr)
-                i = i + 1u32
-            }
-            acc
-        }
-        TypeKind.Secret { inner } => collect_nom_rec(mut pool, inner, mut seen),
-        TypeKind.Schema { inner, .. } => collect_nom_rec(mut pool, inner, mut seen),
-        _ => RegionSetId { raw: 0u32 },
-    }
-}
-
-/// Collects regions of sink values (`ArrayBuilder.reg` and `Fn.regions`) inside `ty` (DAG-memoized).
-pub fn collect_sink_regions(mut pool: TypePool, ty: TypeId) -> RegionSetId {
-    let seen: std.Set<u32> = std.Set.new()
-    collect_sink_rec(mut pool, ty, mut seen)
-}
-
-fn collect_sink_range(mut pool: TypePool, r: TyRange, mut seen: std.Set<u32>) -> RegionSetId {
-    let acc = RegionSetId { raw: 0u32 }
-    let i: u32 = 0u32
-    while i < r.len {
-        let sub = collect_sink_rec(mut pool, pool.id_at(r, i), mut seen)
-        acc = pool.union_regions(acc, sub)
-        i = i + 1u32
-    }
-    acc
-}
-
-fn collect_sink_rec(mut pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> RegionSetId {
-    if seen.contains(ty.raw) {
-        return RegionSetId { raw: 0u32 }
-    }
-    seen.insert(ty.raw)
-    match pool.kind(ty) {
-        TypeKind.ArrayBuilder { elem, reg } => {
-            let sr = region_set_from_single(mut pool, reg)
-            let nom = pool.get_nominal_regions(ty)
-            let acc = pool.union_regions(sr, nom)
-            let er = collect_sink_rec(mut pool, elem, mut seen)
-            pool.union_regions(acc, er)
-        }
-        TypeKind.Scope { reg } => {
-            let sr = region_set_from_single(mut pool, reg)
-            let nom = pool.get_nominal_regions(ty)
-            pool.union_regions(sr, nom)
-        }
-        TypeKind.Task { elem, reg } => {
-            let sr = region_set_from_single(mut pool, reg)
-            let nom = pool.get_nominal_regions(ty)
-            let acc = pool.union_regions(sr, nom)
-            let er = collect_sink_rec(mut pool, elem, mut seen)
-            pool.union_regions(acc, er)
-        }
-        TypeKind.View { msg, .. } => collect_sink_rec(mut pool, msg, mut seen),
-        TypeKind.Ref { elem } => {
-            let er = collect_sink_rec(mut pool, elem, mut seen)
-            let nom = pool.get_nominal_regions(ty)
-            pool.union_regions(nom, er)
-        },
-        TypeKind.Fn { regions, params, ret, .. } => {
-            let acc = regions
-            let pr = collect_sink_range(mut pool, params, mut seen)
-            acc = pool.union_regions(acc, pr)
-            let rr = collect_sink_rec(mut pool, ret, mut seen)
-            pool.union_regions(acc, rr)
-        }
-        TypeKind.Struct { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_sink_range(mut pool, args, mut seen)
-            pool.union_regions(nom, ar)
-        }
-        TypeKind.Adt { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_sink_range(mut pool, args, mut seen)
-            pool.union_regions(nom, ar)
-        }
-        TypeKind.Opaque { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_sink_range(mut pool, args, mut seen)
-            pool.union_regions(nom, ar)
-        }
-        TypeKind.Array { elem } => collect_sink_rec(mut pool, elem, mut seen),
-        TypeKind.Tuple { elems } => collect_sink_range(mut pool, elems, mut seen),
-        TypeKind.Record { fields } => {
-            let acc = RegionSetId { raw: 0u32 }
-            let i: u32 = 0u32
-            while i < fields.len {
-                let fr = collect_sink_rec(mut pool, pool.field_at(fields, i).ty, mut seen)
-                acc = pool.union_regions(acc, fr)
-                i = i + 1u32
-            }
-            acc
-        }
-        TypeKind.Secret { inner } => collect_sink_rec(mut pool, inner, mut seen),
-        TypeKind.Schema { inner, .. } => collect_sink_rec(mut pool, inner, mut seen),
-        _ => RegionSetId { raw: 0u32 },
-    }
-}
-
-/// True iff `ty` contains any `ArrayBuilder`, `Fn.regions`, or `nominal_regions` (DAG-memoized).
-pub fn contains_any_array_builder(pool: TypePool, ty: TypeId) -> bool {
-    let seen: std.Set<u32> = std.Set.new()
-    contains_builder_rec(pool, ty, mut seen)
-}
-
-fn contains_builder_range(pool: TypePool, r: TyRange, mut seen: std.Set<u32>) -> bool {
-    let i: u32 = 0u32
-    while i < r.len {
-        if contains_builder_rec(pool, pool.id_at(r, i), mut seen) {
-            return true
-        }
-        i = i + 1u32
-    }
-    false
-}
-
-fn contains_builder_rec(pool: TypePool, ty: TypeId, mut seen: std.Set<u32>) -> bool {
-    if seen.contains(ty.raw) {
-        return false
-    }
-    seen.insert(ty.raw)
-    match pool.kind(ty) {
-        TypeKind.ArrayBuilder { .. } => true,
-        TypeKind.Scope { .. } => true,
-        TypeKind.Task { .. } => true,
-        TypeKind.Ref { elem } => contains_builder_rec(pool, elem, mut seen),
-        TypeKind.Fn { regions, params, ret, .. } => {
-            regions.raw != 0u32
-                || contains_builder_range(pool, params, mut seen)
-                || contains_builder_rec(pool, ret, mut seen)
-        }
-        TypeKind.Struct { args, .. } => {
-            pool.get_nominal_regions(ty).raw != 0u32 || contains_builder_range(pool, args, mut seen)
-        }
-        TypeKind.Adt { args, .. } => {
-            pool.get_nominal_regions(ty).raw != 0u32 || contains_builder_range(pool, args, mut seen)
-        }
-        TypeKind.Opaque { args, .. } => {
-            pool.get_nominal_regions(ty).raw != 0u32 || contains_builder_range(pool, args, mut seen)
-        }
-        TypeKind.Error { .. } => pool.get_nominal_regions(ty).raw != 0u32,
-        TypeKind.Array { elem } => contains_builder_rec(pool, elem, mut seen),
-        TypeKind.Tuple { elems } => contains_builder_range(pool, elems, mut seen),
-        TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                if contains_builder_rec(pool, pool.field_at(fields, i).ty, mut seen) {
-                    return true
-                }
-                i = i + 1u32
-            }
-            false
-        }
-        TypeKind.Secret { inner } => contains_builder_rec(pool, inner, mut seen),
-        TypeKind.Schema { inner, .. } => contains_builder_rec(pool, inner, mut seen),
-        _ => false,
-    }
-}
-
-/// Propagates captured region set `rs` onto `Fn` / nominal types inside `ty` (DAG-memoized).
-pub fn propagate_regions_into_ty(mut pool: TypePool, ty: TypeId, rs: RegionSetId) -> TypeId {
-    if rs.raw == 0u32 {
-        return ty
-    }
-    let memo: std.Map<u32, u32> = std.Map.new()
-    prop_regions_rec(mut pool, ty, rs, mut memo)
-}
-
-fn clone_range_ids(pool: TypePool, r: TyRange) -> Vec<TypeId> {
-    let out: Vec<TypeId> = Vec.with_capacity(r.len.to_u64())
-    let i: u32 = 0u32
-    while i < r.len {
-        out.push(pool.id_at(r, i))
-        i = i + 1u32
-    }
-    out
-}
-
-fn clone_range_u32(pool: TypePool, r: TyRange) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity(r.len.to_u64())
-    let i: u32 = 0u32
-    while i < r.len {
-        out.push(pool.u32_at(r, i))
-        i = i + 1u32
-    }
-    out
-}
-
-fn prop_regions_rec(
+/// Collects the regions of the places in `ty` that another argument could be stored in.
+/// A reference is one only when its element can hold a value with a region.
+pub fn collect_sink_regions_env(
     mut pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+) -> RegionSetId {
+    let acc = RegionSetId { raw: 0u32 }
+    for t in held_types(pool, ty, { kind => !(kind is TypeKind.ErrorSet { .. }) }) {
+        let is_sink: bool = match pool.kind(t) {
+            TypeKind.Ref { elem } => ty_can_carry_region_payload(pool, payloads, elem),
+            TypeKind.Error { .. } => false,
+            _ => true,
+        }
+        if is_sink { acc = pool.union_regions(acc, own_regions(mut pool, t)) }
+    }
+    acc
+}
+
+/// Rejects an argument from an inner region next to an argument that could store it in an outer region.
+pub fn assert_no_inner_outer_region_args_env(
+    mut pool: TypePool,
+    payloads: NominalPayloadTable,
+    arg_tys: [TypeId],
+) -> Option<str> {
+    if arg_tys.len() < 2u64 { return Option.None }
+    let sinks: Vec<RegionSetId> = Vec.with_capacity(arg_tys.len())
+    for ty in arg_tys { sinks.push(collect_sink_regions_env(mut pool, payloads, ty)) }
+    for j in 0..arg_tys.len() {
+        let others = RegionSetId { raw: 0u32 }
+        for k in 0..sinks.len() {
+            if k != j { others = pool.union_regions(others, sinks[k]) }
+        }
+        if others.raw != 0u32 && region_set_has_inner_than(pool, collect_ty_regions(mut pool, arg_tys[j]), others) {
+            return Option.Some("Inner-region value cannot be passed alongside an outer-region sink")
+        }
+    }
+    Option.None
+}
+
+// --- Attaching regions to a type ---
+
+/// Makes a separate copy of `ty` with nominal regions `rs`. The original can be in use for another value.
+fn copy_with_regions(mut pool: TypePool, ty: TypeId, rs: RegionSetId) -> TypeId {
+    let copy: TypeId = pool.push_kind(pool.kind(ty))
+    pool.set_nominal_regions(copy, rs)
+    copy
+}
+
+/// Makes a copy of the builder, scope or task `ty` in region `reg`.
+fn copy_in_region(mut pool: TypePool, ty: TypeId, reg: u32, rs: RegionSetId) -> TypeId {
+    let copy: TypeId = pool.push_kind(match pool.kind(ty) {
+        TypeKind.ArrayBuilder { elem, .. } => TypeKind.ArrayBuilder { elem, reg },
+        TypeKind.Task { elem, .. } => TypeKind.Task { elem, reg },
+        TypeKind.Scope { .. } => TypeKind.Scope { reg },
+        kind => kind,
+    })
+    pool.set_nominal_regions(copy, rs)
+    copy
+}
+
+/// Regions to attach to the values inside a type.
+struct RegionSpread {
+    regions: RegionSetId,
+    // When present, a nominal type or reference that cannot hold a value with a region stays as it is.
+    payloads: Option<view NominalPayloadTable>,
+}
+
+/// Attaches the captured regions `rs` to the functions, nominal types and builders in `ty`.
+pub fn propagate_regions_into_ty(mut pool: TypePool, ty: TypeId, rs: RegionSetId) -> TypeId {
+    if rs.raw == 0u32 { return ty }
+    let memo: std.Map<u32, u32> = std.Map.new()
+    spread_regions(mut pool, RegionSpread { regions: rs, payloads: Option.None }, ty, mut memo)
+}
+
+/// Like `propagate_regions_into_ty`, but only for types that can hold a value with a region, references included.
+pub fn propagate_regions_into_ty_env(
+    mut pool: TypePool,
+    payloads: NominalPayloadTable,
     ty: TypeId,
     rs: RegionSetId,
-    mut memo: std.Map<u32, u32>,
 ) -> TypeId {
-    match memo.get_view(ty.raw) {
-        .Some(v) => return TypeId { raw: v },
-        .None => {}
-    }
-    let res: TypeId = match pool.kind(ty) {
-        TypeKind.Fn { params, ret, fails, uses, regions } => {
-            let merged = pool.union_regions(regions, rs)
-            let ps = clone_range_ids(pool, params)
-            let fs = clone_range_ids(pool, fails)
-            let us = clone_range_u32(pool, uses)
-            let nr = prop_regions_rec(mut pool, ret, rs, mut memo)
-            if merged.raw == regions.raw && nr.raw == ret.raw {
-                ty
-            } else {
-                pool.mk_fn(ps.view_of(), nr, fs.view_of(), us.view_of(), merged)
-            }
-        }
-        TypeKind.Struct { def, args } => {
-            let old_r = pool.get_nominal_regions(ty)
-            let merged = pool.union_regions(old_r, rs)
-            let ar = clone_range_ids(pool, args)
-            let cloned = pool.mk_struct(def, ar.view_of())
-            pool.set_nominal_regions(cloned, merged)
-            cloned
-        }
-        TypeKind.Adt { def, args, is_open } => {
-            let old_r = pool.get_nominal_regions(ty)
-            let merged = pool.union_regions(old_r, rs)
-            let ar = clone_range_ids(pool, args)
-            let cloned = pool.mk_adt(def, ar.view_of(), is_open)
-            pool.set_nominal_regions(cloned, merged)
-            cloned
-        }
-        TypeKind.Opaque { def, args } => {
-            let old_r = pool.get_nominal_regions(ty)
-            let merged = pool.union_regions(old_r, rs)
-            let ar = clone_range_ids(pool, args)
-            let cloned = pool.mk_opaque(def, ar.view_of())
-            pool.set_nominal_regions(cloned, merged)
-            cloned
-        }
-        TypeKind.Error { def } => {
-            let old_r = pool.get_nominal_regions(ty)
-            let merged = pool.union_regions(old_r, rs)
-            let cloned = pool.mk_error(def)
-            pool.set_nominal_regions(cloned, merged)
-            cloned
-        }
-        TypeKind.ArrayBuilder { elem, reg } => {
-            let nr: u32 = if reg == IMPLICIT_PARAM_REGION {
-                match region_set_max(pool, rs) {
-                    .Some(m) => m,
-                    .None => reg,
-                }
-            } else {
-                reg
-            }
-            let old_r = pool.get_nominal_regions(ty)
-            let r_self = region_set_from_single(mut pool, nr)
-            let base = pool.union_regions(old_r, r_self)
-            let merged = pool.union_regions(base, rs)
-            let ne = prop_regions_rec(mut pool, elem, rs, mut memo)
-            if nr == reg && merged.raw == base.raw && ne.raw == elem.raw {
-                ty
-            } else {
-                let cloned = pool.mk_array_builder(ne, nr)
-                pool.set_nominal_regions(cloned, merged)
-                cloned
-            }
-        }
-        TypeKind.Scope { reg } => {
-            let nr: u32 = if reg == IMPLICIT_PARAM_REGION {
-                match region_set_max(pool, rs) {
-                    .Some(m) => m,
-                    .None => reg,
-                }
-            } else {
-                reg
-            }
-            let old_r = pool.get_nominal_regions(ty)
-            let r_self = region_set_from_single(mut pool, nr)
-            let base = pool.union_regions(old_r, r_self)
-            let merged = pool.union_regions(base, rs)
-            if nr == reg && merged.raw == base.raw {
-                ty
-            } else {
-                let cloned = pool.mk_scope(nr)
-                pool.set_nominal_regions(cloned, merged)
-                cloned
-            }
-        }
-        TypeKind.Task { elem, reg } => {
-            let nr: u32 = if reg == IMPLICIT_PARAM_REGION {
-                match region_set_max(pool, rs) {
-                    .Some(m) => m,
-                    .None => reg,
-                }
-            } else {
-                reg
-            }
-            let old_r = pool.get_nominal_regions(ty)
-            let r_self = region_set_from_single(mut pool, nr)
-            let base = pool.union_regions(old_r, r_self)
-            let merged = pool.union_regions(base, rs)
-            let ne = prop_regions_rec(mut pool, elem, rs, mut memo)
-            if nr == reg && merged.raw == base.raw && ne.raw == elem.raw {
-                ty
-            } else {
-                let cloned = pool.mk_task(ne, nr)
-                pool.set_nominal_regions(cloned, merged)
-                cloned
-            }
-        }
-        TypeKind.Array { elem } => {
-            let ne = prop_regions_rec(mut pool, elem, rs, mut memo)
-            if ne.raw == elem.raw { ty } else { pool.mk_array(ne) }
-        }
-        TypeKind.View { msg, content_mask } => {
-            let nm = prop_regions_rec(mut pool, msg, rs, mut memo)
-            if nm.raw == msg.raw { ty } else { pool.mk_view(nm, content_mask) }
-        }
-        TypeKind.Ref { elem } => {
-            let ne = prop_regions_rec(mut pool, elem, rs, mut memo)
-            if ne.raw == elem.raw {
-                ty
-            } else {
-                let res_r = pool.mk_ref(ne)
-                let nom_r = pool.get_nominal_regions(ty)
-                if nom_r.raw != 0u32 { pool.set_nominal_regions(res_r, nom_r) }
-                res_r
-            }
-        }
-        TypeKind.Tuple { elems } => {
-            let changed: bool = false
-            let out: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
-            let i: u32 = 0u32
-            while i < elems.len {
-                let e = pool.id_at(elems, i)
-                let ne = prop_regions_rec(mut pool, e, rs, mut memo)
-                if ne.raw != e.raw { changed = true }
-                out.push(ne)
-                i = i + 1u32
-            }
-            if !changed { ty } else { pool.mk_tuple(out.view_of()) }
-        }
-        TypeKind.Record { fields } => {
-            let changed: bool = false
-            let out: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
-            let i: u32 = 0u32
-            while i < fields.len {
-                let f = pool.field_at(fields, i)
-                let nt = prop_regions_rec(mut pool, f.ty, rs, mut memo)
-                if nt.raw != f.ty.raw { changed = true }
-                out.push(FieldEntry { name: f.name, ty: nt })
-                i = i + 1u32
-            }
-            if !changed { ty } else { pool.mk_record(out.view_of()) }
-        }
-        TypeKind.Secret { inner } => {
-            let ni = prop_regions_rec(mut pool, inner, rs, mut memo)
-            if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
-        }
-        TypeKind.ErrorSet { errs } => {
-            let changed: bool = false
-            let out: Vec<TypeId> = Vec.with_capacity(errs.len.to_u64())
-            let i: u32 = 0u32
-            while i < errs.len {
-                let e = pool.id_at(errs, i)
-                let ne = prop_regions_rec(mut pool, e, rs, mut memo)
-                if ne.raw != e.raw { changed = true }
-                out.push(ne)
-                i = i + 1u32
-            }
-            if !changed { ty } else { pool.mk_error_set(out.view_of()) }
-        }
-        _ => ty,
-    }
-    memo.insert(ty.raw, res.raw)
-    res
+    if rs.raw == 0u32 { return ty }
+    let memo: std.Map<u32, u32> = std.Map.new()
+    spread_regions(mut pool, RegionSpread { regions: rs, payloads: Option.Some(payloads) }, ty, mut memo)
 }
 
-/// Structurally copies captured regions from `actual` onto `expected` (DAG-memoized).
-/// Enforces `#214`: when `expected.raw == actual.raw`, returns early ONLY if `expected` has no regions!
+fn spread_regions(mut pool: TypePool, s: RegionSpread, ty: TypeId, mut memo: std.Map<u32, u32>) -> TypeId {
+    if memo.get_view(ty.raw) is Option.Some(raw) { return TypeId { raw } }
+    let out: TypeId = spread_regions_node(mut pool, s, ty, mut memo)
+    memo.insert(ty.raw, out.raw)
+    out
+}
+
+fn spread_regions_node(mut pool: TypePool, s: RegionSpread, ty: TypeId, mut memo: std.Map<u32, u32>) -> TypeId {
+    let kind: TypeKind = pool.kind(ty)
+    let nominal: RegionSetId = pool.get_nominal_regions(ty)
+    match kind {
+        TypeKind.Schema { .. } => return ty,
+        TypeKind.Fn { ret, regions, .. } => {
+            let result: TypeId = spread_regions(mut pool, s, ret, mut memo)
+            return pool.with_result(ty, result, pool.union_regions(regions, s.regions))
+        },
+        TypeKind.Error { .. } => return copy_with_regions(mut pool, ty, pool.union_regions(nominal, s.regions)),
+        TypeKind.Struct { .. } | TypeKind.Adt { .. } | TypeKind.Opaque { .. } => {
+            if s.payloads is Option.Some(payloads) && !ty_can_carry_region_payload(pool, payloads, ty) { return ty }
+            return copy_with_regions(mut pool, ty, pool.union_regions(nominal, s.regions))
+        },
+        _ => {},
+    }
+    let out: TypeId = ty
+    let parts: Vec<TypeId> = pool.parts(ty)
+    let is_changed: bool = false
+    for i in 0..parts.len() {
+        let part: TypeId = spread_regions(mut pool, s, parts[i], mut memo)
+        is_changed = is_changed || part != parts[i]
+        parts[i] = part
+    }
+    if is_changed { out = pool.with_parts(ty, parts) }
+    if region_of(kind) is Option.Some(old) {
+        let reg: u32 = if old == IMPLICIT_PARAM_REGION { region_set_max(pool, s.regions) ?? old } else { old }
+        let base: RegionSetId = pool.union_regions(nominal, region_set_from_single(mut pool, reg))
+        let merged: RegionSetId = pool.union_regions(base, s.regions)
+        if !is_changed && reg == old && merged == base { return ty }
+        return copy_in_region(mut pool, out, reg, merged)
+    }
+    if kind is TypeKind.Ref { elem } {
+        let holds_regions: bool = s.payloads is Option.Some(payloads) && ty_can_carry_region_payload(pool, payloads, elem)
+        let merged: RegionSetId = if holds_regions { pool.union_regions(nominal, s.regions) } else { nominal }
+        if is_changed || merged != nominal { return copy_with_regions(mut pool, out, merged) }
+    }
+    out
+}
+
+/// Copies the regions of `actual` onto the parts of `expected` that correspond to it.
 pub fn merge_regions_into_expected(mut pool: TypePool, expected: TypeId, actual: TypeId) -> TypeId {
     let memo: std.Map<u64, u32> = std.Map.new()
-    merge_reg_rec(mut pool, expected, actual, mut memo)
+    merge_regions(mut pool, expected, actual, mut memo)
 }
 
-fn merge_reg_rec(
-    mut pool: TypePool,
-    expected: TypeId,
-    actual: TypeId,
-    mut memo: std.Map<u64, u32>,
+fn merge_regions(mut pool: TypePool, expected: TypeId, actual: TypeId, mut memo: std.Map<u64, u32>) -> TypeId {
+    let key: u64 = pair_key(expected, actual)
+    if memo.get_view(key) is Option.Some(raw) { return TypeId { raw } }
+    let captured: RegionSetId = collect_ty_regions(mut pool, actual)
+    let out: TypeId = if captured.raw == 0u32 { expected } else { merge_regions_node(mut pool, expected, actual, captured, mut memo) }
+    memo.insert(key, out.raw)
+    out
+}
+
+fn merge_regions_node(
+    mut pool: TypePool, expected: TypeId, actual: TypeId, captured: RegionSetId, mut memo: std.Map<u64, u32>,
 ) -> TypeId {
-    if expected.raw == actual.raw {
-        let own = collect_ty_regions(mut pool, expected)
-        if own.raw == 0u32 {
-            return expected
-        }
+    let (ke, ka) = (pool.kind(expected), pool.kind(actual))
+    let nominal: RegionSetId = pool.get_nominal_regions(expected)
+    match (ke, ka) {
+        (TypeKind.Fn { ret, regions: x, .. }, TypeKind.Fn { ret: other, regions: y, .. }) => {
+            let result: TypeId = merge_regions(mut pool, ret, other, mut memo)
+            return pool.with_result(expected, result, pool.union_regions(x, y))
+        },
+        (TypeKind.Struct { def: x, .. }, TypeKind.Struct { def: y, .. })
+        | (TypeKind.Adt { def: x, .. }, TypeKind.Adt { def: y, .. })
+        | (TypeKind.Opaque { def: x, .. }, TypeKind.Opaque { def: y, .. })
+        | (TypeKind.Error { def: x }, TypeKind.Error { def: y }) if x != y => return expected,
+        (TypeKind.Tuple { elems: x }, TypeKind.Tuple { elems: y }) if x.len != y.len => return expected,
+        (TypeKind.Record { fields: x }, TypeKind.Record { fields: y }) if !same_field_names(pool, x, y) => return expected,
+        (TypeKind.Schema { .. }, _) => return expected,
+        _ if type_tag(ke) != type_tag(ka) => return match ke {
+            TypeKind.Ref { .. } | TypeKind.Struct { .. } | TypeKind.Adt { .. } | TypeKind.Opaque { .. } | TypeKind.Error { .. } => {
+                copy_with_regions(mut pool, expected, pool.union_regions(nominal, captured))
+            },
+            _ => propagate_regions_into_ty(mut pool, expected, captured),
+        },
+        _ => {},
     }
-    let pk: u64 = (expected.raw.to_u64() << 32u64) | actual.raw.to_u64()
-    match memo.get_view(pk) {
-        .Some(v) => return TypeId { raw: v },
-        .None => {}
+    let parts: Vec<TypeId> = pool.parts(expected)
+    let others: Vec<TypeId> = pool.parts(actual)
+    let is_changed: bool = false
+    for i in 0..std.num.min(parts.len(), others.len()) {
+        let part: TypeId = merge_regions(mut pool, parts[i], others[i], mut memo)
+        is_changed = is_changed || part != parts[i]
+        parts[i] = part
     }
-    let act_all = collect_ty_regions(mut pool, actual)
-    if act_all.raw == 0u32 {
-        memo.insert(pk, expected.raw)
-        return expected
+    let out: TypeId = if is_changed { pool.with_parts(expected, parts) } else { expected }
+    let other_nominal: RegionSetId = pool.get_nominal_regions(actual)
+    let merged: RegionSetId = pool.union_regions(nominal, other_nominal)
+    if region_of(ke) is Option.Some(x) && region_of(ka) is Option.Some(y) {
+        if x == y && !is_changed && merged.raw == 0u32 { return expected }
+        merged = pool.union_regions(merged, pool.intern_region_set([x, y]))
+        if x <= y && !is_changed && merged == nominal { return expected }
+        return copy_in_region(mut pool, out, std.num.min(x, y), merged)
     }
-    let ke = pool.kind(expected)
-    let ka = pool.kind(actual)
-    let res: TypeId = match ke {
-        TypeKind.Fn { params, ret, fails, uses, regions } => {
-            match ka {
-                TypeKind.Fn { ret: act_ret, regions: act_reg, .. } => {
-                    let merged = pool.union_regions(regions, act_reg)
-                    let new_ret = merge_reg_rec(mut pool, ret, act_ret, mut memo)
-                    if merged.raw == regions.raw && new_ret.raw == ret.raw {
-                        expected
-                    } else {
-                        let ps = clone_range_ids(pool, params)
-                        let fs = clone_range_ids(pool, fails)
-                        let us = clone_range_u32(pool, uses)
-                        pool.mk_fn(ps.view_of(), new_ret, fs.view_of(), us.view_of(), merged)
-                    }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        TypeKind.Tuple { elems } => {
-            match ka {
-                TypeKind.Tuple { elems: act_elems } => {
-                    if elems.len != act_elems.len {
-                        expected
-                    } else {
-                        let changed: bool = false
-                        let out: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
-                        let i: u32 = 0u32
-                        while i < elems.len {
-                            let e = pool.id_at(elems, i)
-                            let ae = pool.id_at(act_elems, i)
-                            let ne = merge_reg_rec(mut pool, e, ae, mut memo)
-                            if ne.raw != e.raw { changed = true }
-                            out.push(ne)
-                            i = i + 1u32
-                        }
-                        if !changed { expected } else { pool.mk_tuple(out.view_of()) }
-                    }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        TypeKind.Array { elem } => {
-            match ka {
-                TypeKind.Array { elem: act_elem } => {
-                    let ne = merge_reg_rec(mut pool, elem, act_elem, mut memo)
-                    if ne.raw == elem.raw { expected } else { pool.mk_array(ne) }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        TypeKind.Ref { elem } => {
-            match ka {
-                TypeKind.Ref { elem: act_elem } => {
-                    let exp_nom = pool.get_nominal_regions(expected)
-                    let act_nom = pool.get_nominal_regions(actual)
-                    let merged_nom = pool.union_regions(exp_nom, act_nom)
-                    let ne = merge_reg_rec(mut pool, elem, act_elem, mut memo)
-                    if ne.raw == elem.raw && merged_nom.raw == exp_nom.raw {
-                        expected
-                    } else {
-                        let res_r = pool.mk_ref(ne)
-                        if merged_nom.raw != 0u32 { pool.set_nominal_regions(res_r, merged_nom) }
-                        res_r
-                    }
-                }
-                _ => {
-                    let exp_nom = pool.get_nominal_regions(expected)
-                    let merged_nom = pool.union_regions(exp_nom, act_all)
-                    let res_r = pool.mk_ref(elem)
-                    if merged_nom.raw != 0u32 { pool.set_nominal_regions(res_r, merged_nom) }
-                    res_r
-                }
-            }
-        }
-        TypeKind.ArrayBuilder { elem, reg } => {
-            match ka {
-                TypeKind.ArrayBuilder { elem: act_elem, reg: act_reg } => {
-                    let ne = merge_reg_rec(mut pool, elem, act_elem, mut memo)
-                    let eff_reg = if reg <= act_reg { reg } else { act_reg }
-                    let exp_nom = pool.get_nominal_regions(expected)
-                    let act_nom = pool.get_nominal_regions(actual)
-                    if reg == act_reg && ne.raw == elem.raw && exp_nom.raw == 0u32 && act_nom.raw == 0u32 {
-                        expected
-                    } else {
-                        let r_exp = region_set_from_single(mut pool, reg)
-                        let r_act = region_set_from_single(mut pool, act_reg)
-                        let both_r = pool.union_regions(r_exp, r_act)
-                        let both_nom = pool.union_regions(exp_nom, act_nom)
-                        let merged_nom = pool.union_regions(both_nom, both_r)
-                        if ne.raw == elem.raw && eff_reg == reg && merged_nom.raw == exp_nom.raw {
-                            expected
-                        } else {
-                            let res_ab = pool.mk_array_builder(ne, eff_reg)
-                            pool.set_nominal_regions(res_ab, merged_nom)
-                            res_ab
-                        }
-                    }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        TypeKind.Scope { reg } => {
-            match ka {
-                TypeKind.Scope { reg: act_reg } => {
-                    let eff_reg = if reg <= act_reg { reg } else { act_reg }
-                    let exp_nom = pool.get_nominal_regions(expected)
-                    let act_nom = pool.get_nominal_regions(actual)
-                    if reg == act_reg && exp_nom.raw == 0u32 && act_nom.raw == 0u32 {
-                        expected
-                    } else {
-                        let r_exp = region_set_from_single(mut pool, reg)
-                        let r_act = region_set_from_single(mut pool, act_reg)
-                        let both_r = pool.union_regions(r_exp, r_act)
-                        let both_nom = pool.union_regions(exp_nom, act_nom)
-                        let merged_nom = pool.union_regions(both_nom, both_r)
-                        if eff_reg == reg && merged_nom.raw == exp_nom.raw {
-                            expected
-                        } else {
-                            let res_sc = pool.mk_scope(eff_reg)
-                            pool.set_nominal_regions(res_sc, merged_nom)
-                            res_sc
-                        }
-                    }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        TypeKind.Task { elem, reg } => {
-            match ka {
-                TypeKind.Task { elem: act_elem, reg: act_reg } => {
-                    let ne = merge_reg_rec(mut pool, elem, act_elem, mut memo)
-                    let eff_reg = if reg <= act_reg { reg } else { act_reg }
-                    let exp_nom = pool.get_nominal_regions(expected)
-                    let act_nom = pool.get_nominal_regions(actual)
-                    if reg == act_reg && ne.raw == elem.raw && exp_nom.raw == 0u32 && act_nom.raw == 0u32 {
-                        expected
-                    } else {
-                        let r_exp = region_set_from_single(mut pool, reg)
-                        let r_act = region_set_from_single(mut pool, act_reg)
-                        let both_r = pool.union_regions(r_exp, r_act)
-                        let both_nom = pool.union_regions(exp_nom, act_nom)
-                        let merged_nom = pool.union_regions(both_nom, both_r)
-                        if ne.raw == elem.raw && eff_reg == reg && merged_nom.raw == exp_nom.raw {
-                            expected
-                        } else {
-                            let res_tk = pool.mk_task(ne, eff_reg)
-                            pool.set_nominal_regions(res_tk, merged_nom)
-                            res_tk
-                        }
-                    }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        TypeKind.View { msg, content_mask } => {
-            match ka {
-                TypeKind.View { msg: act_msg, .. } => {
-                    let nm = merge_reg_rec(mut pool, msg, act_msg, mut memo)
-                    if nm.raw == msg.raw { expected } else { pool.mk_view(nm, content_mask) }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        TypeKind.Record { fields } => {
-            match ka {
-                TypeKind.Record { fields: act_fields } => {
-                    if fields.len != act_fields.len {
-                        expected
-                    } else {
-                        let changed: bool = false
-                        let out: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
-                        let i: u32 = 0u32
-                        while i < fields.len {
-                            let f = pool.field_at(fields, i)
-                            let af = pool.field_at(act_fields, i)
-                            let nf = if f.name.raw == af.name.raw {
-                                merge_reg_rec(mut pool, f.ty, af.ty, mut memo)
-                            } else {
-                                f.ty
-                            }
-                            if nf.raw != f.ty.raw { changed = true }
-                            out.push(FieldEntry { name: f.name, ty: nf })
-                            i = i + 1u32
-                        }
-                        if !changed { expected } else { pool.mk_record(out.view_of()) }
-                    }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        TypeKind.Struct { def, args } => {
-            match ka {
-                TypeKind.Struct { def: act_def, args: act_args } => {
-                    if def.raw != act_def.raw {
-                        expected
-                    } else {
-                        let exp_nom = pool.get_nominal_regions(expected)
-                        let act_nom = pool.get_nominal_regions(actual)
-                        let merged_nom = pool.union_regions(exp_nom, act_nom)
-                        let (changed, next_args) = merge_reg_ranges(mut pool, args, act_args, mut memo)
-                        if !changed && merged_nom.raw == exp_nom.raw {
-                            expected
-                        } else {
-                            let res_st = pool.mk_struct(def, next_args.view_of())
-                            if merged_nom.raw != 0u32 { pool.set_nominal_regions(res_st, merged_nom) }
-                            res_st
-                        }
-                    }
-                }
-                _ => {
-                    // E2: opaque unwrap (`OF -> WrapF`, etc.) clones `expected` into a fresh `TypeId`
-                    // with `act_all` attached — never mutate `expected` in-place.
-                    let exp_nom = pool.get_nominal_regions(expected)
-                    let merged_nom = pool.union_regions(exp_nom, act_all)
-                    let res_st = pool.mk_struct(def, clone_range_ids(pool, args).view_of())
-                    pool.set_nominal_regions(res_st, merged_nom)
-                    res_st
-                }
-            }
-        }
-        TypeKind.Adt { def, args, is_open } => {
-            match ka {
-                TypeKind.Adt { def: act_def, args: act_args, .. } => {
-                    if def.raw != act_def.raw {
-                        expected
-                    } else {
-                        let exp_nom = pool.get_nominal_regions(expected)
-                        let act_nom = pool.get_nominal_regions(actual)
-                        let merged_nom = pool.union_regions(exp_nom, act_nom)
-                        let (changed, next_args) = merge_reg_ranges(mut pool, args, act_args, mut memo)
-                        if !changed && merged_nom.raw == exp_nom.raw {
-                            expected
-                        } else {
-                            let res_adt = pool.mk_adt(def, next_args.view_of(), is_open)
-                            if merged_nom.raw != 0u32 { pool.set_nominal_regions(res_adt, merged_nom) }
-                            res_adt
-                        }
-                    }
-                }
-                _ => {
-                    let exp_nom = pool.get_nominal_regions(expected)
-                    let merged_nom = pool.union_regions(exp_nom, act_all)
-                    let res_adt = pool.mk_adt(def, clone_range_ids(pool, args).view_of(), is_open)
-                    pool.set_nominal_regions(res_adt, merged_nom)
-                    res_adt
-                }
-            }
-        }
-        TypeKind.Opaque { def, args } => {
-            match ka {
-                TypeKind.Opaque { def: act_def, args: act_args } => {
-                    if def.raw != act_def.raw {
-                        expected
-                    } else {
-                        let exp_nom = pool.get_nominal_regions(expected)
-                        let act_nom = pool.get_nominal_regions(actual)
-                        let merged_nom = pool.union_regions(exp_nom, act_nom)
-                        let (changed, next_args) = merge_reg_ranges(mut pool, args, act_args, mut memo)
-                        if !changed && merged_nom.raw == exp_nom.raw {
-                            expected
-                        } else {
-                            let res_op = pool.mk_opaque(def, next_args.view_of())
-                            if merged_nom.raw != 0u32 { pool.set_nominal_regions(res_op, merged_nom) }
-                            res_op
-                        }
-                    }
-                }
-                _ => {
-                    // E2: opaque wrap (`WrapF -> OF`, `OT = (WrapF, Int)`, `ORec = { w: WrapF }`).
-                    let exp_nom = pool.get_nominal_regions(expected)
-                    let merged_nom = pool.union_regions(exp_nom, act_all)
-                    let res_op = pool.mk_opaque(def, clone_range_ids(pool, args).view_of())
-                    pool.set_nominal_regions(res_op, merged_nom)
-                    res_op
-                }
-            }
-        }
-        TypeKind.Secret { inner } => {
-            match ka {
-                TypeKind.Secret { inner: act_inner } => {
-                    let ni = merge_reg_rec(mut pool, inner, act_inner, mut memo)
-                    if ni.raw == inner.raw { expected } else { pool.mk_secret(ni) }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        TypeKind.Error { def } => {
-            match ka {
-                TypeKind.Error { def: act_def } => {
-                    if def.raw != act_def.raw {
-                        expected
-                    } else {
-                        let exp_nom = pool.get_nominal_regions(expected)
-                        let act_nom = pool.get_nominal_regions(actual)
-                        let merged_nom = pool.union_regions(exp_nom, act_nom)
-                        if merged_nom.raw == exp_nom.raw {
-                            expected
-                        } else {
-                            let res_e = pool.mk_error(def)
-                            pool.set_nominal_regions(res_e, merged_nom)
-                            res_e
-                        }
-                    }
-                }
-                _ => {
-                    let exp_nom = pool.get_nominal_regions(expected)
-                    let merged_nom = pool.union_regions(exp_nom, act_all)
-                    let res_e = pool.mk_error(def)
-                    pool.set_nominal_regions(res_e, merged_nom)
-                    res_e
-                }
-            }
-        }
-        TypeKind.ErrorSet { errs } => {
-            match ka {
-                TypeKind.ErrorSet { errs: act_errs } => {
-                    let (changed, next_errs) = merge_reg_ranges(mut pool, errs, act_errs, mut memo)
-                    if !changed { expected } else { pool.mk_error_set(next_errs.view_of()) }
-                }
-                _ => propagate_regions_into_ty(mut pool, expected, act_all),
-            }
-        }
-        _ => propagate_regions_into_ty(mut pool, expected, act_all),
-    }
-    memo.insert(pk, res.raw)
-    res
+    if is_changed || merged != nominal { copy_with_regions(mut pool, out, merged) } else { expected }
 }
 
-fn merge_reg_ranges(
-    mut pool: TypePool,
-    exp: TyRange,
-    act: TyRange,
-    mut memo: std.Map<u64, u32>,
-) -> (bool, Vec<TypeId>) {
-    let changed: bool = false
-    let out: Vec<TypeId> = Vec.with_capacity(exp.len.to_u64())
-    let i: u32 = 0u32
-    while i < exp.len {
-        let e = pool.id_at(exp, i)
-        let ne = if i < act.len {
-            merge_reg_rec(mut pool, e, pool.id_at(act, i), mut memo)
-        } else {
-            e
-        }
-        if ne.raw != e.raw { changed = true }
-        out.push(ne)
-        i = i + 1u32
-    }
-    (changed, out)
-}
-
-/// Symmetrically joins region provenance from BOTH `a` and `b` into a branch result type (`#164`).
+/// Joins the regions of two branches into one result type.
 pub fn join_branch_regions(mut pool: TypePool, a: TypeId, b: TypeId) -> TypeId {
-    let j1 = merge_regions_into_expected(mut pool, a, b)
-    merge_regions_into_expected(mut pool, j1, a)
+    let joined: TypeId = merge_regions_into_expected(mut pool, a, b)
+    merge_regions_into_expected(mut pool, joined, a)
 }
 
-/// Payload-aware branch region join: with explicit `IMPLICIT_PARAM_REGION` provenance stamped
-/// on outer/param/factory/top-level `Ref`-carrying values, symmetric region union handles all
-/// cases cleanly without treating `nom == 0` (`Nothing`, `expected` annotations) as outer sinks.
 pub fn join_branch_regions_env(
     mut pool: TypePool,
     _payloads: NominalPayloadTable,
@@ -990,396 +287,52 @@ pub fn join_branch_regions_env(
     join_branch_regions(mut pool, a, b)
 }
 
-/// Payload-aware `propagate_regions_into_ty`: also merges `rs` into `Ref`'s `nominal_regions`
-/// when `ty_can_carry_region_payload(elem)` is true (for field projection, pattern destructuring,
-/// struct spread retained fields, and `Ref.get`).
-pub fn propagate_regions_into_ty_env(
-    mut pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    rs: RegionSetId,
-) -> TypeId {
-    if rs.raw == 0u32 {
-        return ty
-    }
-    let memo: std.Map<u32, u32> = std.Map.new()
-    prop_regions_env_rec(mut pool, payloads, ty, rs, mut memo)
-}
-
-fn prop_regions_env_rec(
-    mut pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    rs: RegionSetId,
-    mut memo: std.Map<u32, u32>,
-) -> TypeId {
-    match memo.get_view(ty.raw) {
-        .Some(v) => return TypeId { raw: v },
-        .None => {}
-    }
-    let res: TypeId = match pool.kind(ty) {
-        TypeKind.Fn { params, ret, fails, uses, regions } => {
-            let merged = pool.union_regions(regions, rs)
-            let ps = clone_range_ids(pool, params)
-            let fs = clone_range_ids(pool, fails)
-            let us = clone_range_u32(pool, uses)
-            let nr = prop_regions_env_rec(mut pool, payloads, ret, rs, mut memo)
-            if merged.raw == regions.raw && nr.raw == ret.raw {
-                ty
-            } else {
-                pool.mk_fn(ps.view_of(), nr, fs.view_of(), us.view_of(), merged)
-            }
-        }
-        TypeKind.Struct { def, args } => {
-            if !ty_can_carry_region_payload(pool, payloads, ty) {
-                ty
-            } else {
-                let old_r = pool.get_nominal_regions(ty)
-                let merged = pool.union_regions(old_r, rs)
-                let ar = clone_range_ids(pool, args)
-                let cloned = pool.mk_struct(def, ar.view_of())
-                pool.set_nominal_regions(cloned, merged)
-                cloned
-            }
-        }
-        TypeKind.Adt { def, args, is_open } => {
-            if !ty_can_carry_region_payload(pool, payloads, ty) {
-                ty
-            } else {
-                let old_r = pool.get_nominal_regions(ty)
-                let merged = pool.union_regions(old_r, rs)
-                let ar = clone_range_ids(pool, args)
-                let cloned = pool.mk_adt(def, ar.view_of(), is_open)
-                pool.set_nominal_regions(cloned, merged)
-                cloned
-            }
-        }
-        TypeKind.Opaque { def, args } => {
-            if !ty_can_carry_region_payload(pool, payloads, ty) {
-                ty
-            } else {
-                let old_r = pool.get_nominal_regions(ty)
-                let merged = pool.union_regions(old_r, rs)
-                let ar = clone_range_ids(pool, args)
-                let cloned = pool.mk_opaque(def, ar.view_of())
-                pool.set_nominal_regions(cloned, merged)
-                cloned
-            }
-        }
-        TypeKind.Error { def } => {
-            let old_r = pool.get_nominal_regions(ty)
-            let merged = pool.union_regions(old_r, rs)
-            let cloned = pool.mk_error(def)
-            pool.set_nominal_regions(cloned, merged)
-            cloned
-        }
-        TypeKind.Ref { elem } => {
-            let ne = prop_regions_env_rec(mut pool, payloads, elem, rs, mut memo)
-            let old_r = pool.get_nominal_regions(ty)
-            let merged = if ty_can_carry_region_payload(pool, payloads, elem) {
-                pool.union_regions(old_r, rs)
-            } else {
-                old_r
-            }
-            if ne.raw == elem.raw && merged.raw == old_r.raw {
-                ty
-            } else {
-                let res_r = pool.mk_ref(ne)
-                if merged.raw != 0u32 { pool.set_nominal_regions(res_r, merged) }
-                res_r
-            }
-        }
-        TypeKind.Array { elem } => {
-            let ne = prop_regions_env_rec(mut pool, payloads, elem, rs, mut memo)
-            if ne.raw == elem.raw { ty } else { pool.mk_array(ne) }
-        }
-        TypeKind.Tuple { elems } => {
-            let changed: bool = false
-            let out: Vec<TypeId> = Vec.with_capacity(elems.len.to_u64())
-            let i: u32 = 0u32
-            while i < elems.len {
-                let e = pool.id_at(elems, i)
-                let ne = prop_regions_env_rec(mut pool, payloads, e, rs, mut memo)
-                if ne.raw != e.raw { changed = true }
-                out.push(ne)
-                i = i + 1u32
-            }
-            if !changed { ty } else { pool.mk_tuple(out.view_of()) }
-        }
-        TypeKind.Record { fields } => {
-            let changed: bool = false
-            let out: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
-            let i: u32 = 0u32
-            while i < fields.len {
-                let f = pool.field_at(fields, i)
-                let nt = prop_regions_env_rec(mut pool, payloads, f.ty, rs, mut memo)
-                if nt.raw != f.ty.raw { changed = true }
-                out.push(FieldEntry { name: f.name, ty: nt })
-                i = i + 1u32
-            }
-            if !changed { ty } else { pool.mk_record(out.view_of()) }
-        }
-        TypeKind.ArrayBuilder { elem, reg } => {
-            let nr: u32 = if reg == IMPLICIT_PARAM_REGION {
-                match region_set_max(pool, rs) {
-                    .Some(m) => m,
-                    .None => reg,
-                }
-            } else {
-                reg
-            }
-            let old_r = pool.get_nominal_regions(ty)
-            let r_self = region_set_from_single(mut pool, nr)
-            let base = pool.union_regions(old_r, r_self)
-            let merged = pool.union_regions(base, rs)
-            let ne = prop_regions_env_rec(mut pool, payloads, elem, rs, mut memo)
-            if nr == reg && merged.raw == base.raw && ne.raw == elem.raw {
-                ty
-            } else {
-                let cloned = pool.mk_array_builder(ne, nr)
-                pool.set_nominal_regions(cloned, merged)
-                cloned
-            }
-        }
-        TypeKind.Task { elem, reg } => {
-            let nr: u32 = if reg == IMPLICIT_PARAM_REGION {
-                match region_set_max(pool, rs) {
-                    .Some(m) => m,
-                    .None => reg,
-                }
-            } else {
-                reg
-            }
-            let old_r = pool.get_nominal_regions(ty)
-            let r_self = region_set_from_single(mut pool, nr)
-            let base = pool.union_regions(old_r, r_self)
-            let merged = pool.union_regions(base, rs)
-            let ne = prop_regions_env_rec(mut pool, payloads, elem, rs, mut memo)
-            if nr == reg && merged.raw == base.raw && ne.raw == elem.raw {
-                ty
-            } else {
-                let cloned = pool.mk_task(ne, nr)
-                pool.set_nominal_regions(cloned, merged)
-                cloned
-            }
-        }
-        TypeKind.Secret { inner } => {
-            let ni = prop_regions_env_rec(mut pool, payloads, inner, rs, mut memo)
-            if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
-        }
-        TypeKind.View { msg, content_mask } => {
-            let nm = prop_regions_env_rec(mut pool, payloads, msg, rs, mut memo)
-            if nm.raw == msg.raw { ty } else { pool.mk_view(nm, content_mask) }
-        }
-        TypeKind.ErrorSet { errs } => {
-            let changed: bool = false
-            let out: Vec<TypeId> = Vec.with_capacity(errs.len.to_u64())
-            let i: u32 = 0u32
-            while i < errs.len {
-                let e = pool.id_at(errs, i)
-                let ne = prop_regions_env_rec(mut pool, payloads, e, rs, mut memo)
-                if ne.raw != e.raw { changed = true }
-                out.push(ne)
-                i = i + 1u32
-            }
-            if !changed { ty } else { pool.mk_error_set(out.view_of()) }
-        }
-        _ => prop_regions_rec(mut pool, ty, rs, mut memo),
-    }
-    memo.insert(ty.raw, res.raw)
-    res
-}
-
-/// Stamps `singleton(IMPLICIT_PARAM_REGION)` onto unannotated/outer/param/factory/top-level
-/// `Ref`-carrying types whose `nominal_regions` is empty (`0u32`). Never traverses `Fn.params`.
-/// Nullary ADT values and `expected` annotations are NOT passed through this function, eliminating
-/// `nom == 0` overloading cleanly.
+/// Marks the references in `ty` that no region is known for as belonging to `IMPLICIT_PARAM_REGION`,
+/// because they come from outside the function. Function parameters are not marked.
 pub fn stamp_implicit_outer_sinks(
     mut pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
 ) -> TypeId {
-    if ty.raw == NO_TYPE {
-        return ty
-    }
     let memo: std.Map<u32, u32> = std.Map.new()
-    stamp_outer_sinks_rec(mut pool, payloads, ty, mut memo)
+    stamp_outer_sinks(mut pool, payloads, ty, mut memo)
 }
 
-fn stamp_outer_sinks_rec(
-    mut pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    mut memo: std.Map<u32, u32>,
-) -> TypeId {
-    if ty.raw == NO_TYPE {
-        return ty
+fn stamp_outer_sinks(mut pool: TypePool, payloads: NominalPayloadTable, ty: TypeId, mut memo: std.Map<u32, u32>) -> TypeId {
+    if memo.get_view(ty.raw) is Option.Some(raw) { return TypeId { raw } }
+    let kind: TypeKind = pool.kind(ty)
+    let out: TypeId = ty
+    if kind is TypeKind.Fn { ret, regions, .. } {
+        out = pool.with_result(ty, stamp_outer_sinks(mut pool, payloads, ret, mut memo), regions)
+    } else if !(kind is TypeKind.ErrorSet { .. }) {
+        let parts: Vec<TypeId> = pool.parts(ty)
+        let count: u64 = if kind is TypeKind.Schema { .. } { 1u64 } else { parts.len() }
+        let is_changed: bool = false
+        for i in 0..count {
+            let part: TypeId = stamp_outer_sinks(mut pool, payloads, parts[i], mut memo)
+            is_changed = is_changed || part != parts[i]
+            parts[i] = part
+        }
+        if is_changed { out = pool.with_parts(ty, parts) }
+        let nominal: RegionSetId = pool.get_nominal_regions(ty)
+        let is_unknown_sink: bool = nominal.raw == 0u32 && match kind {
+            TypeKind.Ref { elem } => ty_can_carry_region_payload(pool, payloads, elem),
+            TypeKind.Struct { .. } | TypeKind.Adt { .. } | TypeKind.Opaque { .. } => nominal_has_carryable_ref(mut pool, payloads, ty),
+            _ => false,
+        }
+        if is_unknown_sink {
+            out = copy_with_regions(mut pool, out, region_set_from_single(mut pool, IMPLICIT_PARAM_REGION))
+        } else if is_changed {
+            pool.set_nominal_regions(out, nominal)
+        }
     }
-    match memo.get_view(ty.raw) {
-        .Some(v) => return TypeId { raw: v },
-        .None => {}
-    }
-    let res: TypeId = match pool.kind(ty) {
-        TypeKind.Ref { elem } => {
-            let ne = stamp_outer_sinks_rec(mut pool, payloads, elem, mut memo)
-            let nom = pool.get_nominal_regions(ty)
-            if nom.raw == 0u32 && ty_can_carry_region_payload(pool, payloads, elem) {
-                let rs0 = region_set_from_single(mut pool, IMPLICIT_PARAM_REGION)
-                let cloned = pool.mk_ref(ne)
-                pool.set_nominal_regions(cloned, rs0)
-                cloned
-            } else if ne.raw == elem.raw {
-                ty
-            } else {
-                let cloned = pool.mk_ref(ne)
-                if nom.raw != 0u32 { pool.set_nominal_regions(cloned, nom) }
-                cloned
-            }
-        }
-        TypeKind.Struct { def, args } => {
-            let (changed, next_args) = stamp_outer_sinks_range(mut pool, payloads, args, mut memo)
-            let nom = pool.get_nominal_regions(ty)
-            if nom.raw == 0u32 && nominal_has_carryable_ref(mut pool, payloads, ty) {
-                let rs0 = region_set_from_single(mut pool, IMPLICIT_PARAM_REGION)
-                let cloned = pool.mk_struct(def, next_args.view_of())
-                pool.set_nominal_regions(cloned, rs0)
-                cloned
-            } else if !changed {
-                ty
-            } else {
-                let cloned = pool.mk_struct(def, next_args.view_of())
-                if nom.raw != 0u32 { pool.set_nominal_regions(cloned, nom) }
-                cloned
-            }
-        }
-        TypeKind.Adt { def, args, is_open } => {
-            let (changed, next_args) = stamp_outer_sinks_range(mut pool, payloads, args, mut memo)
-            let nom = pool.get_nominal_regions(ty)
-            if nom.raw == 0u32 && nominal_has_carryable_ref(mut pool, payloads, ty) {
-                let rs0 = region_set_from_single(mut pool, IMPLICIT_PARAM_REGION)
-                let cloned = pool.mk_adt(def, next_args.view_of(), is_open)
-                pool.set_nominal_regions(cloned, rs0)
-                cloned
-            } else if !changed {
-                ty
-            } else {
-                let cloned = pool.mk_adt(def, next_args.view_of(), is_open)
-                if nom.raw != 0u32 { pool.set_nominal_regions(cloned, nom) }
-                cloned
-            }
-        }
-        TypeKind.Opaque { def, args } => {
-            let (changed, next_args) = stamp_outer_sinks_range(mut pool, payloads, args, mut memo)
-            let nom = pool.get_nominal_regions(ty)
-            if nom.raw == 0u32 && nominal_has_carryable_ref(mut pool, payloads, ty) {
-                let rs0 = region_set_from_single(mut pool, IMPLICIT_PARAM_REGION)
-                let cloned = pool.mk_opaque(def, next_args.view_of())
-                pool.set_nominal_regions(cloned, rs0)
-                cloned
-            } else if !changed {
-                ty
-            } else {
-                let cloned = pool.mk_opaque(def, next_args.view_of())
-                if nom.raw != 0u32 { pool.set_nominal_regions(cloned, nom) }
-                cloned
-            }
-        }
-        TypeKind.Array { elem } => {
-            let ne = stamp_outer_sinks_rec(mut pool, payloads, elem, mut memo)
-            if ne.raw == elem.raw { ty } else { pool.mk_array(ne) }
-        }
-        TypeKind.ArrayBuilder { elem, reg } => {
-            let ne = stamp_outer_sinks_rec(mut pool, payloads, elem, mut memo)
-            if ne.raw == elem.raw {
-                ty
-            } else {
-                let cloned = pool.mk_array_builder(ne, reg)
-                let nom = pool.get_nominal_regions(ty)
-                if nom.raw != 0u32 { pool.set_nominal_regions(cloned, nom) }
-                cloned
-            }
-        }
-        TypeKind.Task { elem, reg } => {
-            let ne = stamp_outer_sinks_rec(mut pool, payloads, elem, mut memo)
-            if ne.raw == elem.raw {
-                ty
-            } else {
-                let cloned = pool.mk_task(ne, reg)
-                let nom = pool.get_nominal_regions(ty)
-                if nom.raw != 0u32 { pool.set_nominal_regions(cloned, nom) }
-                cloned
-            }
-        }
-        TypeKind.View { msg, content_mask } => {
-            let nm = stamp_outer_sinks_rec(mut pool, payloads, msg, mut memo)
-            if nm.raw == msg.raw { ty } else { pool.mk_view(nm, content_mask) }
-        }
-        TypeKind.Tuple { elems } => {
-            let (changed, out) = stamp_outer_sinks_range(mut pool, payloads, elems, mut memo)
-            if !changed { ty } else { pool.mk_tuple(out.view_of()) }
-        }
-        TypeKind.Record { fields } => {
-            let changed: bool = false
-            let out: Vec<FieldEntry> = Vec.with_capacity(fields.len.to_u64())
-            let i: u32 = 0u32
-            while i < fields.len {
-                let f = pool.field_at(fields, i)
-                let nt = stamp_outer_sinks_rec(mut pool, payloads, f.ty, mut memo)
-                if nt.raw != f.ty.raw { changed = true }
-                out.push(FieldEntry { name: f.name, ty: nt })
-                i = i + 1u32
-            }
-            if !changed { ty } else { pool.mk_record(out.view_of()) }
-        }
-        TypeKind.Secret { inner } => {
-            let ni = stamp_outer_sinks_rec(mut pool, payloads, inner, mut memo)
-            if ni.raw == inner.raw { ty } else { pool.mk_secret(ni) }
-        }
-        TypeKind.Schema { inner, rd, re } => {
-            let ni = stamp_outer_sinks_rec(mut pool, payloads, inner, mut memo)
-            if ni.raw == inner.raw { ty } else { pool.mk_schema(ni, rd, re) }
-        }
-        TypeKind.Fn { params, ret, fails, uses, regions } => {
-            // Recurse ONLY on `ret` — NEVER on `params`!
-            let nr = stamp_outer_sinks_rec(mut pool, payloads, ret, mut memo)
-            if nr.raw == ret.raw {
-                ty
-            } else {
-                let ps = clone_range_ids(pool, params)
-                let fs = clone_range_ids(pool, fails)
-                let us = clone_range_u32(pool, uses)
-                pool.mk_fn(ps.view_of(), nr, fs.view_of(), us.view_of(), regions)
-            }
-        }
-        _ => ty,
-    }
-    memo.insert(ty.raw, res.raw)
-    res
+    memo.insert(ty.raw, out.raw)
+    out
 }
 
-fn stamp_outer_sinks_range(
-    mut pool: TypePool,
-    payloads: NominalPayloadTable,
-    r: TyRange,
-    mut memo: std.Map<u32, u32>,
-) -> (bool, Vec<TypeId>) {
-    let changed: bool = false
-    let out: Vec<TypeId> = Vec.with_capacity(r.len.to_u64())
-    let i: u32 = 0u32
-    while i < r.len {
-        let e = pool.id_at(r, i)
-        let ne = stamp_outer_sinks_rec(mut pool, payloads, e, mut memo)
-        if ne.raw != e.raw { changed = true }
-        out.push(ne)
-        i = i + 1u32
-    }
-    (changed, out)
-}
+// --- What a type can hold ---
 
-/// Exact structural hash-consing for `TypePool` nodes (memoized in `cids` and interned in `cint`).
-/// Never truncates, runs in O(direct children) per node, ignores region IDs (only structural
-/// `Ref` reachability matters for `nominal_has_carryable_ref`), and collapses freshly allocated
-/// compound type arguments (`Array(Int)`, `S_{i-1}(Array(a))`) to unique `u32` equivalence classes.
+/// Numbers types by structure: equal types have equal ids. Regions and the errors of functions are ignored.
 pub fn canon_id_with_uses(
     pool: TypePool,
     ty: TypeId,
@@ -1389,581 +342,100 @@ pub fn canon_id_with_uses(
     canon_id_impl(pool, ty, mut cids, mut cint, true)
 }
 
-fn canon_id(
-    pool: TypePool,
-    ty: TypeId,
-    mut cids: std.Map<u32, u32>,
-    mut cint: std.Map<str, u32>,
-) -> u32 {
+/// Like `canon_id_with_uses`, but functions that use different capabilities are equal.
+fn canon_id(pool: TypePool, ty: TypeId, mut cids: std.Map<u32, u32>, mut cint: std.Map<str, u32>) -> u32 {
     canon_id_impl(pool, ty, mut cids, mut cint, false)
 }
 
 fn canon_id_impl(
-    pool: TypePool,
-    ty: TypeId,
-    mut cids: std.Map<u32, u32>,
-    mut cint: std.Map<str, u32>,
-    include_uses: bool,
+    pool: TypePool, ty: TypeId, mut cids: std.Map<u32, u32>, mut cint: std.Map<str, u32>, include_uses: bool,
 ) -> u32 {
-    if ty.raw == NO_TYPE {
-        return 0u32
-    }
-    match cids.get_view(ty.raw) {
-        .Some(v) => return v,
-        .None => {}
-    }
-    let b = std.bytes.Bytes.new()
-    match pool.kind(ty) {
-        TypeKind.Int => b.push_byte(73u8),
-        TypeKind.Int32 => { b.push_byte(73u8); b.push_byte(51u8) },
-        TypeKind.WrapInt32 => { b.push_byte(87u8); b.push_byte(51u8) },
-        TypeKind.BigInt => b.push_byte(71u8),
-        TypeKind.Decimal53 { scale } => { b.push_byte(68u8); b.push_u64(scale.to_u64()) },
-        TypeKind.DecimalBig { scale } => { b.push_byte(100u8); b.push_u64(scale.to_u64()) },
-        TypeKind.Float64 => b.push_byte(70u8),
-        TypeKind.FiniteFloat => { b.push_byte(70u8); b.push_byte(102u8) },
-        TypeKind.Bool => b.push_byte(66u8),
-        TypeKind.Text => b.push_byte(84u8),
-        TypeKind.StaticText => { b.push_byte(84u8); b.push_byte(115u8) },
-        TypeKind.Unit => b.push_byte(85u8),
-        TypeKind.Never => b.push_byte(78u8),
-        TypeKind.RoundingMode => b.push_byte(77u8),
-        TypeKind.ErrorTy => b.push_byte(69u8),
-        TypeKind.Scope { .. } => b.push_byte(112u8),
-        TypeKind.Domain { def, .. } => { b.push_byte(109u8); b.push_u64(def.raw.to_u64()) },
-        TypeKind.Error { def } => { b.push_byte(101u8); b.push_u64(def.raw.to_u64()) },
-        TypeKind.TypeVar { id, .. } => { b.push_byte(118u8); b.push_u64(id.to_u64()) },
-        TypeKind.Array { elem } => {
-            b.push_byte(91u8)
-            b.push_u64(canon_id_impl(pool, elem, mut cids, mut cint, include_uses).to_u64())
-        },
-        TypeKind.Ref { elem } => {
-            b.push_byte(114u8)
-            b.push_u64(canon_id_impl(pool, elem, mut cids, mut cint, include_uses).to_u64())
-        },
-        TypeKind.ArrayBuilder { elem, .. } => {
-            b.push_byte(98u8)
-            b.push_u64(canon_id_impl(pool, elem, mut cids, mut cint, include_uses).to_u64())
-        },
-        TypeKind.Task { elem, .. } => {
-            b.push_byte(107u8)
-            b.push_u64(canon_id_impl(pool, elem, mut cids, mut cint, include_uses).to_u64())
-        },
-        TypeKind.View { msg, content_mask } => {
-            b.push_byte(86u8)
-            b.push_u64(canon_id_impl(pool, msg, mut cids, mut cint, include_uses).to_u64())
-            b.push_byte(58u8)
-            b.push_u64(content_mask.to_u64())
-        },
-        TypeKind.Secret { inner } => {
-            b.push_byte(120u8)
-            b.push_u64(canon_id_impl(pool, inner, mut cids, mut cint, include_uses).to_u64())
-        },
-        TypeKind.Schema { inner, .. } => {
-            b.push_byte(122u8)
-            b.push_u64(canon_id_impl(pool, inner, mut cids, mut cint, include_uses).to_u64())
-        },
-        TypeKind.Tuple { elems } => {
-            b.push_byte(40u8)
-            let i: u32 = 0u32
-            while i < elems.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                b.push_u64(canon_id_impl(pool, pool.id_at(elems, i), mut cids, mut cint, include_uses).to_u64())
-                i = i + 1u32
-            }
-            b.push_byte(41u8)
-        },
+    if ty.raw == NO_TYPE { return 0u32 }
+    if cids.get_view(ty.raw) is Option.Some(id) { return id }
+    let kind: TypeKind = pool.kind(ty)
+    let key = std.bytes.Bytes.new()
+    key.push_u64(type_tag(kind).to_u64())
+    match kind {
+        TypeKind.Decimal53 { scale } => key.push_str(":${scale}"),
+        TypeKind.DecimalBig { scale } => key.push_str(":${scale}"),
+        TypeKind.TypeVar { id, .. } => key.push_str(":${id}"),
+        TypeKind.View { content_mask, .. } => key.push_str(":${content_mask}"),
+        TypeKind.Domain { def, .. }
+        | TypeKind.Error { def }
+        | TypeKind.Struct { def, .. }
+        | TypeKind.Adt { def, .. }
+        | TypeKind.Opaque { def, .. } => key.push_str(":${def.raw}"),
         TypeKind.Record { fields } => {
-            b.push_byte(123u8)
-            let i: u32 = 0u32
-            while i < fields.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                let fe = pool.field_at(fields, i)
-                b.push_u64(fe.name.raw.to_u64())
-                b.push_byte(58u8)
-                b.push_u64(canon_id_impl(pool, fe.ty, mut cids, mut cint, include_uses).to_u64())
-                i = i + 1u32
-            }
-            b.push_byte(125u8)
+            for i in 0..fields.len { key.push_str(":${pool.field_at(fields, i).name.raw}") }
         },
-        TypeKind.Fn { params, ret, uses, .. } => {
-            b.push_byte(102u8)
-            b.push_byte(40u8)
-            let i: u32 = 0u32
-            while i < params.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                b.push_u64(canon_id_impl(pool, pool.id_at(params, i), mut cids, mut cint, include_uses).to_u64())
-                i = i + 1u32
-            }
-            b.push_byte(62u8)
-            b.push_u64(canon_id_impl(pool, ret, mut cids, mut cint, include_uses).to_u64())
-            if include_uses && uses.len > 0u32 {
-                b.push_byte(123u8)
-                let ui: u32 = 0u32
-                while ui < uses.len {
-                    if ui > 0u32 { b.push_byte(44u8) }
-                    b.push_u64(pool.u32_at(uses, ui).to_u64())
-                    ui = ui + 1u32
-                }
-                b.push_byte(125u8)
-            }
-            b.push_byte(41u8)
+        TypeKind.Fn { uses, .. } if include_uses => {
+            for sym in pool.raw_ids(uses) { key.push_str(":${sym}") }
         },
-        TypeKind.Struct { def, args } => {
-            b.push_byte(83u8)
-            b.push_u64(def.raw.to_u64())
-            b.push_byte(40u8)
-            let i: u32 = 0u32
-            while i < args.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                b.push_u64(canon_id_impl(pool, pool.id_at(args, i), mut cids, mut cint, include_uses).to_u64())
-                i = i + 1u32
-            }
-            b.push_byte(41u8)
-        },
-        TypeKind.Adt { def, args, .. } => {
-            b.push_byte(65u8)
-            b.push_u64(def.raw.to_u64())
-            b.push_byte(40u8)
-            let i: u32 = 0u32
-            while i < args.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                b.push_u64(canon_id_impl(pool, pool.id_at(args, i), mut cids, mut cint, include_uses).to_u64())
-                i = i + 1u32
-            }
-            b.push_byte(41u8)
-        },
-        TypeKind.Opaque { def, args } => {
-            b.push_byte(79u8)
-            b.push_u64(def.raw.to_u64())
-            b.push_byte(40u8)
-            let i: u32 = 0u32
-            while i < args.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                b.push_u64(canon_id_impl(pool, pool.id_at(args, i), mut cids, mut cint, include_uses).to_u64())
-                i = i + 1u32
-            }
-            b.push_byte(41u8)
-        },
-        TypeKind.ErrorSet { errs } => {
-            b.push_byte(113u8)
-            b.push_byte(40u8)
-            let i: u32 = 0u32
-            while i < errs.len {
-                if i > 0u32 { b.push_byte(44u8) }
-                b.push_u64(canon_id_impl(pool, pool.id_at(errs, i), mut cids, mut cint, include_uses).to_u64())
-                i = i + 1u32
-            }
-            b.push_byte(41u8)
-        },
+        _ => {},
     }
-    let key: str = try { b.to_str()? } catch { std.Malformed { .. } => "" }
-    if key.len() == 0u64 {
-        return ty.raw
-    }
-    let cid: u32 = match cint.get_view(key) {
-        .Some(existing) => existing,
-        .None => {
-            let next_id: u32 = cint.len().to_u32() + 1u32
-            cint.insert(key, next_id)
-            next_id
-        },
-    }
-    cids.insert(ty.raw, cid)
-    cid
+    let parts: Vec<TypeId> = if kind is TypeKind.Schema { inner, .. } { [inner] } else { pool.parts(ty) }
+    for part in parts { key.push_str(",${canon_id_impl(pool, part, mut cids, mut cint, include_uses)}") }
+    let text: str = key.to_str() ?? ""
+    let id: u32 = cint.get_view(text) ?? (cint.len().to_u32() + 1u32)
+    cint.insert(text, id)
+    cids.insert(ty.raw, id)
+    id
 }
 
-/// True if `ty` recursively contains a `Ref(elem)` whose `elem` can carry a region payload
-/// (never traverses `Fn.params`, substitutes generic nominal type arguments when inspecting
-/// template definitions, hash-conses structurally equal types via `canon_id` into `seen_cids`
-/// so generic recursive `P(k, Array(k))` / `List(T)` / 3-way fan-out `S15(Int)` terminate in
-/// linear time while `Cell(Int)`/`Cell(fn()->())` stay distinct, and increments `depth` ONLY
-/// on generic nominal unrolls, failing closed at `depth > 16u32` for polymorphic recursion).
+/// The types that a search has seen, by structure.
+struct SeenTypes {
+    ids: std.Set<u32> = std.Set.new(),
+    cids: std.Map<u32, u32> = std.Map.new(),
+    cint: std.Map<str, u32> = std.Map.new(),
+}
+
+/// Returns whether a value of type `ty` can hold a reference to something with a region.
 pub fn nominal_has_carryable_ref(
     mut pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
 ) -> bool {
-    let seen_cids: std.Set<u32> = std.Set.new()
-    let seen_defs: std.Set<u64> = std.Set.new()
-    let cids: std.Map<u32, u32> = std.Map.new()
-    let cint: std.Map<str, u32> = std.Map.new()
-    nominal_has_ref_rec(mut pool, payloads, ty, mut seen_cids, mut seen_defs, mut cids, mut cint, 0u32)
+    let seen = SeenTypes {}
+    has_carryable_ref(mut pool, payloads, ty, mut seen, 0u32)
 }
 
-fn nominal_has_ref_rec(
-    mut pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    mut seen_cids: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-    mut cids: std.Map<u32, u32>,
-    mut cint: std.Map<str, u32>,
-    depth: u32,
-) -> bool {
-    if ty.raw == NO_TYPE {
-        return false
+/// `depth` counts the generic declarations that were opened. A type that grows
+/// with every step never repeats, so the search gives up and answers yes.
+fn has_carryable_ref(mut pool: TypePool, payloads: NominalPayloadTable, ty: TypeId, mut seen: SeenTypes, depth: u32) -> bool {
+    if ty.raw == NO_TYPE || !seen.ids.insert(canon_id(pool, ty, mut seen.cids, mut seen.cint)) { return false }
+    let kind: TypeKind = pool.kind(ty)
+    let parts: Vec<TypeId> = match kind {
+        TypeKind.Ref { elem } => return ty_can_carry_region_payload(pool, payloads, elem),
+        TypeKind.Error { .. } | TypeKind.ErrorSet { .. } => return false,
+        TypeKind.Fn { ret: part, .. } | TypeKind.Schema { inner: part, .. } => [part],
+        _ => pool.parts(ty),
     }
-    let cid: u32 = canon_id(pool, ty, mut cids, mut cint)
-    if seen_cids.contains(cid) {
-        return false
+    let is_generic: bool = kind is TypeKind.Struct { args, .. } | TypeKind.Adt { args, .. } | TypeKind.Opaque { args, .. } && args.len > 0u32
+    if is_generic && depth > 16u32 { return true }
+    for part in parts {
+        if has_carryable_ref(mut pool, payloads, part, mut seen, depth) { return true }
     }
-    seen_cids.insert(cid)
-    match pool.kind(ty) {
-        TypeKind.Ref { elem } => ty_can_carry_region_payload(pool, payloads, elem),
-        TypeKind.Fn { ret, .. } => nominal_has_ref_rec(mut pool, payloads, ret, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
-        TypeKind.Array { elem } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
-        TypeKind.ArrayBuilder { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
-        TypeKind.Task { elem, .. } => nominal_has_ref_rec(mut pool, payloads, elem, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
-        TypeKind.View { msg, .. } => nominal_has_ref_rec(mut pool, payloads, msg, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
-        TypeKind.Secret { inner } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
-        TypeKind.Schema { inner, .. } => nominal_has_ref_rec(mut pool, payloads, inner, mut seen_cids, mut seen_defs, mut cids, mut cint, depth),
-        TypeKind.Tuple { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(elems, i), mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.field_at(fields, i).ty, mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        TypeKind.Struct { def, args } => {
-            if args.len > 0u32 {
-                if depth > 16u32 { return true }
-            } else {
-                let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
-                if seen_defs.contains(dk) { return false }
-                seen_defs.insert(dk)
-            }
-            let i: u32 = 0u32
-            while i < args.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
-                i = i + 1u32
-            }
-            let nd: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
-            let subst: SubstMap = SubstMap.new()
-            let has_subst: bool = false
-            if args.len > 0u32 {
-                match payloads.struct_param_ids.get_view(def.raw) {
-                    .Some(pids) => {
-                        let pi: u32 = 0u32
-                        while pi < args.len && pi.to_u64() < pids.len() {
-                            subst.set(pids[pi.to_u64()], pool.id_at(args, pi))
-                            has_subst = true
-                            pi = pi + 1u32
-                        }
-                    }
-                    .None => {}
-                }
-            }
-            match payloads.struct_fields.get_view(def.raw) {
-                .Some(fs) => {
-                    let j: u64 = 0u64
-                    while j < fs.len() {
-                        let ft = if has_subst { substitute_ty(mut pool, fs[j], subst) } else { fs[j] }
-                        if nominal_has_ref_rec(mut pool, payloads, ft, mut seen_cids, mut seen_defs, mut cids, mut cint, nd) { return true }
-                        j = j + 1u64
-                    }
-                }
-                .None => {}
-            }
-            false
-        }
-        TypeKind.Adt { def, args, .. } => {
-            if args.len > 0u32 {
-                if depth > 16u32 { return true }
-            } else {
-                let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
-                if seen_defs.contains(dk) { return false }
-                seen_defs.insert(dk)
-            }
-            let i: u32 = 0u32
-            while i < args.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
-                i = i + 1u32
-            }
-            let nd: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
-            let subst: SubstMap = SubstMap.new()
-            let has_subst: bool = false
-            if args.len > 0u32 {
-                match payloads.adt_param_ids.get_view(def.raw) {
-                    .Some(pids) => {
-                        let pi: u32 = 0u32
-                        while pi < args.len && pi.to_u64() < pids.len() {
-                            subst.set(pids[pi.to_u64()], pool.id_at(args, pi))
-                            has_subst = true
-                            pi = pi + 1u32
-                        }
-                    }
-                    .None => {}
-                }
-            }
-            match payloads.adt_payloads.get_view(def.raw) {
-                .Some(ps) => {
-                    let j: u64 = 0u64
-                    while j < ps.len() {
-                        let pt = if has_subst { substitute_ty(mut pool, ps[j], subst) } else { ps[j] }
-                        if nominal_has_ref_rec(mut pool, payloads, pt, mut seen_cids, mut seen_defs, mut cids, mut cint, nd) { return true }
-                        j = j + 1u64
-                    }
-                }
-                .None => {}
-            }
-            false
-        }
-        TypeKind.Opaque { def, args } => {
-            if args.len > 0u32 {
-                if depth > 16u32 { return true }
-            } else {
-                let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
-                if seen_defs.contains(dk) { return false }
-                seen_defs.insert(dk)
-            }
-            let i: u32 = 0u32
-            while i < args.len {
-                if nominal_has_ref_rec(mut pool, payloads, pool.id_at(args, i), mut seen_cids, mut seen_defs, mut cids, mut cint, depth) { return true }
-                i = i + 1u32
-            }
-            let nd: u32 = if args.len > 0u32 { depth + 1u32 } else { depth }
-            let subst: SubstMap = SubstMap.new()
-            let has_subst: bool = false
-            if args.len > 0u32 {
-                match payloads.opaque_param_ids.get_view(def.raw) {
-                    .Some(pids) => {
-                        let pi: u32 = 0u32
-                        while pi < args.len && pi.to_u64() < pids.len() {
-                            subst.set(pids[pi.to_u64()], pool.id_at(args, pi))
-                            has_subst = true
-                            pi = pi + 1u32
-                        }
-                    }
-                    .None => {}
-                }
-            }
-            match payloads.opaque_bases.get_view(def.raw) {
-                .Some(base) => {
-                    let bt = if has_subst { substitute_ty(mut pool, base.to_owned(), subst) } else { base.to_owned() }
-                    nominal_has_ref_rec(mut pool, payloads, bt, mut seen_cids, mut seen_defs, mut cids, mut cint, nd)
-                }
-                .None => false,
-            }
-        }
-        _ => false,
+    for stored in payloads.instantiate(mut pool, kind) {
+        if has_carryable_ref(mut pool, payloads, stored, mut seen, if is_generic { depth + 1u32 } else { depth }) { return true }
     }
+    false
 }
 
-/// Payload-aware sink region collector: walks nominal `Struct`/`Adt`/`Opaque` definitions and
-/// treats `Ref(elem)` as a region sink ONLY when `ty_can_carry_region_payload(elem)` is true.
-pub fn collect_sink_regions_env(
-    mut pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-) -> RegionSetId {
-    let seen_tys: std.Set<u32> = std.Set.new()
-    let seen_defs: std.Set<u64> = std.Set.new()
-    collect_sink_env_rec(mut pool, payloads, ty, mut seen_tys, mut seen_defs)
-}
-
-fn collect_sink_env_range(
-    mut pool: TypePool,
-    payloads: NominalPayloadTable,
-    r: TyRange,
-    mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-) -> RegionSetId {
-    let acc = RegionSetId { raw: 0u32 }
-    let i: u32 = 0u32
-    while i < r.len {
-        let sub = collect_sink_env_rec(mut pool, payloads, pool.id_at(r, i), mut seen_tys, mut seen_defs)
-        acc = pool.union_regions(acc, sub)
-        i = i + 1u32
-    }
-    acc
-}
-
-fn collect_sink_env_rec(
-    mut pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-) -> RegionSetId {
-    if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) {
-        return RegionSetId { raw: 0u32 }
-    }
-    seen_tys.insert(ty.raw)
-    match pool.kind(ty) {
-        TypeKind.ArrayBuilder { elem, reg } => {
-            let sr = region_set_from_single(mut pool, reg)
-            let nom = pool.get_nominal_regions(ty)
-            let acc = pool.union_regions(sr, nom)
-            let er = collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs)
-            pool.union_regions(acc, er)
-        },
-        TypeKind.Scope { reg } => {
-            let sr = region_set_from_single(mut pool, reg)
-            let nom = pool.get_nominal_regions(ty)
-            pool.union_regions(sr, nom)
-        },
-        TypeKind.Task { elem, reg } => {
-            let sr = region_set_from_single(mut pool, reg)
-            let nom = pool.get_nominal_regions(ty)
-            let acc = pool.union_regions(sr, nom)
-            let er = collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs)
-            pool.union_regions(acc, er)
-        },
-        TypeKind.View { msg, .. } => collect_sink_env_rec(mut pool, payloads, msg, mut seen_tys, mut seen_defs),
-        TypeKind.Ref { elem } => {
-            let er = collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs)
-            if ty_can_carry_region_payload(pool, payloads, elem) {
-                let nom = pool.get_nominal_regions(ty)
-                pool.union_regions(nom, er)
-            } else {
-                er
-            }
-        },
-        TypeKind.Fn { regions, params, ret, .. } => {
-            // `stamp_implicit_outer_sinks` never stamps `Ref` inside `Fn.params`, so Astra #4
-            // (`f: fn(Ref(fn()->()))->()`) keeps `nom == 0` while `ArrayBuilder`/`Scope`/`Task`
-            // in `Fn.params` and outer `H`/`ArrayBuilder` in `Fn.ret` are all caught!
-            let pr = collect_sink_env_range(mut pool, payloads, params, mut seen_tys, mut seen_defs)
-            let rr = collect_sink_env_rec(mut pool, payloads, ret, mut seen_tys, mut seen_defs)
-            pool.union_regions(regions, pool.union_regions(pr, rr))
-        },
-        TypeKind.Struct { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_sink_env_range(mut pool, payloads, args, mut seen_tys, mut seen_defs)
-            pool.union_regions(nom, ar)
-        },
-        TypeKind.Adt { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_sink_env_range(mut pool, payloads, args, mut seen_tys, mut seen_defs)
-            pool.union_regions(nom, ar)
-        },
-        TypeKind.Opaque { args, .. } => {
-            let nom = pool.get_nominal_regions(ty)
-            let ar = collect_sink_env_range(mut pool, payloads, args, mut seen_tys, mut seen_defs)
-            pool.union_regions(nom, ar)
-        },
-        TypeKind.Array { elem } => collect_sink_env_rec(mut pool, payloads, elem, mut seen_tys, mut seen_defs),
-        TypeKind.Tuple { elems } => collect_sink_env_range(mut pool, payloads, elems, mut seen_tys, mut seen_defs),
-        TypeKind.Record { fields } => {
-            let acc = RegionSetId { raw: 0u32 }
-            let i: u32 = 0u32
-            while i < fields.len {
-                let fr = collect_sink_env_rec(mut pool, payloads, pool.field_at(fields, i).ty, mut seen_tys, mut seen_defs)
-                acc = pool.union_regions(acc, fr)
-                i = i + 1u32
-            }
-            acc
-        },
-        TypeKind.Secret { inner } => collect_sink_env_rec(mut pool, payloads, inner, mut seen_tys, mut seen_defs),
-        TypeKind.Schema { inner, .. } => collect_sink_env_rec(mut pool, payloads, inner, mut seen_tys, mut seen_defs),
-        _ => RegionSetId { raw: 0u32 },
-    }
-}
-
-/// Payload-aware version of `assert_no_inner_outer_region_args` that detects nominal `Ref` sinks.
-pub fn assert_no_inner_outer_region_args_env(
-    mut pool: TypePool,
-    payloads: NominalPayloadTable,
-    arg_tys: [TypeId],
-) -> Option<str> {
-    if arg_tys.len() < 2u64 {
-        return .None
-    }
-    let sinks: Vec<RegionSetId> = Vec.with_capacity(arg_tys.len())
-    let has_sink: bool = false
-    let i: u64 = 0u64
-    while i < arg_tys.len() {
-        let sr = collect_sink_regions_env(mut pool, payloads, arg_tys[i])
-        if sr.raw != 0u32 {
-            has_sink = true
-        }
-        sinks.push(sr)
-        i = i + 1u64
-    }
-    if !has_sink {
-        return .None
-    }
-    let j: u64 = 0u64
-    while j < arg_tys.len() {
-        let ar = collect_ty_regions(mut pool, arg_tys[j])
-        if ar.raw != 0u32 {
-            let other_sinks = RegionSetId { raw: 0u32 }
-            let k: u64 = 0u64
-            while k < sinks.len() {
-                if k != j && sinks[k].raw != 0u32 {
-                    other_sinks = pool.union_regions(other_sinks, sinks[k])
-                }
-                k = k + 1u64
-            }
-            if region_set_has_inner_than(pool, ar, other_sinks) {
-                return .Some("Inner-region value cannot be passed alongside an outer-region sink")
-            }
-        }
-        j = j + 1u64
-    }
-    .None
-}
-
-/// Rejects passing an inner-region argument alongside an outer-region `Fn` or `ArrayBuilder` sink.
-/// Returns `Some(error_message)` on violation, `.None` when safe.
-pub fn assert_no_inner_outer_region_args(mut pool: TypePool, arg_tys: [TypeId]) -> Option<str> {
-    if arg_tys.len() < 2u64 {
-        return .None
-    }
-    let sinks: Vec<RegionSetId> = Vec.with_capacity(arg_tys.len())
-    let has_sink: bool = false
-    let i: u64 = 0u64
-    while i < arg_tys.len() {
-        let sr = collect_sink_regions(mut pool, arg_tys[i])
-        if sr.raw != 0u32 {
-            has_sink = true
-        }
-        sinks.push(sr)
-        i = i + 1u64
-    }
-    if !has_sink {
-        return .None
-    }
-    let j: u64 = 0u64
-    while j < arg_tys.len() {
-        let ar = collect_ty_regions(mut pool, arg_tys[j])
-        if ar.raw != 0u32 {
-            let other_sinks = RegionSetId { raw: 0u32 }
-            let k: u64 = 0u64
-            while k < sinks.len() {
-                if k != j && sinks[k].raw != 0u32 {
-                    other_sinks = pool.union_regions(other_sinks, sinks[k])
-                }
-                k = k + 1u64
-            }
-            if region_set_has_inner_than(pool, ar, other_sinks) {
-                return .Some("Inner-region value cannot be passed alongside an outer-region sink")
-            }
-        }
-        j = j + 1u64
-    }
-    .None
-}
-
-/// True if `ty` can recursively carry a `Fn` or `ArrayBuilder` payload (cycle-safe + DAG-memoized).
+/// Returns whether a value of type `ty` can hold a value with a region. A type variable
+/// or an opaque type from another language could stand for anything.
 pub fn ty_can_carry_region_payload(
     pool: TypePool,
     payloads: NominalPayloadTable,
     ty: TypeId,
 ) -> bool {
-    let seen_defs: std.Set<u64> = std.Set.new()
-    let seen_tys: std.Set<u32> = std.Set.new()
-    ty_can_carry_rec(pool, payloads, ty, mut seen_defs, mut seen_tys)
+    type_contains(pool, payloads, ty) { kind =>
+        match kind {
+            TypeKind.Fn { .. } | TypeKind.ArrayBuilder { .. } | TypeKind.Scope { .. } | TypeKind.Task { .. } | TypeKind.TypeVar { .. } => Search.Found,
+            TypeKind.Opaque { def, .. } if !payloads.opaque_bases.contains(def.raw) => Search.Found,
+            TypeKind.Schema { inner, .. } => Search.Only { part: inner },
+            _ => Search.Enter,
+        }
+    }
 }
 
 pub fn error_can_carry_region_payload(
@@ -1971,142 +443,5 @@ pub fn error_can_carry_region_payload(
     payloads: NominalPayloadTable,
     err_def: DefId,
 ) -> bool {
-    let seen_defs: std.Set<u64> = std.Set.new()
-    let seen_tys: std.Set<u32> = std.Set.new()
-    error_can_carry_rec(pool, payloads, err_def, mut seen_defs, mut seen_tys)
-}
-
-fn error_can_carry_rec(
-    pool: TypePool,
-    payloads: NominalPayloadTable,
-    err_def: DefId,
-    mut seen_defs: std.Set<u64>,
-    mut seen_tys: std.Set<u32>,
-) -> bool {
-    let err_ty_k: u64 = (3u64 << 32u64) | err_def.raw.to_u64()
-    if seen_defs.contains(err_ty_k) {
-        return false
-    }
-    seen_defs.insert(err_ty_k)
-    match payloads.error_payloads.get_view(err_def.raw) {
-        .Some(ps) => {
-            let i: u64 = 0u64
-            while i < ps.len() {
-                if ty_can_carry_rec(pool, payloads, ps[i], mut seen_defs, mut seen_tys) {
-                    return true
-                }
-                i = i + 1u64
-            }
-            false
-        }
-        .None => false,
-    }
-}
-
-fn ty_can_carry_rec(
-    pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    mut seen_defs: std.Set<u64>,
-    mut seen_tys: std.Set<u32>,
-) -> bool {
-    if seen_tys.contains(ty.raw) {
-        return false
-    }
-    seen_tys.insert(ty.raw)
-    match pool.kind(ty) {
-        TypeKind.Fn { .. } => true,
-        TypeKind.ArrayBuilder { .. } => true,
-        TypeKind.Scope { .. } => true,
-        TypeKind.Task { .. } => true,
-        TypeKind.TypeVar { .. } => true,
-        TypeKind.Ref { elem } => ty_can_carry_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
-        TypeKind.View { msg, .. } => ty_can_carry_rec(pool, payloads, msg, mut seen_defs, mut seen_tys),
-        TypeKind.Array { elem } => ty_can_carry_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
-        TypeKind.Secret { inner } => ty_can_carry_rec(pool, payloads, inner, mut seen_defs, mut seen_tys),
-        TypeKind.Schema { inner, .. } => ty_can_carry_rec(pool, payloads, inner, mut seen_defs, mut seen_tys),
-        TypeKind.Tuple { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(elems, i), mut seen_defs, mut seen_tys) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                if ty_can_carry_rec(pool, payloads, pool.field_at(fields, i).ty, mut seen_defs, mut seen_tys) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        TypeKind.Struct { def, args } => {
-            let i: u32 = 0u32
-            while i < args.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
-                i = i + 1u32
-            }
-            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.struct_fields.get_view(def.raw) {
-                .Some(fs) => {
-                    let j: u64 = 0u64
-                    while j < fs.len() {
-                        if ty_can_carry_rec(pool, payloads, fs[j], mut seen_defs, mut seen_tys) { return true }
-                        j = j + 1u64
-                    }
-                }
-                .None => {}
-            }
-            false
-        }
-        TypeKind.Adt { def, args, .. } => {
-            let i: u32 = 0u32
-            while i < args.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
-                i = i + 1u32
-            }
-            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.adt_payloads.get_view(def.raw) {
-                .Some(ps) => {
-                    let j: u64 = 0u64
-                    while j < ps.len() {
-                        if ty_can_carry_rec(pool, payloads, ps[j], mut seen_defs, mut seen_tys) { return true }
-                        j = j + 1u64
-                    }
-                }
-                .None => {}
-            }
-            false
-        }
-        TypeKind.Opaque { def, args } => {
-            let i: u32 = 0u32
-            while i < args.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
-                i = i + 1u32
-            }
-            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return false }
-            seen_defs.insert(dk)
-            match payloads.opaque_bases.get_view(def.raw) {
-                .Some(base) => ty_can_carry_rec(pool, payloads, base.to_owned(), mut seen_defs, mut seen_tys),
-                // Fail closed on `opaque foreign type` (no concrete base in `opaque_bases`).
-                .None => true,
-            }
-        }
-        TypeKind.Error { def } => error_can_carry_rec(pool, payloads, def, mut seen_defs, mut seen_tys),
-        TypeKind.ErrorSet { errs } => {
-            let i: u32 = 0u32
-            while i < errs.len {
-                if ty_can_carry_rec(pool, payloads, pool.id_at(errs, i), mut seen_defs, mut seen_tys) { return true }
-                i = i + 1u32
-            }
-            false
-        }
-        _ => false,
-    }
+    payloads.stored_types(TypeKind.Error { def: err_def }).any { ty => ty_can_carry_region_payload(pool, payloads, ty) }
 }

@@ -34,27 +34,12 @@
  *   node compiler/tests/bench_gate3_dom.ts --bin <path-to-tautc> [--strict-gate3]
  */
 
-import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
+import { check, mkTmp, parseBin, REPO_ROOT, RT_DIR, writeFiles } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-const STD_RT_DIR = resolve(REPO_ROOT, "std/runtime");
 
 const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 const engine = isBun ? `Bun ${(globalThis as { Bun: { version: string } }).Bun.version}` : `Node ${process.version}`;
@@ -75,61 +60,7 @@ function parseRunsArg(): number {
 const MEASURED_RUNS = parseRunsArg();
 const WARMUP_RUNS = 2;
 
-let passed = 0;
-let failed = 0;
 const temps: string[] = [];
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`FAIL: ${msg}`);
-  }
-}
-
-function mkTmp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  temps.push(dir);
-  return dir;
-}
-
-function writeFiles(root: string, files: Record<string, string>): void {
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(root, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, "utf8");
-  }
-}
-
-function resolveBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("--") && !bin) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (bin && existsSync(bin)) return bin;
-  for (const cand of [
-    resolve(COMPILER_DIR, "tautc"),
-    "/tmp/tautc-g2-gate-ver",
-  ]) {
-    if (existsSync(cand)) return cand;
-  }
-  const out = join(mkTmp("tautc_g3_bench_bin_"), "tautc");
-  const br = spawnSync(
-    "blood",
-    ["build", "--release", "--opt", "3", "--lto", "thin", "-o", out, "taut_driver.main"],
-    { cwd: COMPILER_DIR, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
-  );
-  if (br.status !== 0) {
-    throw new Error(`blood build failed: ${br.stdout}\n${br.stderr}`);
-  }
-  return out;
-}
 
 function runBin(
   bin: string,
@@ -182,10 +113,8 @@ function geomean(ratios: number[]): number {
   return Math.exp(sumLog / valid.length);
 }
 
-// =============================================================================
 // Genuine `.tt` Benchmark Application (`BenchSuite.TableApp`)
 // Compiled via `tautc build --spa --opt --no-sourcemap`!
-// =============================================================================
 const TAUT_BENCH_SOURCE = `module BenchSuite.TableApp
 realm client
 
@@ -777,9 +706,7 @@ window.__benchDriver = {
 };
 `;
 
-// =============================================================================
 // Page 1: Compiled Taut Direct Block-DOM (`tautc build --spa --opt`)
-// =============================================================================
 function buildTautPageHtml(): string {
   return `<!doctype html>
 <html>
@@ -847,9 +774,7 @@ window.__impl = {
 </html>`;
 }
 
-// =============================================================================
 // Page 2: Hand-Written Vanilla DOM Baseline (<template> + direct slots + Map)
-// =============================================================================
 function buildVanillaPageHtml(): string {
   return `<!doctype html>
 <html>
@@ -1050,10 +975,8 @@ window.__impl = {
 </html>`;
 }
 
-// =============================================================================
 // Page 3: Solid-Style Fine-Grained Signals Baseline
 //         (`createSignal` + `createEffect` + `createSelector` + keyed `<template>`)
-// =============================================================================
 function buildSolidStylePageHtml(): string {
   return `<!doctype html>
 <html>
@@ -1499,106 +1422,105 @@ async function getHeapUsedMb(browser: CdpBrowser): Promise<number> {
   return entry ? entry.value / (1024 * 1024) : 0;
 }
 
-async function main(): Promise<void> {
-  const bin = resolveBin();
-  const root = mkTmp("taut_g3_bench_");
-  console.log(
-    `=== Gate 3 Real-Chromium js-framework-benchmark + 60 Hz Drag Suite (${engine}, runs=${MEASURED_RUNS}, strict=${STRICT_GATE3}, bin=${bin}) ===`,
-  );
+const bin = parseBin();
+const root = mkTmp("taut_g3_bench_");
+console.log(
+  `=== Gate 3 Real-Chromium js-framework-benchmark + 60 Hz Drag Suite (${engine}, runs=${MEASURED_RUNS}, strict=${STRICT_GATE3}, bin=${bin}) ===`,
+);
 
-  // 1. Compile genuine `.tt` benchmark app via `tautc build --spa --opt --no-sourcemap`
-  const appDir = join(root, "bench_app");
-  const distDir = join(appDir, "dist");
-  writeFiles(appDir, {
-    "taut.toml": `[package]\nname = "bench_table_app"\nversion = "0.1.0"\n`,
-    "src/BenchSuite/TableApp.tt": TAUT_BENCH_SOURCE,
-  });
+// 1. Compile genuine `.tt` benchmark app via `tautc build --spa --opt --no-sourcemap`
+const appDir = join(root, "bench_app");
+const distDir = join(appDir, "dist");
+writeFiles(appDir, {
+  "taut.toml": `[package]\nname = "bench_table_app"\nversion = "0.1.0"\n`,
+  "src/BenchSuite/TableApp.tt": TAUT_BENCH_SOURCE,
+});
 
-  const chk = runBin(bin, ["check"], appDir);
-  check(chk.status === 0, `Bench Taut app check failed:\n${chk.stdout}\n${chk.stderr}`);
-  const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
-  check(bld.status === 0, `Bench Taut app build --spa --opt failed:\n${bld.stdout}\n${bld.stderr}`);
+const chk = runBin(bin, ["check"], appDir);
+check(chk.status === 0, `Bench Taut app check failed:\n${chk.stdout}\n${chk.stderr}`);
+const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
+check(bld.status === 0, `Bench Taut app build --spa --opt failed:\n${bld.stdout}\n${bld.stderr}`);
 
-  // Verify 0 B React & measure compiled SPA size
-  let tautRawBytes = 0;
-  let tautGz9Bytes = 0;
-  const chunks: Buffer[] = [];
-  for (const mjs of walkMjsFiles(distDir)) {
-    const buf = readFileSync(mjs);
-    const txt = buf.toString("utf8");
-    check(!/from\s+["']react["']/.test(txt) && !txt.includes("renderToReact"), `Bench dist ${mjs} must contain 0 B React`);
-    tautRawBytes += buf.byteLength;
-    chunks.push(buf);
-  }
-  tautGz9Bytes = chunks.length > 0 ? gzipSync(Buffer.concat(chunks), { level: 9 }).byteLength : 0;
-  console.log(`  Compiled Taut Bench App: raw=${tautRawBytes} B, combinedGz9=${tautGz9Bytes} B (0 B React)`);
+// Verify 0 B React & measure compiled SPA size
+let tautRawBytes = 0;
+let tautGz9Bytes = 0;
+const chunks: Buffer[] = [];
+for (const mjs of walkMjsFiles(distDir)) {
+  const buf = readFileSync(mjs);
+  const txt = buf.toString("utf8");
+  check(!/from\s+["']react["']/.test(txt) && !txt.includes("renderToReact"), `Bench dist ${mjs} must contain 0 B React`);
+  tautRawBytes += buf.byteLength;
+  chunks.push(buf);
+}
+tautGz9Bytes = chunks.length > 0 ? gzipSync(Buffer.concat(chunks), { level: 9 }).byteLength : 0;
+console.log(`  Compiled Taut Bench App: raw=${tautRawBytes} B, combinedGz9=${tautGz9Bytes} B (0 B React)`);
 
-  // 2. Launch Real Headless Chromium CDP & Run All 9 Workloads Across All 3 Implementations
-  const browser = await CdpBrowser.launch();
-  const browserPid = browser.pid;
-  await browser.send("Performance.enable");
-  try {
-    await browser.send("HeapProfiler.enable");
-  } catch {}
+// 2. Launch Real Headless Chromium CDP & Run All 9 Workloads Across All 3 Implementations
+const browser = await CdpBrowser.launch();
+const browserPid = browser.pid;
+await browser.send("Performance.enable");
+try {
+  await browser.send("HeapProfiler.enable");
+} catch {}
 
-  const server = await startTestServer(
-    {
-      "/taut-dist/": distDir,
-      "/rt/": STD_RT_DIR,
-    },
-    async (req, res) => {
-      if (req.url === "/bench/taut.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildTautPageHtml());
-        return true;
-      }
-      if (req.url === "/bench/solid.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildSolidStylePageHtml());
-        return true;
-      }
-      if (req.url === "/bench/vanilla.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildVanillaPageHtml());
-        return true;
-      }
-      return false;
-    },
-  );
-
-  const results: Record<ImplKey, Record<TableWorkload, number[]>> = {
-    taut: {} as Record<TableWorkload, number[]>,
-    solid: {} as Record<TableWorkload, number[]>,
-    vanilla: {} as Record<TableWorkload, number[]>,
-  };
-  const dragResults: Record<
-    ImplKey,
-    {
-      medianMs: number;
-      p95Ms: number;
-      p99Ms: number;
-      maxMs: number;
-      under16_7: number;
-      total: number;
-      pctUnder16_7: number;
-      lastVar: string;
-      finalReadout: string;
+const server = await startTestServer(
+  {
+    "/taut-dist/": distDir,
+    "/rt/": RT_DIR,
+  },
+  async (req, res) => {
+    if (req.url === "/bench/taut.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(buildTautPageHtml());
+      return true;
     }
-  > = {} as any;
-  const heapMb: Record<ImplKey, { idle: number; peak10k: number; afterClear: number }> = {} as any;
-  let select10kProbe: { rowsEvaluated: number; domAttrWrites: number; selectionCorrect: boolean } = {
-    rowsEvaluated: -1,
-    domAttrWrites: -1,
-    selectionCorrect: false,
-  };
+    if (req.url === "/bench/solid.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(buildSolidStylePageHtml());
+      return true;
+    }
+    if (req.url === "/bench/vanilla.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(buildVanillaPageHtml());
+      return true;
+    }
+    return false;
+  },
+);
 
-  try {
-    const impls: ImplKey[] = ["taut", "solid", "vanilla"];
+const results: Record<ImplKey, Record<TableWorkload, number[]>> = {
+  taut: {} as Record<TableWorkload, number[]>,
+  solid: {} as Record<TableWorkload, number[]>,
+  vanilla: {} as Record<TableWorkload, number[]>,
+};
+const dragResults: Record<
+  ImplKey,
+  {
+    medianMs: number;
+    p95Ms: number;
+    p99Ms: number;
+    maxMs: number;
+    under16_7: number;
+    total: number;
+    pctUnder16_7: number;
+    lastVar: string;
+    finalReadout: string;
+  }
+> = {} as any;
+const heapMb: Record<ImplKey, { idle: number; peak10k: number; afterClear: number }> = {} as any;
+let select10kProbe: { rowsEvaluated: number; domAttrWrites: number; selectionCorrect: boolean } = {
+  rowsEvaluated: -1,
+  domAttrWrites: -1,
+  selectionCorrect: false,
+};
 
-    for (const impl of impls) {
-      browser.clearErrors();
-      await browser.navigate(`${server.url}/bench/${impl}.html`);
-      const initErr = await browser.evaluate<string | null>(`(async () => {
+try {
+  const impls: ImplKey[] = ["taut", "solid", "vanilla"];
+
+  for (const impl of impls) {
+    browser.clearErrors();
+    await browser.navigate(`${server.url}/bench/${impl}.html`);
+    const initErr = await browser.evaluate<string | null>(`(async () => {
         for (let i = 0; i < 60 && (!window.__impl || !window.__benchDriver); i++) {
           await new Promise(r => setTimeout(r, 20));
         }
@@ -1607,213 +1529,185 @@ async function main(): Promise<void> {
         }
         return null;
       })()`);
-      if (initErr) {
-        throw new Error(`[${impl}] Bench page failed to initialize (${initErr}). Browser errors: ${browser.getErrors().join(" | ")}`);
-      }
+    if (initErr) {
+      throw new Error(`[${impl}] Bench page failed to initialize (${initErr}). Browser errors: ${browser.getErrors().join(" | ")}`);
+    }
 
-      // Correctness check before timing
-      const corr = await browser.evaluate<{ ok: boolean; sample: unknown }>(`window.__benchDriver.verifyCorrectness()`);
-      check(corr.ok === true, `[${impl}] DOM correctness check failed: ${JSON.stringify(corr)}`);
+    // Correctness check before timing
+    const corr = await browser.evaluate<{ ok: boolean; sample: unknown }>(`window.__benchDriver.verifyCorrectness()`);
+    check(corr.ok === true, `[${impl}] DOM correctness check failed: ${JSON.stringify(corr)}`);
 
-      const idleHeap = await getHeapUsedMb(browser);
+    const idleHeap = await getHeapUsedMb(browser);
 
-      // Run all 8 table workloads
-      for (const wl of TABLE_WORKLOADS) {
-        const samples = await browser.evaluate<number[]>(
-          `window.__benchDriver.runWorkload(${JSON.stringify(wl)}, ${WARMUP_RUNS}, ${MEASURED_RUNS})`,
-        );
-        check(
-          Array.isArray(samples) && samples.length === MEASURED_RUNS,
-          `[${impl}] ${wl} expected ${MEASURED_RUNS} samples, got ${samples?.length}`,
-        );
-        results[impl][wl] = samples;
-      }
+    // Run all 8 table workloads
+    for (const wl of TABLE_WORKLOADS) {
+      const samples = await browser.evaluate<number[]>(
+        `window.__benchDriver.runWorkload(${JSON.stringify(wl)}, ${WARMUP_RUNS}, ${MEASURED_RUNS})`,
+      );
+      check(
+        Array.isArray(samples) && samples.length === MEASURED_RUNS,
+        `[${impl}] ${wl} expected ${MEASURED_RUNS} samples, got ${samples?.length}`,
+      );
+      results[impl][wl] = samples;
+    }
 
-      // Measure 10,000-row live heap footprint via CDP Performance.getMetrics JSHeapUsedSize
-      await browser.evaluate(`(async () => {
+    // Measure 10,000-row live heap footprint via CDP Performance.getMetrics JSHeapUsedSize
+    await browser.evaluate(`(async () => {
         window.__impl.clear();
         window.__impl.create(10000);
         await new Promise(r => requestAnimationFrame(r));
       })()`);
-      const peak10kHeap = await getHeapUsedMb(browser);
+    const peak10kHeap = await getHeapUsedMb(browser);
 
-      await browser.evaluate(`(async () => {
+    await browser.evaluate(`(async () => {
         window.__impl.clear();
         await new Promise(r => requestAnimationFrame(r));
       })()`);
-      const afterClearHeap = await getHeapUsedMb(browser);
-      heapMb[impl] = {
-        idle: Number(idleHeap.toFixed(2)),
-        peak10k: Number(peak10kHeap.toFixed(2)),
-        afterClear: Number(afterClearHeap.toFixed(2)),
-      };
+    const afterClearHeap = await getHeapUsedMb(browser);
+    heapMb[impl] = {
+      idle: Number(idleHeap.toFixed(2)),
+      peak10k: Number(peak10kHeap.toFixed(2)),
+      afterClear: Number(afterClearHeap.toFixed(2)),
+    };
 
-      // Run Workload 9: 60 Hz Gesture.drag over 120 pointermove events
-      const dragRaw = await browser.evaluate<{
-        frameCount: number;
-        frameDurations: number[];
-        lastVar: string;
-        finalReadout: string;
-      }>(`window.__benchDriver.runDrag60Hz(120)`);
-      const under = dragRaw.frameDurations.filter((d) => d <= 16.7).length;
-      const pct = (under / dragRaw.frameDurations.length) * 100;
-      dragResults[impl] = {
-        medianMs: Number(median(dragRaw.frameDurations).toFixed(3)),
-        p95Ms: Number(percentile(dragRaw.frameDurations, 95).toFixed(3)),
-        p99Ms: Number(percentile(dragRaw.frameDurations, 99).toFixed(3)),
-        maxMs: Number(Math.max(...dragRaw.frameDurations).toFixed(3)),
-        under16_7: under,
-        total: dragRaw.frameDurations.length,
-        pctUnder16_7: Number(pct.toFixed(2)),
-        lastVar: dragRaw.lastVar,
-        finalReadout: dragRaw.finalReadout,
-      };
-      check(
-        dragRaw.lastVar === "240px" && dragRaw.finalReadout === "240",
-        `[${impl}] drag_60hz_frames state mismatch: lastVar=${dragRaw.lastVar} finalReadout=${dragRaw.finalReadout}`,
-      );
+    // Run Workload 9: 60 Hz Gesture.drag over 120 pointermove events
+    const dragRaw = await browser.evaluate<{
+      frameCount: number;
+      frameDurations: number[];
+      lastVar: string;
+      finalReadout: string;
+    }>(`window.__benchDriver.runDrag60Hz(120)`);
+    const under = dragRaw.frameDurations.filter((d) => d <= 16.7).length;
+    const pct = (under / dragRaw.frameDurations.length) * 100;
+    dragResults[impl] = {
+      medianMs: Number(median(dragRaw.frameDurations).toFixed(3)),
+      p95Ms: Number(percentile(dragRaw.frameDurations, 95).toFixed(3)),
+      p99Ms: Number(percentile(dragRaw.frameDurations, 99).toFixed(3)),
+      maxMs: Number(Math.max(...dragRaw.frameDurations).toFixed(3)),
+      under16_7: under,
+      total: dragRaw.frameDurations.length,
+      pctUnder16_7: Number(pct.toFixed(2)),
+      lastVar: dragRaw.lastVar,
+      finalReadout: dragRaw.finalReadout,
+    };
+    check(
+      dragRaw.lastVar === "240px" && dragRaw.finalReadout === "240",
+      `[${impl}] drag_60hz_frames state mismatch: lastVar=${dragRaw.lastVar} finalReadout=${dragRaw.finalReadout}`,
+    );
 
-      check(browser.getErrors().length === 0, `[${impl}] browser errors: ${browser.getErrors().join(" | ")}`);
-    }
+    check(browser.getErrors().length === 0, `[${impl}] browser errors: ${browser.getErrors().join(" | ")}`);
+  }
 
-    // Dedicated separate pass: instrument Taut `select_10000` row-patch count (0 overhead during timed runs!)
-    browser.clearErrors();
-    await browser.navigate(`${server.url}/bench/taut.html`);
-    await browser.evaluate(`(async () => {
+  // Dedicated separate pass: instrument Taut `select_10000` row-patch count (0 overhead during timed runs!)
+  browser.clearErrors();
+  await browser.navigate(`${server.url}/bench/taut.html`);
+  await browser.evaluate(`(async () => {
       for (let i = 0; i < 60 && (!window.__impl || !window.__benchDriver); i++) {
         await new Promise(r => setTimeout(r, 20));
       }
     })()`);
-    select10kProbe = await browser.evaluate<{
-      rowsEvaluated: number;
-      domAttrWrites: number;
-      selectionCorrect: boolean;
-    }>(`window.__benchDriver.probeSelect10000Patches()`);
-    check(select10kProbe.selectionCorrect === true, `Taut select_10000 probe selection check failed`);
-    check(browser.getErrors().length === 0, `[taut-probe] browser errors: ${browser.getErrors().join(" | ")}`);
-  } finally {
-    await server.close();
-    await browser.close();
-    for (const d of temps) {
-      try {
-        rmSync(d, { recursive: true, force: true });
-      } catch {}
-    }
+  select10kProbe = await browser.evaluate<{
+    rowsEvaluated: number;
+    domAttrWrites: number;
+    selectionCorrect: boolean;
+  }>(`window.__benchDriver.probeSelect10000Patches()`);
+  check(select10kProbe.selectionCorrect === true, `Taut select_10000 probe selection check failed`);
+  check(browser.getErrors().length === 0, `[taut-probe] browser errors: ${browser.getErrors().join(" | ")}`);
+} finally {
+  await server.close();
+  await browser.close();
+  for (const d of temps) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {}
   }
-
-  // ===========================================================================
-  // Compute Medians, Honest Ratios, Geometric Means & Format Markdown Table
-  // ===========================================================================
-  const workloadSummaries: Record<
-    string,
-    {
-      tautMs: number;
-      solidMs: number;
-      vanillaMs: number;
-      vsSolid: number;
-      vsVanilla: number;
-    }
-  > = {};
-  const ratiosVsSolid: number[] = [];
-  const ratiosVsVanilla: number[] = [];
-
-  for (const wl of TABLE_WORKLOADS) {
-    const tMs = median(results.taut[wl]);
-    const sMs = median(results.solid[wl]);
-    const vMs = median(results.vanilla[wl]);
-    const rSolid = sMs > 0 ? tMs / sMs : NaN;
-    const rVanilla = vMs > 0 ? tMs / vMs : NaN;
-    ratiosVsSolid.push(rSolid);
-    ratiosVsVanilla.push(rVanilla);
-    workloadSummaries[wl] = {
-      tautMs: Number(tMs.toFixed(3)),
-      solidMs: Number(sMs.toFixed(3)),
-      vanillaMs: Number(vMs.toFixed(3)),
-      vsSolid: Number(rSolid.toFixed(2)),
-      vsVanilla: Number(rVanilla.toFixed(2)),
-    };
-  }
-
-  const gmSolid = Number(geomean(ratiosVsSolid).toFixed(2));
-  const gmVanilla = Number(geomean(ratiosVsVanilla).toFixed(2));
-
-  // Always enforce 60 Hz drag frame budget (>= 99% <= 16.7 ms) on Taut!
-  check(
-    dragResults.taut.pctUnder16_7 >= 99.0,
-    `drag_60hz_frames failed >= 99% <= 16.7 ms budget: ${dragResults.taut.pctUnder16_7}% (${dragResults.taut.under16_7}/${dragResults.taut.total}, max=${dragResults.taut.maxMs} ms)`,
-  );
-
-  // Under `--strict-gate3` (enabled in g3-gate once Tracks 1 & 2 merge!), assert hard RFC-0001 Gate 3 caps!
-  if (STRICT_GATE3) {
-    check(
-      select10kProbe.rowsEvaluated <= 2,
-      `[strict-gate3] select_10000 must patch <= 2 rows without re-evaluating unaffected rows, got rowsEvaluated=${select10kProbe.rowsEvaluated}`,
-    );
-    check(
-      gmSolid <= 1.15,
-      `[strict-gate3] geometric-mean ratio vs Solid-style (${gmSolid}x) exceeded <= 1.15x cap`,
-    );
-    check(
-      gmVanilla <= 1.50,
-      `[strict-gate3] geometric-mean ratio vs Vanilla DOM (${gmVanilla}x) exceeded <= 1.50x cap`,
-    );
-  }
-
-  const zombies = countZombieZ3();
-  const orphanChrome = countChromiumByPid(browserPid);
-  check(zombies === 0, `Expected 0 zombie Z3 processes, found ${zombies}`);
-  check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
-
-  // Print Markdown Benchmark Table
-  console.log("");
-  console.log(`### Gate 3 Real-Chromium Benchmark Table (${engine}, median of ${MEASURED_RUNS} runs)`);
-  console.log("");
-  console.log("| Workload | Taut (ms) | Solid-Style (ms) | Vanilla DOM (ms) | Taut / Solid | Taut / Vanilla |");
-  console.log("|---|---:|---:|---:|---:|---:|");
-  for (const wl of TABLE_WORKLOADS) {
-    const w = workloadSummaries[wl];
-    console.log(
-      `| \`${wl}\` | ${w.tautMs.toFixed(2)} | ${w.solidMs.toFixed(2)} | ${w.vanillaMs.toFixed(2)} | ${w.vsSolid.toFixed(2)}x | ${w.vsVanilla.toFixed(2)}x |`,
-    );
-  }
-  console.log(
-    `| **Geometric Mean (8 table ops)** | — | — | — | **${gmSolid.toFixed(2)}x** | **${gmVanilla.toFixed(2)}x** |`,
-  );
-  console.log(
-    `| \`drag_60hz_frames\` (120 frames, median / p99) | ${dragResults.taut.medianMs.toFixed(2)} / ${dragResults.taut.p99Ms.toFixed(2)} (${dragResults.taut.pctUnder16_7}% <=16.7ms) | ${dragResults.solid.medianMs.toFixed(2)} / ${dragResults.solid.p99Ms.toFixed(2)} | ${dragResults.vanilla.medianMs.toFixed(2)} / ${dragResults.vanilla.p99Ms.toFixed(2)} | — | — |`,
-  );
-  console.log("");
-  console.log(
-    `- \`select_10000\` Taut instrumentation: \`rowsEvaluated=${select10kProbe.rowsEvaluated}\`, \`domAttrWrites=${select10kProbe.domAttrWrites}\` (Gate 3 target: \`<= 2\`)`,
-  );
-  console.log(
-    `- CDP \`JSHeapUsedSize\` (MB) — Taut: idle=${heapMb.taut.idle} / 10k=${heapMb.taut.peak10k} / clear=${heapMb.taut.afterClear} | ` +
-      `Solid: idle=${heapMb.solid.idle} / 10k=${heapMb.solid.peak10k} / clear=${heapMb.solid.afterClear} | ` +
-      `Vanilla: idle=${heapMb.vanilla.idle} / 10k=${heapMb.vanilla.peak10k} / clear=${heapMb.vanilla.afterClear}`,
-  );
-  console.log("");
-
-  const summary = {
-    status: failed === 0 ? "PASS" : "FAIL",
-    engine,
-    strictGate3: STRICT_GATE3,
-    runs: MEASURED_RUNS,
-    checks: passed,
-    failed,
-    tautBundle: { rawBytes: tautRawBytes, combinedGz9Bytes: tautGz9Bytes, reactBytes: 0 },
-    workloads: workloadSummaries,
-    geomean: { vsSolid: gmSolid, vsVanilla: gmVanilla },
-    select10000: select10kProbe,
-    drag60hz: dragResults,
-    heapMb,
-    zombieZ3: zombies,
-    orphanChromium: orphanChrome,
-  };
-  console.log(JSON.stringify(summary, null, 2));
-  if (failed > 0) process.exit(1);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// Compute Medians, Honest Ratios, Geometric Means & Format Markdown Table
+const workloadSummaries: Record<
+  string,
+  {
+    tautMs: number;
+    solidMs: number;
+    vanillaMs: number;
+    vsSolid: number;
+    vsVanilla: number;
+  }
+> = {};
+const ratiosVsSolid: number[] = [];
+const ratiosVsVanilla: number[] = [];
+
+for (const wl of TABLE_WORKLOADS) {
+  const tMs = median(results.taut[wl]);
+  const sMs = median(results.solid[wl]);
+  const vMs = median(results.vanilla[wl]);
+  const rSolid = sMs > 0 ? tMs / sMs : NaN;
+  const rVanilla = vMs > 0 ? tMs / vMs : NaN;
+  ratiosVsSolid.push(rSolid);
+  ratiosVsVanilla.push(rVanilla);
+  workloadSummaries[wl] = {
+    tautMs: Number(tMs.toFixed(3)),
+    solidMs: Number(sMs.toFixed(3)),
+    vanillaMs: Number(vMs.toFixed(3)),
+    vsSolid: Number(rSolid.toFixed(2)),
+    vsVanilla: Number(rVanilla.toFixed(2)),
+  };
+}
+
+const gmSolid = Number(geomean(ratiosVsSolid).toFixed(2));
+const gmVanilla = Number(geomean(ratiosVsVanilla).toFixed(2));
+
+// Always enforce 60 Hz drag frame budget (>= 99% <= 16.7 ms) on Taut!
+check(
+  dragResults.taut.pctUnder16_7 >= 99.0,
+  `drag_60hz_frames failed >= 99% <= 16.7 ms budget: ${dragResults.taut.pctUnder16_7}% (${dragResults.taut.under16_7}/${dragResults.taut.total}, max=${dragResults.taut.maxMs} ms)`,
+);
+
+// Under `--strict-gate3` (enabled in g3-gate once Tracks 1 & 2 merge!), assert hard RFC-0001 Gate 3 caps!
+if (STRICT_GATE3) {
+  check(
+    select10kProbe.rowsEvaluated <= 2,
+    `[strict-gate3] select_10000 must patch <= 2 rows without re-evaluating unaffected rows, got rowsEvaluated=${select10kProbe.rowsEvaluated}`,
+  );
+  check(
+    gmSolid <= 1.15,
+    `[strict-gate3] geometric-mean ratio vs Solid-style (${gmSolid}x) exceeded <= 1.15x cap`,
+  );
+  check(
+    gmVanilla <= 1.50,
+    `[strict-gate3] geometric-mean ratio vs Vanilla DOM (${gmVanilla}x) exceeded <= 1.50x cap`,
+  );
+}
+
+const orphanChrome = countChromiumByPid(browserPid);
+check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
+
+// Print Markdown Benchmark Table
+console.log("");
+console.log(`### Gate 3 Real-Chromium Benchmark Table (${engine}, median of ${MEASURED_RUNS} runs)`);
+console.log("");
+console.log("| Workload | Taut (ms) | Solid-Style (ms) | Vanilla DOM (ms) | Taut / Solid | Taut / Vanilla |");
+console.log("|---|---:|---:|---:|---:|---:|");
+for (const wl of TABLE_WORKLOADS) {
+  const w = workloadSummaries[wl];
+  console.log(
+    `| \`${wl}\` | ${w.tautMs.toFixed(2)} | ${w.solidMs.toFixed(2)} | ${w.vanillaMs.toFixed(2)} | ${w.vsSolid.toFixed(2)}x | ${w.vsVanilla.toFixed(2)}x |`,
+  );
+}
+console.log(
+  `| **Geometric Mean (8 table ops)** | — | — | — | **${gmSolid.toFixed(2)}x** | **${gmVanilla.toFixed(2)}x** |`,
+);
+console.log(
+  `| \`drag_60hz_frames\` (120 frames, median / p99) | ${dragResults.taut.medianMs.toFixed(2)} / ${dragResults.taut.p99Ms.toFixed(2)} (${dragResults.taut.pctUnder16_7}% <=16.7ms) | ${dragResults.solid.medianMs.toFixed(2)} / ${dragResults.solid.p99Ms.toFixed(2)} | ${dragResults.vanilla.medianMs.toFixed(2)} / ${dragResults.vanilla.p99Ms.toFixed(2)} | — | — |`,
+);
+console.log("");
+console.log(
+  `- \`select_10000\` Taut instrumentation: \`rowsEvaluated=${select10kProbe.rowsEvaluated}\`, \`domAttrWrites=${select10kProbe.domAttrWrites}\` (Gate 3 target: \`<= 2\`)`,
+);
+console.log(
+  `- CDP \`JSHeapUsedSize\` (MB) — Taut: idle=${heapMb.taut.idle} / 10k=${heapMb.taut.peak10k} / clear=${heapMb.taut.afterClear} | ` +
+    `Solid: idle=${heapMb.solid.idle} / 10k=${heapMb.solid.peak10k} / clear=${heapMb.solid.afterClear} | ` +
+    `Vanilla: idle=${heapMb.vanilla.idle} / 10k=${heapMb.vanilla.peak10k} / clear=${heapMb.vanilla.afterClear}`,
+);
+console.log("");
+

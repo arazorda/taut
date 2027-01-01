@@ -8,12 +8,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const here = dirname(fileURLToPath(import.meta.url));
+const TESTS_DIR = dirname(fileURLToPath(import.meta.url));
+
 const flag = process.argv.indexOf("--bin");
 const bin = flag < 0 ? "tautc" : resolve(process.argv[flag + 1]);
 const root = mkdtempSync(join(tmpdir(), "taut-bench-"));
 const fixture = join(root, "src/Ui/Tabs.tt");
-const src = readFileSync(join(here, "rules/Tabs.tt"), "utf8").replace("pub fn next_tab", "pub export fn next_tab");
+const src = readFileSync(join(TESTS_DIR, "rules/Tabs.tt"), "utf8").replace("pub fn next_tab", "pub export fn next_tab");
 const median = (xs: number[]) => xs.toSorted((a, b) => a - b)[Math.floor(xs.length / 2)];
 const ms = (n: number) => Math.round(n * 100) / 100;
 
@@ -23,7 +24,7 @@ function invoke(status: number | undefined, ...args: string[]) {
 
 function invokeAt(dir: string, status: number | undefined, ...args: string[]) {
   const start = performance.now();
-  const r = spawnSync(bin, [...args, "--std-dir", resolve(here, "../../std"), "--json", dir],
+  const r = spawnSync(bin, [...args, "--std-dir", resolve(TESTS_DIR, "../../std"), "--json", dir],
     { cwd: dir, encoding: "utf8" });
   const elapsed = performance.now() - start;
   if (status === undefined) assert.ok(r.status === 0 || r.status === 1, r.stderr);
@@ -108,7 +109,7 @@ try {
   }));
   writeFileSync(fixture, src);
   const peak = spawnSync("/usr/bin/time", [process.platform === "darwin" ? "-l" : "-v", bin, "verify", "--ci",
-    "--std-dir", resolve(here, "../../std"), root], { encoding: "utf8" });
+    "--std-dir", resolve(TESTS_DIR, "../../std"), root], { encoding: "utf8" });
   const rss = process.platform === "darwin" ? Number(peak.stderr?.match(/(\d+)\s+maximum resident set size/)?.[1])
     : Number(peak.stderr?.match(/Maximum resident set size \(kbytes\):\s*(\d+)/)?.[1]) * 1024;
   assert.equal(peak.status, 0, peak.stderr);
@@ -148,7 +149,7 @@ try {
   for (const name of ["dispatch", "async", "receipts", "recovery"]) {
     const dir = join(root, name);
     if (name === "recovery") checkoutRecovery(dir);
-    else cpSync(join(here, "rules", name), dir, { recursive: true });
+    else cpSync(join(TESTS_DIR, "rules", name), dir, { recursive: true });
     invokeAt(dir, 0, "lock");
     const full = invokeAt(dir, 0, "verify");
     const { states, steps, completed } = full.report.rules[0];

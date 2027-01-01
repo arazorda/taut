@@ -1,387 +1,158 @@
 namespace taut_syntax
 
-// Phase 3B.1 — Pure `view` elaboration to canonical Taut `fn` source (`SPEC.md` §7.1).
-// Used by `taut query --lowered` so reviewers inspect the exact total pure function
-// (`uses {}`, `fails {}`) behind every brace-balanced `view` declaration.
+// `taut query --lowered` shows the pure function behind a `view`: brace blocks become explicit `View` values.
 
-// Keep synchronized with the canonical closed registry in `taut_core/src/html_registry.blood`
-// (`taut_syntax` sits below `taut_core` in the acyclic workspace package DAG).
-@inline(never)
-fn is_html_elem_name(name: view str) -> bool {
-    let nlen: u64 = name.len()
-    if nlen == 0u64 { return false }
-    let table: view str = "|div|span|p|h1|h2|h3|h4|h5|h6|section|article|header|footer|nav|main|aside|ul|ol|li|a|button|form|label|input|textarea|select|option|optgroup|fieldset|legend|details|summary|dialog|img|picture|source|video|audio|canvas|progress|meter|time|table|caption|colgroup|col|thead|tbody|tfoot|tr|th|td|strong|em|code|pre|br|hr|small|figure|figcaption|dl|dt|dd|svg|g|path|rect|circle|line|polyline|polygon|text|title|"
-    let j: u64 = 0u64
-    while j < nlen {
-        if name.byte(j) == 124u8 { return false }
-        j = j + 1u64
+/// The element names of `taut_core/src/html_registry.blood`, which this package cannot import.
+const HTML_ELEMENTS: str = "|div|span|p|h1|h2|h3|h4|h5|h6|section|article|header|footer|nav|main|aside|ul|ol|li|a|button|form|label|input|textarea|select|option|optgroup|fieldset|legend|details|summary|dialog|img|picture|source|video|audio|canvas|progress|meter|time|table|caption|colgroup|col|thead|tbody|tfoot|tr|th|td|strong|em|code|pre|br|hr|small|figure|figcaption|dl|dt|dd|svg|g|path|rect|circle|line|polyline|polygon|text|title|"
+
+/// The string literal `expr` is, inside any parentheses.
+fn string_literal(ast: Ast, expr: u32) -> Option<str> {
+    let at: u32 = expr
+    while ast.exprs[at.to_u64()].kind is .Paren { inner } { at = inner }
+    match ast.exprs[at.to_u64()].kind {
+        .StrLit { val } | .MultilineStrLit { val, .. } => .Some(val.clone()),
+        _ => .None,
     }
-    let tlen: u64 = table.len()
-    let i: u64 = 0u64
-    while i < tlen {
-        if table.byte(i) == 124u8 {
-            let s: u64 = i + 1u64
-            let e: u64 = s + nlen
-            if e < tlen && table.byte(e) == 124u8 {
-                let k: u64 = 0u64
-                let eq: bool = true
-                while k < nlen {
-                    if table.byte(s + k) != name.byte(k) { eq = false; break }
-                    k = k + 1u64
-                }
-                if eq { return true }
+}
+
+fn Fmt.view_block(mut f: Fmt, ast: Ast, stmts: SliceRange) {
+    let children: Vec<u32> = []
+    for i in 0..stmts.len {
+        if ast.stmts[(stmts.start + i).to_u64()].kind is .Expr { expr } { children.push(expr) }
+    }
+    let has_lets: bool = children.len() < stmts.len.to_u64()
+    if has_lets {
+        f.open("{")
+        for i in 0..stmts.len {
+            let kind: view StmtKind = ast.stmts[(stmts.start + i).to_u64()].kind
+            if kind is .Let { .. } {
+                f.line()
+                f.stmt(ast, kind)
             }
         }
-        i = i + 1u64
+        f.line()
     }
-    false
-}
-
-fn lower_html_props_arg(mut f: Fmt, ast: Ast, args: SliceRange) {
-    if args.len == 0u32 {
-        fmt_str(mut f, "{}")
-        return ()
-    }
-    fmt_str(mut f, "{ ")
-    let i: u32 = 0u32
-    while i < args.len {
-        if i > 0u32 { fmt_str(mut f, ", ") }
-        let ca: view CallArg = ast.call_args[(args.start + i).to_u64()]
-        if ca.kind == 1u8 {
-            fmt_ident(mut f, ast, ca.label)
-            fmt_str(mut f, ": ")
-            fmt_expr(mut f, ast, ca.value)
-        } else {
-            fmt_expr(mut f, ast, ca.value)
+    if children.len() < 2 {
+        f.view(ast, if children.is_empty() { NO_ID } else { children[0] })
+    } else {
+        f.open("View.fragment([")
+        for child in children {
+            f.line()
+            f.view(ast, child)
+            f.push(",")
         }
-        i = i + 1u32
+        f.indent -= 1
+        f.line()
+        f.push("])")
     }
-    fmt_str(mut f, " }")
+    if has_lets { f.close() }
 }
 
-fn lower_view_block(mut f: Fmt, ast: Ast, blk_id: u32) {
-    if blk_id == NO_ID {
-        fmt_str(mut f, "View.empty")
-        return ()
+fn Fmt.view_branch(mut f: Fmt, ast: Ast, body: u32) {
+    f.open("{")
+    f.line()
+    f.view(ast, body)
+    f.close()
+}
+
+fn Fmt.view_if(mut f: Fmt, ast: Ast, first: u32) {
+    let expr: u32 = first
+    while ast.exprs[expr.to_u64()].kind is .If { cond, then_blk, else_expr } {
+        f.head(ast, "if ", cond)
+        f.view_branch(ast, then_blk)
+        f.push(" else ")
+        if else_expr == NO_ID { return f.push("{ View.empty }") }
+        expr = else_expr
     }
-    match ast.exprs[blk_id.to_u64()].kind {
-        ExprKind.Block { stmts, tail, is_view } => {
-            if !is_view {
-                fmt_expr(mut f, ast, blk_id)
-                return ()
+    f.view_branch(ast, expr)
+}
+
+fn Fmt.view_call(mut f: Fmt, ast: Ast, callee: u32, args: SliceRange, block: u32) {
+    let name: view str = var_name(ast, callee)
+    let is_text: bool = name == "text" && args.len == 1 && ast.call_args[args.start.to_u64()].kind == 0 && block == NO_ID
+    if !name.is_empty() && !is_text && HTML_ELEMENTS.contains("|${name}|") {
+        f.push("Html.el(\"${name}\", {")
+        if args.len > 0 {
+            f.push(" ")
+            f.join(args, ", ") { g, i => g.arg(ast, ast.call_args[i]) }
+            f.push(" ")
+        }
+        f.push("}, ")
+        f.view(ast, block)
+        return f.push(")")
+    }
+    f.expr(ast, callee)
+    f.push("(")
+    f.join(args, ", ") { g, i => g.arg(ast, ast.call_args[i]) }
+    if block != NO_ID {
+        f.push(if args.len > 0 { ", children: " } else { "children: " })
+        f.view(ast, block)
+    }
+    f.push(")")
+}
+
+/// Writes a view child, or the block or branch that holds children, as a `View` value.
+fn Fmt.view(mut f: Fmt, ast: Ast, expr: u32) {
+    if expr == NO_ID { return f.push("View.empty") }
+    if string_literal(ast, expr) is .Some(text) {
+        f.push("text(")
+        f.quoted(text)
+        return f.push(")")
+    }
+    match ast.exprs[expr.to_u64()].kind {
+        .Block { stmts, .. } => f.view_block(ast, stmts),
+        .If { .. } => f.view_if(ast, expr),
+        .Match { scrutinee, arms } => {
+            f.head(ast, "match ", scrutinee)
+            f.open("{")
+            for i in 0..arms.len {
+                let arm: view MatchArm = ast.match_arms[(arms.start + i).to_u64()]
+                f.line()
+                f.pat(ast, arm.pat)
+                f.push(" => ")
+                f.view(ast, arm.body)
+                f.push(",")
             }
-            let let_count: u32 = 0u32
-            let child_ids: Vec<u32> = Vec.new()
-            let i: u32 = 0u32
-            while i < stmts.len {
-                match ast.stmts[(stmts.start + i).to_u64()].kind {
-                    StmtKind.Let { .. } => { let_count = let_count + 1u32 },
-                    StmtKind.Expr { expr } => child_ids.push(expr),
-                }
-                i = i + 1u32
-            }
-            if tail != NO_ID {
-                child_ids.push(tail)
-            }
-            if let_count == 0u32 {
-                if child_ids.len() == 0u64 {
-                    fmt_str(mut f, "View.empty")
-                    return ()
-                }
-                if child_ids.len() == 1u64 {
-                    lower_view_expr(mut f, ast, child_ids[0])
-                    return ()
-                }
-                fmt_str(mut f, "View.fragment([")
-                f.indent = f.indent + 1u32
-                let ci: u64 = 0u64
-                while ci < child_ids.len() {
-                    fmt_nl_indent(mut f)
-                    lower_view_expr(mut f, ast, child_ids[ci])
-                    fmt_str(mut f, ",")
-                    ci = ci + 1u64
-                }
-                f.indent = f.indent - 1u32
-                fmt_nl_indent(mut f)
-                fmt_str(mut f, "])")
-                return ()
-            }
-            fmt_str(mut f, "{")
-            f.indent = f.indent + 1u32
-            let li: u32 = 0u32
-            while li < stmts.len {
-                match ast.stmts[(stmts.start + li).to_u64()].kind {
-                    StmtKind.Let { pat, ty, value } => {
-                        fmt_nl_indent(mut f)
-                        fmt_str(mut f, "let ")
-                        fmt_pat(mut f, ast, pat)
-                        if ty != NO_ID {
-                            fmt_str(mut f, ": ")
-                            fmt_type(mut f, ast, ty)
-                        }
-                        fmt_str(mut f, " = ")
-                        fmt_expr(mut f, ast, value)
-                    },
-                    StmtKind.Expr { .. } => {},
-                }
-                li = li + 1u32
-            }
-            fmt_nl_indent(mut f)
-            if child_ids.len() == 0u64 {
-                fmt_str(mut f, "View.empty")
-            } else if child_ids.len() == 1u64 {
-                lower_view_expr(mut f, ast, child_ids[0])
+            f.close()
+        },
+        .For { pat, iter, key, body } => {
+            f.push("Array.map_keyed(")
+            f.expr(ast, iter)
+            f.push(", key: ")
+            if key == NO_ID {
+                f.push("/* missing key */ _")
             } else {
-                fmt_str(mut f, "View.fragment([")
-                f.indent = f.indent + 1u32
-                let ci: u64 = 0u64
-                while ci < child_ids.len() {
-                    fmt_nl_indent(mut f)
-                    lower_view_expr(mut f, ast, child_ids[ci])
-                    fmt_str(mut f, ",")
-                    ci = ci + 1u64
-                }
-                f.indent = f.indent - 1u32
-                fmt_nl_indent(mut f)
-                fmt_str(mut f, "])")
+                f.push("fn(")
+                f.pat(ast, pat)
+                f.push(") => ")
+                f.expr(ast, key)
             }
-            f.indent = f.indent - 1u32
-            fmt_nl_indent(mut f)
-            fmt_str(mut f, "}")
+            f.push(", body: fn(")
+            f.pat(ast, pat)
+            f.push(") => ")
+            f.view(ast, body)
+            f.push(")")
         },
-        _ => lower_view_expr(mut f, ast, blk_id),
+        .Call { callee, args, trailing_block } => f.view_call(ast, callee, args, trailing_block),
+        _ => f.expr(ast, expr),
     }
 }
 
-fn lower_view_expr(mut f: Fmt, ast: Ast, expr_id: u32) {
-    if expr_id == NO_ID {
-        fmt_str(mut f, "View.empty")
-        return ()
-    }
-    match ast.exprs[expr_id.to_u64()].kind {
-        ExprKind.StrLit { val } => {
-            fmt_str(mut f, "text(")
-            fmt_escaped_str(mut f, val)
-            fmt_str(mut f, ")")
-        },
-        ExprKind.MultilineStrLit { val, .. } => {
-            fmt_str(mut f, "text(")
-            fmt_escaped_str(mut f, val)
-            fmt_str(mut f, ")")
-        },
-        ExprKind.Paren { inner } => {
-            let cur: u32 = inner
-            while cur != NO_ID {
-                match ast.exprs[cur.to_u64()].kind {
-                    ExprKind.Paren { inner: nxt } => { cur = nxt },
-                    _ => break,
-                }
-            }
-            if cur != NO_ID {
-                match ast.exprs[cur.to_u64()].kind {
-                    ExprKind.StrLit { val } => {
-                        fmt_str(mut f, "text(")
-                        fmt_escaped_str(mut f, val)
-                        fmt_str(mut f, ")")
-                        return ()
-                    },
-                    ExprKind.MultilineStrLit { val, .. } => {
-                        fmt_str(mut f, "text(")
-                        fmt_escaped_str(mut f, val)
-                        fmt_str(mut f, ")")
-                        return ()
-                    },
-                    _ => {},
-                }
-            }
-            fmt_expr(mut f, ast, expr_id)
-        },
-        ExprKind.Block { is_view: true, .. } => {
-            lower_view_block(mut f, ast, expr_id)
-        },
-        ExprKind.If { cond, then_blk, else_expr } => {
-            fmt_str(mut f, "if ")
-            fmt_head_expr(mut f, ast, cond)
-            fmt_str(mut f, " {")
-            f.indent = f.indent + 1u32
-            fmt_nl_indent(mut f)
-            lower_view_block(mut f, ast, then_blk)
-            f.indent = f.indent - 1u32
-            fmt_nl_indent(mut f)
-            fmt_str(mut f, "}")
-            let cur: u32 = else_expr
-            if cur == NO_ID {
-                fmt_str(mut f, " else { View.empty }")
-                return ()
-            }
-            while cur != NO_ID {
-                fmt_str(mut f, " else ")
-                match ast.exprs[cur.to_u64()].kind {
-                    ExprKind.If { cond: c2, then_blk: t2, else_expr: e2 } => {
-                        fmt_str(mut f, "if ")
-                        fmt_head_expr(mut f, ast, c2)
-                        fmt_str(mut f, " {")
-                        f.indent = f.indent + 1u32
-                        fmt_nl_indent(mut f)
-                        lower_view_block(mut f, ast, t2)
-                        f.indent = f.indent - 1u32
-                        fmt_nl_indent(mut f)
-                        fmt_str(mut f, "}")
-                        if e2 == NO_ID {
-                            fmt_str(mut f, " else { View.empty }")
-                            cur = NO_ID
-                        } else {
-                            cur = e2
-                        }
-                    },
-                    _ => {
-                        fmt_str(mut f, "{")
-                        f.indent = f.indent + 1u32
-                        fmt_nl_indent(mut f)
-                        lower_view_block(mut f, ast, cur)
-                        f.indent = f.indent - 1u32
-                        fmt_nl_indent(mut f)
-                        fmt_str(mut f, "}")
-                        cur = NO_ID
-                    },
-                }
-            }
-        },
-        ExprKind.Match { scrutinee, arms } => {
-            fmt_str(mut f, "match ")
-            fmt_head_expr(mut f, ast, scrutinee)
-            fmt_str(mut f, " {")
-            f.indent = f.indent + 1u32
-            let ai: u32 = 0u32
-            while ai < arms.len {
-                let arm: view MatchArm = ast.match_arms[(arms.start + ai).to_u64()]
-                fmt_nl_indent(mut f)
-                fmt_pat(mut f, ast, arm.pat)
-                fmt_str(mut f, " => ")
-                lower_view_expr(mut f, ast, arm.body)
-                fmt_str(mut f, ",")
-                ai = ai + 1u32
-            }
-            f.indent = f.indent - 1u32
-            fmt_nl_indent(mut f)
-            fmt_str(mut f, "}")
-        },
-        ExprKind.For { pat, iter, key, body } => {
-            fmt_str(mut f, "Array.map_keyed(")
-            fmt_expr(mut f, ast, iter)
-            fmt_str(mut f, ", key: ")
-            if key != NO_ID {
-                fmt_str(mut f, "fn(")
-                fmt_pat(mut f, ast, pat)
-                fmt_str(mut f, ") => ")
-                fmt_expr(mut f, ast, key)
-            } else {
-                fmt_str(mut f, "/* missing key */ _")
-            }
-            fmt_str(mut f, ", body: fn(")
-            fmt_pat(mut f, ast, pat)
-            fmt_str(mut f, ") => ")
-            lower_view_block(mut f, ast, body)
-            fmt_str(mut f, ")")
-        },
-        ExprKind.Call { callee, args, trailing_block } => {
-            let html_name: str = match ast.exprs[callee.to_u64()].kind {
-                ExprKind.Var { name } => {
-                    let n: view str = ast.idents[name.to_u64()].name
-                    let is_text_comb: bool = n == "text"
-                        && args.len == 1u32
-                        && ast.call_args[args.start.to_u64()].kind == 0u8
-                        && trailing_block == NO_ID
-                    if !is_text_comb && is_html_elem_name(n) { n.to_owned() } else { "" }
-                },
-                _ => "",
-            }
-            if html_name != "" {
-                fmt_str(mut f, "Html.el(")
-                fmt_escaped_str(mut f, html_name)
-                fmt_str(mut f, ", ")
-                lower_html_props_arg(mut f, ast, args)
-                fmt_str(mut f, ", ")
-                lower_view_block(mut f, ast, trailing_block)
-                fmt_str(mut f, ")")
-                return ()
-            }
-            fmt_expr(mut f, ast, callee)
-            fmt_str(mut f, "(")
-            if args.len > 0u32 {
-                fmt_call_args(mut f, ast, args)
-            }
-            if trailing_block != NO_ID {
-                if args.len > 0u32 { fmt_str(mut f, ", ") }
-                fmt_str(mut f, "children: ")
-                lower_view_block(mut f, ast, trailing_block)
-            }
-            fmt_str(mut f, ")")
-        },
-        _ => fmt_expr(mut f, ast, expr_id),
-    }
-}
-
-/// Elaborates a `TopDecl.View` at `decl_idx` into canonical pure Taut `fn` source (`uses {}`, `fails {}`).
-/// Returns `""` if `decl_idx` is out of range or not a `TopDecl.View`.
+/// The `fn` source of the `view` at `decl_idx`, or `""` for any other declaration.
 pub fn lower_view_to_fn_source(ast: Ast, decl_idx: u64) -> str {
-    if decl_idx >= ast.decls.len() {
-        return ""
+    let .View(x) = ast.decls[decl_idx] else { return "" }
+    let f: Fmt = Fmt.at_indent(0)
+    if x.content_labels.len > 0 {
+        f.push("// content { ")
+        f.pooled_idents(ast, x.content_labels)
+        f.push(" }\n")
     }
-    match ast.decls[decl_idx] {
-        TopDecl.View(vd) => {
-            let f: Fmt = fmt_new()
-            if vd.content_labels.len > 0u32 {
-                fmt_str(mut f, "// content { ")
-                let ci: u32 = 0u32
-                while ci < vd.content_labels.len {
-                    if ci > 0u32 { fmt_str(mut f, ", ") }
-                    fmt_ident(mut f, ast, ast.id_pool[(vd.content_labels.start + ci).to_u64()])
-                    ci = ci + 1u32
-                }
-                fmt_str(mut f, " }")
-                fmt_nl(mut f)
-            }
-            fmt_attrs(mut f, ast, vd.attrs)
-            if vd.is_pub { fmt_str(mut f, "pub ") }
-            fmt_str(mut f, "fn ")
-            fmt_ident(mut f, ast, vd.name)
-            fmt_fn_params(mut f, ast, vd.params)
-            if vd.ret_type != NO_ID {
-                fmt_str(mut f, " -> ")
-                fmt_type(mut f, ast, vd.ret_type)
-            }
-            f.indent = f.indent + 1u32
-            fmt_nl_indent(mut f)
-            fmt_str(mut f, "uses {}")
-            fmt_nl_indent(mut f)
-            fmt_str(mut f, "fails {}")
-            f.indent = f.indent - 1u32
-            fmt_nl(mut f)
-            fmt_str(mut f, "= ")
-            lower_view_block(mut f, ast, vd.body)
-            fmt_nl(mut f)
-            try { std.bytes.Bytes.into_str(move f.out)? } catch { _ => "" }
-        },
-        _ => "",
-    }
-}
-
-/// Elaborates all `TopDecl.View` declarations in `ast` into canonical pure Taut `fn` source.
-pub fn lower_all_views_source(ast: Ast) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    let count: u64 = 0u64
-    while i < ast.decls.len() {
-        let s: str = lower_view_to_fn_source(ast, i)
-        if s.len() > 0u64 {
-            if count > 0u64 {
-                out.push_byte(10u8)
-            }
-            out.push_str(s)
-            count = count + 1u64
-        }
-        i = i + 1u64
-    }
-    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    f.start(ast, x.attrs, x.is_pub, "fn ")
+    f.ident(ast, x.name)
+    f.params(ast, x.params)
+    f.annotation(ast, " -> ", x.ret_type)
+    f.push("\n  uses {}\n  fails {}\n= ")
+    f.view(ast, x.body)
+    f.newline()
+    f.out.to_str() ?? ""
 }

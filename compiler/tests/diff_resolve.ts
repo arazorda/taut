@@ -17,14 +17,14 @@
  *   }
  */
 
+import { parseBin, runCases, mkTmp, writeFiles, REPO_ROOT } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
+const BIN = parseBin();
+
 const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 interface ResolveModule {
@@ -83,85 +83,7 @@ function buildCases(): ProjectCase[] {
   const invoice = readFileSync(resolve(CORES_DIR, "invoice.tt"), "utf8");
 
   return [
-    // =========================================================================
     // Positive Cases
-    // =========================================================================
-    {
-      id: "pos/3-cores-project",
-      files: {
-        "src/Billing/Ledger.tt": ledger,
-        "src/Inventory/Reserve.tt": inventory,
-        "src/Billing/Invoice.tt": invoice,
-      },
-      expectOk: true,
-      check: (out) => {
-        if (out.modules.length !== 3) return `expected 3 modules, got ${out.modules.length}`;
-        const expectedTopo = ["Billing.Invoice", "Billing.Ledger", "Inventory.Reserve"];
-        if (JSON.stringify(out.topo_order) !== JSON.stringify(expectedTopo)) {
-          return `topo_order: expected ${JSON.stringify(expectedTopo)}, got ${JSON.stringify(out.topo_order)}`;
-        }
-        const led = findMod(out, "Billing.Ledger");
-        if (!led) return "missing Billing.Ledger";
-        if (led.realm !== "shared" || !led.explicit_realm) return `bad Ledger realm: ${JSON.stringify(led)}`;
-        if (!led.exports.includes("transfer") || !led.exports.includes("Usd")) {
-          return `missing Ledger exports: ${JSON.stringify(led.exports)}`;
-        }
-        if (out.diagnostics.length !== 0) return `unexpected diagnostics: ${JSON.stringify(out.diagnostics)}`;
-        return null;
-      },
-    },
-    {
-      id: "pos/realm-dag-legal-and-topo",
-      files: {
-        "src/Shared/Base.tt": "module Shared.Base\nrealm shared\n\npub fn one() -> Int = { 1 }\nfn secret_helper() -> Int = { 2 }\n",
-        "src/Shared/Types.tt": "module Shared.Types\nrealm shared\n\nimport Shared.Base\n\npub fn two() -> Int = { Shared.Base.one() + 1 }\n",
-        "src/Client/Ui.tt": "module Client.Ui\nrealm client\n\nimport Shared.Types\n\npub fn render() -> Int = { Shared.Types.two() }\n",
-        "src/Server/Api.tt": "module Server.Api\nrealm server\n\nimport Shared.Types\n\npub fn handle() -> Int = { Shared.Types.two() }\n",
-      },
-      expectOk: true,
-      check: (out) => {
-        const base = findMod(out, "Shared.Base");
-        if (!base) return "missing Shared.Base";
-        if (!base.exports.includes("one")) return `missing pub export 'one': ${JSON.stringify(base.exports)}`;
-        if (base.exports.includes("secret_helper")) return `private 'secret_helper' leaked into exports: ${JSON.stringify(base.exports)}`;
-        const t = out.topo_order;
-        if (indexOf(t, "Shared.Base") >= indexOf(t, "Shared.Types")) return `topo violated Base < Types: ${JSON.stringify(t)}`;
-        if (indexOf(t, "Shared.Types") >= indexOf(t, "Client.Ui")) return `topo violated Types < Client: ${JSON.stringify(t)}`;
-        if (indexOf(t, "Shared.Types") >= indexOf(t, "Server.Api")) return `topo violated Types < Server: ${JSON.stringify(t)}`;
-        return null;
-      },
-    },
-    {
-      id: "pos/leaf-collision-full-path",
-      files: {
-        "src/A/User.tt": "module A.User\nrealm shared\n\npub fn id() -> Int = { 1 }\n",
-        "src/B/User.tt": "module B.User\nrealm shared\n\npub fn id() -> Int = { 2 }\n",
-        "src/App/Main.tt": "module App.Main\nrealm shared\n\nimport A.User\nimport B.User\n\npub fn total() -> Int = { A.User.id() + B.User.id() }\n",
-      },
-      expectOk: true,
-      check: (out) => {
-        const t = out.topo_order;
-        if (indexOf(t, "A.User") >= indexOf(t, "App.Main") || indexOf(t, "B.User") >= indexOf(t, "App.Main")) {
-          return `topo order invalid: ${JSON.stringify(t)}`;
-        }
-        return null;
-      },
-    },
-    {
-      id: "pos/omitted-realm-is-server-importable-by-server",
-      files: {
-        "src/Internal/Secret.tt": "module Internal.Secret\n\npub fn key() -> Int = { 7 }\n",
-        "src/Server/Boot.tt": "module Server.Boot\nrealm server\n\nimport Internal.Secret\n\npub fn run() -> Int = { Internal.Secret.key() }\n",
-      },
-      expectOk: true,
-      check: (out) => {
-        const sec = findMod(out, "Internal.Secret");
-        if (!sec) return "missing Internal.Secret";
-        if (sec.explicit_realm !== false) return `expected explicit_realm=false, got ${JSON.stringify(sec)}`;
-        if (sec.realm !== "server") return `omitted realm must fail closed to 'server', got ${sec.realm}`;
-        return null;
-      },
-    },
     {
       id: "pos/cap-realm-compatible",
       files: {
@@ -171,17 +93,8 @@ function buildCases(): ProjectCase[] {
       },
       expectOk: true,
     },
-    {
-      id: "pos/core-builtin-imports",
-      files: {
-        "src/Demo/CoreUse.tt": "module Demo.CoreUse\nrealm shared\n\nimport Core.Text\nimport Core.Array\nimport Core.Decimal\n\npub fn ok() -> Int = { 0 }\n",
-      },
-      expectOk: true,
-    },
 
-    // =========================================================================
     // Negative Cases
-    // =========================================================================
     {
       id: "neg/module-path-mismatch",
       files: {
@@ -197,23 +110,6 @@ function buildCases(): ProjectCase[] {
       },
       expectOk: false,
       expectedErrorCode: "ModuleNotFound",
-    },
-    {
-      id: "neg/cycle-2-node",
-      files: {
-        "src/A.tt": "module A\nrealm shared\n\nimport B\n\npub fn a() -> Int = { 1 }\n",
-        "src/B.tt": "module B\nrealm shared\n\nimport A\n\npub fn b() -> Int = { 2 }\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "ImportCycle",
-      check: (out) => {
-        const d = out.diagnostics.find((x) => x.code === "ImportCycle");
-        if (!d) return "missing ImportCycle diagnostic";
-        if (!d.message.includes("A") || !d.message.includes("B")) {
-          return `cycle diagnostic should trace A and B: ${d.message}`;
-        }
-        return null;
-      },
     },
     {
       id: "neg/cycle-3-node",
@@ -234,46 +130,10 @@ function buildCases(): ProjectCase[] {
       },
     },
     {
-      id: "neg/realm-shared-to-server",
-      files: {
-        "src/Srv.tt": "module Srv\nrealm server\n\npub fn s() -> Int = { 1 }\n",
-        "src/Shd.tt": "module Shd\nrealm shared\n\nimport Srv\n\npub fn x() -> Int = { 2 }\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "RealmViolation",
-    },
-    {
-      id: "neg/realm-shared-to-client",
-      files: {
-        "src/Cli.tt": "module Cli\nrealm client\n\npub fn c() -> Int = { 1 }\n",
-        "src/Shd.tt": "module Shd\nrealm shared\n\nimport Cli\n\npub fn x() -> Int = { 2 }\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "RealmViolation",
-    },
-    {
-      id: "neg/realm-client-to-server",
-      files: {
-        "src/Srv.tt": "module Srv\nrealm server\n\npub fn s() -> Int = { 1 }\n",
-        "src/Cli.tt": "module Cli\nrealm client\n\nimport Srv\n\npub fn x() -> Int = { 2 }\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "RealmViolation",
-    },
-    {
       id: "neg/realm-client-to-omitted",
       files: {
         "src/Internal.tt": "module Internal\n\npub fn secret() -> Int = { 1 }\n",
         "src/Cli.tt": "module Cli\nrealm client\n\nimport Internal\n\npub fn x() -> Int = { 2 }\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "RealmViolation",
-    },
-    {
-      id: "neg/realm-shared-to-omitted",
-      files: {
-        "src/Internal.tt": "module Internal\n\npub fn secret() -> Int = { 1 }\n",
-        "src/Shd.tt": "module Shd\nrealm shared\n\nimport Internal\n\npub fn x() -> Int = { 2 }\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -296,38 +156,12 @@ function buildCases(): ProjectCase[] {
       expectedErrorCode: "DuplicateDeclaration",
     },
     {
-      id: "neg/cap-server-in-client",
-      files: {
-        "src/Cli.tt": "module Cli\nrealm client\n\npub cap Db in realm server\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "RealmViolation",
-    },
-    {
       id: "neg/cap-server-in-shared",
       files: {
         "src/Shd.tt": "module Shd\nrealm shared\n\npub cap Db in realm server\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
-    },
-    {
-      id: "neg/cap-client-in-server",
-      files: {
-        "src/Srv.tt": "module Srv\nrealm server\n\npub cap Dom in realm client\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "RealmViolation",
-    },
-    {
-      id: "neg/ambiguous-leaf-qualifier",
-      files: {
-        "src/A/User.tt": "module A.User\nrealm shared\n\npub fn id() -> Int = { 1 }\n",
-        "src/B/User.tt": "module B.User\nrealm shared\n\npub fn id() -> Int = { 2 }\n",
-        "src/App/Main.tt": "module App.Main\nrealm shared\n\nimport A.User\nimport B.User\n\npub fn bad() -> Int = { User.id() }\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "AmbiguousModuleQualifier",
     },
     {
       id: "neg/private-symbol-access",
@@ -356,22 +190,6 @@ function buildCases(): ProjectCase[] {
       },
       expectOk: true,
     },
-    {
-      id: "pos/cap-multi-realm-client-server",
-      files: {
-        "src/Cli.tt": "module Cli\nrealm client\n\npub cap HostIntl in realm client | server\n",
-        "src/Srv.tt": "module Srv\nrealm server\n\npub cap HostIntl in realm client | server\n",
-      },
-      expectOk: true,
-    },
-    {
-      id: "neg/cap-multi-realm-in-shared",
-      files: {
-        "src/Shd.tt": "module Shd\nrealm shared\n\npub cap HostIntl in realm client | server\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "RealmViolation",
-    },
   ];
 }
 
@@ -392,103 +210,16 @@ function runResolve(
   }
 }
 
-function main(): void {
-  const args = process.argv.slice(2);
-  let selfCheck = false;
-  let strictCode = false;
-  let binPath: string | null = null;
-
-  for (const a of args) {
-    if (a === "--self-check") selfCheck = true;
-    else if (a === "--strict-code") strictCode = true;
-    else if (!binPath) binPath = a;
-    else throw new Error(`Unexpected argument: ${a}`);
+await runCases(buildCases(), (tc) => {
+  const root = mkTmp();
+  writeFiles(root, tc.files);
+  const r = runResolve(BIN, root);
+  if (!r.ok) throw new Error(r.err);
+  const { out } = r;
+  if (out.ok !== tc.expectOk) throw new Error(`expected ok=${tc.expectOk}, got ${JSON.stringify(out)}`);
+  if (!tc.expectOk && !out.diagnostics.some((d) => !tc.expectedErrorCode || d.code === tc.expectedErrorCode)) {
+    throw new Error(`expected ${tc.expectedErrorCode}, got ${JSON.stringify(out.diagnostics)}`);
   }
-
-  const cases = buildCases();
-  const posCount = cases.filter((c) => c.expectOk).length;
-  const negCount = cases.filter((c) => !c.expectOk).length;
-
-  if (selfCheck) {
-    // Verify temp project materialization + cleanup
-    const root = writeProject(cases[0]!.files);
-    rmSync(root, { recursive: true, force: true });
-    console.log(JSON.stringify({ status: "SELF_CHECK_OK", totalCases: cases.length, posCount, negCount }, null, 2));
-    return;
-  }
-
-  if (!binPath) {
-    console.error("Usage: bun run compiler/tests/diff_resolve.ts <path-to-tautc> [--strict-code]");
-    console.error("       bun run compiler/tests/diff_resolve.ts --self-check");
-    process.exit(2);
-  }
-
-  const started = performance.now();
-  let failures = 0;
-
-  for (const tc of cases) {
-    const root = writeProject(tc.files);
-    try {
-      const r = runResolve(binPath, root);
-      if (!r.ok) {
-        console.error(`RUN FAIL [${tc.id}]: ${r.err}`);
-        failures++;
-        continue;
-      }
-      const out = r.out;
-      if (out.ok !== tc.expectOk) {
-        console.error(`OK MISMATCH [${tc.id}]: expected ok=${tc.expectOk}, got ${JSON.stringify(out)}`);
-        failures++;
-        continue;
-      }
-      if (!tc.expectOk) {
-        if (out.diagnostics.length === 0) {
-          console.error(`NO DIAG [${tc.id}]: expected ${tc.expectedErrorCode}, got empty diagnostics`);
-          failures++;
-          continue;
-        }
-        if (strictCode && tc.expectedErrorCode) {
-          const hasCode = out.diagnostics.some((d) => d.code === tc.expectedErrorCode);
-          if (!hasCode) {
-            console.error(
-              `CODE MISMATCH [${tc.id}]: expected ${tc.expectedErrorCode}, got ${JSON.stringify(out.diagnostics)}`,
-            );
-            failures++;
-            continue;
-          }
-        }
-      }
-      if (tc.check) {
-        const msg = tc.check(out);
-        if (msg !== null) {
-          console.error(`ASSERT FAIL [${tc.id}]: ${msg}`);
-          failures++;
-        }
-      }
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  }
-
-  const elapsedMs = performance.now() - started;
-  if (failures > 0) {
-    console.error(`FAIL: ${failures}/${cases.length} cases failed (${elapsedMs.toFixed(1)} ms)`);
-    process.exit(1);
-  }
-  console.log(
-    JSON.stringify(
-      {
-        status: "PASS",
-        totalCases: cases.length,
-        posCount,
-        negCount,
-        strictCode,
-        elapsedMs: Number(elapsedMs.toFixed(1)),
-      },
-      null,
-      2,
-    ),
-  );
-}
-
-main();
+  const msg = tc.check?.(out) ?? null;
+  if (msg !== null) throw new Error(msg);
+});

@@ -28,17 +28,12 @@
  *   node compiler/tests/diff_gate0_verify_manifest.ts [--bin <path-to-tautc>]
  */
 
+import { check, COMPILER_DIR, mkTmp, REPO_ROOT, writeProjFile } from "./helpers/harness.ts";
 import { auditReview, lockContracts } from "./rulesV1.ts";
-import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(__dirname, "..");
+import { pathToFileURL } from "node:url";
 
 function resolveTautcBin(): string {
   const args = process.argv.slice(2);
@@ -72,24 +67,6 @@ function resolveTautcBin(): string {
 const BIN = resolveTautcBin();
 const ENGINE = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "bun" : "node";
 const tmpDirs: string[] = [];
-let checks = 0;
-
-function check(cond: unknown, msg: string): void {
-  checks++;
-  if (!cond) throw new Error(`ASSERT FAIL [${checks}] (${ENGINE}): ${msg}`);
-}
-
-function mkTmp(prefix: string): string {
-  const d = mkdtempSync(join(tmpdir(), prefix));
-  tmpDirs.push(d);
-  return d;
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const full = join(root, rel);
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, content, "utf8");
-}
 
 function runTautc(args: string[], cwd?: string) {
   const r = spawnSync(BIN, args, {
@@ -148,11 +125,8 @@ function findFn(rep: ProjectVerifyJson, mod: string, fn: string): FnVerifyJson |
 }
 
 async function main(): Promise<void> {
-  const z3Before = countLiveZ3();
 
-  // ==========================================================================
   // §1. P0-1: Soundness Regression Lock-Down
-  // ==========================================================================
   {
     const p01Dir = mkTmp("taut-g0-p01-");
     writeProjFile(
@@ -532,9 +506,7 @@ summary rule "halfeven vs ceil false" for halfeven_vs_ceil_false {
     }
   }
 
-  // ==========================================================================
   // §2. P0-7b: `tautc audit --diff` Wire-Incompatibility Verdict & Exit Code
-  // ==========================================================================
   {
     const auditDir = mkTmp("taut-g0-p07b-");
     const baseProj = join(auditDir, "base");
@@ -639,9 +611,7 @@ summary rule "fee" for fee {
     check(jBadFile.verdict === "WireIncompatible" && jBadFile.wire_compat.some((w) => w.kind === "WireIncompatible"), "§2c single-file .tt must block on WireIncompatible");
   }
 
-  // ==========================================================================
   // §3. P0-5c: `taut.toml [dependencies]` Multi-Package E2E
-  // ==========================================================================
   {
     const wsDir = mkTmp("taut-g0-p05c-");
     const tokensDir = join(wsDir, "tokens");
@@ -858,14 +828,6 @@ summary rule "layout width" for layout_width {
     check(rShad.status !== 0 && rShad.stderr.includes("DuplicateDeclaration"), `§3i shadowing dep module must fail with DuplicateDeclaration: ${rShad.stderr}`);
   }
 
-  // ==========================================================================
-  // §4. Zero Zombie Z3 Processes
-  // ==========================================================================
-  const z3After = countLiveZ3();
-  const zombieZ3 = Math.max(0, z3After - z3Before);
-  check(zombieZ3 === 0, `§4 zombieZ3=${zombieZ3} (expected 0)`);
-
-  console.log(`PASS diff_gate0_verify_manifest (${ENGINE}): ${checks} checks passed, zombieZ3=${zombieZ3}`);
 }
 
 main()

@@ -1,8 +1,8 @@
 // Strict TypeScript declarations for `_taut_runtime.mjs` (Core Taut JS Runtime Primitives).
 
 export declare class _TautTrap extends Error {
-  readonly code: string;
-  constructor(code: string, msg?: string);
+  readonly kind: string;
+  constructor(kind: string, message?: string);
 }
 
 export declare function _trapIntOverflow(msg?: string): never;
@@ -84,32 +84,34 @@ export declare function _finiteFloat(x: number, op?: string): number;
 export declare function _float64TotalCmp(a: number, b: number): -1 | 0 | 1;
 
 // Decimals (Decimal53 & DecimalBig)
+/** Half-even, floor, ceiling, truncate. */
+export type RoundingMode = 0 | 1 | 2 | 3;
 export declare const _POW10: readonly number[];
 export declare function _pow10Big(n: number): bigint;
-export declare function _roundSafeDiv(num: number, den: number, mode: string | number): number;
-export declare function _roundBigDiv(num: bigint, den: bigint, mode: string | number): bigint;
+export declare function _roundSafeDiv(num: number, den: number, mode: RoundingMode): number;
+export declare function _roundBigDiv(num: bigint, den: bigint, mode: RoundingMode): bigint;
 
 export declare function _d53Add(a: number, b: number): number;
 export declare function _d53Sub(a: number, b: number): number;
 export declare function _d53Neg(a: number): number;
 export declare function _d53MulInt(a: number, n: number): number;
 export declare function _d53FromInt(n: number, scale: number): number;
-export declare function _d53FromBig(n: bigint, scale: number): number;
-export declare function _d53Mul(a: number, sA: number, b: number, sB: number, sOut: number, mode: string | number): number;
-export declare function _d53MulHalfEven(a: number, sA: number, b: number, sB: number, sOut: number): number;
-export declare function _d53Div(a: number, sA: number, b: number, sB: number, sOut: number, mode: string | number): number;
-export declare function _d53Rescale(a: number, sA: number, sOut: number, mode: string | number): number;
-export declare function _d53Fmt(a: number, scale: number): string;
+export declare function _d53FromBig(b: bigint): number;
+export declare function _d53Mul(a: number, sA: number, b: number, sB: number, sOut: number, mode: RoundingMode): number;
+export declare function _d53MulHalfEven(a: number, b: number, den: number, denBig: bigint): number;
+export declare function _d53Div(a: number, sA: number, b: number, sB: number, sOut: number, mode: RoundingMode): number;
+export declare function _d53Rescale(a: number, sA: number, sOut: number, mode: RoundingMode): number;
+export declare function _d53Fmt(v: number | bigint, scale: number): string;
 
 export declare function _dBigAdd(a: bigint, b: bigint): bigint;
 export declare function _dBigSub(a: bigint, b: bigint): bigint;
 export declare function _dBigNeg(a: bigint): bigint;
 export declare function _dBigMulInt(a: bigint, n: bigint | number): bigint;
 export declare function _dBigFromInt(n: bigint | number, scale: number): bigint;
-export declare function _dBigMul(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: string | number): bigint;
-export declare function _dBigDiv(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: string | number): bigint;
-export declare function _dBigRescale(a: bigint, sA: number, sOut: number, mode: string | number): bigint;
-export declare function _dBigFmt(a: bigint, scale: number): string;
+export declare function _dBigMul(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: RoundingMode): bigint;
+export declare function _dBigDiv(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: RoundingMode): bigint;
+export declare function _dBigRescale(a: bigint, sA: number, sOut: number, mode: RoundingMode): bigint;
+export declare const _dBigFmt: typeof _d53Fmt;
 
 // Text & Equality
 export declare function _textIsEmpty(s: string): boolean;
@@ -132,7 +134,6 @@ export declare function _arrSlice<T>(xs: readonly T[], start: number, end: numbe
 export declare function _arrContains<T>(xs: readonly T[], target: T): boolean;
 export declare function _arrMap<A, B>(xs: readonly A[], f: (x: A) => B): B[];
 export declare function _arrTryMap<A, B>(xs: readonly A[], f: (x: A) => B | _Fail): B[] | _Fail;
-export declare function _arrFilter<A>(xs: readonly A[], pred: (x: A) => boolean): A[];
 export declare function _arrFold<A, B>(xs: readonly A[], init: B, step: (acc: B, x: A) => B): B;
 export declare function _arrAll<A>(xs: readonly A[], pred: (x: A) => boolean): boolean;
 export declare function _arrAny<A>(xs: readonly A[], pred: (x: A) => boolean): boolean;
@@ -143,7 +144,6 @@ export declare function _arrPrefixSumBy<A>(xs: readonly A[], k: number, f: (x: A
 export declare class _ArrayBuilder<T = unknown> {
   push(v: T): void;
   len(): number;
-  finish(): T[];
 }
 
 export declare function _arrayBuild<T>(f: (b: _ArrayBuilder<T>) => void): T[];
@@ -157,35 +157,27 @@ export declare function _cMul(a: bigint, b: bigint): bigint;
 export declare function _cNeg(a: bigint): bigint;
 export declare function _cDiv(a: bigint, b: bigint): bigint;
 export declare function _cRem(a: bigint, b: bigint): bigint;
-export declare function _cIntDiv(a: bigint, b: bigint): bigint;
-export declare function _cIntRem(a: bigint, b: bigint): bigint;
 export declare function _cIntDivEuclid(a: bigint, b: bigint): bigint;
 export declare function _cIntRemEuclid(a: bigint, b: bigint): bigint;
 export declare function _cW32Add(a: bigint | number, b: bigint | number): bigint;
 export declare function _cW32Sub(a: bigint | number, b: bigint | number): bigint;
 export declare function _cW32Mul(a: bigint | number, b: bigint | number): bigint;
 export declare function _cW32Neg(a: bigint | number): bigint;
-export declare function _cW32Div(a: bigint | number, b: bigint | number): bigint;
-export declare function _cW32Rem(a: bigint | number, b: bigint | number): bigint;
 export declare function _cW32BigDiv(a: bigint, b: bigint): bigint;
 export declare function _cW32BigRem(a: bigint, b: bigint): bigint;
-export declare function _cBigDiv(a: bigint, b: bigint): bigint;
-export declare function _cBigRem(a: bigint, b: bigint): bigint;
-export declare function _cBigDivEuclid(a: bigint, b: bigint): bigint;
-export declare function _cBigRemEuclid(a: bigint, b: bigint): bigint;
-export declare function _cDecMul(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: string | number): bigint;
-export declare function _cDecDiv(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: string | number): bigint;
+export declare function _cDecMul(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: RoundingMode): bigint;
+export declare function _cDecDiv(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: RoundingMode): bigint;
 export declare function _cDecMulInt(a: bigint | number, n: bigint | number): bigint;
-export declare function _cDecRescale(a: bigint, sA: number, sOut: number, mode: string | number): bigint;
+export declare function _cDecRescale(a: bigint, sA: number, sOut: number, mode: RoundingMode): bigint;
 export declare function _cSumBy<A>(arr: readonly A[], fn: (x: A) => bigint): bigint;
 export declare function _cPrefixSumBy<A>(arr: readonly A[], k: bigint | number, fn: (x: A) => bigint): bigint;
 export declare function _cArrGet<T>(arr: readonly T[], i: bigint | number): T;
 export declare function _cArrSet<T>(arr: readonly T[], i: bigint | number, v: T): T[];
 export declare function _cArrSlice<T>(arr: readonly T[], s: bigint | number, e: bigint | number): T[];
 export declare class _COpMis {
-  readonly num: unknown;
+  readonly num: boolean;
   readonly v: unknown;
-  constructor(num: unknown, v: unknown);
+  constructor(num: boolean, v: unknown);
 }
 export declare function _cArrContainsOp(arr: readonly unknown[], item: unknown): boolean;
 export declare function _cEqOp(a: unknown, b: unknown): boolean;
@@ -236,6 +228,7 @@ export declare class _BndFail {
   field(name: string): this;
   idx(i: number): this;
   root(name: string): this;
+  path(): string;
 }
 
 export declare class _BndDet {
@@ -266,18 +259,19 @@ export declare function _inBool(raw: unknown, secret?: boolean): boolean | _BndF
 export declare function _inText(raw: unknown, b?: _Budget | null, secret?: boolean): string | _BndFail;
 export declare function _inDec53(raw: unknown, scale: number, min: number | null, max: number | null, label: string, b?: _Budget | null, secret?: boolean): number | _BndFail;
 export declare function _inDecBig(raw: unknown, scale: number, min: bigint | null, max: bigint | null, label: string, b?: _Budget | null, secret?: boolean): bigint | _BndFail;
-export declare function _fmtDec53(c: number, scale: number): string;
-export declare function _fmtDecBig(c: bigint, scale: number): string;
+export declare const _fmtDec53: typeof _d53Fmt;
+export declare const _fmtDecBig: typeof _d53Fmt;
 export declare function _dbgStr(s: string): string;
 export declare function _dbgF64(x: number): string;
 export declare function _dbgAny(v: unknown): string;
-export declare function _inSchema(raw: unknown, expTag: string, expScale?: number, secret?: boolean): unknown;
-export declare function _outSchema<T>(v: T): T;
+export declare function _inSchema(raw: unknown, expTag: string | null, expScale: number | null, secret?: boolean): unknown;
+export declare function _outSchema(v: unknown): { readonly _tautSchema: string; readonly scale?: number };
 
 export declare class _JNum {
+  readonly v: number;
   readonly raw: string;
-  constructor(raw: string);
+  constructor(v: number, raw: string);
 }
 
-export declare function _jsonDecodeFail(kind: string, message: string, path: readonly string[]): _Fail<unknown>;
+export declare function _jsonDecodeFail(kind: string, message: string, path: string): _TautTrap;
 export declare function _jsonParseBounded(raw: string): unknown;

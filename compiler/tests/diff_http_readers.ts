@@ -187,7 +187,6 @@ try {
         if (r.ok) assert.equal(r.value, year * 10000 + m * 100 + d, s);
       }
   }
-  console.log("HTTP boundaries and Gregorian dates passed");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

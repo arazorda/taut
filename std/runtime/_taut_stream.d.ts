@@ -1,66 +1,130 @@
-// Strict TypeScript declarations for `_taut_stream.mjs` (Channels, Streams, PubSub & KeyedFeed Runtime).
+// Declarations for `_taut_stream.mjs`, the runtime of `Std.Channel`, `Std.Stream`, `Std.PubSub` and `Std.KeyedFeed`.
 
 export declare const POLICY_SUSPEND: 0;
 export declare const POLICY_DROP_OLDEST: 1;
-export declare const POLICY_DROP_NEWEST: 2;
 export declare const POLICY_FAIL: 3;
+/** `Std.Channel.OverflowPolicy`: suspend, drop oldest, drop newest, fail. */
+export type OverflowPolicyCode = 0 | 1 | 2 | 3;
 
 export declare const CHAN_OK: 0;
-export declare const CHAN_ERR_INVALID_CAPACITY: 1;
 export declare const CHAN_ERR_FULL: 2;
-export declare const CHAN_ERR_CLOSED: 3;
+/** Ok, invalid capacity, full, closed. */
+export type ChanCode = 0 | 1 | 2 | 3;
+/** Ok, invalid argument, closed. */
+export type HubCode = 0 | 1 | 2;
 
-export declare const STREAM_OK: 0;
-export declare const STREAM_ERR_INVALID_ARGUMENT: 1;
-export declare const STREAM_ERR_CLOSED: 2;
+/** The part of a fiber context that a handle uses; `S` is the simulator. */
+export interface StreamScope {
+  readonly signal: AbortSignal;
+  readonly now: number;
+  readonly S?: object;
+  onExit(cleanup: () => void): void;
+  spawn(body: (fiber: unknown) => unknown): StreamTask;
+}
+export interface StreamTask {
+  cancel(reason?: unknown): void;
+}
+type Signal = AbortSignal | null | undefined;
 
-export declare const HUB_OK: 0;
-export declare const HUB_ERR_INVALID_CAPACITY: 1;
-export declare const HUB_ERR_CLOSED: 2;
-
-export type BackpressurePolicy = 0 | 1 | 2 | 3;
-
-export interface ChanCreateResult {
-  readonly status: number;
+export type StreamItem<T> =
+  | { readonly has_value: true; readonly value: T }
+  | { readonly has_value: false; readonly value: undefined };
+export interface StreamHandle {
   readonly id: number;
+  /** The conflict key of the handle in simulations. */
+  readonly dpor_key: string;
 }
-
-export interface ChanSendResult {
-  readonly status: number;
-  readonly dropped?: number;
-}
-
-export interface ChanRecvResult<T = unknown> {
-  readonly status: number;
-  readonly has_value: boolean;
-  readonly value: T | undefined;
-}
-
-export interface StreamCreateResult {
-  readonly status: number;
-  readonly id: number;
-}
-
-export interface StreamNextResult<T = unknown> {
-  readonly status: number;
-  readonly done: boolean;
-  readonly value: T | undefined;
-}
-
-export interface PubSubSubResult {
-  readonly status: number;
-  readonly sub_id: number;
+export interface HubSubscription {
+  readonly err_code: HubCode;
   readonly stream_id: number;
-}
-
-export interface FeedSubResult {
-  readonly status: number;
   readonly sub_id: number;
-  readonly stream_id: number;
-  readonly started_producer: boolean;
 }
 
-export interface StreamRuntimeStats {
+export declare function chan_bounded_raw(
+  scope: StreamScope,
+  capacity: number,
+  policy: OverflowPolicyCode,
+): StreamHandle & { readonly err_code: ChanCode };
+export declare function chan_try_send_raw(id: number, item: unknown): ChanCode;
+export declare function chan_send_wait_raw(signal: Signal, id: number, item: unknown): Promise<ChanCode>;
+/** `ready` is false when the channel is open but empty. */
+export declare function chan_try_recv_raw<T = unknown>(id: number): StreamItem<T> & { readonly ready: boolean };
+export declare function chan_recv_wait_raw<T = unknown>(signal: Signal, id: number): Promise<StreamItem<T>>;
+export declare function chan_close_raw(id: number): void;
+export declare function chan_is_closed_raw(id: number): boolean;
+export declare function chan_len_raw(id: number): number;
+export declare function chan_capacity_raw(id: number): number;
+
+export declare function stream_from_channel_raw(scope: StreamScope, chanId: number): StreamHandle;
+export declare function stream_from_array_raw(scope: StreamScope, items: readonly unknown[]): StreamHandle;
+export declare function stream_empty_raw(scope: StreamScope): StreamHandle;
+export declare function stream_map_raw<A>(scope: StreamScope, upstreamId: number, f: (item: A) => unknown): StreamHandle;
+export declare function stream_filter_raw<A>(scope: StreamScope, upstreamId: number, pred: (item: A) => boolean): StreamHandle;
+export declare function stream_take_raw(scope: StreamScope, upstreamId: number, n: number): StreamHandle;
+export declare function stream_take_until_raw<A>(scope: StreamScope, upstreamId: number, pred: (item: A) => boolean): StreamHandle;
+export declare function stream_prepend_one_raw(scope: StreamScope, firstItem: unknown, restId: number): StreamHandle;
+export declare function stream_merge_attach_raw(
+  scope: StreamScope,
+  outChanId: number,
+  taskLeft: StreamTask,
+  taskRight: StreamTask,
+): StreamHandle;
+export declare function stream_batch_window_raw(
+  scope: StreamScope,
+  upstreamId: number,
+  ms: number,
+  max: number,
+): StreamHandle & { readonly err_code: 0 | 1 };
+export declare function stream_next_raw<T = unknown>(signal: Signal, id: number): Promise<StreamItem<T>>;
+export declare function stream_collect_raw<T = unknown>(signal: Signal, id: number): Promise<T[]>;
+export declare function stream_close_raw(id: number): void;
+
+export declare function pubsub_create_raw(scope: StreamScope): StreamHandle;
+export declare function pubsub_subscribe_raw(
+  pubsubId: number,
+  subScope: StreamScope,
+  capacity: number,
+  policy: OverflowPolicyCode,
+): HubSubscription;
+export declare function pubsub_unsubscribe_raw(pubsubId: number, subId: number): void;
+/** Returns how many subscribers took the item. */
+export declare function pubsub_publish_raw(signal: Signal, pubsubId: number, item: unknown): Promise<number>;
+export declare function pubsub_subscriber_count_raw(pubsubId: number): number;
+export declare function pubsub_close_raw(pubsubId: number): void;
+
+export declare function feed_create_raw<K>(
+  scope: StreamScope,
+  capacity: number,
+  policy: OverflowPolicyCode,
+  onStart?: ((key: K) => void) | null,
+  onStop?: ((key: K) => void) | null,
+): { readonly err_code: HubCode; readonly id: number; readonly dpor_prefix: string };
+export declare function feed_key_dpor_raw(feedId: number, key: unknown): string;
+/** A `capacityOverride` of 0 and a `policyOverride` of -1 mean the settings of the feed. */
+export declare function feed_subscribe_raw(
+  feedId: number,
+  subScope: StreamScope,
+  key: unknown,
+  capacityOverride: number,
+  policyOverride: OverflowPolicyCode | -1,
+): HubSubscription & { readonly started_producer: boolean };
+export declare function feed_spawn_managed_producer_raw<K>(
+  feedId: number,
+  key: K,
+  runProducer: (fiber: unknown, key: K) => unknown,
+): void;
+/** Returns whether that was the last subscriber of the key. */
+export declare function feed_unsubscribe_raw(feedId: number, key: unknown, subId: number): boolean;
+export declare function feed_publish_raw(signal: Signal, feedId: number, key: unknown, item: unknown): Promise<number>;
+export declare function feed_end_raw(feedId: number, key: unknown): void;
+export declare function feed_subscriber_count_raw(feedId: number, key: unknown): number;
+export declare function feed_active_key_count_raw(feedId: number): number;
+export declare function feed_producer_start_count_raw(feedId: number, key: unknown): number;
+export declare function feed_producer_stop_count_raw(feedId: number, key: unknown): number;
+export declare function feed_close_raw(feedId: number): void;
+
+/** What is still alive, for leak checks. */
+export declare function getStreamRuntimeStats(): {
   readonly activeChannels: number;
   readonly activeStreams: number;
   readonly activePubSubs: number;
@@ -72,69 +136,4 @@ export interface StreamRuntimeStats {
   readonly blockedReceivers: number;
   readonly activeTimers: number;
   readonly activeAbortListeners: number;
-}
-
-export declare function chan_bounded_raw(scope: unknown, capacity: number, policy: BackpressurePolicy): ChanCreateResult;
-export declare function chan_try_send_raw<T>(id: number, item: T): ChanSendResult;
-export declare function chan_send_wait_raw<T>(signal: AbortSignal | null | undefined, id: number, item: T): Promise<ChanSendResult>;
-export declare function chan_try_recv_raw<T = unknown>(id: number): ChanRecvResult<T>;
-export declare function chan_recv_wait_raw<T = unknown>(signal: AbortSignal | null | undefined, id: number): Promise<ChanRecvResult<T>>;
-export declare function chan_close_raw(id: number): void;
-export declare function chan_is_closed_raw(id: number): boolean;
-export declare function chan_len_raw(id: number): number;
-export declare function chan_capacity_raw(id: number): number;
-export declare function chan_dpor_key_raw(id: number): string;
-
-export declare function stream_from_channel_raw(scope: unknown, chanId: number): StreamCreateResult;
-export declare function stream_from_array_raw<T>(scope: unknown, items: readonly T[]): StreamCreateResult;
-export declare function stream_empty_raw(scope: unknown): StreamCreateResult;
-export declare function stream_map_raw<A, B>(scope: unknown, upstreamId: number, f: (item: A) => B): StreamCreateResult;
-export declare function stream_filter_raw<A>(scope: unknown, upstreamId: number, pred: (item: A) => boolean): StreamCreateResult;
-export declare function stream_take_raw(scope: unknown, upstreamId: number, n: number): StreamCreateResult;
-export declare function stream_take_until_raw<A>(scope: unknown, upstreamId: number, pred: (item: A) => boolean): StreamCreateResult;
-export declare function stream_prepend_one_raw<T>(scope: unknown, firstItem: T, restId: number): StreamCreateResult;
-export declare function stream_merge_attach_raw(scope: unknown, outChanId: number, taskLeft: unknown, taskRight: unknown): StreamCreateResult;
-export declare function stream_batch_window_raw(scope: unknown, upstreamId: number, ms: number, max: number): StreamCreateResult;
-export declare function stream_next_raw<T = unknown>(signal: AbortSignal | null | undefined, id: number): Promise<StreamNextResult<T>>;
-export declare function stream_collect_raw<T = unknown>(signal: AbortSignal | null | undefined, id: number): Promise<T[]>;
-export declare function stream_close_raw(id: number): void;
-export declare function stream_dpor_key_raw(id: number): string;
-
-export declare function pubsub_create_raw(scope: unknown): ChanCreateResult;
-export declare function pubsub_subscribe_raw(pubsubId: number, subScope: unknown, capacity: number, policy: BackpressurePolicy): PubSubSubResult;
-export declare function pubsub_unsubscribe_raw(pubsubId: number, subId: number): void;
-export declare function pubsub_publish_raw<T>(signal: AbortSignal | null | undefined, pubsubId: number, item: T): Promise<ChanSendResult>;
-export declare function pubsub_subscriber_count_raw(pubsubId: number): number;
-export declare function pubsub_close_raw(pubsubId: number): void;
-export declare function pubsub_dpor_key_raw(pubsubId: number): string;
-
-export declare function feed_create_raw(
-  scope: unknown,
-  capacity: number,
-  policy: BackpressurePolicy,
-  onStart?: ((key: string) => void) | null,
-  onStop?: ((key: string) => void) | null,
-): ChanCreateResult;
-export declare function feed_key_dpor_raw(feedId: number, key: string): string;
-export declare function feed_subscribe_raw(
-  feedId: number,
-  subScope: unknown,
-  key: string,
-  capacityOverride?: number,
-  policyOverride?: BackpressurePolicy,
-): FeedSubResult;
-export declare function feed_spawn_managed_producer_raw(
-  feedId: number,
-  key: string,
-  runProducer: (signal: AbortSignal) => void | Promise<void>,
-): void;
-export declare function feed_unsubscribe_raw(feedId: number, key: string, subId: number): void;
-export declare function feed_publish_raw<T>(signal: AbortSignal | null | undefined, feedId: number, key: string, item: T): Promise<ChanSendResult>;
-export declare function feed_end_raw(feedId: number, key: string): void;
-export declare function feed_subscriber_count_raw(feedId: number, key: string): number;
-export declare function feed_active_key_count_raw(feedId: number): number;
-export declare function feed_producer_start_count_raw(feedId: number, key: string): number;
-export declare function feed_producer_stop_count_raw(feedId: number, key: string): number;
-export declare function feed_close_raw(feedId: number): void;
-
-export declare function getStreamRuntimeStats(): StreamRuntimeStats;
+};

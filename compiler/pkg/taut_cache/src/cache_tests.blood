@@ -1,535 +1,254 @@
 namespace taut_cache
 
-// Commit 54 unit tests: CRC32C check vector, binary `.tmi` round-trip, corruption &
-// truncation safety, and all fingerprint sensitivity/invariance properties.
-
-test "cache_crc32c_and_tmi_roundtrip_corruption" {
-    // Standard iSCSI Castagnoli check vector.
-    assert crc32c("123456789") == 0xe3069283u32
-
-    let src = "module Demo\npub fn add(a: Int, b: Int) -> Int = { a + b }\n"
-    let ast = try { taut_syntax.parse_module(src, false)? } catch { _ => { assert false; return } }
-    let fps = compute_module_fingerprints(src, ast, [], [], false)
-    let js_b = std.bytes.Bytes.new()
-    js_b.push_str("export function add(a, b) { return a + b; }\n")
-    let dts_b = std.bytes.Bytes.new()
-    dts_b.push_str("export function add(a: number, b: number): number;\n")
-    let map_b = std.bytes.Bytes.new()
-    map_b.push_str("{\"version\":3}\n")
-    let exports: Vec<str> = Vec.new()
-    exports.push("add")
-    let caps: Vec<taut_js.HoistedLenCap> = Vec.new()
-    caps.push(taut_js.HoistedLenCap { fn_name: "add", param_idx: 0u32, max_len: "500" })
-
+test "a damaged .tmi file is a cache miss" {
     let entry = TmiEntry {
-        module_name: "Demo",
-        file_name: "Demo.mjs",
-        dts_file_name: "Demo.d.ts",
-        map_file_name: "Demo.mjs.map",
         compiler_version: COMPILER_CACHE_VERSION,
-        runtime_check_specs: false,
-        fps,
-        js_bytes: js_b,
-        dts_bytes: dts_b,
-        map_bytes: map_b,
-        exports,
-        hoisted_len_caps: caps,
+        source: "ab",
+        name: "Demo",
+        imports: ["Core.Option"],
+        interface: "cd",
+        inputs: "ef",
+        output: .Some(TmiOutput {
+            module: BuiltModule { name: "Demo", exports: ["add"], js_exports: ["add"], hoisted_len_caps: [("add", 0, "500")] },
+            files: "01:02",
+            rt_mask: RT_CORE,
+            linked_fname: "_taut_rt.x.mjs",
+        }),
     }
-    let raw_b = encode_tmi(entry)
-    let raw: [u8] = raw_b.view_of()
-    assert raw[0] == 84u8 && raw[1] == 77u8 && raw[2] == 73u8 && raw[3] == 49u8
-
-    // Round-trip matches 100%.
-    match decode_tmi(raw) {
-        .Some(dec) => {
-            assert dec.module_name == "Demo"
-            assert dec.file_name == "Demo.mjs"
-            assert dec.compiler_version == COMPILER_CACHE_VERSION
-            assert !dec.runtime_check_specs
-            assert digest_eq(dec.fps.fp_source, fps.fp_source)
-            assert digest_eq(dec.fps.fp_exports, fps.fp_exports)
-            assert dec.exports.len() == 1u64
-            assert dec.exports[0] == "add"
-            assert dec.hoisted_len_caps.len() == 1u64
-            assert dec.hoisted_len_caps[0].max_len == "500"
+    let good = encode_tmi(entry)
+    let .Some(back) = decode_tmi(good) else { assert false; return }
+    assert std.bytes.eq(encode_tmi(back), good)
+    for at in 0..good.len() {
+        assert decode_tmi(good.view_range(0, at)) is .None
+        for bit in 0..8u8 {
+            let bad = good.clone().into_vec()
+            bad[at] = bad[at] ^ (1u8 << bit)
+            assert decode_tmi(bad) is .None
         }
-        .None => assert false,
     }
+    entry.compiler_version = "tautc-phase5b-c169"
+    assert decode_tmi(encode_tmi(entry)) is .None
+}
 
-    // Bit-flip corruption in header, digest, and payload -> Option.None.
-    let flips: [u64; 4] = [0u64, 4u64, 24u64, raw.len() - 1u64]
-    let fi: u64 = 0u64
-    while fi < flips.len() {
-        let bad: Vec<u8> = raw.to_vec()
-        bad[flips[fi]] = bad[flips[fi]] ^ 0x01u8
-        assert decode_tmi(bad.view_of()) is .None
-        fi = fi + 1u64
+test "the interface digest sees every change that importers can see and no other" {
+    let deep = "x${" + 0".repeat(80)}"
+    let cap = "module M\nrealm server\npub cap T in realm server\npub cap C in realm server {\n  pub fn d(x: Int) -> Int\n}\n"
+    let layer = "pub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
+    let fails = "module M\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\n"
+    let view_src = "module M\nrealm shared\npub type Msg = | Go\npub view line(a: Text, b: Text) -> View(Msg) content { Flow } = { div() { text(a) } }\n"
+    let widget = "module M\nrealm client\npub type Msg = | Go\npub foreign component W(a: Int) -> View(Msg) from \"./w\" content { Flow }\n"
+    // (source, text to replace, replacement, visible to importers)
+    let edits: Vec<(str, str, str, bool)> = [
+        ("module M\npub fn f(x: Int) -> Int\n  requires x >= 0\n= x + 1\n", "x: Int", "x: Int32", true),
+        ("module M\npub fn f(x: Int) -> Int\n  requires x >= 0\n= x + 1\n", "x >= 0", "x > 0", true),
+        ("module M\npub fn f(x: Int) -> Int\n  requires x >= 0\n= x + 1\n", "x + 1", "x + 2", false),
+        ("module M\npub fn f(x: Int) -> Int\n  requires x >= 0\n= x + 1\n", "\n= x", "\n-- why\n=   x", false),
+        ("module M\npub fn f(x: Int) -> Int = x\nfn g(x: Int) -> Int = x\n", "g(x: Int)", "g(x: Int32)", false),
+        ("module M\npub fn f(x: Int) -> Int\n  requires ${deep} > 1\n= x\n", "> 1", "> 2", true),
+        ("module M\npub fn g(n: Int) -> Int = n\nsummary rule \"s\" for g { result == n }\n", "== n", ">= n", true),
+        ("module M\npub let a: Int = 1\n", "= 1", "= 2", false),
+        ("${fails}pub export fn g(n: Int) -> Int fails E uses { Db } = { n }\n", "fails E", "fails F", true),
+        ("${fails}pub export fn g(n: Int) -> Int fails E uses { Db } = { n }\n", "uses { Db }", "uses { Net }", true),
+        (view_src.clone(), "a: Text, b: Text", "b: Text, a: Text", true),
+        (view_src.clone(), "{ Flow }", "{ Flow, Phrasing }", true),
+        (view_src, "text(a)", "text(b)", false),
+        (widget, "a: Int", "a: Text", true),
+        ("${cap}${layer}", "-> Int\n}", "-> Int uses { T }\n}", true),
+        ("${cap}${layer}", "layer L", "layer L(scope: Scope(r))", true),
+        ("${cap}${layer}", "provides { C }", "provides { C } uses { T }", true),
+        ("${cap}${layer}", "x + 1", "x + 2", false),
+    ]
+    for (src, old, new, visible) in edits {
+        let before = compute_fp_exports(taut_syntax.parse_module(src, false)?)
+        let after = compute_fp_exports(taut_syntax.parse_module(src.replace(old, new), false)?)
+        if (before != after) != visible { dbg("${old} -> ${new}") }
+        assert (before != after) == visible
     }
+}
 
-    // Every earlier format version is a clean miss.
-    let old: Vec<u8> = raw.to_vec()
-    let ver: u8 = 0u8
-    while ver.to_u32() < TMI_VERSION {
-        old[4] = ver
-        assert decode_tmi(old.view_of()) is .None
-        ver = ver + 1u8
+test "only a module's import header decides which runtime units it needs" {
+    let header = "/* block\ncomment */ // line\nimport {\n  el as _el,\n  text,\n} from '../_taut_ui.mjs';\nimport * as r from \"./_runtime.mjs\";\n"
+    let body = "export const s = \"import { x } from './_taut_rpc.mjs'\";\nimport { y } from \"./_taut_sql.mjs\";\n"
+    assert header_rt_mask("${header}${body}") == RT_UI | RT_CORE
+}
+
+test "linking and relinking rewrite imports and leave strings alone" {
+    let text = "export function a() { return \"./_runtime.mjs ./_taut_rt.old.mjs\"; }\n"
+    let src = "import { _TautTrap as T, assert } from \"./_runtime.mjs\";\nimport * as ui from \"./_taut_ui.mjs\";\nimport { b } from \"./B.mjs\";\n${text}"
+    let linked = rewrite_module_rt_imports(src, "_taut_rt.old.mjs", false).to_str()?
+    let expected = "import { _u$$core as _rt_0 } from \"./_taut_rt.old.mjs\"; const { _TautTrap : T, assert } = _rt_0;\n"
+    expected.push("import { _u$$ui as ui } from \"./_taut_rt.old.mjs\";\nimport { b } from \"./B.mjs\";\n${text}")
+    assert linked == expected
+    let relinked = relink_module(linked, "_taut_rt.old.mjs", "_taut_rt.new.mjs").to_str()?
+    assert relinked == expected.replace("\"./_taut_rt.old.mjs\";", "\"./_taut_rt.new.mjs\";")
+}
+
+test "linked units read each other's namespaces" {
+    let out = std.bytes.Bytes.new()
+    let regex = "const r = /[/'\"]export {/;"
+    push_unit_body(mut out, "import { a as b } from \"./_taut_rpc.mjs\";\n${regex}\nexport async function f() { return `${"$"}{b} export const x`; }\n")
+    assert out.to_str()? == "const { a : b } = _u$$rpc;\n${regex}\nasync function f() { return `${"$"}{b} export const x`; }\n"
+}
+
+test "shim scanners find imports and ignore comments, strings and templates" {
+    let tt = "-- foreign npm \"../a.mjs\" as C\nmodule M\nforeign npm \"pg\" as Pg\nforeign npm \"../pg.mjs\" as PgRt\nforeign npm \"./local.mjs\" as Loc\npub fn s() -> Text = \"foreign npm \\\"../i.mjs\\\" as X\"\n"
+    assert foreign_npm_specs(tt) == ["../pg.mjs", "./local.mjs"]
+    let js = "// import \"./c.mjs\";\nimport { a } from \"./helper.mjs\";\nexport * from './reexp.mjs';\nimport './side.mjs'\nimport fs from \"node:fs\";\nexport const from = 1;\nconst m = await import(\"./lazy.mjs\");\nexport function f() { return `import \"./tpl.mjs\"`; }\n"
+    assert relative_js_imports(js) == ["./helper.mjs", "./reexp.mjs", "./side.mjs"]
+}
+
+test "a shim cannot be read from outside its package or written outside the output directory" {
+    for dest in ["", ".", "..", "../escape.mjs", "a/../../b.mjs", "/abs.mjs", "a\\b.mjs", "a,b.mjs", "a\nb.mjs"] {
+        assert !is_safe_dest(dest)
     }
-
-    // Truncations -> Option.None.
-    assert decode_tmi(raw[0u64..10u64]) is .None
-    assert decode_tmi(raw[0u64..(raw.len() - 1u64)]) is .None
-
-    // Trailing garbage byte -> Option.None.
-    let extra: Vec<u8> = raw.to_vec()
-    extra.push(0u8)
-    assert decode_tmi(extra.view_of()) is .None
-}
-
-test "cache_fingerprint_invariance_rules" {
-    let base_src = "module Demo\npub fn add(a: Int, b: Int) -> Int\n  requires a >= 0\n= { a + b }\n"
-    let ws_src = "module Demo\n-- leading comment\npub fn add(a: Int,   b: Int) -> Int\n  requires a >= 0\n= {\n  a + b\n}\n"
-    let body_src = "module Demo\npub fn add(a: Int, b: Int) -> Int\n  requires a >= 0\n= { a + b + 0 }\n"
-    let sig_src = "module Demo\npub fn add(a: Int, b: Int32) -> Int\n  requires a >= 0\n= { a + 1 }\n"
-    let ctr_src = "module Demo\npub fn add(a: Int, b: Int) -> Int\n  requires a > 0\n= { a + b }\n"
-
-    let a_base = try { taut_syntax.parse_module(base_src, false)? } catch { _ => { assert false; return } }
-    let a_ws = try { taut_syntax.parse_module(ws_src, false)? } catch { _ => { assert false; return } }
-    let a_body = try { taut_syntax.parse_module(body_src, false)? } catch { _ => { assert false; return } }
-    let a_sig = try { taut_syntax.parse_module(sig_src, false)? } catch { _ => { assert false; return } }
-    let a_ctr = try { taut_syntax.parse_module(ctr_src, false)? } catch { _ => { assert false; return } }
-
-    let fp_base = compute_module_fingerprints(base_src, a_base, [], [], false)
-    let fp_ws = compute_module_fingerprints(ws_src, a_ws, [], [], false)
-    let fp_body = compute_module_fingerprints(body_src, a_body, [], [], false)
-    let fp_sig = compute_module_fingerprints(sig_src, a_sig, [], [], false)
-    let fp_ctr = compute_module_fingerprints(ctr_src, a_ctr, [], [], false)
-    let fp_specs = compute_module_fingerprints(base_src, a_base, [], [], true)
-
-    // 1. Whitespace/comment-only edit: fp_source changes, fp_ast/fp_exports/fp_contracts unchanged!
-    assert !digest_eq(fp_base.fp_source, fp_ws.fp_source)
-    assert digest_eq(fp_base.fp_ast, fp_ws.fp_ast)
-    assert digest_eq(fp_base.fp_exports, fp_ws.fp_exports)
-    assert digest_eq(fp_base.fp_contracts, fp_ws.fp_contracts)
-
-    // 2. Body-only edit: fp_ast & fp_codegen change, fp_exports & fp_contracts unchanged!
-    assert !digest_eq(fp_base.fp_ast, fp_body.fp_ast)
-    assert !digest_eq(fp_base.fp_codegen, fp_body.fp_codegen)
-    assert digest_eq(fp_base.fp_exports, fp_body.fp_exports)
-    assert digest_eq(fp_base.fp_contracts, fp_body.fp_contracts)
-
-    // 3. Signature edit: fp_exports changes!
-    assert !digest_eq(fp_base.fp_exports, fp_sig.fp_exports)
-
-    // 4. Contract edit: fp_contracts & fp_exports change!
-    assert !digest_eq(fp_base.fp_contracts, fp_ctr.fp_contracts)
-    assert !digest_eq(fp_base.fp_exports, fp_ctr.fp_exports)
-
-    // 5. Codegen flag flip: fp_codegen changes, fp_ast & fp_exports unchanged!
-    assert digest_eq(fp_base.fp_ast, fp_specs.fp_ast)
-    assert digest_eq(fp_base.fp_exports, fp_specs.fp_exports)
-    assert !digest_eq(fp_base.fp_codegen, fp_specs.fp_codegen)
-}
-
-test "cache_gate3_version_and_fails_uses_id_pool_exports" {
-    assert COMPILER_CACHE_VERSION == "tautc-phase6a-c183"
-    assert TMI_VERSION == 8u32
-    let s1 = "module M\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Db } = { n }\n"
-    let s2 = "module M\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails F uses { Db } = { n }\n"
-    let s3 = "module M\nrealm server\npub cap Db in realm server\npub cap Net in realm server\npub error E = | X\npub error F = | Y\npub export fn g(n: Int) -> Int fails E uses { Net } = { n }\n"
-    let a1 = try { taut_syntax.parse_module(s1, false)? } catch { _ => { assert false; return } }
-    let a2 = try { taut_syntax.parse_module(s2, false)? } catch { _ => { assert false; return } }
-    let a3 = try { taut_syntax.parse_module(s3, false)? } catch { _ => { assert false; return } }
-    let f1 = compute_fp_exports(a1)
-    let f2 = compute_fp_exports(a2)
-    let f3 = compute_fp_exports(a3)
-    assert !digest_eq(f1, f2)
-    assert !digest_eq(f1, f3)
-
-    let s_attr1 = "module M\npub fn g(n: Int) -> Int = { n }\n"
-    let s_attr2 = "module M\npub fn g(n: Int) -> Int = { n }\nsummary rule \"same\" for g { result == n }\n"
-    let aa1 = try { taut_syntax.parse_module(s_attr1, false)? } catch { _ => { assert false; return } }
-    let aa2 = try { taut_syntax.parse_module(s_attr2, false)? } catch { _ => { assert false; return } }
-    assert !digest_eq(compute_fp_exports(aa1), compute_fp_exports(aa2))
-}
-
-test "phase 3B.2: leading_imports_have_ui and leading_imports_have_rpc" {
-    // Single-line and multi-line UI imports
-    let ui_single: str = "import { el as _ui_el } from \"./_taut_ui.mjs\";\nexport function v() { return _ui_el(\"div\", {}, []); }\n"
-    assert leading_imports_have_ui(ui_single)
-    assert !leading_imports_have_rpc(ui_single)
-    assert !leading_imports_have_async(ui_single)
-
-    let ui_multi: str = "// generated\nimport {\n  el as _ui_el,\n  text as _ui_text,\n} from './_taut_ui.mjs';\nexport const x = 1;\n"
-    assert leading_imports_have_ui(ui_multi)
-    assert !leading_imports_have_rpc(ui_multi)
-
-    let ui_rel: str = "import {\n  empty as _ui_empty,\n} from \"../_taut_ui.mjs\";\nexport const y = 2;\n"
-    assert leading_imports_have_ui(ui_rel)
-
-    // Single-line and multi-line RPC imports
-    let rpc_single: str = "import { createRemoteClient as _rc } from \"./_taut_rpc.mjs\";\nexport const c = _rc;\n"
-    assert leading_imports_have_rpc(rpc_single)
-    assert !leading_imports_have_ui(rpc_single)
-    assert !leading_imports_have_async(rpc_single)
-
-    let rpc_multi: str = "/* block\ncomment */\nimport {\n  createRemoteHandler,\n  TautFail,\n} from '../_taut_rpc.mjs';\nexport const h = 1;\n"
-    assert leading_imports_have_rpc(rpc_multi)
-    assert !leading_imports_have_ui(rpc_multi)
-
-    // Negative: string literals in module body MUST NOT trigger emission!
-    let body_lit_ui: str = "import { _TautTrap } from \"./_runtime.mjs\";\nexport const s = \"import { el } from './_taut_ui.mjs'\";\n"
-    assert !leading_imports_have_ui(body_lit_ui)
-    assert !leading_imports_have_rpc(body_lit_ui)
-
-    let body_lit_rpc: str = "import { _TautTrap } from \"./_runtime.mjs\";\nexport function s() { return 'from \"./_taut_rpc.mjs\"'; }\n"
-    assert !leading_imports_have_rpc(body_lit_rpc)
-    assert !leading_imports_have_ui(body_lit_rpc)
-}
-
-test "phase 3B.2: pay-as-you-go UI/RPC runtime emission, refresh, and cold/warm cleanup" {
+    assert is_safe_dest("sub/helper.mjs")
     provide { std.sys.Host } {
-        let td = try { std.r#test.TempDir.with_prefix("taut_cache_3b2_")? } catch { _ => { assert false; return } }
-        let base: str = td.path().clone()
-        let src_sync: str = "${base}/sync/src"
-        let out_sync: str = "${base}/sync/out"
-        let cache_sync: str = "${base}/sync/cache"
-        let src_async: str = "${base}/async/src"
-        let out_async: str = "${base}/async/out"
-        let cache_async: str = "${base}/async/cache"
-        let _ = try { std.sys.Fs.make_dir_all(src_sync)? } catch { _ => { assert false; return } }
-        let _ = try { std.sys.Fs.make_dir_all(src_async)? } catch { _ => { assert false; return } }
-        let sync_src: [u8] = "module Main\nrealm shared\npub fn add(a: Int, b: Int) -> Int = a + b\n"
-        let async_src: [u8] = "module Main\nrealm server\npub fn later(a: Int) -> Int uses { Async } = with_scope(fn(s) => a).await\n"
-        let stale_b: [u8] = "stale"
-        let _ = try { std.sys.Fs.write_atomic("${src_sync}/Main.tt", sync_src)? } catch { _ => { assert false; return } }
-        let _ = try { std.sys.Fs.write_atomic("${src_async}/Main.tt", async_src)? } catch { _ => { assert false; return } }
-
-        // 1. Sync-only cold build + stale artifact cleanup + warm rebuild
-        let r_s1 = try { build_project_incremental("${base}/sync", out_sync, cache_sync, true, false)? } catch { _ => { assert false; return } }
-        assert r_s1.ok
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_async.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.ts")? } catch { _ => true })
-
-        // Plant stale UI/RPC artifacts and confirm warm rebuild removes them!
-        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_ui.mjs", stale_b)? } catch { _ => () }
-        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_ui.d.ts", stale_b)? } catch { _ => () }
-        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_ui.d.mts", stale_b)? } catch { _ => () }
-        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_rpc.mjs", stale_b)? } catch { _ => () }
-        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_rpc.d.ts", stale_b)? } catch { _ => () }
-        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_rpc.d.mts", stale_b)? } catch { _ => () }
-        let r_s2 = try { build_project_incremental("${base}/sync", out_sync, cache_sync, true, false)? } catch { _ => { assert false; return } }
-        assert r_s2.ok
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.mts")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.ts")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.mts")? } catch { _ => true })
-
-        // 2. Async-only cold + warm rebuild: _taut_async.mjs present, 0 UI/RPC files
-        let r_a1 = try { build_project_incremental("${base}/async", out_async, cache_async, true, false)? } catch { _ => { assert false; return } }
-        assert r_a1.ok
-        assert (try { std.sys.Fs.exists("${out_async}/_taut_async.mjs")? } catch { _ => false })
-        assert !(try { std.sys.Fs.exists("${out_async}/_taut_ui.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_async}/_taut_ui.d.ts")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_async}/_taut_rpc.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_async}/_taut_rpc.d.ts")? } catch { _ => true })
-
-        let r_a2 = try { build_project_incremental("${base}/async", out_async, cache_async, true, false)? } catch { _ => { assert false; return } }
-        assert r_a2.ok
-        assert (try { std.sys.Fs.exists("${out_async}/_taut_async.mjs")? } catch { _ => false })
-        assert !(try { std.sys.Fs.exists("${out_async}/_taut_ui.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_async}/_taut_rpc.mjs")? } catch { _ => true })
-
-        // 3. Direct emit + freshness + removal cycle for UI and RPC pairs
-        let stamp: std.Map<str, str> = std.Map.new()
-        let c1 = try { ensure_ui_runtime_fresh(out_sync, true, mut stamp)? } catch { _ => { assert false; return } }
-        let c2 = try { ensure_ui_runtime_fresh(out_sync, true, mut stamp)? } catch { _ => { assert false; return } }
-        assert c1
-        assert !c2
-        assert (try { std.sys.Fs.exists("${out_sync}/_taut_ui.mjs")? } catch { _ => false })
-        assert (try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => false })
-        assert (try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.mts")? } catch { _ => false })
-        let c3 = try { ensure_rpc_runtime_fresh(out_sync, true, mut stamp)? } catch { _ => { assert false; return } }
-        let c4 = try { ensure_rpc_runtime_fresh(out_sync, true, mut stamp)? } catch { _ => { assert false; return } }
-        assert c3
-        assert !c4
-        assert (try { std.sys.Fs.exists("${out_sync}/_taut_rpc.mjs")? } catch { _ => false })
-        assert (try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.ts")? } catch { _ => false })
-        assert (try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.mts")? } catch { _ => false })
-        let c5 = try { ensure_ui_runtime_fresh(out_sync, false, mut stamp)? } catch { _ => { assert false; return } }
-        let c6 = try { ensure_rpc_runtime_fresh(out_sync, false, mut stamp)? } catch { _ => { assert false; return } }
-        assert c5
-        assert c6
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.mts")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.mjs")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.ts")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_rpc.d.mts")? } catch { _ => true })
-
-        // 4. d.ts-only mode: emits .d.ts + .d.mts WITHOUT .mjs (0 B JS runtime overhead!) and removes stale .mjs
-        let _ = try { std.sys.Fs.write_atomic("${out_sync}/_taut_ui.mjs", stale_b)? } catch { _ => () }
-        let d1 = try { ensure_ui_runtime_fresh_ex(out_sync, false, true, mut stamp)? } catch { _ => { assert false; return } }
-        assert d1
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.mjs")? } catch { _ => true })
-        assert (try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => false })
-        assert (try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.mts")? } catch { _ => false })
-        let d2 = try { ensure_ui_runtime_fresh_ex(out_sync, false, false, mut stamp)? } catch { _ => { assert false; return } }
-        assert d2
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.ts")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_sync}/_taut_ui.d.mts")? } catch { _ => true })
-
-        // 5. Export fingerprint changes when pub view reorders params or changes content labels, or pub foreign component changes
-        let v1_s = "module U\nrealm shared\npub type Msg = | Go\npub view line(a: Text, b: Text) -> View(Msg) content { Flow } = { div() { text(a) } }\n"
-        let v2_s = "module U\nrealm shared\npub type Msg = | Go\npub view line(b: Text, a: Text) -> View(Msg) content { Flow } = { div() { text(a) } }\n"
-        let v3_s = "module U\nrealm shared\npub type Msg = | Go\npub view line(a: Text, b: Text) -> View(Msg) content { Flow, Phrasing } = { div() { text(a) } }\n"
-        let av1 = try { taut_syntax.parse_module(v1_s, false)? } catch { _ => { assert false; return } }
-        let av2 = try { taut_syntax.parse_module(v2_s, false)? } catch { _ => { assert false; return } }
-        let av3 = try { taut_syntax.parse_module(v3_s, false)? } catch { _ => { assert false; return } }
-        assert !digest_eq(compute_fp_exports(av1), compute_fp_exports(av2))
-        assert !digest_eq(compute_fp_exports(av1), compute_fp_exports(av3))
-        let fc1_s = "module U\nrealm client\npub type Msg = | Go\npub foreign component W(a: Int) -> View(Msg) from \"./w\" content { Flow }\n"
-        let fc2_s = "module U\nrealm client\npub type Msg = | Go\npub foreign component W(a: Text) -> View(Msg) from \"./w\" content { Flow }\n"
-        let afc1 = try { taut_syntax.parse_module(fc1_s, false)? } catch { _ => { assert false; return } }
-        let afc2 = try { taut_syntax.parse_module(fc2_s, false)? } catch { _ => { assert false; return } }
-        assert !digest_eq(compute_fp_exports(afc1), compute_fp_exports(afc2))
-        let _ = try { td.close()? } catch { _ => () }
+        let dir = std.r#test.TempDir.with_prefix("taut_shim_")?.keep()
+        std.sys.Fs.make_dir_all("${dir}/pkg")?
+        std.sys.Fs.write_atomic("${dir}/secret.mjs", "export const s = 1;\n")?
+        let pkg = ShimPackageRoot {
+            pkg_name: "p",
+            root_dir: "${dir}/pkg",
+            src_dir: "src",
+            is_dep: false,
+            mod_rel_paths: ["src/M.tt"],
+            mod_contents: ["module M\nforeign npm \"../../secret.mjs\" as S\n"],
+        }
+        let plan = collect_ffi_shim_plan([pkg], ["M"])
+        assert plan.copies.len() == 0 && plan.diagnostics[0].code == "InvalidForeignShimPath"
     }
 }
 
-test "phase4: --opt produces a distinct codegen fingerprint" {
-    let src = "module OptFp\nrealm shared\npub fn add1(x: Int) -> Int = x + 1\n"
-    let ast = try { taut_syntax.parse_module(src, false)? } catch { _ => { assert false; return } }
-    let fp_a = compute_fp_ast(ast)
-    let fp_d = compute_fp_exports(ast)
-    let cg_none = compute_fp_codegen(fp_a, fp_d, false, COMPILER_CACHE_VERSION)
-    let cg_opt = compute_fp_codegen(fp_a, fp_d, false, "${COMPILER_CACHE_VERSION}:opt=1")
-    assert !digest_eq(cg_none, cg_opt)
+test "only production runtime units can be requested" {
+    let units = resolve_requested_units([" router ", "ssr", "router"], .None)
+    assert units.ids == ["router", "ssr"] && units.diagnostics.len() == 0
+    let bad = resolve_requested_units(["sim", "nonexistent_unit", ""], .None)
+    assert [d.code.clone() for d in bad.diagnostics] == ["SimRuntimeUnitForbidden", "UnknownRuntimeUnit", "InvalidRuntimeUnit"]
 }
 
-test "phase 5A.1: sourcemap toggle cache isolation, stale map pruning, and package.json exports" {
+test "export names come from export statements only" {
+    let js = r#"// comment export function fake() {}
+import { init, on_ui } from "./_internal/App.Machine.mjs";
+export { _Fail, _TautTrap };
+export {
+  __taut_tests,
+  foo as bar,
+};
+export {};
+export async function save() { const s = "export const fake2 = 1;"; const t = `export function fake3() {} ${1}`; return s + t; }
+export const __tautRemoteHandlers = Object.freeze({});
+"#
+    assert js_export_names(js) == ["_Fail", "_TautTrap", "__taut_tests", "bar", "save", "__tautRemoteHandlers"]
+}
+
+test "sourcemaps name sources relative to the output directory" {
+    // (project root, output directory, prefix), with /w as working directory
+    let places: Vec<(str, str, str)> = [
+        (".", "dist", "../"),
+        (".", "./out//dist", "../../"),
+        ("proj", "dist2", "../proj/"),
+        (".", "/w/absolute", "../"),
+        ("proj", "../smy/z", "../../w/proj/"),
+        ("/private/tmp/x", "/tmp/x/abs", "../"),
+        (".", ".", ""),
+    ]
+    for (root, out_dir, prefix) in places { assert relative_root("/w", out_dir, root) == prefix }
+    // (prefix, source directory, source, expected)
+    let sources: Vec<(str, str, str, str)> = [
+        ("../../", "lib", "src/M.tt", "../../lib/M.tt"),
+        ("../../", "lib", "../src/M.tt", "../../../lib/M.tt"),
+        ("../", ".", "src/M.tt", "../M.tt"),
+        ("../", "src", "/abs/M.tt", "/abs/M.tt"),
+        ("../a\"b\\", "src", "src/M.tt", "../a\\\"b%5Csrc/M.tt"),
+        ("../p%5Cq/sp ace#x?v/", "src", "src/M.tt", "../p%255Cq/sp%20ace%23x%3Fv/src/M.tt"),
+    ]
+    for (prefix, src_dir, source, expected) in sources {
+        let moved = rebase_sourcemap("{\"version\":3,\"sources\":[\"${source}\"]}\n", prefix, src_dir)
+        assert moved.to_str()? == "{\"version\":3,\"sources\":[\"${expected}\"]}\n"
+    }
+}
+
+/// All files below `dir` with their contents, sorted by path.
+fn read_tree(dir: view str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<(str, str)> = []
+    for sub in ["", "_internal/"] {
+        for entry in std.sys.Fs.list("${dir}/${sub}")? {
+            if entry.kind != .Dir { files.push(("${sub}${entry.name}", std.sys.Fs.read_text("${dir}/${sub}${entry.name}")?)) }
+        }
+    }
+    files.sort()
+    files
+}
+
+test "a cached build writes what a build without a cache writes" {
+    let main_src = "module App.Main\nrealm shared\nimport App.Math\nimport Core.Option\npub export fn go(x: Int) -> Bool = Option.is_some(Some(Math.dbl(x: x)))\n"
+    let math_src = "module App.Math\nrealm shared\npub export fn dbl(x: Int) -> Int = x * 2\n"
+    let later_src = "module App.Later\nrealm server\npub fn later(a: Int) -> Int uses { Async } = with_scope(fn(s) => a).await\n"
     provide { std.sys.Host } {
-        let td = try { std.r#test.TempDir.with_prefix("taut_cache_5a1_")? } catch { _ => { assert false; return } }
-        let base: str = td.path().clone()
-        let src_dir: str = "${base}/app/src/App"
-        let out_dir: str = "${base}/app/dist"
-        let cache_dir: str = "${base}/app/.taut-cache"
-        let _ = try { std.sys.Fs.make_dir_all(src_dir)? } catch { _ => { assert false; return } }
-        let m_src: [u8] = "module App.Math\nrealm shared\npub export fn dbl(x: Int) -> Int = x * 2\n"
-        let _ = try { std.sys.Fs.write_atomic("${src_dir}/Math.tt", m_src)? } catch { _ => { assert false; return } }
-
-        // 1. Build with emit_sourcemap=true + emit_pkg_json=true -> .mjs.map + package.json present
-        let r1 = try { build_project_incremental_ex("${base}/app", out_dir, cache_dir, true, false, taut_js.JsOptConfig.none(), true, true)? } catch { _ => { assert false; return } }
-        assert r1.ok
-        assert (try { std.sys.Fs.exists("${out_dir}/App.Math.mjs.map")? } catch { _ => false })
-        assert (try { std.sys.Fs.exists("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => false })
-        let pmap1: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs.map")? } catch { _ => "" }
-        let imap1: str = try { std.sys.Fs.read_text("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => "" }
-        assert pmap1.contains("\"sourceRoot\":\"\"") && pmap1.contains("\"sources\":[\"../src/App/Math.tt\"]")
-        assert imap1.contains("\"sourceRoot\":\"\"") && imap1.contains("\"sources\":[\"../../src/App/Math.tt\"]")
-        let js1: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs")? } catch { _ => "" }
-        assert js1.contains("//# sourceMappingURL=App.Math.mjs.map")
-        let pkg: str = try { std.sys.Fs.read_text("${out_dir}/package.json")? } catch { _ => "" }
-        assert pkg.contains("\"type\": \"module\"")
-        assert pkg.contains("\"sideEffects\": false")
-        assert pkg.contains("\"./App.Math\"")
-        assert pkg.contains("\"types\": \"./App.Math.d.mts\"")
-        assert pkg.contains("\"import\": \"./App.Math.mjs\"")
-        assert !pkg.contains("_internal")
-        assert !pkg.contains("_runtime")
-
-        // 2. Plant a handwritten .mjs.map alongside generated maps, toggle emit_sourcemap=false:
-        //    generated maps MUST be pruned, sourceMappingURL MUST disappear, handwritten map MUST stay!
-        let hw_map: [u8] = "{\"version\":3,\"sources\":[\"hand.ts\"],\"names\":[],\"mappings\":\"AAAA\"}\n"
-        let _ = try { std.sys.Fs.write_atomic("${out_dir}/Hand.mjs.map", hw_map)? } catch { _ => { assert false; return } }
-        let r2 = try { build_project_incremental_ex("${base}/app", out_dir, cache_dir, true, false, taut_js.JsOptConfig.none(), false, true)? } catch { _ => { assert false; return } }
-        assert r2.ok
-        assert r2.cache_misses == 1u32
-        assert !(try { std.sys.Fs.exists("${out_dir}/App.Math.mjs.map")? } catch { _ => true })
-        assert !(try { std.sys.Fs.exists("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => true })
-        assert (try { std.sys.Fs.exists("${out_dir}/Hand.mjs.map")? } catch { _ => false })
-        let js2: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs")? } catch { _ => "" }
-        assert !js2.contains("sourceMappingURL")
-
-        // 3. Warm rebuild with emit_sourcemap=false is a cache hit!
-        let r3 = try { build_project_incremental_ex("${base}/app", out_dir, cache_dir, true, false, taut_js.JsOptConfig.none(), false, true)? } catch { _ => { assert false; return } }
-        assert r3.ok
-        assert r3.cache_hits == 1u32
-        assert r3.cache_misses == 0u32
-
-        // 4. Toggle emit_sourcemap=true again -> maps & sourceMappingURL restored!
-        let r4 = try { build_project_incremental_ex("${base}/app", out_dir, cache_dir, true, false, taut_js.JsOptConfig.none(), true, true)? } catch { _ => { assert false; return } }
-        assert r4.ok
-        assert (try { std.sys.Fs.exists("${out_dir}/App.Math.mjs.map")? } catch { _ => false })
-        assert (try { std.sys.Fs.exists("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => false })
-        let pmap1: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs.map")? } catch { _ => "" }
-        let imap1: str = try { std.sys.Fs.read_text("${out_dir}/_internal/App.Math.mjs.map")? } catch { _ => "" }
-        assert pmap1.contains("\"sourceRoot\":\"\"") && pmap1.contains("\"sources\":[\"../src/App/Math.tt\"]")
-        assert imap1.contains("\"sourceRoot\":\"\"") && imap1.contains("\"sources\":[\"../../src/App/Math.tt\"]")
-        let js4: str = try { std.sys.Fs.read_text("${out_dir}/App.Math.mjs")? } catch { _ => "" }
-        assert js4.contains("//# sourceMappingURL=App.Math.mjs.map")
-
-        // 5. build_project_incremental_v2: custom pkg_name + custom src_dir ("lib") + partial rebuild keeps ALL exports!
-        let lib_dir: str = "${base}/v2/lib/App"
-        let v2_out: str = "${base}/v2/dist"
-        let v2_cache: str = "${base}/v2/.taut-cache"
-        let _ = try { std.sys.Fs.make_dir_all(lib_dir)? } catch { _ => { assert false; return } }
-        let a_src: [u8] = "module App.Alpha\nrealm shared\npub export fn a(x: Int) -> Int = x + 1\n"
-        let b_src: [u8] = "module App.Beta\nrealm shared\npub export fn b(x: Int) -> Int = x + 2\n"
-        let _ = try { std.sys.Fs.write_atomic("${lib_dir}/Alpha.tt", a_src)? } catch { _ => { assert false; return } }
-        let _ = try { std.sys.Fs.write_atomic("${lib_dir}/Beta.tt", b_src)? } catch { _ => { assert false; return } }
-        let rv1 = try { build_project_incremental_v2("${base}/v2", v2_out, v2_cache, true, false, taut_js.JsOptConfig.none(), true, true, "my-custom-pkg", "lib")? } catch { _ => { assert false; return } }
-        assert rv1.ok
-        let p_v1: str = try { std.sys.Fs.read_text("${v2_out}/package.json")? } catch { _ => "" }
-        assert p_v1.contains("\"name\": \"my-custom-pkg\"")
-        assert p_v1.contains("\"./App.Alpha\"")
-        assert p_v1.contains("\"./App.Beta\"")
-        assert !p_v1.contains("_internal")
-        // Body-only edit to Alpha -> partial rebuild MUST keep Beta in package.json exports!
-        let a_src2: [u8] = "module App.Alpha\nrealm shared\npub export fn a(x: Int) -> Int = x + 10\n"
-        let _ = try { std.sys.Fs.write_atomic("${lib_dir}/Alpha.tt", a_src2)? } catch { _ => { assert false; return } }
-        let rv2 = try { build_project_incremental_v2("${base}/v2", v2_out, v2_cache, true, false, taut_js.JsOptConfig.none(), true, true, "my-custom-pkg", "lib")? } catch { _ => { assert false; return } }
-        assert rv2.ok
-        assert rv2.cache_hits == 1u32
-        assert rv2.cache_misses == 1u32
-        let p_v2: str = try { std.sys.Fs.read_text("${v2_out}/package.json")? } catch { _ => "" }
-        assert p_v2.contains("\"name\": \"my-custom-pkg\"")
-        assert p_v2.contains("\"./App.Alpha\"")
-        assert p_v2.contains("\"./App.Beta\"")
-        assert !p_v2.contains("_internal")
-
-        // 6. Direct emit_package_json_bytes_ex with include_ui_runtime=true exports ./_taut_ui only
-        let m_ui: Vec<str> = Vec.new()
-        m_ui.push("App.Counter")
-        let p_ui: str = try { std.bytes.Bytes.into_str(emit_package_json_bytes_ex("ui-app", m_ui, true))? } catch { _ => "" }
-        assert p_ui.contains("\"./App.Counter\"")
-        assert p_ui.contains("\"./_taut_ui\"")
-        assert p_ui.contains("\"import\": \"./_taut_ui.mjs\"")
-        assert !p_ui.contains("_internal")
-        assert !p_ui.contains("_runtime")
-
-        // 7. P147-D: rel_root_prefix strips `./` and patch_sourcemap_src_prefix restores custom src_dir ("lib")
-        assert rel_root_prefix(".", "./dist") == "../"
-        assert rel_root_prefix(".", "./out/dist") == "../../"
-        assert rel_root_prefix(".", "./a//./b") == "../../"
-        let pm_lib: str = try { std.bytes.Bytes.into_str(patch_sourcemap_src_prefix("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[\"src/M.tt\"]}\n", "../../", "lib"))? } catch { _ => "" }
-        let im_lib: str = try { std.bytes.Bytes.into_str(patch_sourcemap_src_prefix("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[\"../src/M.tt\"]}\n", "../../", "lib"))? } catch { _ => "" }
-        assert pm_lib.contains("\"sources\":[\"../../lib/M.tt\"]")
-        assert im_lib.contains("\"sources\":[\"../../../lib/M.tt\"]")
-
-        // 8. Commit 148: exact relative paths for sibling `proj -> dist2`, absolute `$PWD/absolute`, and trailing slash `src_dir = "lib/"`!
-        assert rel_root_prefix_with_cwd(".", "dist", "/w") == "../"
-        assert rel_root_prefix_with_cwd(".", "./out/dist", "/w") == "../../"
-        assert rel_root_prefix_with_cwd("proj", "dist2", "/w") == "../proj/"
-        assert rel_root_prefix_with_cwd(".", "/w/absolute", "/w") == "../"
-        assert rel_root_prefix_with_cwd(".", "/var/folders/x/abs", "/private/var/folders/x") == "../"
-        assert rel_root_prefix_with_cwd(".", "/private/tmp/x/abs", "/tmp/x") == "../"
-        assert normalize_rel_dir_opt("lib/") == "lib"
-        assert normalize_rel_dir_opt("./lib//") == "lib"
-        let pm_sib: str = try { std.bytes.Bytes.into_str(patch_sourcemap_src_prefix("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[\"src/M.tt\"]}\n", "../proj/", "src"))? } catch { _ => "" }
-        let im_sib: str = try { std.bytes.Bytes.into_str(patch_sourcemap_src_prefix("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[\"../src/M.tt\"]}\n", "../proj/", "src"))? } catch { _ => "" }
-        assert pm_sib.contains("\"sources\":[\"../proj/src/M.tt\"]")
-        assert im_sib.contains("\"sources\":[\"../../proj/src/M.tt\"]")
-
-        // 9. Commit 149: JSON-escape quoted/backslash dirs in sourcemaps + parent-relative `../sib`!
-        assert path_has_dotdot("../sib")
-        assert path_has_dotdot("a/../b")
-        assert !path_has_dotdot("a..b")
-        assert !path_has_dotdot("./dist")
-        assert rel_root_prefix_with_cwd(".", "../sib", "/w/proj") == "../proj/"
-        assert rel_root_prefix_with_cwd("proj", "../smy/z", "/w") == "../../w/proj/"
-        let pm_q: str = try { std.bytes.Bytes.into_str(patch_sourcemap_src_prefix("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[\"src/M.tt\"]}\n", "../a\"b\\", "lib\"1"))? } catch { _ => "" }
-        assert pm_q.contains("\"sources\":[\"../a\\\"b%5Clib\\\"1/M.tt\"]")
-
-        // 10. Commit 151/152: POSIX backslash & URL special chars percent-encoded in sourcemap URLs + an entry from an older compiler is rebuilt!
-        assert rel_root_prefix_with_cwd("a\\b", "dist", "/w") == "../a\\b/"
-        let pm_bs: str = try { std.bytes.Bytes.into_str(patch_sourcemap_src_prefix("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[\"src/M.tt\"]}\n", "../a\\b/", "src"))? } catch { _ => "" }
-        assert pm_bs.contains("\"sources\":[\"../a%5Cb/src/M.tt\"]")
-        let pm_url: str = try { std.bytes.Bytes.into_str(patch_sourcemap_src_prefix("{\"version\":3,\"sourceRoot\":\"\",\"sources\":[\"src/M.tt\"]}\n", "../p%5Cq/sp ace#x?v/", "src"))? } catch { _ => "" }
-        assert pm_url.contains("\"sources\":[\"../p%255Cq/sp%20ace%23x%3Fv/src/M.tt\"]")
-
-        let stale_root: str = "${base}/stale_c149"
-        let stale_src_dir: str = "${stale_root}/src"
-        let stale_out: str = "${stale_root}/dist"
-        let stale_cache: str = "${stale_root}/.taut-cache"
-        let _ = try { std.sys.Fs.make_dir_all(stale_src_dir)? } catch { _ => { assert false; return } }
-        let _ = try { std.sys.Fs.make_dir_all(stale_cache)? } catch { _ => { assert false; return } }
-        let st_src: str = "module StaleP\nrealm shared\npub export fn inc(x: Int) -> Int = x + 1\n"
-        let _ = try { std.sys.Fs.write_atomic("${stale_src_dir}/StaleP.tt", st_src)? } catch { _ => { assert false; return } }
-        let st_ast = try { taut_syntax.parse_module(st_src, false)? } catch { _ => { assert false; return } }
-        let st_fps = compute_module_fingerprints(st_src, st_ast, [], [], false)
-        let st_entry = TmiEntry {
-            module_name: "StaleP",
-            file_name: "StaleP.mjs",
-            dts_file_name: "StaleP.d.ts",
-            map_file_name: "StaleP.mjs.map",
-            compiler_version: "tautc-phase5a-c149",
-            runtime_check_specs: false,
-            fps: st_fps,
-            js_bytes: std.bytes.Bytes.new(),
-            dts_bytes: std.bytes.Bytes.new(),
-            map_bytes: std.bytes.Bytes.new(),
-            exports: Vec.new(),
-            hoisted_len_caps: Vec.new(),
+        let .Ok(snap) = taut_core.load_std_sidecar(taut_core.StdLoadOptions.default("../std")) else { assert false; return }
+        let option_src = (snap.get_text("Core/Option.tt") ?? "").clone()
+        let std_snap: Option<taut_core.StdSnapshot> = .Some(snap)
+        let dir = std.r#test.TempDir.with_prefix("taut_cache_")?.keep()
+        let hand_map = "{\"version\":3,\"sources\":[\"hand.ts\"],\"names\":[],\"mappings\":\"AAAA\"}\n"
+        std.sys.Fs.make_dir_all("${dir}/cached")?
+        std.sys.Fs.make_dir_all("${dir}/cold")?
+        std.sys.Fs.write_atomic("${dir}/cached/Hand.mjs.map", hand_map)?
+        std.sys.Fs.write_atomic("${dir}/cold/Hand.mjs.map", hand_map)?
+        let o = BuildOptions {
+            paths: ["src/App/Main.tt", "src/App/Math.tt", "src/App/Later.tt", "Core/Option.tt"],
+            contents: [main_src.clone(), math_src.clone(), later_src, option_src.clone()],
+            out_dir: "${dir}/cached",
+            cache_dir: "${dir}/cache",
+            package_json: .Some("app"),
         }
-        let _ = try { write_tmi_atomic("${stale_cache}/${cache_file_name("StaleP")}", st_entry)? } catch { _ => { assert false; return } }
-        let rs = try { build_project_incremental_v2(stale_root, stale_out, stale_cache, true, false, taut_js.JsOptConfig.none(), true, false, "stale", "src")? } catch { _ => { assert false; return } }
-        assert rs.ok
-        let st_after = match try_read_tmi("${stale_cache}/${cache_file_name("StaleP")}") {
-            .Some(v) => v,
-            .None => { assert false; return },
+        for step in 0..12 {
+            // Modules that must be compiled again; every other module is a cache hit.
+            let expected: Vec<str> = []
+            if step == 0 {
+                expected = ["App.Later", "App.Main", "App.Math", "Core.Option"]
+            } else if step == 1 {
+                o.contents[1] = math_src.replace("x * 2", "x + x")
+                expected = ["App.Math"]
+            } else if step == 2 {
+                o.contents[1] = math_src.replace("-> Int =", "-> Int\n  requires x > 0\n=")
+                o.contents[0] = main_src.replace("pub export fn go(x: Int) -> Bool", "pub export fn go(x: Int) -> Bool\n  requires x > 0\n")
+                expected = ["App.Main", "App.Math"]
+            } else if step == 3 {
+                o.contents[0] = "${o.contents[0]}pub export fn or(x: Option(Int)) -> Int = Option.with_default(x, default: 1)\n"
+                expected = ["App.Main", "Core.Option"]
+            } else if step == 4 {
+                o.paths.truncate(2)
+                o.contents.truncate(2)
+                o.paths.push("Core/Option.tt")
+                o.contents.push(option_src.clone())
+            } else if step == 5 {
+                o.emit_sourcemap = false
+                expected = ["App.Main", "App.Math", "Core.Option"]
+            } else if step == 6 {
+                o.link_runtime = true
+                expected = ["App.Main", "App.Math", "Core.Option"]
+            } else if step == 7 {
+                o.runtime_units = ["router"]
+            } else if step == 8 {
+                o.runtime_units = []
+                std.sys.Fs.write_atomic("${dir}/cache/${cache_file_name("src/App/Math.tt")}", "TMI1 damaged")?
+                expected = ["App.Math"]
+            } else if step == 9 {
+                std.sys.Fs.write_atomic("${dir}/cached/App.Main.mjs", "tampered")?
+                expected = ["App.Main"]
+            } else if step == 10 {
+                o.link_runtime = false
+                expected = ["App.Main", "App.Math", "Core.Option"]
+            }
+            let res = build_project_incremental(o, std_snap)?
+            for d in res.diagnostics { dbg("step ${step}: ${d.code} ${d.message}") }
+            assert res.ok
+            let cold = build_project_incremental(BuildOptions { out_dir: "${dir}/cold", cache_dir: "", ..o.clone() }, std_snap)?
+            assert cold.ok
+            assert read_tree("${dir}/cached")? == read_tree("${dir}/cold")?
+            if res.recompiled_modules != expected { dbg("step ${step}: ${res.recompiled_modules}") }
+            assert res.recompiled_modules == expected
+            assert res.recompiled_modules.len() + res.skipped_modules.len() == o.paths.len()
         }
-        assert st_after.compiler_version == COMPILER_CACHE_VERSION
-        let _ = try { td.close()? } catch { _ => () }
     }
-}
-
-test "phase 6A C1/H2: unbounded deep AST hashing (80+ terms) & Cap op / Layer fp_exports sensitivity" {
-    // 1. C1: 80-term left-nested binary expression (`x + 1 + 0 + ...` vs `x + 2 + 0 + ...`)
-    //    MUST produce distinct `fp_exports` and `fp_contracts` (ZERO depth-64 truncation!).
-    let tail_b = std.bytes.Bytes.new()
-    let zi: u32 = 0u32
-    while zi < 80u32 {
-        tail_b.push_str(" + 0")
-        zi = zi + 1u32
-    }
-    let zeros: str = try { std.bytes.Bytes.into_str(move tail_b)? } catch { _ => "" }
-
-    let deep_k1: str = "module Deep.D\nrealm shared\npub fn d(x: Int) -> Int\n  requires x >= 0\n  requires x < 100\n= x + 1${zeros}\n\nsummary rule \"d\" for d {\n  result == x + 1${zeros}\n}\n"
-    let deep_k2: str = "module Deep.D\nrealm shared\npub fn d(x: Int) -> Int\n  requires x >= 0\n  requires x < 100\n= x + 2${zeros}\n\nsummary rule \"d\" for d {\n  result == x + 2${zeros}\n}\n"
-    let ad1 = try { taut_syntax.parse_module(deep_k1, false)? } catch { _ => { assert false; return } }
-    let ad2 = try { taut_syntax.parse_module(deep_k2, false)? } catch { _ => { assert false; return } }
-    assert !digest_eq(compute_fp_exports(ad1.clone()), compute_fp_exports(ad2.clone()))
-    assert !digest_eq(compute_fp_contracts(ad1), compute_fp_contracts(ad2))
-
-    // 2. H2: `Cap` operations (`uses`, `fails`, param/ret types) and `Layer` declarations
-    //    (scoped-ness, scope param, `provides`, `uses`, `fails`) MUST change `fp_exports`,
-    //    while editing ONLY a `pub layer`'s internal body keeps `fp_exports` identical!
-    let cap_base = "module Cap.M\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
-    let cap_uses = "module Cap.M\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int uses { T }\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
-    let cap_fails = "module Cap.M\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int fails E\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
-    let cap_sig = "module Cap.M\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Text) -> Int\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Text) => 1,\n  },\n}\n"
-    let layer_scoped = "module Cap.M\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int\n}\npub layer L(scope: Scope(r)) provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
-    let layer_uses = "module Cap.M\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int\n}\npub layer L provides { C } uses { T } = provide {\n  C: {\n    d: fn(x: Int) => x + 1,\n  },\n}\n"
-    let layer_body_only = "module Cap.M\nrealm server\npub cap T in realm server\npub error E = | Boom\npub cap C in realm server {\n  pub fn d(x: Int) -> Int\n}\npub layer L provides { C } = provide {\n  C: {\n    d: fn(x: Int) => x + 2,\n  },\n}\n"
-
-    let ac0 = try { taut_syntax.parse_module(cap_base, false)? } catch { _ => { assert false; return } }
-    let ac1 = try { taut_syntax.parse_module(cap_uses, false)? } catch { _ => { assert false; return } }
-    let ac2 = try { taut_syntax.parse_module(cap_fails, false)? } catch { _ => { assert false; return } }
-    let ac3 = try { taut_syntax.parse_module(cap_sig, false)? } catch { _ => { assert false; return } }
-    let al1 = try { taut_syntax.parse_module(layer_scoped, false)? } catch { _ => { assert false; return } }
-    let al2 = try { taut_syntax.parse_module(layer_uses, false)? } catch { _ => { assert false; return } }
-    let al3 = try { taut_syntax.parse_module(layer_body_only, false)? } catch { _ => { assert false; return } }
-
-    let fp0 = compute_fp_exports(ac0)
-    assert !digest_eq(fp0, compute_fp_exports(ac1))
-    assert !digest_eq(fp0, compute_fp_exports(ac2))
-    assert !digest_eq(fp0, compute_fp_exports(ac3))
-    assert !digest_eq(fp0, compute_fp_exports(al1))
-    assert !digest_eq(fp0, compute_fp_exports(al2))
-    assert digest_eq(fp0, compute_fp_exports(al3))
 }

@@ -1,8 +1,8 @@
 namespace taut_js
 
-// Commit 51: Uniform BigInt contract lowering (`requires`, `ensures`, domain/struct/opaque
-// invariants) and Phase 0D Astra hoisted `Array.len(p) <= N` precondition extraction.
+// `requires`, `ensures` and invariants, evaluated on exact BigInts.
 
+/// A bound `Array.len(p) <= max_len` from `requires` that is checked before anything else runs.
 pub struct HoistedLenCap {
     pub fn_name: str,
     pub param_idx: u32,
@@ -10,244 +10,97 @@ pub struct HoistedLenCap {
 }
 
 @inline(never)
-fn clean_int_digits(raw: view str) -> str {
-    let b: [u8] = raw
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
-    let i: u64 = 0u64
-    while i < b.len() {
-        let ch: u8 = b[i]
-        if ch != 95u8 { // '_'
-            dom_pc(mut out, ch)
-        }
-        i = i + 1u64
+fn plain_int_digits(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
+    let taut_syntax.ExprKind.IntLit { raw } = ast.exprs[unwrap_paren_expr(ast, expr_id).to_u64()].kind else { return .None }
+    let digits = raw.replace("_", "")
+    for i in 0..digits.len() {
+        if digits.byte(i) < 48u8 || digits.byte(i) > 57u8 { return .None }
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "0" }
+    .Some(digits)
 }
 
 @inline(never)
-fn extract_nonneg_int_lit(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
-    if expr_id == taut_syntax.NO_ID { return Option.None }
+fn is_array_len_callee(ast: taut_syntax.Ast, callee: u32) -> bool {
+    let .Some((owner, name)) = field_chain_parts(ast, unwrap_paren_expr(ast, callee)) else { return false }
+    name == "len" && (owner == "Array" || owner == "Core.Array")
+}
+
+/// The name `p` in `Array.len(p)`, `p |> Array.len` or `p |> Array.len()`.
+@inline(never)
+fn array_len_arg(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
+    let (callee, arg) = match ast.exprs[unwrap_paren_expr(ast, expr_id).to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, args, .. } if args.len == 1u32 => (callee, ast.call_args[args.start.to_u64()].value),
+        taut_syntax.ExprKind.Pipe { left, right } => match ast.exprs[right.to_u64()].kind {
+            taut_syntax.ExprKind.Call { callee, args, .. } if args.len == 0u32 => (callee, left),
+            taut_syntax.ExprKind.Field { .. } => (right, left),
+            _ => return .None,
+        },
+        _ => return .None,
+    }
+    if !is_array_len_callee(ast, callee) { return .None }
+    let taut_syntax.ExprKind.Var { name } = ast.exprs[arg.to_u64()].kind else { return .None }
+    .Some(ast.idents[name.to_u64()].name.clone())
+}
+
+@inline(never)
+fn cannot_trap(ast: taut_syntax.Ast, expr_id: u32) -> bool {
     match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.Paren { inner } => extract_nonneg_int_lit(ast, inner),
-        taut_syntax.ExprKind.IntLit { raw } => {
-            let clean: str = clean_int_digits(raw)
-            if clean.len() == 0u64 { return Option.None }
-            let cb: [u8] = clean
-            let i: u64 = 0u64
-            while i < cb.len() {
-                if cb[i] < 48u8 || cb[i] > 57u8 { return Option.None }
-                i = i + 1u64
-            }
-            Option.Some(clean)
-        },
-        _ => Option.None,
-    }
-}
-
-@inline(never)
-fn dec_one_str(digits: view str) -> Option<str> {
-    let b: [u8] = digits
-    if b.len() == 0u64 { return Option.None }
-    let bi: taut_base.BigInt = try {
-        taut_base.BigInt.from_str(digits)?
-    } catch {
-        std.Malformed { .. } => return Option.None,
-    }
-    if taut_base.BigInt.is_zero(bi) { return Option.None }
-    let one: taut_base.BigInt = taut_base.BigInt.from_i64(1i64)
-    let sub: taut_base.BigInt = taut_base.BigInt.sub(bi, one)
-    let s: str = try {
-        taut_base.BigInt.to_str(sub)?
-    } catch {
-        std.Malformed { .. } => return Option.None,
-    }
-    Option.Some(s)
-}
-
-@inline(never)
-fn is_array_len_callee(ast: taut_syntax.Ast, callee_id: u32) -> bool {
-    match ast.exprs[callee_id.to_u64()].kind {
-        taut_syntax.ExprKind.Paren { inner } => is_array_len_callee(ast, inner),
-        taut_syntax.ExprKind.Field { target, field } => {
-            let fnm: view str = ast.idents[field.to_u64()].name
-            if fnm != "len" { return false }
-            match ast.exprs[target.to_u64()].kind {
-                taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "Array",
-                taut_syntax.ExprKind.PathExpr { path } => {
-                    let ps: str = taut_syntax.Ast.path_str(ast, path)
-                    ps == "Array" || ps == "Core.Array"
-                },
-                _ => false,
-            }
-        },
-        _ => false,
-    }
-}
-
-@inline(never)
-fn extract_array_len_param_name(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
-    if expr_id == taut_syntax.NO_ID { return Option.None }
-    match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.Paren { inner } => extract_array_len_param_name(ast, inner),
-        taut_syntax.ExprKind.Call { callee, args, trailing_block: _ } => {
-            if is_array_len_callee(ast, callee) && args.len == 1u32 {
-                let a0: view taut_syntax.CallArg = ast.call_args[args.start.to_u64()]
-                match ast.exprs[a0.value.to_u64()].kind {
-                    taut_syntax.ExprKind.Var { name } => return Option.Some(ast.idents[name.to_u64()].name.clone()),
-                    _ => return Option.None,
-                }
-            }
-            Option.None
-        },
-        taut_syntax.ExprKind.Pipe { left, right } => {
-            let is_len_rhs: bool = match ast.exprs[right.to_u64()].kind {
-                taut_syntax.ExprKind.Field { .. } => is_array_len_callee(ast, right),
-                taut_syntax.ExprKind.Call { callee, args, trailing_block: _ } => {
-                    args.len == 0u32 && is_array_len_callee(ast, callee)
-                },
-                _ => false,
-            }
-            if is_len_rhs {
-                match ast.exprs[left.to_u64()].kind {
-                    taut_syntax.ExprKind.Var { name } => return Option.Some(ast.idents[name.to_u64()].name.clone()),
-                    _ => return Option.None,
-                }
-            }
-            Option.None
-        },
-        _ => Option.None,
-    }
-}
-
-@inline(never)
-fn find_param_idx(param_names: [str], target: view str) -> Option<u32> {
-    let i: u64 = 0u64
-    while i < param_names.len() {
-        if param_names[i] == target {
-            return Option.Some(i.to_u32())
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-@inline(never)
-fn is_total_hoist_atom(ast: taut_syntax.Ast, expr_id: u32) -> bool {
-    if expr_id == taut_syntax.NO_ID { return true }
-    match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.Paren { inner } => is_total_hoist_atom(ast, inner),
-        taut_syntax.ExprKind.BoolLit { .. } => true,
-        taut_syntax.ExprKind.IntLit { .. } => true,
-        taut_syntax.ExprKind.DecLit { .. } => true,
-        taut_syntax.ExprKind.StrLit { .. } => true,
-        taut_syntax.ExprKind.UnitLit => true,
-        taut_syntax.ExprKind.Var { .. } => true,
-        taut_syntax.ExprKind.PathExpr { .. } => true,
-        taut_syntax.ExprKind.Field { target, .. } => is_total_hoist_atom(ast, target),
+        taut_syntax.ExprKind.BoolLit { .. }
+        | taut_syntax.ExprKind.IntLit { .. }
+        | taut_syntax.ExprKind.DecLit { .. }
+        | taut_syntax.ExprKind.StrLit { .. }
+        | taut_syntax.ExprKind.UnitLit
+        | taut_syntax.ExprKind.Var { .. }
+        | taut_syntax.ExprKind.PathExpr { .. } => true,
+        taut_syntax.ExprKind.Paren { inner: child } | taut_syntax.ExprKind.Field { target: child, .. } => cannot_trap(ast, child),
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            if trailing_block == taut_syntax.NO_ID && is_array_len_callee(ast, callee) && args.len == 1u32 {
-                let a0: view taut_syntax.CallArg = ast.call_args[args.start.to_u64()]
-                return is_total_hoist_atom(ast, a0.value)
-            }
-            false
-        },
+            trailing_block == taut_syntax.NO_ID
+                && args.len == 1u32
+                && is_array_len_callee(ast, callee)
+                && cannot_trap(ast, ast.call_args[args.start.to_u64()].value)
+        }
         _ => false,
     }
 }
 
+/// Collects the length bounds of a clause. Returns false at the first part that can trap: no later bound may run before it.
 @inline(never)
-fn collect_hoisted_caps_from_expr(
+fn collect_len_caps(
     ast: taut_syntax.Ast,
     expr_id: u32,
     fn_name: view str,
     param_names: [str],
     mut out: Vec<HoistedLenCap>,
 ) -> bool {
-    if expr_id == taut_syntax.NO_ID { return true }
-    match ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.Paren { inner } => {
-            collect_hoisted_caps_from_expr(ast, inner, fn_name, param_names, mut out)
-        },
-        taut_syntax.ExprKind.Binary { op, left, right } => {
-            if op == taut_syntax.BinOp.And {
-                let left_ok: bool = collect_hoisted_caps_from_expr(ast, left, fn_name, param_names, mut out)
-                if !left_ok { return false }
-                return collect_hoisted_caps_from_expr(ast, right, fn_name, param_names, mut out)
-            }
-            // `Array.len(p) <= N` or `Array.len(p) < N`
-            if op == taut_syntax.BinOp.LtEq || op == taut_syntax.BinOp.Lt {
-                match extract_array_len_param_name(ast, left) {
-                    Option.Some(pnm) => {
-                        match extract_nonneg_int_lit(ast, right) {
-                            Option.Some(raw_n) => {
-                                match find_param_idx(param_names, pnm) {
-                                    Option.Some(pidx) => {
-                                        let cap_opt: Option<str> = if op == taut_syntax.BinOp.LtEq {
-                                            Option.Some(raw_n)
-                                        } else {
-                                            dec_one_str(raw_n)
-                                        }
-                                        match cap_opt {
-                                            Option.Some(cap_s) => {
-                                                out.push(HoistedLenCap { fn_name: fn_name.to_owned(), param_idx: pidx, max_len: cap_s })
-                                            },
-                                            Option.None => {},
-                                        }
-                                    },
-                                    Option.None => {},
-                                }
-                                return true
-                            },
-                            Option.None => {},
-                        }
-                    },
-                    Option.None => {},
-                }
-                return is_total_hoist_atom(ast, left) && is_total_hoist_atom(ast, right)
-            }
-            // Flipped: `N >= Array.len(p)` or `N > Array.len(p)`
-            if op == taut_syntax.BinOp.GtEq || op == taut_syntax.BinOp.Gt {
-                match extract_array_len_param_name(ast, right) {
-                    Option.Some(pnm) => {
-                        match extract_nonneg_int_lit(ast, left) {
-                            Option.Some(raw_n) => {
-                                match find_param_idx(param_names, pnm) {
-                                    Option.Some(pidx) => {
-                                        let cap_opt: Option<str> = if op == taut_syntax.BinOp.GtEq {
-                                            Option.Some(raw_n)
-                                        } else {
-                                            dec_one_str(raw_n)
-                                        }
-                                        match cap_opt {
-                                            Option.Some(cap_s) => {
-                                                out.push(HoistedLenCap { fn_name: fn_name.to_owned(), param_idx: pidx, max_len: cap_s })
-                                            },
-                                            Option.None => {},
-                                        }
-                                    },
-                                    Option.None => {},
-                                }
-                                return true
-                            },
-                            Option.None => {},
-                        }
-                    },
-                    Option.None => {},
-                }
-                return is_total_hoist_atom(ast, left) && is_total_hoist_atom(ast, right)
-            }
-            if op == taut_syntax.BinOp.Eq || op == taut_syntax.BinOp.Neq {
-                return is_total_hoist_atom(ast, left) && is_total_hoist_atom(ast, right)
-            }
-            // Any arithmetic / partial operator stops hoisting of subsequent conjuncts!
-            false
-        },
-        _ => is_total_hoist_atom(ast, expr_id),
+    let id = unwrap_paren_expr(ast, expr_id)
+    let taut_syntax.ExprKind.Binary { op, left, right } = ast.exprs[id.to_u64()].kind else { return cannot_trap(ast, id) }
+    let (len_side, max_side, is_strict) = match op {
+        taut_syntax.BinOp.And => {
+            return collect_len_caps(ast, left, fn_name, param_names, mut out) && collect_len_caps(ast, right, fn_name, param_names, mut out)
+        }
+        taut_syntax.BinOp.LtEq => (left, right, false),
+        taut_syntax.BinOp.Lt => (left, right, true),
+        taut_syntax.BinOp.GtEq => (right, left, false),
+        taut_syntax.BinOp.Gt => (right, left, true),
+        taut_syntax.BinOp.Eq | taut_syntax.BinOp.Neq => return cannot_trap(ast, left) && cannot_trap(ast, right),
+        _ => return false,
     }
+    if array_len_arg(ast, len_side) is .Some(name) && plain_int_digits(ast, max_side) is .Some(max) {
+        let param = param_names.find_index { p => p == name }
+        let bound = if is_strict { one_less(max) } else { Option.Some(max) }
+        if param is .Some(i) && bound is .Some(max_len) {
+            out.push(HoistedLenCap { fn_name: fn_name.to_owned(), param_idx: i.to_u32(), max_len })
+        }
+        return true
+    }
+    cannot_trap(ast, left) && cannot_trap(ast, right)
 }
 
-/// Phase 0D Astra Optimization: extracts static `requires Array.len(p) <= N` preconditions
-/// that appear BEFORE any partial/trapping operation (`Flow.tt:17`).
+fn one_less(digits: view str) -> Option<str> {
+    let n = try { std.num.parse_u64(digits)? } catch { _ => return .None }
+    if n == 0u64 { .None } else { .Some("${n - 1u64}") }
+}
+
 @inline(never)
 pub fn extract_hoisted_len_caps(
     ast: taut_syntax.Ast,
@@ -255,138 +108,106 @@ pub fn extract_hoisted_len_caps(
     param_names: [str],
 ) -> Vec<HoistedLenCap> {
     let out: Vec<HoistedLenCap> = Vec.new()
-    let fn_name: view str = ast.idents[fn_decl.name.to_u64()].name
-    let i: u32 = 0u32
-    while i < fn_decl.req_clauses.len {
-        let req_id: u32 = ast.id_pool[(fn_decl.req_clauses.start + i).to_u64()]
-        if !collect_hoisted_caps_from_expr(ast, req_id, fn_name, param_names, mut out) {
-            break
-        }
-        i = i + 1u32
+    let fn_name = ast.idents[fn_decl.name.to_u64()].name
+    for i in 0..fn_decl.req_clauses.len {
+        let clause = ast.id_pool[(fn_decl.req_clauses.start + i).to_u64()]
+        if !collect_len_caps(ast, clause, fn_name, param_names, mut out) { break }
     }
     out
 }
 
 @inline(never)
-pub fn emit_hoisted_len_checks(
-    mut ctx: JsEmitCtx,
-    hoisted: [HoistedLenCap],
-    param_names: [str],
-) {
-    let i: u64 = 0u64
-    while i < hoisted.len() {
-        let h: view HoistedLenCap = hoisted[i]
-        if h.param_idx.to_u64() < param_names.len() {
-            let p_js: str = mangle_js_ident(param_names[h.param_idx.to_u64()])
-            ctx.emit_indent()
-            ctx.emit_str("if (")
-            ctx.emit_str(p_js)
-            ctx.emit_str(".length > ")
-            ctx.emit_str(h.max_len)
-            ctx.emit_str(") _trapPrecondition(\"Array.len(")
-            ctx.emit_str(param_names[h.param_idx.to_u64()])
-            ctx.emit_str(") <= ")
-            ctx.emit_str(h.max_len)
-            ctx.emit_str(" violated in ")
-            ctx.emit_str(h.fn_name)
-            ctx.emit_str("\");\n")
-        }
-        i = i + 1u64
+pub fn emit_hoisted_len_checks(mut ctx: JsEmitCtx, hoisted: [HoistedLenCap], param_names: [str]) {
+    for h in hoisted {
+        let param = param_names[h.param_idx.to_u64()]
+        ctx.emit_indent()
+        ctx.emit_str("if (${mangle_js_ident(param)}.length > ${h.max_len}) _trapPrecondition(\"Array.len(${param}) <= ${h.max_len} violated in ${h.fn_name}\");\n")
     }
 }
 
-/// Compact inline domain range check (for range-only domains with zero invariants)
-/// or call to `_checkDom$...` (for domains with invariants). Used at ALL 5 narrowing
-/// points (`emit_module.blood`, `emit_expr.blood`) without extra call overhead on hot paths.
+/// Bounds of a domain and the call that reports `val` outside them, for a value stored as a BigInt or as a JS number.
+@inline(never)
+fn domain_range_js(d: view taut_typecheck.DomainInfo, val: view str, is_big: bool) -> (str, str, str) {
+    let msg = "\"Domain ${d.name} bound violated\""
+    if is_big { return ("${d.min_str}n", "${d.max_str}n", "_trapBound(${msg})") }
+    let trap = if d.has_scale { "_trapDomDec" } else if d.base_str == "Int32" { "_trapDomInt32" } else { "_trapDomInt" }
+    (d.min_str.clone(), d.max_str.clone(), "${trap}(${val}, ${msg})")
+}
+
+fn is_big_domain(d: view taut_typecheck.DomainInfo) -> bool { d.base_str == "BigInt" || d.base_str.starts_with("DecimalBig") }
+
+/// Checks `val_js` against a domain in place; only a domain with invariants needs a call.
 @inline(never)
 pub fn emit_inline_domain_check(
     mut ctx: JsEmitCtx,
     dom_info: view taut_typecheck.DomainInfo,
     val_js: view str,
 ) {
-    let is_big: bool = ctx.contract_mode || dom_info.base_str == "BigInt" || dom_info.base_str.starts_with("DecimalBig")
-    if dom_info.invariants_desc.len() > 0u64 {
-        let mod_name: view str = ctx.type_env.modules[dom_info.mod_idx.to_u64()].name
-        let mprefix: str = mangle_mod_prefix(mod_name)
-        ctx.emit_indent()
-        if dom_info.mod_idx == ctx.mod_idx {
-            ctx.emit_str("_checkDom$$${mprefix}$$${dom_info.name}(${val_js});\n")
-        } else {
-            ctx.emit_str("_M$$${mprefix}._checkDom$$${mprefix}$$${dom_info.name}(${val_js});\n")
-        }
-        return
-    }
-    let min_lit: str = if is_big { "${dom_info.min_str}n" } else { dom_info.min_str.clone() }
-    let max_lit: str = if is_big { "${dom_info.max_str}n" } else { dom_info.max_str.clone() }
     ctx.emit_indent()
-    if dom_info.has_scale {
-        if is_big {
-            ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapBound(\"Domain ${dom_info.name} bound violated\");\n")
-        } else {
-            ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapDomDec(${val_js}, \"Domain ${dom_info.name} bound violated\");\n")
-        }
-    } else if dom_info.base_str == "Int32" {
-        if is_big {
-            ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapBound(\"Domain ${dom_info.name} bound violated\");\n")
-        } else {
-            ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapDomInt32(${val_js}, \"Domain ${dom_info.name} bound violated\");\n")
-        }
-    } else if dom_info.base_str == "BigInt" {
-        ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapBound(\"Domain ${dom_info.name} bound violated\");\n")
+    if dom_info.invariants_desc.is_empty() {
+        let (min, max, trap) = domain_range_js(dom_info, val_js, ctx.contract_mode || is_big_domain(dom_info))
+        ctx.emit_str("if (${val_js} < ${min} || ${val_js} > ${max}) ${trap};\n")
     } else {
-        if is_big {
-            ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapBound(\"Domain ${dom_info.name} bound violated\");\n")
-        } else {
-            ctx.emit_str("if (${val_js} < ${min_lit} || ${val_js} > ${max_lit}) _trapDomInt(${val_js}, \"Domain ${dom_info.name} bound violated\");\n")
-        }
+        ctx.emit_str("${def_sym(ctx.type_env, ctx.mod_idx, dom_info.mod_idx, "_checkDom", dom_info.name)}(${val_js});\n")
     }
 }
 
+/// What code outside a contract sees again once the contract has been emitted.
+struct ContractState {
+    in_contract: bool,
+    contract_mode: bool,
+    self_param_name: str,
+    self_struct_def: u32,
+}
+
+fn JsEmitCtx.enter_contract(mut ctx: JsEmitCtx) -> ContractState {
+    let saved = ContractState {
+        in_contract: ctx.in_contract,
+        contract_mode: ctx.contract_mode,
+        self_param_name: ctx.self_param_name.clone(),
+        self_struct_def: ctx.self_struct_def,
+    }
+    ctx.in_contract = true
+    ctx.contract_mode = true
+    saved
+}
+
+fn JsEmitCtx.leave_contract(mut ctx: JsEmitCtx, move saved: ContractState) {
+    ctx.in_contract = saved.in_contract
+    ctx.contract_mode = saved.contract_mode
+    ctx.self_param_name = saved.self_param_name
+    ctx.self_struct_def = saved.self_struct_def
+}
+
+/// Takes the statements that must run before the expression that was just captured.
 @inline(never)
-fn emit_contract_guard_line(
-    mut ctx: JsEmitCtx,
-    expr_id: u32,
-    trap_fn: view str,
-    msg: view str,
-) {
-    let prev_pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.pending_stmts.len())
-    dom_pb(mut prev_pending, ctx.pending_stmts)
-    ctx.pending_stmts = std.bytes.Bytes.new()
-    let expr_js: str = capture_expr_js(mut ctx, expr_id)
-    let p_stmts: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.pending_stmts.len())
-    dom_pb(mut p_stmts, ctx.pending_stmts)
-    ctx.pending_stmts = prev_pending
-    let need_wd_try: bool = p_stmts.len() > 0u64
-        || expr_js.contains("_c")
-        || expr_js.contains("_fn$")
-        || expr_js.contains("_WD")
-        || expr_js.contains("_M$")
-    if !need_wd_try {
+fn JsEmitCtx.take_pending(mut ctx: JsEmitCtx) -> str {
+    std.bytes.Bytes.into_str(std.mem.take(mut ctx.pending_stmts)) ?? ""
+}
+
+/// Turns the control-flow signals of contract evaluation into the traps they stand for.
+const CONTRACT_CATCH_JS: str = "catch (_e) { if (_e === _WD) _trapDivByZero(\"Division by zero\"); if (_e === _WD_OOB) _trapIndex(\"Array index out of bounds\"); throw _e; }"
+
+/// Emits one check per clause; `failure` is the JS that runs when a clause does not hold.
+@inline(never)
+fn emit_clause_checks(mut ctx: JsEmitCtx, clauses: taut_syntax.SliceRange, failure: view str) {
+    for i in 0..clauses.len {
+        let saved = std.mem.take(mut ctx.pending_stmts)
+        let cond = capture_expr_js(mut ctx, ctx.ast.id_pool[(clauses.start + i).to_u64()])
+        let setup = ctx.take_pending()
+        ctx.pending_stmts = saved
         ctx.emit_indent()
-        ctx.emit_str("if (!(")
-        ctx.emit_str(expr_js)
-        ctx.emit_str(")) ")
-        ctx.emit_str(trap_fn)
-        ctx.emit_str("(\"")
-        ctx.emit_str(msg)
-        ctx.emit_str("\");\n")
-        return
+        let calls_out = ["_c", "_fn$", "_WD", "_M$"].any { s => cond.contains(s) }
+        if setup.is_empty() && !calls_out {
+            ctx.emit_str("if (!(${cond})) ${failure};\n")
+            continue
+        }
+        ctx.emit_str("try {\n${setup}")
+        ctx.emit_indent()
+        ctx.emit_str("  if (!(${cond})) ${failure};\n")
+        ctx.emit_indent()
+        ctx.emit_str("} ${CONTRACT_CATCH_JS}\n")
     }
-    ctx.emit_indent()
-    ctx.emit_str("try {\n")
-    if p_stmts.len() > 0u64 {
-        dom_pb(mut ctx.out, p_stmts)
-    }
-    ctx.emit_indent()
-    ctx.emit_str("  if (!(")
-    ctx.emit_str(expr_js)
-    ctx.emit_str(")) ")
-    ctx.emit_str(trap_fn)
-    ctx.emit_str("(\"")
-    ctx.emit_str(msg)
-    ctx.emit_str("\");\n")
-    ctx.emit_indent()
-    ctx.emit_str("} catch (_e) { if (_e === _WD) _trapDivByZero(\"Division by zero\"); if (_e === _WD_OOB) _trapIndex(\"Array index out of bounds\"); throw _e; }\n")
 }
 
 @inline(never)
@@ -396,79 +217,22 @@ pub fn emit_domain_check_fn(
     dom_decl: view taut_syntax.DomainDecl,
     mod_prefix: view str,
 ) {
-    let fn_sym: str = "_checkDom$$${mod_prefix}$$${dom_info.name}"
-    ctx.emit_str("export function ")
-    ctx.emit_str(fn_sym)
-    ctx.emit_str("(v) {\n")
+    let is_big = is_big_domain(dom_info)
+    let (min, max, trap) = domain_range_js(dom_info, "v", is_big)
+    // The negated form also rejects NaN.
+    let is_outside = if is_big { "v < ${min} || v > ${max}" } else { "!(v >= ${min} && v <= ${max})" }
+    ctx.emit_str("export function _checkDom$$${mod_prefix}$$${dom_info.name}(v) {\n")
     ctx.indent = ctx.indent + 1u32
-    let is_big: bool = dom_info.base_str == "BigInt" || dom_info.base_str.starts_with("DecimalBig")
-    let min_lit: str = if is_big { "${dom_info.min_str}n" } else { dom_info.min_str.clone() }
-    let max_lit: str = if is_big { "${dom_info.max_str}n" } else { dom_info.max_str.clone() }
     ctx.emit_indent()
-    if dom_info.has_scale {
-        if is_big {
-            ctx.emit_str("if (v < ")
-            ctx.emit_str(min_lit)
-            ctx.emit_str(" || v > ")
-            ctx.emit_str(max_lit)
-            ctx.emit_str(") _trapBound(\"Domain ")
-            ctx.emit_str(dom_info.name)
-            ctx.emit_str(" bound violated\");\n")
-        } else {
-            ctx.emit_str("if (!(v >= ")
-            ctx.emit_str(min_lit)
-            ctx.emit_str(" && v <= ")
-            ctx.emit_str(max_lit)
-            ctx.emit_str(")) _trapDomDec(v, \"Domain ")
-            ctx.emit_str(dom_info.name)
-            ctx.emit_str(" bound violated\");\n")
-        }
-    } else if dom_info.base_str == "Int32" {
-        ctx.emit_str("if (!(v >= ")
-        ctx.emit_str(min_lit)
-        ctx.emit_str(" && v <= ")
-        ctx.emit_str(max_lit)
-        ctx.emit_str(")) _trapDomInt32(v, \"Domain ")
-        ctx.emit_str(dom_info.name)
-        ctx.emit_str(" bound violated\");\n")
-    } else if dom_info.base_str == "BigInt" {
-        ctx.emit_str("if (v < ")
-        ctx.emit_str(min_lit)
-        ctx.emit_str(" || v > ")
-        ctx.emit_str(max_lit)
-        ctx.emit_str(") _trapBound(\"Domain ")
-        ctx.emit_str(dom_info.name)
-        ctx.emit_str(" bound violated\");\n")
-    } else {
-        ctx.emit_str("if (!(v >= ")
-        ctx.emit_str(min_lit)
-        ctx.emit_str(" && v <= ")
-        ctx.emit_str(max_lit)
-        ctx.emit_str(")) _trapDomInt(v, \"Domain ")
-        ctx.emit_str(dom_info.name)
-        ctx.emit_str(" bound violated\");\n")
-    }
+    ctx.emit_str("if (${is_outside}) ${trap};\n")
     if dom_decl.invariants.len > 0u32 {
-        let prev_c: bool = ctx.in_contract
-        let prev_cm: bool = ctx.contract_mode
-        let prev_sp: str = ctx.self_param_name.clone()
-        ctx.in_contract = true
-        ctx.contract_mode = true
+        let saved = ctx.enter_contract()
         ctx.self_param_name = "_v$$self"
         ctx.self_ty = dom_info.base_ty
         ctx.emit_indent()
-        ctx.emit_str("const _v$$self = ")
-        if is_big { ctx.emit_str("v") } else { ctx.emit_str("BigInt(v)") }
-        ctx.emit_str(";\n")
-        let ii: u32 = 0u32
-        while ii < dom_decl.invariants.len {
-            let inv_id: u32 = ctx.ast.id_pool[(dom_decl.invariants.start + ii).to_u64()]
-            emit_contract_guard_line(mut ctx, inv_id, "_trapInvariant", "Domain invariant violated: ${dom_info.name}")
-            ii = ii + 1u32
-        }
-        ctx.self_param_name = prev_sp
-        ctx.in_contract = prev_c
-        ctx.contract_mode = prev_cm
+        ctx.emit_str("const _v$$self = ${if is_big { "v" } else { "BigInt(v)" }};\n")
+        emit_clause_checks(mut ctx, dom_decl.invariants, "_trapInvariant(\"Domain invariant violated: ${dom_info.name}\")")
+        ctx.leave_contract(move saved)
     }
     ctx.emit_indent()
     ctx.emit_str("return v;\n")
@@ -476,173 +240,120 @@ pub fn emit_domain_check_fn(
     ctx.emit_str("}\n\n")
 }
 
+/// An `Int` operand that JS numbers hold exactly: its code and the largest magnitude it can have.
+struct SmallOperand {
+    js: str,
+    bound: i64,
+}
+
+/// The magnitude of `v` when it is at most 1e14, so that adding a few such numbers stays exact.
 @inline(never)
-fn try_domain_abs_bound_i53(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> Option<i64> {
-    if ty.raw == taut_typecheck.NO_TYPE { return Option.None }
+fn small_magnitude(v: taut_base.BigInt) -> Option<i64> {
+    let n = try { taut_base.BigInt.to_i64_checked(v)? } catch { std.Overflow => return .None }
+    if n < -100000000000000i64 || n > 100000000000000i64 { return .None }
+    .Some(if n < 0i64 { 0i64 - n } else { n })
+}
+
+fn is_small_int_domain(d: view taut_typecheck.DomainInfo) -> bool { d.base_str == "Int" || d.base_str == "Int32" }
+
+@inline(never)
+fn small_type_bound(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> Option<i64> {
     match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int32 => .Some(2147483648i64),
         taut_typecheck.TypeKind.Domain { def, .. } => {
-            match env.domain_by_def.get_view(def.raw) {
-                Option.Some(di_v) => {
-                    let d: view taut_typecheck.DomainInfo = env.domains[di_v.to_u64()]
-                    if d.has_scale || (d.base_str != "Int" && d.base_str != "Int32") {
-                        return Option.None
-                    }
-                    let lo: i64 = try { taut_base.BigInt.to_i64_checked(d.min_big)? } catch { std.Overflow => return Option.None }
-                    let hi: i64 = try { taut_base.BigInt.to_i64_checked(d.max_big)? } catch { std.Overflow => return Option.None }
-                    if lo < -100000000000000i64 || lo > 100000000000000i64 || hi < -100000000000000i64 || hi > 100000000000000i64 {
-                        return Option.None
-                    }
-                    let alo: i64 = if lo < 0i64 { 0i64 - lo } else { lo }
-                    let ahi: i64 = if hi < 0i64 { 0i64 - hi } else { hi }
-                    Option.Some(if alo > ahi { alo } else { ahi })
-                },
-                Option.None => Option.None,
-            }
-        },
-        taut_typecheck.TypeKind.Int32 => Option.Some(2147483648i64),
-        _ => Option.None,
+            let d = env.domains[env.domain_by_def.get_view(def.raw)?.to_u64()]
+            if !is_small_int_domain(d) { return .None }
+            let lo = small_magnitude(d.min_big)?
+            let hi = small_magnitude(d.max_big)?
+            .Some(if lo > hi { lo } else { hi })
+        }
+        _ => .None,
+    }
+}
+
+/// `self.field`, or `min`, `max` and `zero` of a domain of this module.
+@inline(never)
+fn small_field_operand(ctx: JsEmitCtx, st_info: view taut_typecheck.StructInfo, target: u32, field: view str) -> Option<SmallOperand> {
+    let owner = match ctx.ast.exprs[target.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name.clone(),
+        taut_syntax.ExprKind.PathExpr { path } => ctx.ast.path_str(path),
+        _ => return .None,
+    }
+    if owner == "self" {
+        let fi = st_info.field_names.find_index { f => f == field }?
+        return .Some(SmallOperand { js: "self.${mangle_js_field(field)}", bound: small_type_bound(ctx.type_env, st_info.field_types[fi])? })
+    }
+    let di = ctx.type_env.domains.find_index { d => d.mod_idx == ctx.mod_idx && d.name == owner && is_small_int_domain(d) }?
+    let d = ctx.type_env.domains[di]
+    match field {
+        "zero" => .Some(SmallOperand { js: "0", bound: 0i64 }),
+        "max" => .Some(SmallOperand { js: d.max_str.clone(), bound: small_magnitude(d.max_big)? }),
+        "min" => .Some(SmallOperand { js: d.min_str.clone(), bound: small_magnitude(d.min_big)? }),
+        _ => .None,
     }
 }
 
 @inline(never)
-fn try_emit_fast_i53_operand(
-    mut ctx: JsEmitCtx,
-    st_info: view taut_typecheck.StructInfo,
-    expr_id: u32,
-    mut out_buf: std.bytes.Bytes,
-) -> Option<i64> {
+fn small_operand(ctx: JsEmitCtx, st_info: view taut_typecheck.StructInfo, expr_id: u32) -> Option<SmallOperand> {
     match ctx.ast.exprs[expr_id.to_u64()].kind {
-        taut_syntax.ExprKind.Paren { inner } => try_emit_fast_i53_operand(mut ctx, st_info, inner, mut out_buf),
-        taut_syntax.ExprKind.Field { target, field } => {
-            let fnm: view str = ctx.ast.idents[field.to_u64()].name
-            let tnm_opt: Option<str> = match ctx.ast.exprs[target.to_u64()].kind {
-                taut_syntax.ExprKind.Var { name: tnm_id } => Option.Some(ctx.ast.idents[tnm_id.to_u64()].name.clone()),
-                taut_syntax.ExprKind.PathExpr { path } => Option.Some(taut_syntax.Ast.path_str(ctx.ast, path)),
-                _ => Option.None,
-            }
-            match tnm_opt {
-                Option.Some(tnm) => {
-                    if tnm == "self" {
-                        let fi: u64 = 0u64
-                        while fi < st_info.field_names.len() {
-                            if st_info.field_names[fi] == fnm {
-                                match try_domain_abs_bound_i53(ctx.type_env, st_info.field_types[fi]) {
-                                    Option.Some(b) => {
-                                        jw(mut out_buf, "self.")
-                                        jw(mut out_buf, mangle_js_field(fnm))
-                                        return Option.Some(b)
-                                    },
-                                    Option.None => return Option.None,
-                                }
-                            }
-                            fi = fi + 1u64
-                        }
-                        return Option.None
-                    }
-                    // `Domain.max` / `Domain.min` / `Domain.zero`
-                    if fnm == "max" || fnm == "min" || fnm == "zero" {
-                        let di: u64 = 0u64
-                        while di < ctx.type_env.domains.len() {
-                            let d: view taut_typecheck.DomainInfo = ctx.type_env.domains[di]
-                            if d.mod_idx == ctx.mod_idx && d.name == tnm {
-                                if d.has_scale || (d.base_str != "Int" && d.base_str != "Int32") {
-                                    return Option.None
-                                }
-                                if fnm == "zero" {
-                                    jw(mut out_buf, "0")
-                                    return Option.Some(0i64)
-                                }
-                                let is_max: bool = fnm == "max"
-                                let val_i64: i64 = if is_max {
-                                    try { taut_base.BigInt.to_i64_checked(d.max_big)? } catch { std.Overflow => return Option.None }
-                                } else {
-                                    try { taut_base.BigInt.to_i64_checked(d.min_big)? } catch { std.Overflow => return Option.None }
-                                }
-                                if val_i64 < -100000000000000i64 || val_i64 > 100000000000000i64 {
-                                    return Option.None
-                                }
-                                let abs_val: i64 = if val_i64 < 0i64 { 0i64 - val_i64 } else { val_i64 }
-                                let val_str: view str = if is_max { d.max_str } else { d.min_str }
-                                jw(mut out_buf, val_str)
-                                return Option.Some(abs_val)
-                            }
-                            di = di + 1u64
-                        }
-                    }
-                    Option.None
-                },
-                Option.None => Option.None,
-            }
-        },
-        taut_syntax.ExprKind.Binary { op, left, right } => {
-            if op == taut_syntax.BinOp.Add || op == taut_syntax.BinOp.Sub {
-                let lb: std.bytes.Bytes = std.bytes.Bytes.new()
-                let rb: std.bytes.Bytes = std.bytes.Bytes.new()
-                let b1: i64 = try_emit_fast_i53_operand(mut ctx, st_info, left, mut lb) ?? return Option.None
-                let b2: i64 = try_emit_fast_i53_operand(mut ctx, st_info, right, mut rb) ?? return Option.None
-                if b1 + b2 <= 4500000000000000i64 { // safely below 2^53 - 1
-                    dom_pc(mut out_buf, 40u8)
-                    dom_pb(mut out_buf, lb)
-                    jw(mut out_buf, if op == taut_syntax.BinOp.Add { " + " } else { " - " })
-                    dom_pb(mut out_buf, rb)
-                    dom_pc(mut out_buf, 41u8)
-                    return Option.Some(b1 + b2)
-                }
-            }
-            Option.None
-        },
+        taut_syntax.ExprKind.Paren { inner } => small_operand(ctx, st_info, inner),
+        taut_syntax.ExprKind.Field { target, field } => small_field_operand(ctx, st_info, target, ctx.ast.idents[field.to_u64()].name),
         taut_syntax.ExprKind.IntLit { raw } => {
-            let clean: str = clean_int_digits(raw)
-            let bi: taut_base.BigInt = try { taut_base.BigInt.from_str(clean)? } catch { std.Malformed { .. } => return Option.None }
-            let v: i64 = try { taut_base.BigInt.to_i64_checked(bi)? } catch { std.Overflow => return Option.None }
-            if v < -100000000000000i64 || v > 100000000000000i64 {
-                return Option.None
-            }
-            let av: i64 = if v < 0i64 { 0i64 - v } else { v }
-            jw(mut out_buf, clean)
-            Option.Some(av)
-        },
-        _ => Option.None,
-    }
-}
-
-@inline(never)
-fn try_emit_fast_i53_struct_inv(
-    mut ctx: JsEmitCtx,
-    st_info: view taut_typecheck.StructInfo,
-    inv_id: u32,
-) -> Option<std.bytes.Bytes> {
-    match ctx.ast.exprs[inv_id.to_u64()].kind {
+            let js = raw.replace("_", "")
+            let v = try { taut_base.BigInt.from_str(js)? } catch { std.Malformed { .. } => return .None }
+            .Some(SmallOperand { bound: small_magnitude(v)?, js })
+        }
         taut_syntax.ExprKind.Binary { op, left, right } => {
-            let op_js: view str = if op == taut_syntax.BinOp.LtEq {
-                " <= "
-            } else if op == taut_syntax.BinOp.Lt {
-                " < "
-            } else if op == taut_syntax.BinOp.GtEq {
-                " >= "
-            } else if op == taut_syntax.BinOp.Gt {
-                " > "
-            } else if op == taut_syntax.BinOp.Eq {
-                " === "
-            } else if op == taut_syntax.BinOp.Neq {
-                " !== "
-            } else {
-                return Option.None
+            let op_js = match op {
+                taut_syntax.BinOp.Add => "+",
+                taut_syntax.BinOp.Sub => "-",
+                _ => return .None,
             }
-            let lb: std.bytes.Bytes = std.bytes.Bytes.new()
-            let rb: std.bytes.Bytes = std.bytes.Bytes.new()
-            let _b1: i64 = try_emit_fast_i53_operand(mut ctx, st_info, left, mut lb) ?? return Option.None
-            let _b2: i64 = try_emit_fast_i53_operand(mut ctx, st_info, right, mut rb) ?? return Option.None
-            let out: std.bytes.Bytes = std.bytes.Bytes.new()
-            dom_pb(mut out, lb)
-            jw(mut out, op_js)
-            dom_pb(mut out, rb)
-            Option.Some(out)
-        },
-        _ => Option.None,
+            let l = small_operand(ctx, st_info, left)?
+            let r = small_operand(ctx, st_info, right)?
+            let bound = l.bound + r.bound
+            // Safely below 2^53.
+            if bound > 4500000000000000i64 { return .None }
+            .Some(SmallOperand { js: "(${l.js} ${op_js} ${r.js})", bound })
+        }
+        _ => .None,
     }
 }
 
+/// A struct invariant that compares such operands, as a plain JS condition.
+@inline(never)
+fn small_invariant_js(ctx: JsEmitCtx, st_info: view taut_typecheck.StructInfo, inv_id: u32) -> Option<str> {
+    let taut_syntax.ExprKind.Binary { op, left, right } = ctx.ast.exprs[inv_id.to_u64()].kind else { return .None }
+    let op_js = compare_op_js(op)?
+    .Some("${small_operand(ctx, st_info, left)?.js} ${op_js} ${small_operand(ctx, st_info, right)?.js}")
+}
+
+fn compare_op_js(op: taut_syntax.BinOp) -> Option<view str> {
+    match op {
+        taut_syntax.BinOp.Lt => .Some("<"),
+        taut_syntax.BinOp.LtEq => .Some("<="),
+        taut_syntax.BinOp.Gt => .Some(">"),
+        taut_syntax.BinOp.GtEq => .Some(">="),
+        taut_syntax.BinOp.Eq => .Some("==="),
+        taut_syntax.BinOp.Neq => .Some("!=="),
+        _ => .None,
+    }
+}
+
+fn open_self_fn(mut ctx: JsEmitCtx, name: view str) {
+    ctx.emit_str("export function ${name}(self) {\n")
+    ctx.indent = ctx.indent + 1u32
+    ctx.self_param_name = "self"
+}
+
+fn close_self_fn(mut ctx: JsEmitCtx) {
+    ctx.emit_indent()
+    ctx.emit_str("return self;\n")
+    ctx.indent = ctx.indent - 1u32
+    ctx.emit_str("}\n\n")
+}
+
+/// Emits `_checkStruct`, which internal constructors call, and `_cInv`, which contracts of other modules call with exact BigInts.
 @inline(never)
 pub fn emit_struct_check_fn(
     mut ctx: JsEmitCtx,
@@ -651,74 +362,24 @@ pub fn emit_struct_check_fn(
     mod_prefix: view str,
 ) {
     if st_decl.invariants.len == 0u32 { return }
-    let fn_sym: str = "_checkStruct$$${mod_prefix}$$${st_info.name}"
-    ctx.emit_str("export function ")
-    ctx.emit_str(fn_sym)
-    ctx.emit_str("(self) {\n")
-    ctx.indent = ctx.indent + 1u32
-    let prev_c: bool = ctx.in_contract
-    let prev_cm: bool = ctx.contract_mode
-    let prev_sp: str = ctx.self_param_name.clone()
-    let prev_sd: u32 = ctx.self_struct_def
-    ctx.in_contract = true
-    ctx.contract_mode = true
-    ctx.self_param_name = "self"
+    let failure = "_trapInvariant(\"Struct invariant violated: ${st_info.name}\")"
+    let saved = ctx.enter_contract()
     ctx.self_struct_def = st_info.def.raw
-    let ii: u32 = 0u32
-    while ii < st_decl.invariants.len {
-        let inv_id: u32 = ctx.ast.id_pool[(st_decl.invariants.start + ii).to_u64()]
-        match try_emit_fast_i53_struct_inv(mut ctx, st_info, inv_id) {
-            Option.Some(fast_js) => {
-                ctx.emit_indent()
-                ctx.emit_str("if (!(")
-                dom_pb(mut ctx.out, fast_js)
-                ctx.emit_str(")) _trapInvariant(\"Struct invariant violated: ")
-                ctx.emit_str(st_info.name)
-                ctx.emit_str("\");\n")
-            },
-            Option.None => {
-                emit_contract_guard_line(mut ctx, inv_id, "_trapInvariant", "Struct invariant violated: ${st_info.name}")
-            },
+    open_self_fn(mut ctx, "_checkStruct$$${mod_prefix}$$${st_info.name}")
+    for i in 0..st_decl.invariants.len {
+        let one = taut_syntax.SliceRange { start: st_decl.invariants.start + i, len: 1u32 }
+        if small_invariant_js(ctx, st_info, ctx.ast.id_pool[one.start.to_u64()]) is .Some(cond) {
+            ctx.emit_indent()
+            ctx.emit_str("if (!(${cond})) ${failure};\n")
+        } else {
+            emit_clause_checks(mut ctx, one, failure)
         }
-        ii = ii + 1u32
     }
-    ctx.self_param_name = prev_sp
-    ctx.self_struct_def = prev_sd
-    ctx.in_contract = prev_c
-    ctx.contract_mode = prev_cm
-    ctx.emit_indent()
-    ctx.emit_str("return self;\n")
-    ctx.indent = ctx.indent - 1u32
-    ctx.emit_str("}\n\n")
-
-    // Exact-BigInt contract-mode invariant helper for cross-module contract checks (Opus B1).
-    let cinv_sym: str = "_cInv$$${mod_prefix}$$${st_info.name}"
-    ctx.emit_str("export function ")
-    ctx.emit_str(cinv_sym)
-    ctx.emit_str("(self) {\n")
-    ctx.indent = ctx.indent + 1u32
-    let prev_c2: bool = ctx.in_contract
-    let prev_cm2: bool = ctx.contract_mode
-    let prev_sp2: str = ctx.self_param_name.clone()
-    let prev_sd2: u32 = ctx.self_struct_def
-    ctx.in_contract = true
-    ctx.contract_mode = true
-    ctx.self_param_name = "self"
-    ctx.self_struct_def = st_info.def.raw
-    let ci: u32 = 0u32
-    while ci < st_decl.invariants.len {
-        let inv_id: u32 = ctx.ast.id_pool[(st_decl.invariants.start + ci).to_u64()]
-        emit_contract_guard_line(mut ctx, inv_id, "_trapInvariant", "Struct invariant violated: ${st_info.name}")
-        ci = ci + 1u32
-    }
-    ctx.self_param_name = prev_sp2
-    ctx.self_struct_def = prev_sd2
-    ctx.in_contract = prev_c2
-    ctx.contract_mode = prev_cm2
-    ctx.emit_indent()
-    ctx.emit_str("return self;\n")
-    ctx.indent = ctx.indent - 1u32
-    ctx.emit_str("}\n\n")
+    close_self_fn(mut ctx)
+    open_self_fn(mut ctx, "_cInv$$${mod_prefix}$$${st_info.name}")
+    emit_clause_checks(mut ctx, st_decl.invariants, failure)
+    close_self_fn(mut ctx)
+    ctx.leave_contract(move saved)
 }
 
 @inline(never)
@@ -729,79 +390,27 @@ pub fn emit_opaque_check_fn(
     mod_prefix: view str,
 ) {
     if op_decl.invariants.len == 0u32 { return }
-    let fn_sym: str = "_checkOpaque$$${mod_prefix}$$${op_info.name}"
-    ctx.emit_str("export function ")
-    ctx.emit_str(fn_sym)
-    ctx.emit_str("(self) {\n")
-    ctx.indent = ctx.indent + 1u32
-    let prev_c: bool = ctx.in_contract
-    let prev_cm: bool = ctx.contract_mode
-    let prev_sp: str = ctx.self_param_name.clone()
-    ctx.in_contract = true
-    ctx.contract_mode = true
-    ctx.self_param_name = "self"
-    let ii: u32 = 0u32
-    while ii < op_decl.invariants.len {
-        let inv_id: u32 = ctx.ast.id_pool[(op_decl.invariants.start + ii).to_u64()]
-        emit_contract_guard_line(mut ctx, inv_id, "_trapInvariant", "Opaque invariant violated: ${op_info.name}")
-        ii = ii + 1u32
-    }
-    ctx.self_param_name = prev_sp
-    ctx.in_contract = prev_c
-    ctx.contract_mode = prev_cm
-    ctx.emit_indent()
-    ctx.emit_str("return self;\n")
-    ctx.indent = ctx.indent - 1u32
-    ctx.emit_str("}\n\n")
+    let saved = ctx.enter_contract()
+    open_self_fn(mut ctx, "_checkOpaque$$${mod_prefix}$$${op_info.name}")
+    emit_clause_checks(mut ctx, op_decl.invariants, "_trapInvariant(\"Opaque invariant violated: ${op_info.name}\")")
+    close_self_fn(mut ctx)
+    ctx.leave_contract(move saved)
 }
 
 @inline(never)
-pub fn emit_require_checks(
-    mut ctx: JsEmitCtx,
-    fn_decl: view taut_syntax.FnDecl,
-    fn_name: view str,
-) {
-    if !ctx.runtime_check_specs || fn_decl.req_clauses.len == 0u32 { return }
-    let prev_c: bool = ctx.in_contract
-    let prev_cm: bool = ctx.contract_mode
-    ctx.in_contract = true
-    ctx.contract_mode = true
-    let ri: u32 = 0u32
-    while ri < fn_decl.req_clauses.len {
-        let req_id: u32 = ctx.ast.id_pool[(fn_decl.req_clauses.start + ri).to_u64()]
-        emit_contract_guard_line(mut ctx, req_id, "_trapPrecondition", "requires violated in ${fn_name}")
-        ri = ri + 1u32
-    }
-    ctx.in_contract = prev_c
-    ctx.contract_mode = prev_cm
+pub fn emit_require_checks(mut ctx: JsEmitCtx, fn_decl: view taut_syntax.FnDecl, fn_name: view str) {
+    if !ctx.runtime_check_specs { return }
+    let saved = ctx.enter_contract()
+    emit_clause_checks(mut ctx, fn_decl.req_clauses, "_trapPrecondition(\"requires violated in ${fn_name}\")")
+    ctx.leave_contract(move saved)
 }
 
 @inline(never)
-pub fn emit_ensure_checks(
-    mut ctx: JsEmitCtx,
-    fn_decl: view taut_syntax.FnDecl,
-    fn_name: view str,
-    res_ident: view str,
-) {
+pub fn emit_ensure_checks(mut ctx: JsEmitCtx, fn_decl: view taut_syntax.FnDecl, fn_name: view str, res_ident: view str) {
     if !ctx.runtime_check_specs || fn_decl.ens_clauses.len == 0u32 { return }
-    let prev_c: bool = ctx.in_contract
-    let prev_cm: bool = ctx.contract_mode
-    ctx.in_contract = true
-    ctx.contract_mode = true
+    let saved = ctx.enter_contract()
     ctx.emit_indent()
-    ctx.emit_str("const outcome = (")
-    ctx.emit_str(res_ident)
-    ctx.emit_str(" instanceof _Fail) ? new _Err(")
-    ctx.emit_str(res_ident)
-    ctx.emit_str(".error) : new _Ok(")
-    ctx.emit_str(res_ident)
-    ctx.emit_str(");\n")
-    let ei: u32 = 0u32
-    while ei < fn_decl.ens_clauses.len {
-        let ens_id: u32 = ctx.ast.id_pool[(fn_decl.ens_clauses.start + ei).to_u64()]
-        emit_contract_guard_line(mut ctx, ens_id, "_trapPostcondition", "ensures violated in ${fn_name}")
-        ei = ei + 1u32
-    }
-    ctx.in_contract = prev_c
-    ctx.contract_mode = prev_cm
+    ctx.emit_str("const outcome = (${res_ident} instanceof _Fail) ? new _Err(${res_ident}.error) : new _Ok(${res_ident});\n")
+    emit_clause_checks(mut ctx, fn_decl.ens_clauses, "_trapPostcondition(\"ensures violated in ${fn_name}\")")
+    ctx.leave_contract(move saved)
 }

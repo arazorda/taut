@@ -13,30 +13,15 @@
  *   node compiler/tests/diff_gate1_std_spa.ts --bin <path-to-tautc>
  */
 
-import type { BodyEvidence, RuleEvidence } from "./helpers/verification_coverage.ts";
+import { assert, check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
+import type { VerifyRun } from "./helpers/verification_coverage.ts";
 import { lockContracts } from "./rulesV1.ts";
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const STD_DIR = resolve(REPO_ROOT, "std");
+import { join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 
 interface CmdResult {
   status: number | null;
@@ -44,64 +29,13 @@ interface CmdResult {
   stderr: string;
 }
 
-let passed = 0;
-let failed = 0;
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`  FAIL: ${msg}`);
-  }
-}
-
-function assert(cond: unknown, msg: string): asserts cond {
-  if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    }
-  }
-  if (!bin) {
-    for (const candidate of [
-      "/tmp/tautc-g1-std",
-      resolve(__dirname, "../tautc"),
-      resolve(__dirname, "../taut_driver"),
-    ]) {
-      if (existsSync(candidate)) {
-        bin = candidate;
-        break;
-      }
-    }
-  }
-  if (!bin || !existsSync(bin)) {
-    throw new Error("Missing --bin <path-to-tautc> (binary not found)");
-  }
-  return bin;
-}
-
-function runBin(bin: string, args: string[], cwd?: string): CmdResult {
-  const r = spawnSync(bin, args, {
-    encoding: "utf8",
-    cwd,
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
 // Check what the verifier proved. Reusing type evidence may legitimately
 // change how many times the same integer bound is emitted.
 function checkUiProofs(section: string, run: CmdResult, expected: string[]) {
   assert(run.status === 0, `${section} verification failed: ${run.stdout}\n${run.stderr}`);
   const { rules, safety, report } = JSON.parse(run.stdout) as {
-    rules: RuleEvidence[];
-    safety: BodyEvidence[];
+    rules: VerifyRun["rules"];
+    safety: VerifyRun["safety"];
     report: {
       allProved: boolean;
       z3Version: string;
@@ -137,12 +71,6 @@ function checkUiProofs(section: string, run: CmdResult, expected: string[]) {
     }
   }
   return { bodies: safe.size, rules: rules.length, conditions };
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const p = join(root, rel);
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, content, "utf8");
 }
 
 function walkFiles(dir: string, out: string[] = []): string[] {
@@ -395,135 +323,70 @@ function createStagedStd(baseTmp: string): string {
   return staged;
 }
 
-/**
- * Builds a hash-pinned baseline stdlib matching the binary's `PINNED_STD_SHA256`
- * for `tautc verify --ci` (which forbids `--allow-unpinned-std`).
- */
-function createPinnedCiStd(baseTmp: string): string {
-  const pinStd = join(baseTmp, "pin_ci_std");
-  mkdirSync(pinStd, { recursive: true });
-  const manifestPath = join(STD_DIR, "manifest.json");
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-    files: Array<{ path: string; sha256: string }>;
-  };
-  cpSync(manifestPath, join(pinStd, "manifest.json"));
-  for (const entry of manifest.files) {
-    const dst = join(pinStd, entry.path);
-    mkdirSync(dirname(dst), { recursive: true });
-    const livePath = join(STD_DIR, entry.path);
-    const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
-    const liveHash = liveBuf ? createHash("sha256").update(liveBuf).digest("hex") : "";
-    if (liveBuf && liveHash === entry.sha256) {
-      writeFileSync(dst, liveBuf);
-      continue;
-    }
-    const revList = spawnSync("git", ["rev-list", "-n", "20", "HEAD", "--", `std/${entry.path}`], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
-    const commits = revList.status === 0 ? revList.stdout.trim().split(/\s+/).filter(Boolean) : [];
-    let matchedBuf: Buffer | null = null;
-    for (const sha of commits) {
-      const blob = spawnSync("git", ["show", `${sha}:std/${entry.path}`], {
-        cwd: REPO_ROOT,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-      if (blob.status === 0 && blob.stdout) {
-        const h = createHash("sha256").update(blob.stdout).digest("hex");
-        if (h === entry.sha256) {
-          matchedBuf = blob.stdout;
-          break;
-        }
-      }
-    }
-    if (!matchedBuf) {
-      throw new Error(`Unable to locate pinned baseline blob for std/${entry.path} (sha256=${entry.sha256})`);
-    }
-    writeFileSync(dst, matchedBuf);
+const bin = parseBin();
+
+const baseTmp = mkTmp("taut_g1_std_base_");
+const stagedStd = createStagedStd(baseTmp);
+const pinCiStd = STD_DIR;
+
+// §1. Formatting (`tautc fmt --check`) & Parsing on All 8 Track 2 Files
+{
+  const track2Files: Array<[string, string, string]> = [
+    ["Std/Http.tt", "Std.Http", "realm shared"],
+    ["Std/Ui/Router.tt", "Std.Ui.Router", "realm shared"],
+    ["Std/Ui/Form.tt", "Std.Ui.Form", "realm shared"],
+    ["Std/Ui/Gesture.tt", "Std.Ui.Gesture", "realm shared"],
+    ["Std/Ui/Surface.tt", "Std.Ui.Surface", "realm shared"],
+    ["Std/Ui/Storage.tt", "Std.Ui.Storage", "realm shared"],
+    ["Std/Host/ClientHttp.tt", "Std.Host.ClientHttp", "realm client"],
+    ["Std/Host/ServerHttp.tt", "Std.Host.ServerHttp", "realm server"],
+  ];
+  for (const [rel, expectedMod, expectedRealm] of track2Files) {
+    const abs = join(STD_DIR, rel);
+    check(existsSync(abs), `§1 missing ${rel}`);
+    const fmt = run(bin, ["fmt", "--check", abs]);
+    check(fmt.status === 0, `§1 tautc fmt --check failed for ${rel}: ${fmt.stdout}\n${fmt.stderr}`);
+    const parsed = run(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "__diff-parse", abs]);
+    check(parsed.status === 0, `§1 parse failed for ${rel}: ${parsed.stdout}\n${parsed.stderr}`);
+    const src = readFileSync(abs, "utf8");
+    check(src.includes(`module ${expectedMod}`), `§1 ${rel} must declare module ${expectedMod}`);
+    check(src.includes(expectedRealm), `§1 ${rel} must declare ${expectedRealm}`);
   }
-  return pinStd;
+  check(
+    readFileSync(join(STD_DIR, "Std/Host/ClientHttp.tt"), "utf8").includes("pub layer LiveHttp provides { Std.Http.HttpClient } uses { Host }"),
+    "§1 Std.Host.ClientHttp must expose LiveHttp with uses { Host }",
+  );
+  check(
+    readFileSync(join(STD_DIR, "Std/Host/ServerHttp.tt"), "utf8").includes("pub layer LiveHttp provides { Std.Http.HttpClient } uses { Host }"),
+    "§1 Std.Host.ServerHttp must expose LiveHttp with uses { Host }",
+  );
 }
 
-async function main(): Promise<void> {
-  const bin = parseBin();
-  const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
-  console.log(`=== Gate 1 Track 2: Client-First Stdlib SPA Modules Suite (${engine}, bin=${bin}) ===`);
-
-  const tmpDirs: string[] = [];
-  const mkTmp = (prefix: string): string => {
-    const d = mkdtempSync(join(tmpdir(), prefix));
-    tmpDirs.push(d);
-    return d;
+// §2. Negative Realm-Isolation & Capability-Safety Compile Tests
+{
+  const runNeg = (name: string, relPath: string, source: string, expectedCodes: string[]): void => {
+    const proj = mkTmp(`taut_g1_neg_${name}_`);
+    writeProjFile(proj, relPath, source);
+    const r = run(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", proj]);
+    check(r.status !== 0, `§2 negative '${name}' MUST fail tautc check`);
+    let codes: string[] = [];
+    try {
+      const parsed = JSON.parse(r.stdout.trim()) as { diagnostics?: Array<{ code: string }> };
+      codes = (parsed.diagnostics ?? []).map((d) => d.code);
+    } catch {
+      codes = [];
+    }
+    const matched = expectedCodes.some((c) => codes.includes(c));
+    check(
+      matched,
+      `§2 negative '${name}' expected [${expectedCodes.join(", ")}], got [${codes.join(", ")}]\n${r.stdout}`,
+    );
   };
 
-  const baseTmp = mkTmp("taut_g1_std_base_");
-  const stagedStd = createStagedStd(baseTmp);
-  const pinCiStd = createPinnedCiStd(baseTmp);
-
-  try {
-    // -------------------------------------------------------------------------
-    // §1. Formatting (`tautc fmt --check`) & Parsing on All 8 Track 2 Files
-    // -------------------------------------------------------------------------
-    {
-      const track2Files: Array<[string, string, string]> = [
-        ["Std/Http.tt", "Std.Http", "realm shared"],
-        ["Std/Ui/Router.tt", "Std.Ui.Router", "realm shared"],
-        ["Std/Ui/Form.tt", "Std.Ui.Form", "realm shared"],
-        ["Std/Ui/Gesture.tt", "Std.Ui.Gesture", "realm shared"],
-        ["Std/Ui/Surface.tt", "Std.Ui.Surface", "realm shared"],
-        ["Std/Ui/Storage.tt", "Std.Ui.Storage", "realm shared"],
-        ["Std/Host/ClientHttp.tt", "Std.Host.ClientHttp", "realm client"],
-        ["Std/Host/ServerHttp.tt", "Std.Host.ServerHttp", "realm server"],
-      ];
-      for (const [rel, expectedMod, expectedRealm] of track2Files) {
-        const abs = join(STD_DIR, rel);
-        check(existsSync(abs), `§1 missing ${rel}`);
-        const fmt = runBin(bin, ["fmt", "--check", abs]);
-        check(fmt.status === 0, `§1 tautc fmt --check failed for ${rel}: ${fmt.stdout}\n${fmt.stderr}`);
-        const parsed = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "__diff-parse", abs]);
-        check(parsed.status === 0, `§1 parse failed for ${rel}: ${parsed.stdout}\n${parsed.stderr}`);
-        const src = readFileSync(abs, "utf8");
-        check(src.includes(`module ${expectedMod}`), `§1 ${rel} must declare module ${expectedMod}`);
-        check(src.includes(expectedRealm), `§1 ${rel} must declare ${expectedRealm}`);
-      }
-      check(
-        readFileSync(join(STD_DIR, "Std/Host/ClientHttp.tt"), "utf8").includes("pub layer LiveHttp provides { Std.Http.HttpClient } uses { Host }"),
-        "§1 Std.Host.ClientHttp must expose LiveHttp with uses { Host }",
-      );
-      check(
-        readFileSync(join(STD_DIR, "Std/Host/ServerHttp.tt"), "utf8").includes("pub layer LiveHttp provides { Std.Http.HttpClient } uses { Host }"),
-        "§1 Std.Host.ServerHttp must expose LiveHttp with uses { Host }",
-      );
-      console.log(`  [§1] tautc fmt --check & parse on all 8 stdlib files (${engine}): OK`);
-    }
-
-    // -------------------------------------------------------------------------
-    // §2. Negative Realm-Isolation & Capability-Safety Compile Tests
-    // -------------------------------------------------------------------------
-    {
-      const runNeg = (name: string, relPath: string, source: string, expectedCodes: string[]): void => {
-        const proj = mkTmp(`taut_g1_neg_${name}_`);
-        writeProjFile(proj, relPath, source);
-        const r = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", proj]);
-        check(r.status !== 0, `§2 negative '${name}' MUST fail tautc check`);
-        let codes: string[] = [];
-        try {
-          const parsed = JSON.parse(r.stdout.trim()) as { diagnostics?: Array<{ code: string }> };
-          codes = (parsed.diagnostics ?? []).map((d) => d.code);
-        } catch {
-          codes = [];
-        }
-        const matched = expectedCodes.some((c) => codes.includes(c));
-        check(
-          matched,
-          `§2 negative '${name}' expected [${expectedCodes.join(", ")}], got [${codes.join(", ")}]\n${r.stdout}`,
-        );
-      };
-
-      runNeg(
-        "client_live_http_cannot_discharge_host",
-        "src/Ui/BadPureHttp.tt",
-        `module Ui.BadPureHttp
+  runNeg(
+    "client_live_http_cannot_discharge_host",
+    "src/Ui/BadPureHttp.tt",
+    `module Ui.BadPureHttp
 realm client
 import Core.Option
 import Std.Host.ClientHttp
@@ -541,13 +404,13 @@ pub fn illegal_no_host() -> Outcome(Int, Std.Http.HttpError(Text))
   ).await,
 )
 `,
-        ["UnhandledEffect", "MissingCapability"],
-      );
+    ["UnhandledEffect", "MissingCapability"],
+  );
 
-      runNeg(
-        "server_live_http_cannot_discharge_host",
-        "src/Srv/BadPureHttp.tt",
-        `module Srv.BadPureHttp
+  runNeg(
+    "server_live_http_cannot_discharge_host",
+    "src/Srv/BadPureHttp.tt",
+    `module Srv.BadPureHttp
 realm server
 import Core.Option
 import Std.Host.ServerHttp
@@ -565,13 +428,13 @@ pub fn illegal_no_host() -> Outcome(Int, Std.Http.HttpError(Text))
   ).await,
 )
 `,
-        ["UnhandledEffect", "MissingCapability"],
-      );
+    ["UnhandledEffect", "MissingCapability"],
+  );
 
-      runNeg(
-        "client_cannot_import_server_live_http",
-        "src/Ui/BadServerHttp.tt",
-        `module Ui.BadServerHttp
+  runNeg(
+    "client_cannot_import_server_live_http",
+    "src/Ui/BadServerHttp.tt",
+    `module Ui.BadServerHttp
 realm client
 import Core.Option
 import Std.Host.ServerHttp
@@ -589,13 +452,13 @@ pub fn bad() -> Outcome(Int, Std.Http.HttpError(Text))
   ).await,
 )
 `,
-        ["RealmViolation"],
-      );
+    ["RealmViolation"],
+  );
 
-      runNeg(
-        "server_cannot_import_client_live_http",
-        "src/Srv/BadClientHttp.tt",
-        `module Srv.BadClientHttp
+  runNeg(
+    "server_cannot_import_client_live_http",
+    "src/Srv/BadClientHttp.tt",
+    `module Srv.BadClientHttp
 realm server
 import Core.Option
 import Std.Host.ClientHttp
@@ -613,13 +476,13 @@ pub fn bad() -> Outcome(Int, Std.Http.HttpError(Text))
   ).await,
 )
 `,
-        ["RealmViolation"],
-      );
+    ["RealmViolation"],
+  );
 
-      runNeg(
-        "http_get_requires_async_and_client",
-        "src/Ui/BadHttpEffects.tt",
-        `module Ui.BadHttpEffects
+  runNeg(
+    "http_get_requires_async_and_client",
+    "src/Ui/BadHttpEffects.tt",
+    `module Ui.BadHttpEffects
 realm client
 import Core.Option
 import Std.Http
@@ -632,44 +495,41 @@ pub fn bad() -> Outcome(Int, Std.Http.HttpError(Text))
   status_err: fn(_c) => Core.Option.Option.None,
 )
 `,
-        ["UnhandledEffect", "MissingCapability", "AsyncWithoutAwait", "TypeMismatch"],
-      );
+    ["UnhandledEffect", "MissingCapability", "AsyncWithoutAwait", "TypeMismatch"],
+  );
 
-      console.log(`  [§2] Negative realm-isolation & Host non-dischargeability tests (${engine}): OK`);
-    }
+}
 
-    // -------------------------------------------------------------------------
-    // §3. Z3 verification (`tautc verify --ci --json`) on All 5 `Std.Ui.*`
-    //     Modules (`0` Unproven VCs, `zombieZ3=0`)
-    // -------------------------------------------------------------------------
-    {
-      // 3a. Direct `tautc verify --ci` on Router, Form, Gesture, Surface, and Storage core!
-      const vCoreProj = mkTmp("taut_g1_verify_core_");
-      for (const m of ["Router", "Form", "Gesture", "Surface"]) {
-        const src = readFileSync(join(STD_DIR, `Std/Ui/${m}.tt`), "utf8")
-          .replaceAll("module Std.Ui.", "module VerifyUi.")
-          .replaceAll("@transparent\n", "");
-        writeProjFile(vCoreProj, `src/VerifyUi/${m}.tt`, src);
-      }
-      const storageCore = readFileSync(join(STD_DIR, "Std/Ui/Storage.tt"), "utf8")
-        .replaceAll("module Std.Ui.", "module VerifyUi.");
-      writeProjFile(vCoreProj, "src/VerifyUi/Storage.tt", storageCore);
+// §3. Z3 verification (`tautc verify --ci --json`) on All 5 `Std.Ui.*`
+//     Modules (`0` Unproven VCs, `zombieZ3=0`)
+{
+  // 3a. Direct `tautc verify --ci` on Router, Form, Gesture, Surface, and Storage core!
+  const vCoreProj = mkTmp("taut_g1_verify_core_");
+  for (const m of ["Router", "Form", "Gesture", "Surface"]) {
+    const src = readFileSync(join(STD_DIR, `Std/Ui/${m}.tt`), "utf8")
+      .replaceAll("module Std.Ui.", "module VerifyUi.")
+      .replaceAll("@transparent\n", "");
+    writeProjFile(vCoreProj, `src/VerifyUi/${m}.tt`, src);
+  }
+  const storageCore = readFileSync(join(STD_DIR, "Std/Ui/Storage.tt"), "utf8")
+    .replaceAll("module Std.Ui.", "module VerifyUi.");
+  writeProjFile(vCoreProj, "src/VerifyUi/Storage.tt", storageCore);
 
-      lockContracts(bin, vCoreProj, ["--std-dir", pinCiStd]);
-      const vCore = runBin(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", vCoreProj]);
-      const core = checkUiProofs("§3a", vCore, [
-        "reset", "error count", "edit model", "commit model", "html input type", "clamp drag offset",
-        "classify settle", "request nav", "settle nav", "cancel nav", "migrate check", "increment attempts",
-        "acknowledged entries leave the outbox", "physical width px", "physical height px",
-      ]);
-      check(core.bodies >= 44, `§3a expected all 44 core bodies, got ${core.bodies}`);
+  lockContracts(bin, vCoreProj, ["--std-dir", pinCiStd]);
+  const vCore = run(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", vCoreProj]);
+  const core = checkUiProofs("§3a", vCore, [
+    "reset", "error count", "edit model", "commit model", "html input type", "clamp drag offset",
+    "classify settle", "request nav", "settle nav", "cancel nav", "migrate check", "increment attempts",
+    "acknowledged entries leave the outbox", "physical width px", "physical height px",
+  ]);
+  check(core.bodies >= 44, `§3a expected all 44 core bodies, got ${core.bodies}`);
 
-      // 3b. Concrete navigation and storage types exercise constructor and array checks.
-      const vLawsProj = mkTmp("taut_g1_verify_laws_");
-      writeProjFile(
-        vLawsProj,
-        "src/VerifyLaws/RouterLaws.tt",
-        `module VerifyLaws.RouterLaws
+  // 3b. Concrete navigation and storage types exercise constructor and array checks.
+  const vLawsProj = mkTmp("taut_g1_verify_laws_");
+  writeProjFile(
+    vLawsProj,
+    "src/VerifyLaws/RouterLaws.tt",
+    `module VerifyLaws.RouterLaws
 realm shared
 
 import Core.Option
@@ -747,12 +607,12 @@ summary rule "nav settle" for nav_settle {
     }
 }
 `,
-      );
+  );
 
-      writeProjFile(
-        vLawsProj,
-        "src/VerifyLaws/StorageLaws.tt",
-        `module VerifyLaws.StorageLaws
+  writeProjFile(
+    vLawsProj,
+    "src/VerifyLaws/StorageLaws.tt",
+    `module VerifyLaws.StorageLaws
 realm shared
 
 import Core.Array
@@ -847,25 +707,25 @@ summary rule "doc outbox len" for doc_outbox_len {
   result == Array.len(state.outbox) && result >= 0
 }
 `,
-      );
+  );
 
-      lockContracts(bin, vLawsProj, ["--std-dir", pinCiStd]);
-      const vLaws = runBin(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", vLawsProj]);
-      const laws = checkUiProofs("§3b", vLaws, [
-        "nav initial", "nav request", "nav settle", "doc initial", "doc enqueue", "doc ack", "doc ack through", "doc outbox len",
-      ]);
-      check(laws.bodies === 8 && laws.rules === 8, `§3b expected 8 law bodies and rules, got ${laws.bodies}/${laws.rules}`);
-      const enqueue = laws.conditions.get("VerifyLaws.StorageLaws.doc_enqueue");
-      for (const kind of ["IntOverflow", "StructInvariant", "ArrayMaxLen", "Ensures"]) {
-        check(enqueue?.has(kind), `§3b doc_enqueue missing ${kind}`);
-      }
+  lockContracts(bin, vLawsProj, ["--std-dir", pinCiStd]);
+  const vLaws = run(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", vLawsProj]);
+  const laws = checkUiProofs("§3b", vLaws, [
+    "nav initial", "nav request", "nav settle", "doc initial", "doc enqueue", "doc ack", "doc ack through", "doc outbox len",
+  ]);
+  check(laws.bodies === 8 && laws.rules === 8, `§3b expected 8 law bodies and rules, got ${laws.bodies}/${laws.rules}`);
+  const enqueue = laws.conditions.get("VerifyLaws.StorageLaws.doc_enqueue");
+  for (const kind of ["IntOverflow", "StructInvariant", "ArrayMaxLen", "Ensures"]) {
+    check(enqueue?.has(kind), `§3b doc_enqueue missing ${kind}`);
+  }
 
-      // 3c. Direct caller proofs importing Std.Ui.{Router,Form,Gesture,Surface,Storage}
-      const vCallerProj = mkTmp("taut_g1_verify_caller_");
-      writeProjFile(
-        vCallerProj,
-        "src/Ui/StdCallersProof.tt",
-        `module Ui.StdCallersProof
+  // 3c. Direct caller proofs importing Std.Ui.{Router,Form,Gesture,Surface,Storage}
+  const vCallerProj = mkTmp("taut_g1_verify_caller_");
+  writeProjFile(
+    vCallerProj,
+    "src/Ui/StdCallersProof.tt",
+    `module Ui.StdCallersProof
 realm shared
 
 import Std.Ui.Form
@@ -945,30 +805,25 @@ summary rule "downgrade is incompatible" for downgrade_is_incompatible {
   result == true
 }
 `,
-      );
-      const vCaller = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "verify", "--json", vCallerProj]);
-      const callers = checkUiProofs("§3c", vCaller, [
-        "clamp slider", "reset twice strictly increases", "retina width", "stale reply always ignored", "downgrade is incompatible",
-      ]);
-      check(callers.bodies === 5 && callers.rules === 5, `§3c expected 5 caller bodies and rules, got ${callers.bodies}/${callers.rules}`);
+  );
+  const vCaller = run(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "verify", "--json", vCallerProj]);
+  const callers = checkUiProofs("§3c", vCaller, [
+    "clamp slider", "reset twice strictly increases", "retina width", "stale reply always ignored", "downgrade is incompatible",
+  ]);
+  check(callers.bodies === 5 && callers.rules === 5, `§3c expected 5 caller bodies and rules, got ${callers.bodies}/${callers.rules}`);
 
-      console.log(
-        `  [§3] Z3 proved ${core.rules} core rules, ${laws.rules} concrete laws and ${callers.rules} caller rules (zombieZ3=0, ${engine}): OK`,
-      );
-    }
+}
 
-    // -------------------------------------------------------------------------
-    // §4. `Std.Http` (`SimHttp` + `Std.Host.ClientHttp.LiveHttp` +
-    //     `Std.Host.ServerHttp.LiveHttp`) Execution on BOTH Bun & Node
-    // -------------------------------------------------------------------------
-    {
-      const httpProj = mkTmp("taut_g1_http_");
-      const httpOut = join(httpProj, "out");
+// §4. `Std.Http` (`SimHttp` + `Std.Host.ClientHttp.LiveHttp` +
+//     `Std.Host.ServerHttp.LiveHttp`) Execution on BOTH Bun & Node
+{
+  const httpProj = mkTmp("taut_g1_http_");
+  const httpOut = join(httpProj, "out");
 
-      writeProjFile(
-        httpProj,
-        "src/Shared/ApiTypes.tt",
-        `module Shared.ApiTypes
+  writeProjFile(
+    httpProj,
+    "src/Shared/ApiTypes.tt",
+    `module Shared.ApiTypes
 realm shared
 
 pub struct TaskItem {
@@ -980,12 +835,12 @@ pub type TaskApiErr =
   | TaskGone
   | ServiceDown
 `,
-      );
+  );
 
-      writeProjFile(
-        httpProj,
-        "src/Client/HttpClientHarness.tt",
-        `module Client.HttpClientHarness
+  writeProjFile(
+    httpProj,
+    "src/Client/HttpClientHarness.tt",
+    `module Client.HttpClientHarness
 realm client
 
 import Core.Option
@@ -1160,12 +1015,12 @@ pub export fn live_client_post(
   },
 )
 `,
-      );
+  );
 
-      writeProjFile(
-        httpProj,
-        "src/Server/HttpServerHarness.tt",
-        `module Server.HttpServerHarness
+  writeProjFile(
+    httpProj,
+    "src/Server/HttpServerHarness.tt",
+    `module Server.HttpServerHarness
 realm server
 
 import Core.Option
@@ -1207,157 +1062,154 @@ pub export fn live_server_get(
   },
 )
 `,
-      );
+  );
 
-      const chkHttp = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", httpProj]);
-      check(chkHttp.status === 0, `§4 http harness check failed: ${chkHttp.stdout}\n${chkHttp.stderr}`);
-      const bldHttp = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "build", "--js", "--no-cache", httpProj, "--out", httpOut]);
-      check(bldHttp.status === 0, `§4 http harness build failed: ${bldHttp.stdout}\n${bldHttp.stderr}`);
-      assert(bldHttp.status === 0, "HTTP harness must build cleanly");
+  const chkHttp = run(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", httpProj]);
+  check(chkHttp.status === 0, `§4 http harness check failed: ${chkHttp.stdout}\n${chkHttp.stderr}`);
+  const bldHttp = run(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "build", "--js", "--no-cache", httpProj, "--out", httpOut]);
+  check(bldHttp.status === 0, `§4 http harness build failed: ${bldHttp.stdout}\n${bldHttp.stderr}`);
+  assert(bldHttp.status === 0, "HTTP harness must build cleanly");
 
-      ensureHttpRuntime(httpOut);
+  ensureHttpRuntime(httpOut);
 
-      const clientMod = (await import(pathToFileURL(join(httpOut, "Client.HttpClientHarness.mjs")).href)) as Record<
-        string,
-        (...args: unknown[]) => Promise<{ ok: boolean; value: unknown }>
-      >;
-      const serverMod = (await import(pathToFileURL(join(httpOut, "Server.HttpServerHarness.mjs")).href)) as Record<
-        string,
-        (...args: unknown[]) => Promise<{ ok: boolean; value: unknown }>
-      >;
-      const httpRt = (await import(pathToFileURL(join(httpOut, "_taut_http.mjs")).href)) as {
-        setSimHttpHandler: (fn: (req: Record<string, unknown>) => unknown) => void;
-        resetSimHttp: () => void;
-      };
+  const clientMod = (await import(pathToFileURL(join(httpOut, "Client.HttpClientHarness.mjs")).href)) as Record<
+    string,
+    (...args: unknown[]) => Promise<{ ok: boolean; value: unknown }>
+  >;
+  const serverMod = (await import(pathToFileURL(join(httpOut, "Server.HttpServerHarness.mjs")).href)) as Record<
+    string,
+    (...args: unknown[]) => Promise<{ ok: boolean; value: unknown }>
+  >;
+  const httpRt = (await import(pathToFileURL(join(httpOut, "_taut_http.mjs")).href)) as {
+    setSimHttpHandler: (fn: (req: Record<string, unknown>) => unknown) => void;
+    resetSimHttp: () => void;
+  };
 
-      // 4a. SimHttp exhaustive matrix (200, POST+OpKey, PUT/PATCH/DELETE, 404, 503, 500, malformed JSON, schema mismatch, lexeme spoof, timeout, transport)
-      const recordedSim: Array<{ method: string; url: string; idem: string; body: unknown }> = [];
-      httpRt.setSimHttpHandler((req) => {
-        recordedSim.push({
-          method: String(req.method),
-          url: String(req.url),
-          idem: String((req.headers as Record<string, string>)["Idempotency-Key"] ?? ""),
-          body: req.body,
-        });
-        const u = String(req.url);
-        if (u.endsWith("/ok")) return { ok: true, status: 200, bodyText: '{"id":42,"title":"Ship Gate 1"}' };
-        if (u.endsWith("/echo")) return { ok: true, status: 201, bodyText: String(req.body ?? "{}") };
-        if (u.endsWith("/verb")) return { ok: true, status: 200, bodyText: JSON.stringify({ id: 1, title: String(req.method) }) };
-        if (u.endsWith("/404")) return { ok: true, status: 404, bodyText: "{}" };
-        if (u.endsWith("/503")) return { ok: true, status: 503, bodyText: "{}" };
-        if (u.endsWith("/500")) return { ok: true, status: 500, bodyText: "boom" };
-        if (u.endsWith("/badjson")) return { ok: true, status: 200, bodyText: "{broken" };
-        if (u.endsWith("/badschema")) return { ok: true, status: 200, bodyText: '{"id":"nope","title":"x"}' };
-        if (u.endsWith("/lexeme")) return { ok: true, status: 200, bodyText: '{"id":9007199254740991.4,"title":"spoof"}' };
-        if (u.endsWith("/timeout")) return { ok: false, kind: "timeout", message: "deadline" };
-        return { ok: false, kind: "transport", message: "ECONNREFUSED" };
-      });
+  // 4a. SimHttp exhaustive matrix (200, POST+OpKey, PUT/PATCH/DELETE, 404, 503, 500, malformed JSON, schema mismatch, lexeme spoof, timeout, transport)
+  const recordedSim: Array<{ method: string; url: string; idem: string; body: unknown }> = [];
+  httpRt.setSimHttpHandler((req) => {
+    recordedSim.push({
+      method: String(req.method),
+      url: String(req.url),
+      idem: String((req.headers as Record<string, string>)["Idempotency-Key"] ?? ""),
+      body: req.body,
+    });
+    const u = String(req.url);
+    if (u.endsWith("/ok")) return { ok: true, status: 200, bodyText: '{"id":42,"title":"Ship Gate 1"}' };
+    if (u.endsWith("/echo")) return { ok: true, status: 201, bodyText: String(req.body ?? "{}") };
+    if (u.endsWith("/verb")) return { ok: true, status: 200, bodyText: JSON.stringify({ id: 1, title: String(req.method) }) };
+    if (u.endsWith("/404")) return { ok: true, status: 404, bodyText: "{}" };
+    if (u.endsWith("/503")) return { ok: true, status: 503, bodyText: "{}" };
+    if (u.endsWith("/500")) return { ok: true, status: 500, bodyText: "boom" };
+    if (u.endsWith("/badjson")) return { ok: true, status: 200, bodyText: "{broken" };
+    if (u.endsWith("/badschema")) return { ok: true, status: 200, bodyText: '{"id":"nope","title":"x"}' };
+    if (u.endsWith("/lexeme")) return { ok: true, status: 200, bodyText: '{"id":9007199254740991.4,"title":"spoof"}' };
+    if (u.endsWith("/timeout")) return { ok: false, kind: "timeout", message: "deadline" };
+    return { ok: false, kind: "transport", message: "ECONNREFUSED" };
+  });
 
-      check((await clientMod.sim_get("https://sim.test/ok")).value === "ok:42:Ship Gate 1", "§4a SimHttp 200 decode");
-      check((await clientMod.sim_post_with_opkey("https://sim.test/echo", "Buy milk")).value === "ok:7:Buy milk", "§4a SimHttp POST + encode_json + OpKey");
-      check(recordedSim[1]?.idem === "spa-tab-1:0", `§4a expected Idempotency-Key spa-tab-1:0, got ${recordedSim[1]?.idem}`);
+  check((await clientMod.sim_get("https://sim.test/ok")).value === "ok:42:Ship Gate 1", "§4a SimHttp 200 decode");
+  check((await clientMod.sim_post_with_opkey("https://sim.test/echo", "Buy milk")).value === "ok:7:Buy milk", "§4a SimHttp POST + encode_json + OpKey");
+  check(recordedSim[1]?.idem === "spa-tab-1:0", `§4a expected Idempotency-Key spa-tab-1:0, got ${recordedSim[1]?.idem}`);
 
-      const verbRes = await clientMod.sim_put_patch_delete("https://sim.test/verb");
-      check(
-        JSON.stringify(verbRes.value) === JSON.stringify(["ok:1:PUT", "ok:1:PATCH", "ok:1:DELETE"]),
-        `§4a PUT/PATCH/DELETE mismatch: ${JSON.stringify(verbRes.value)}`,
-      );
-      check(
-        recordedSim[2]?.idem === "spa-tab-2:0" && recordedSim[3]?.idem === "spa-tab-2:1" && recordedSim[4]?.idem === "spa-tab-2:2",
-        "§4a monotonic OpKey headers across PUT/PATCH/DELETE",
-      );
+  const verbRes = await clientMod.sim_put_patch_delete("https://sim.test/verb");
+  check(
+    JSON.stringify(verbRes.value) === JSON.stringify(["ok:1:PUT", "ok:1:PATCH", "ok:1:DELETE"]),
+    `§4a PUT/PATCH/DELETE mismatch: ${JSON.stringify(verbRes.value)}`,
+  );
+  check(
+    recordedSim[2]?.idem === "spa-tab-2:0" && recordedSim[3]?.idem === "spa-tab-2:1" && recordedSim[4]?.idem === "spa-tab-2:2",
+    "§4a monotonic OpKey headers across PUT/PATCH/DELETE",
+  );
 
-      check((await clientMod.sim_get("https://sim.test/404")).value === "status:404:TaskGone", "§4a mapped 404 -> Status(TaskGone)");
-      check((await clientMod.sim_get("https://sim.test/503")).value === "status:503:ServiceDown", "§4a mapped 503 -> Status(ServiceDown)");
-      check((await clientMod.sim_get("https://sim.test/500")).value === "unexpected:500", "§4a unmapped 500 -> UnexpectedStatus(500)");
-      check((await clientMod.sim_get("https://sim.test/badjson")).value === "malformed_json", "§4a malformed JSON -> MalformedJson");
-      check((await clientMod.sim_get("https://sim.test/badschema")).value === "schema_mismatch", "§4a wrong field type -> SchemaMismatch");
-      check((await clientMod.sim_get("https://sim.test/lexeme")).value === "schema_mismatch", "§4a float precision spoof -> SchemaMismatch");
-      check((await clientMod.sim_get("https://sim.test/timeout")).value === "timeout", "§4a timeout -> HttpError.Timeout");
-      check((await clientMod.sim_get("https://sim.test/down")).value === "transport:ECONNREFUSED", "§4a transport -> HttpError.Transport");
-      httpRt.resetSimHttp();
+  check((await clientMod.sim_get("https://sim.test/404")).value === "status:404:TaskGone", "§4a mapped 404 -> Status(TaskGone)");
+  check((await clientMod.sim_get("https://sim.test/503")).value === "status:503:ServiceDown", "§4a mapped 503 -> Status(ServiceDown)");
+  check((await clientMod.sim_get("https://sim.test/500")).value === "unexpected:500", "§4a unmapped 500 -> UnexpectedStatus(500)");
+  check((await clientMod.sim_get("https://sim.test/badjson")).value === "malformed_json", "§4a malformed JSON -> MalformedJson");
+  check((await clientMod.sim_get("https://sim.test/badschema")).value === "schema_mismatch", "§4a wrong field type -> SchemaMismatch");
+  check((await clientMod.sim_get("https://sim.test/lexeme")).value === "schema_mismatch", "§4a float precision spoof -> SchemaMismatch");
+  check((await clientMod.sim_get("https://sim.test/timeout")).value === "timeout", "§4a timeout -> HttpError.Timeout");
+  check((await clientMod.sim_get("https://sim.test/down")).value === "transport:ECONNREFUSED", "§4a transport -> HttpError.Transport");
+  httpRt.resetSimHttp();
 
-      // 4b. Real localhost HTTP server exercising BOTH `Std.Host.Client.LiveHttp` AND `Std.Host.Server.LiveHttp`!
-      let seenLiveIdem = "";
-      let seenLiveClientHeader = "";
-      let seenLiveServerHeader = "";
-      const server = createServer((req, res) => {
-        const chunks: Buffer[] = [];
-        req.on("data", (c: Buffer) => chunks.push(c));
-        req.on("end", () => {
-          const bodyStr = Buffer.concat(chunks).toString("utf8");
-          if (req.headers["x-client"]) seenLiveClientHeader = String(req.headers["x-client"]);
-          if (req.headers["x-realm"]) seenLiveServerHeader = String(req.headers["x-realm"]);
-          if (req.headers["idempotency-key"]) seenLiveIdem = String(req.headers["idempotency-key"]);
+  // 4b. Real localhost HTTP server exercising BOTH `Std.Host.Client.LiveHttp` AND `Std.Host.Server.LiveHttp`!
+  let seenLiveIdem = "";
+  let seenLiveClientHeader = "";
+  let seenLiveServerHeader = "";
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      if (req.headers["x-client"]) seenLiveClientHeader = String(req.headers["x-client"]);
+      if (req.headers["x-realm"]) seenLiveServerHeader = String(req.headers["x-realm"]);
+      if (req.headers["idempotency-key"]) seenLiveIdem = String(req.headers["idempotency-key"]);
 
-          if (req.url === "/task" && req.method === "GET") {
+      if (req.url === "/task" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: 101, title: "Live Task" }));
+      } else if (req.url === "/task" && req.method === "POST") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(bodyStr);
+      } else if (req.url === "/missing") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end("{}");
+      } else if (req.url === "/malformed") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("not-json");
+      } else if (req.url === "/slow") {
+        setTimeout(() => {
+          if (!res.writableEnded) {
             res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ id: 101, title: "Live Task" }));
-          } else if (req.url === "/task" && req.method === "POST") {
-            res.writeHead(201, { "content-type": "application/json" });
-            res.end(bodyStr);
-          } else if (req.url === "/missing") {
-            res.writeHead(404, { "content-type": "application/json" });
-            res.end("{}");
-          } else if (req.url === "/malformed") {
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end("not-json");
-          } else if (req.url === "/slow") {
-            setTimeout(() => {
-              if (!res.writableEnded) {
-                res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({ id: 1, title: "Too Late" }));
-              }
-            }, 250);
-          } else {
-            res.writeHead(500);
-            res.end("err");
+            res.end(JSON.stringify({ id: 1, title: "Too Late" }));
           }
-        });
-      });
-
-      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
-      const addr = server.address() as AddressInfo;
-      const baseUrl = `http://127.0.0.1:${addr.port}`;
-
-      try {
-        check((await clientMod.live_client_get(`${baseUrl}/task`, 5000)).value === "ok:101:Live Task", "§4b Client LiveHttp GET 200");
-        check(seenLiveClientHeader === "taut-spa", `§4b Client LiveHttp header mismatch: ${seenLiveClientHeader}`);
-        check((await clientMod.live_client_post(`${baseUrl}/task`, "Created")).value === "ok:99:Created", "§4b Client LiveHttp POST 201");
-        check(seenLiveIdem === "client-live:1", `§4b Client LiveHttp Idempotency-Key mismatch: ${seenLiveIdem}`);
-        check((await clientMod.live_client_get(`${baseUrl}/missing`, 5000)).value === "status:404:TaskGone", "§4b Client LiveHttp 404");
-        check((await clientMod.live_client_get(`${baseUrl}/malformed`, 5000)).value === "malformed_json", "§4b Client LiveHttp malformed JSON");
-        check((await clientMod.live_client_get(`${baseUrl}/slow`, 40)).value === "timeout", "§4b Client LiveHttp timeout -> HttpError.Timeout");
-
-        // Server LiveHttp
-        check((await serverMod.live_server_get(`${baseUrl}/task`)).value === "srv_ok:101:Live Task", "§4b Server LiveHttp GET 200");
-        check(seenLiveServerHeader === "server", `§4b Server LiveHttp header mismatch: ${seenLiveServerHeader}`);
-        check((await serverMod.live_server_get(`${baseUrl}/missing`)).value === "srv_status:404", "§4b Server LiveHttp 404");
-      } finally {
-        await new Promise<void>((r) => server.close(() => r()));
+        }, 250);
+      } else {
+        res.writeHead(500);
+        res.end("err");
       }
+    });
+  });
 
-      // Transport failure against closed port (must NOT reject Promise!)
-      const closedRes = await clientMod.live_client_get(`${baseUrl}/task`, 2000);
-      check(
-        closedRes.ok === true && typeof closedRes.value === "string" && closedRes.value.startsWith("transport:"),
-        `§4b closed port must return HttpError.Transport, got ${JSON.stringify(closedRes)}`,
-      );
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const addr = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-      console.log(`  [§4] Std.Http SimHttp + Client/Server LiveHttp real-HTTP exhaustive tests (${engine}): OK`);
-    }
+  try {
+    check((await clientMod.live_client_get(`${baseUrl}/task`, 5000)).value === "ok:101:Live Task", "§4b Client LiveHttp GET 200");
+    check(seenLiveClientHeader === "taut-spa", `§4b Client LiveHttp header mismatch: ${seenLiveClientHeader}`);
+    check((await clientMod.live_client_post(`${baseUrl}/task`, "Created")).value === "ok:99:Created", "§4b Client LiveHttp POST 201");
+    check(seenLiveIdem === "client-live:1", `§4b Client LiveHttp Idempotency-Key mismatch: ${seenLiveIdem}`);
+    check((await clientMod.live_client_get(`${baseUrl}/missing`, 5000)).value === "status:404:TaskGone", "§4b Client LiveHttp 404");
+    check((await clientMod.live_client_get(`${baseUrl}/malformed`, 5000)).value === "malformed_json", "§4b Client LiveHttp malformed JSON");
+    check((await clientMod.live_client_get(`${baseUrl}/slow`, 40)).value === "timeout", "§4b Client LiveHttp timeout -> HttpError.Timeout");
 
-    // -------------------------------------------------------------------------
-    // §5. `realm client` Execution of All 5 `Std.Ui.{Router,Form,Gesture,
-    //     Surface,Storage}` Modules on BOTH Bun & Node
-    // -------------------------------------------------------------------------
-    {
-      const spaProj = mkTmp("taut_g1_spa_ui_");
-      const spaOut = join(spaProj, "out");
-      writeProjFile(
-        spaProj,
-        "src/Ui/SpaModulesHarness.tt",
-        `module Ui.SpaModulesHarness
+    // Server LiveHttp
+    check((await serverMod.live_server_get(`${baseUrl}/task`)).value === "srv_ok:101:Live Task", "§4b Server LiveHttp GET 200");
+    check(seenLiveServerHeader === "server", `§4b Server LiveHttp header mismatch: ${seenLiveServerHeader}`);
+    check((await serverMod.live_server_get(`${baseUrl}/missing`)).value === "srv_status:404", "§4b Server LiveHttp 404");
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+
+  // Transport failure against closed port (must NOT reject Promise!)
+  const closedRes = await clientMod.live_client_get(`${baseUrl}/task`, 2000);
+  check(
+    closedRes.ok === true && typeof closedRes.value === "string" && closedRes.value.startsWith("transport:"),
+    `§4b closed port must return HttpError.Transport, got ${JSON.stringify(closedRes)}`,
+  );
+
+}
+
+// §5. `realm client` Execution of All 5 `Std.Ui.{Router,Form,Gesture,
+//     Surface,Storage}` Modules on BOTH Bun & Node
+{
+  const spaProj = mkTmp("taut_g1_spa_ui_");
+  const spaOut = join(spaProj, "out");
+  writeProjFile(
+    spaProj,
+    "src/Ui/SpaModulesHarness.tt",
+    `module Ui.SpaModulesHarness
 realm client
 
 import Core.Array
@@ -1546,59 +1398,46 @@ pub export fn test_storage() -> (Text, Text, Text, Int, Int, Int, Bool, Bool, In
   )
 }
 `,
-      );
+  );
 
-      const chkSpa = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", spaProj]);
-      check(chkSpa.status === 0, `§5 SPA UI modules check failed: ${chkSpa.stdout}\n${chkSpa.stderr}`);
-      const bldSpa = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "build", "--js", "--no-cache", spaProj, "--out", spaOut]);
-      check(bldSpa.status === 0, `§5 SPA UI modules build failed: ${bldSpa.stdout}\n${bldSpa.stderr}`);
-      assert(bldSpa.status === 0, "SPA UI modules harness must build cleanly");
+  const chkSpa = run(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", spaProj]);
+  check(chkSpa.status === 0, `§5 SPA UI modules check failed: ${chkSpa.stdout}\n${chkSpa.stderr}`);
+  const bldSpa = run(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "build", "--js", "--no-cache", spaProj, "--out", spaOut]);
+  check(bldSpa.status === 0, `§5 SPA UI modules build failed: ${bldSpa.stdout}\n${bldSpa.stderr}`);
+  assert(bldSpa.status === 0, "SPA UI modules harness must build cleanly");
 
-      const spaMod = (await import(pathToFileURL(join(spaOut, "Ui.SpaModulesHarness.mjs")).href)) as Record<
-        string,
-        (...args: unknown[]) => { ok: boolean; value: unknown }
-      >;
+  const spaMod = (await import(pathToFileURL(join(spaOut, "Ui.SpaModulesHarness.mjs")).href)) as Record<
+    string,
+    (...args: unknown[]) => { ok: boolean; value: unknown }
+  >;
 
-      const routerRes = spaMod.test_router();
-      check(routerRes.ok === true, `§5 test_router failed: ${JSON.stringify(routerRes)}`);
-      check(
-        JSON.stringify(routerRes.value) === JSON.stringify(["home", false, 1, "home", true, "home", false, "settings", false, 5, true]),
-        `§5 Router behavioral mismatch: ${JSON.stringify(routerRes.value)}`,
-      );
+  const routerRes = spaMod.test_router();
+  check(routerRes.ok === true, `§5 test_router failed: ${JSON.stringify(routerRes)}`);
+  check(
+    JSON.stringify(routerRes.value) === JSON.stringify(["home", false, 1, "home", true, "home", false, "settings", false, 5, true]),
+    `§5 Router behavioral mismatch: ${JSON.stringify(routerRes.value)}`,
+  );
 
-      const formRes = spaMod.test_form();
-      check(formRes.ok === true, `§5 test_form failed: ${JSON.stringify(formRes)}`);
-      check(
-        JSON.stringify(formRes.value) === JSON.stringify([2, "cleared", false, 2, "1.", false, true, "12", false, "decimal", "text"]),
-        `§5 Form behavioral mismatch: ${JSON.stringify(formRes.value)}`,
-      );
+  const formRes = spaMod.test_form();
+  check(formRes.ok === true, `§5 test_form failed: ${JSON.stringify(formRes)}`);
+  check(
+    JSON.stringify(formRes.value) === JSON.stringify([2, "cleared", false, 2, "1.", false, true, "12", false, "decimal", "text"]),
+    `§5 Form behavioral mismatch: ${JSON.stringify(formRes.value)}`,
+  );
 
-      const gsRes = spaMod.test_gesture_and_surface();
-      check(gsRes.ok === true, `§5 test_gesture_and_surface failed: ${JSON.stringify(gsRes)}`);
-      check(
-        JSON.stringify(gsRes.value) === JSON.stringify([-120, 120, 90, true, false, 960, 720, 1600, true]),
-        `§5 Gesture/Surface behavioral mismatch: ${JSON.stringify(gsRes.value)}`,
-      );
+  const gsRes = spaMod.test_gesture_and_surface();
+  check(gsRes.ok === true, `§5 test_gesture_and_surface failed: ${JSON.stringify(gsRes)}`);
+  check(
+    JSON.stringify(gsRes.value) === JSON.stringify([-120, 120, 90, true, false, 960, 720, 1600, true]),
+    `§5 Gesture/Surface behavioral mismatch: ${JSON.stringify(gsRes.value)}`,
+  );
 
-      const stRes = spaMod.test_storage();
-      check(stRes.ok === true, `§5 test_storage failed: ${JSON.stringify(stRes)}`);
-      check(
-        JSON.stringify(stRes.value) === JSON.stringify(["match", "migrate", "incompatible", 3, 2, 1, true, true, 1]),
-        `§5 Storage behavioral mismatch: ${JSON.stringify(stRes.value)}`,
-      );
+  const stRes = spaMod.test_storage();
+  check(stRes.ok === true, `§5 test_storage failed: ${JSON.stringify(stRes)}`);
+  check(
+    JSON.stringify(stRes.value) === JSON.stringify(["match", "migrate", "incompatible", 3, 2, 1, true, true, 1]),
+    `§5 Storage behavioral mismatch: ${JSON.stringify(stRes.value)}`,
+  );
 
-      console.log(`  [§5] Std.Ui.{Router,Form,Gesture,Surface,Storage} client execution (${engine}): OK`);
-    }
-  } finally {
-    for (const d of tmpDirs) {
-      rmSync(d, { recursive: true, force: true });
-    }
-  }
-
-  console.log(`\nSUMMARY (${engine}): ${passed} passed, ${failed} failed`);
-  if (failed > 0) {
-    process.exit(1);
-  }
 }
 
-await main();

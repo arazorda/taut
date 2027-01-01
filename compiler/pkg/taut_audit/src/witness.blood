@@ -1,10 +1,6 @@
 namespace taut_audit
 
-// Phase 3B.3 (Commit 133) — View Witness Tables (`tautc audit --witnesses`).
-// Walks every `TopDecl.View` body and extracts deterministic per-state-branch
-// interactive control witnesses (`button`, `a`, `input`/`textarea`/`select`/`form`,
-// any element carrying `on_*`, and `TopDecl.ForeignComponent` calls) for human review
-// and `tautc audit --diff` behavioral regression detection (`SPEC.md` §7.3–§7.4).
+// View Witness Tables (`tautc audit --witnesses`) and detailed view control / region-read analysis.
 
 pub struct ViewWitnessRow {
     pub state_branch: str,
@@ -21,170 +17,83 @@ pub struct ViewWitnessTable {
     pub rows: Vec<ViewWitnessRow>,
 }
 
-fn vw_is_html_elem(name: view str) -> bool {
-    taut_core.is_html_or_svg_elem(name)
+fn vw_is_foreign_comp(ast: view taut_syntax.Ast, name: view str) -> bool {
+    ast.decls.any { x => x is taut_syntax.TopDecl.ForeignComponent(fc) && ast.idents[fc.name.to_u64()].name == name }
 }
 
-fn vw_is_foreign_comp(ast: taut_syntax.Ast, name: view str) -> bool {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.ForeignComponent(fc) => {
-                if ast.idents[fc.name.to_u64()].name == name {
-                    return true
-                }
-            }
-            _ => {}
-        }
-        i = i + 1u64
+fn vw_lookup_foreign_elem_tag(ast: view taut_syntax.Ast, name: view str) -> Option<str> {
+    for d in ast.decls {
+        if d is taut_syntax.TopDecl.ForeignElement(fe) && ast.idents[fe.name.to_u64()].name == name { return .Some(fe.tag_name.clone()) }
     }
-    false
+    .None
 }
 
-fn vw_lookup_foreign_elem_tag(ast: taut_syntax.Ast, name: view str) -> Option<str> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.ForeignElement(fe) => {
-                if ast.idents[fe.name.to_u64()].name == name {
-                    return Option.Some(fe.tag_name.clone())
-                }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-fn vw_is_foreign_surface(ast: taut_syntax.Ast, name: view str) -> bool {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.ForeignSurface(fs) => {
-                if ast.idents[fs.name.to_u64()].name == name {
-                    return true
-                }
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-    false
+fn vw_is_foreign_surface(ast: view taut_syntax.Ast, name: view str) -> bool {
+    ast.decls.any { x => x is taut_syntax.TopDecl.ForeignSurface(fs) && ast.idents[fs.name.to_u64()].name == name }
 }
 
 fn vw_join_branch(parent: view str, seg: view str) -> str {
-    if parent.len() == 0u64 || parent == "*" {
-        return seg.to_owned()
-    }
-    let out = std.bytes.Bytes.new()
-    out.push_str(parent)
-    out.push_str(" / ")
-    out.push_str(seg)
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => seg.to_owned() }
+    if parent.is_empty() || parent == "*" { seg.to_owned() } else { "${parent} / ${seg}" }
 }
 
-fn vw_extract_pat_label(ast: taut_syntax.Ast, pat_id: u32) -> str {
-    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() {
-        return "_"
-    }
+fn vw_extract_pat_label(ast: view taut_syntax.Ast, pat_id: u32) -> str {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() { return "_" }
     let out = std.bytes.Bytes.new()
-    push_pat_compact(mut out, ast, pat_id, 0u32)
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "_" }
+    push_pat_compact(mut out, ast, pat_id, 0)
+    out.into_str_lossy()
 }
 
-fn vw_extract_text_rec(ast: taut_syntax.Ast, expr_id: u32, depth: u32, mut out: std.bytes.Bytes) {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 24u32 {
-        return
-    }
-    let e = ast.exprs[expr_id.to_u64()]
-    match e.kind {
-        taut_syntax.ExprKind.Paren { inner } => vw_extract_text_rec(ast, inner, depth + 1u32, mut out)
-        taut_syntax.ExprKind.StrLit { val } => {
-            if out.len() > 0u64 { out.push_byte(32u8) }
+fn vw_extract_text_rec(ast: view taut_syntax.Ast, expr_id: u32, depth: u32, mut out: std.bytes.Bytes) {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 24 { return }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => vw_extract_text_rec(ast, inner, depth + 1, mut out),
+        taut_syntax.ExprKind.StrLit { val } | taut_syntax.ExprKind.MultilineStrLit { val, .. } => {
+            if !out.is_empty() { out.push_byte(' ') }
             out.push_str(val)
-        }
-        taut_syntax.ExprKind.MultilineStrLit { val } => {
-            if out.len() > 0u64 { out.push_byte(32u8) }
-            out.push_str(val)
-        }
+        },
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            let cname = vw_callee_name(ast, callee)
-            if cname == "text" && args.len == 1u32 && ast.call_args[args.start.to_u64()].kind == 0u8 && trailing_block == taut_syntax.NO_ID {
-                if out.len() > 0u64 { out.push_byte(32u8) }
-                let a0 = ast.call_args[args.start.to_u64()].value
-                let inner_s = expr_compact_str(ast, a0)
-                out.push_str("text(")
-                out.push_str(inner_s)
-                out.push_byte(41u8)
+            if vw_callee_name(ast, callee) == "text" && args.len == 1
+                && ast.call_args[args.start.to_u64()].kind == 0 && trailing_block == taut_syntax.NO_ID
+            {
+                if !out.is_empty() { out.push_byte(' ') }
+                out.push_str("text(${expr_compact_str(ast, ast.call_args[args.start.to_u64()].value)})")
             } else if trailing_block != taut_syntax.NO_ID {
-                vw_extract_text_rec(ast, trailing_block, depth + 1u32, mut out)
+                vw_extract_text_rec(ast, trailing_block, depth + 1, mut out)
             }
-        }
+        },
         taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-            let i: u32 = 0u32
-            while i < stmts.len {
-                match ast.stmts[(stmts.start + i).to_u64()].kind {
-                    taut_syntax.StmtKind.Expr { expr } => vw_extract_text_rec(ast, expr, depth + 1u32, mut out)
-                    _ => {}
-                }
-                i = i + 1u32
+            for st in taut_typecheck.slice_of(ast.stmts, stmts) {
+                if st.kind is taut_syntax.StmtKind.Expr { expr } { vw_extract_text_rec(ast, expr, depth + 1, mut out) }
             }
-            if tail != taut_syntax.NO_ID {
-                vw_extract_text_rec(ast, tail, depth + 1u32, mut out)
-            }
-        }
-        _ => {}
+            if tail != taut_syntax.NO_ID { vw_extract_text_rec(ast, tail, depth + 1, mut out) }
+        },
+        _ => {},
     }
-}
-
-fn vw_is_upper_start(s: view str) -> bool {
-    let b: [u8] = s
-    b.len() > 0u64 && b[0] >= 65u8 && b[0] <= 90u8
 }
 
 fn vw_is_builtin_ns(s: view str) -> bool {
-    s == "View" || s == "Html" || s == "Url" || s == "ClassList"
-        || s == "ButtonKind" || s == "ImgAlt" || s == "Array" || s == "Ref"
-        || s == "Scope" || s == "Task" || s == "Schedule" || s == "Assert"
-        || s == "Secret" || s == "Core" || s == "Math" || s == "Int"
-        || s == "Int32" || s == "BigInt" || s == "Decimal" || s == "Decimal53" || s == "DecimalBig"
-        || s == "Text" || s == "Bool" || s == "Option" || s == "Result" || s == "Map"
+    s == "View" || s == "Html" || s == "Url" || s == "ClassList" || s == "ButtonKind" || s == "ImgAlt"
+        || s == "Array" || s == "Ref" || s == "Scope" || s == "Task" || s == "Schedule" || s == "Assert"
+        || s == "Secret" || s == "Core" || s == "Math" || s == "Int" || s == "Int32" || s == "BigInt"
+        || s == "Decimal" || s == "Decimal53" || s == "DecimalBig" || s == "Text" || s == "Bool"
+        || s == "Option" || s == "Result" || s == "Map"
 }
 
-fn vw_is_qualified_foreign_comp(ast: taut_syntax.Ast, callee_id: u32, _args: taut_syntax.SliceRange) -> bool {
+fn vw_is_qualified_foreign_comp(ast: view taut_syntax.Ast, callee_id: u32) -> bool {
     let cid = unwrap_paren(ast, callee_id)
-    if cid == taut_syntax.NO_ID || cid.to_u64() >= ast.exprs.len() {
-        return false
-    }
-    match ast.exprs[cid.to_u64()].kind {
-        taut_syntax.ExprKind.PathExpr { path } => {
-            if path == taut_syntax.NO_ID || path.to_u64() >= ast.paths.len() {
-                return false
-            }
-            let p = ast.paths[path.to_u64()]
-            if p.segs.len < 2u32 {
-                return false
-            }
-            let first = ast.idents[p.segs.start.to_u64()].name
-            let last = ast.idents[(p.segs.start + p.segs.len - 1u32).to_u64()].name
-            if !vw_is_upper_start(last) || vw_is_builtin_ns(first) {
-                return false
-            }
-            if last == "Ok" || last == "Err" || last == "Some" || last == "None" {
-                return false
-            }
-            true
-        }
-        _ => false,
-    }
+    if cid == taut_syntax.NO_ID || cid.to_u64() >= ast.exprs.len() { return false }
+    let taut_syntax.ExprKind.PathExpr { path } = ast.exprs[cid.to_u64()].kind else { return false }
+    if path == taut_syntax.NO_ID || path.to_u64() >= ast.paths.len() { return false }
+    let p = ast.paths[path.to_u64()]
+    if p.segs.len < 2 { return false }
+    let first: view str = ast.idents[p.segs.start.to_u64()].name
+    let last: view str = ast.idents[(p.segs.start + p.segs.len - 1).to_u64()].name
+    is_upper_ascii_start(last) && !vw_is_builtin_ns(first) && last != "Ok" && last != "Err" && last != "Some" && last != "None"
 }
 
-fn vw_callee_name(ast: taut_syntax.Ast, callee_id: u32) -> str {
+fn vw_callee_name(ast: view taut_syntax.Ast, callee_id: u32) -> str {
     let cid = unwrap_paren(ast, callee_id)
-    if cid == taut_syntax.NO_ID || cid.to_u64() >= ast.exprs.len() {
-        return ""
-    }
+    if cid == taut_syntax.NO_ID || cid.to_u64() >= ast.exprs.len() { return "" }
     match ast.exprs[cid.to_u64()].kind {
         taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
         taut_syntax.ExprKind.PathExpr { path } => last_path_seg(ast, path).to_owned(),
@@ -194,1452 +103,686 @@ fn vw_callee_name(ast: taut_syntax.Ast, callee_id: u32) -> str {
 }
 
 fn vw_is_event_label(lbl: view str) -> bool {
-    lbl.starts_with("on_") || lbl.starts_with("on") && lbl.len() > 2u64
+    lbl.starts_with("on_") || (lbl.starts_with("on") && lbl.len() > 2)
 }
 
-fn vw_walk_expr(
-    ast: taut_syntax.Ast,
-    expr_id: u32,
-    branch: view str,
-    depth: u32,
-    mut rows: Vec<ViewWitnessRow>,
-) {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 96u32 {
-        return
+fn vw_collect_foreign_event_str(ast: view taut_syntax.Ast, args: taut_syntax.SliceRange) -> str {
+    let buf = std.bytes.Bytes.new()
+    for ca in taut_typecheck.slice_of(ast.call_args, args) {
+        if ca.kind == 1 {
+            let lbl: view str = ast.idents[ca.label.to_u64()].name
+            if vw_is_event_label(lbl) {
+                if !buf.is_empty() { buf.push_str(", ") }
+                buf.push_str("${lbl}=${expr_compact_str(ast, ca.value)}")
+            }
+        }
     }
-    let e = ast.exprs[expr_id.to_u64()]
-    match e.kind {
-        taut_syntax.ExprKind.Paren { inner } => {
-            vw_walk_expr(ast, inner, branch, depth + 1u32, mut rows)
-        }
+    buf.into_str_lossy()
+}
+
+fn vw_walk_expr(ast: view taut_syntax.Ast, expr_id: u32, branch: view str, depth: u32, mut rows: Vec<ViewWitnessRow>) {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 96 { return }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => vw_walk_expr(ast, inner, branch, depth + 1, mut rows),
         taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-            let i: u32 = 0u32
-            while i < stmts.len {
-                match ast.stmts[(stmts.start + i).to_u64()].kind {
-                    taut_syntax.StmtKind.Let { value, .. } => {
-                        vw_walk_expr(ast, value, branch, depth + 1u32, mut rows)
-                    }
-                    taut_syntax.StmtKind.Expr { expr } => {
-                        vw_walk_expr(ast, expr, branch, depth + 1u32, mut rows)
-                    }
+            for st in taut_typecheck.slice_of(ast.stmts, stmts) {
+                match st.kind {
+                    taut_syntax.StmtKind.Let { value: e, .. } | taut_syntax.StmtKind.Expr { expr: e } =>
+                        vw_walk_expr(ast, e, branch, depth + 1, mut rows),
                 }
-                i = i + 1u32
             }
-            if tail != taut_syntax.NO_ID {
-                vw_walk_expr(ast, tail, branch, depth + 1u32, mut rows)
-            }
-        }
+            vw_walk_expr(ast, tail, branch, depth + 1, mut rows)
+        },
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            let cond_s = expr_compact_str(ast, cond)
-            let then_lbl = std.bytes.Bytes.new()
-            then_lbl.push_str("if ")
-            then_lbl.push_str(cond_s)
-            let then_seg = try { std.bytes.Bytes.into_str(move then_lbl)? } catch { std.Malformed { .. } => "if" }
-            let tb = vw_join_branch(branch, then_seg)
-            vw_walk_expr(ast, then_blk, tb, depth + 1u32, mut rows)
-            if else_expr != taut_syntax.NO_ID {
-                let eb = vw_join_branch(branch, "else")
-                vw_walk_expr(ast, else_expr, eb, depth + 1u32, mut rows)
-            }
-        }
+            vw_walk_expr(ast, then_blk, vw_join_branch(branch, "if ${expr_compact_str(ast, cond)}"), depth + 1, mut rows)
+            if else_expr != taut_syntax.NO_ID { vw_walk_expr(ast, else_expr, vw_join_branch(branch, "else"), depth + 1, mut rows) }
+        },
         taut_syntax.ExprKind.Match { arms, .. } => {
-            let i: u32 = 0u32
-            while i < arms.len {
-                let arm = ast.match_arms[(arms.start + i).to_u64()]
-                let p_lbl = vw_extract_pat_label(ast, arm.pat)
-                let ab = vw_join_branch(branch, p_lbl)
-                vw_walk_expr(ast, arm.body, ab, depth + 1u32, mut rows)
-                i = i + 1u32
+            for arm in taut_typecheck.slice_of(ast.match_arms, arms) {
+                vw_walk_expr(ast, arm.body, vw_join_branch(branch, vw_extract_pat_label(ast, arm.pat)), depth + 1, mut rows)
             }
-        }
-        taut_syntax.ExprKind.For { body, .. } => {
-            vw_walk_expr(ast, body, branch, depth + 1u32, mut rows)
-        }
+        },
+        taut_syntax.ExprKind.For { body, .. } => vw_walk_expr(ast, body, branch, depth + 1, mut rows),
         taut_syntax.ExprKind.Array { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                vw_walk_expr(ast, ast.id_pool[(elems.start + i).to_u64()], branch, depth + 1u32, mut rows)
-                i = i + 1u32
-            }
-        }
+            for eid in taut_typecheck.slice_of(ast.id_pool, elems) { vw_walk_expr(ast, eid, branch, depth + 1, mut rows) }
+        },
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
             let cname = vw_callee_name(ast, callee)
-            let is_text_comb = cname == "text" && args.len == 1u32 && ast.call_args[args.start.to_u64()].kind == 0u8 && trailing_block == taut_syntax.NO_ID
-            let fe_tag_opt = vw_lookup_foreign_elem_tag(ast, cname)
+            let is_text = cname == "text" && args.len == 1 && ast.call_args[args.start.to_u64()].kind == 0 && trailing_block == taut_syntax.NO_ID
+            let fe_tag = vw_lookup_foreign_elem_tag(ast, cname)
             let is_fsurf = vw_is_foreign_surface(ast, cname)
-            let is_fc = (fe_tag_opt is Option.None) && !is_fsurf && (vw_is_foreign_comp(ast, cname) || vw_is_qualified_foreign_comp(ast, callee, args))
-            let is_html = !is_text_comb && (fe_tag_opt is Option.None) && !is_fsurf && vw_is_html_elem(cname)
-            if !(fe_tag_opt is Option.None) {
-                let tag_s = match fe_tag_opt { Option.Some(t) => t, Option.None => "" }
-                let ev_buf = std.bytes.Bytes.new()
-                let i: u32 = 0u32
-                while i < args.len {
-                    let ca = ast.call_args[(args.start + i).to_u64()]
-                    if ca.kind == 1u8 {
-                        let lbl = ast.idents[ca.label.to_u64()].name
-                        if vw_is_event_label(lbl) {
-                            if ev_buf.len() > 0u64 { ev_buf.push_str(", ") }
-                            ev_buf.push_str(lbl)
-                            ev_buf.push_byte(61u8)
-                            ev_buf.push_str(expr_compact_str(ast, ca.value))
-                        }
-                    }
-                    i = i + 1u32
-                }
-                let trig = try { std.bytes.Bytes.into_str(move ev_buf)? } catch { std.Malformed { .. } => "" }
+            let is_fc = (fe_tag is .None) && !is_fsurf && (vw_is_foreign_comp(ast, cname) || vw_is_qualified_foreign_comp(ast, callee))
+            let br = if branch.is_empty() { "*" } else { branch.to_owned() }
+            if fe_tag is .Some(tag_s) {
                 rows.push(ViewWitnessRow {
-                    state_branch: if branch.len() == 0u64 { "*" } else { branch.to_owned() },
-                    element: "foreign_element:${cname}",
-                    kind_or_role: "Assumed (<${tag_s}>)",
-                    label: "",
-                    trigger: trig,
+                    state_branch: br, element: "foreign_element:${cname}", kind_or_role: "Assumed (<${tag_s}>)",
+                    label: "", trigger: vw_collect_foreign_event_str(ast, args),
                 })
             } else if is_fsurf {
-                let trig_s: str = "direct"
-                let i: u32 = 0u32
-                while i < args.len {
-                    let ca = ast.call_args[(args.start + i).to_u64()]
-                    if ca.kind == 1u8 && ast.idents[ca.label.to_u64()].name == "on_msg" {
-                        trig_s = "on_msg=${expr_compact_str(ast, ca.value)}"
-                    }
-                    i = i + 1u32
+                let trig_s = "direct"
+                for ca in taut_typecheck.slice_of(ast.call_args, args) {
+                    if ca.kind == 1 && ast.idents[ca.label.to_u64()].name == "on_msg" { trig_s = "on_msg=${expr_compact_str(ast, ca.value)}" }
                 }
                 rows.push(ViewWitnessRow {
-                    state_branch: if branch.len() == 0u64 { "*" } else { branch.to_owned() },
-                    element: "foreign_surface:${cname}",
-                    kind_or_role: "Assumed (surface)",
-                    label: "",
-                    trigger: trig_s,
+                    state_branch: br, element: "foreign_surface:${cname}", kind_or_role: "Assumed (surface)", label: "", trigger: trig_s,
                 })
             } else if is_fc {
-                let ev_buf = std.bytes.Bytes.new()
-                let i: u32 = 0u32
-                while i < args.len {
-                    let ca = ast.call_args[(args.start + i).to_u64()]
-                    if ca.kind == 1u8 {
-                        let lbl = ast.idents[ca.label.to_u64()].name
-                        if vw_is_event_label(lbl) {
-                            if ev_buf.len() > 0u64 { ev_buf.push_str(", ") }
-                            ev_buf.push_str(lbl)
-                            ev_buf.push_byte(61u8)
-                            ev_buf.push_str(expr_compact_str(ast, ca.value))
-                        }
-                    }
-                    i = i + 1u32
-                }
-                let el_buf = std.bytes.Bytes.new()
-                el_buf.push_str("foreign:")
-                el_buf.push_str(cname)
-                let el_name = try { std.bytes.Bytes.into_str(move el_buf)? } catch { std.Malformed { .. } => cname.clone() }
-                let trig = try { std.bytes.Bytes.into_str(move ev_buf)? } catch { std.Malformed { .. } => "" }
                 rows.push(ViewWitnessRow {
-                    state_branch: if branch.len() == 0u64 { "*" } else { branch.to_owned() },
-                    element: el_name,
-                    kind_or_role: "component",
-                    label: "",
-                    trigger: trig,
+                    state_branch: br, element: "foreign:${cname}", kind_or_role: "component",
+                    label: "", trigger: vw_collect_foreign_event_str(ast, args),
                 })
-            } else if is_html {
-                let kind_s: str = ""
-                let trig_buf = std.bytes.Bytes.new()
-                let href_s: str = ""
-                let cmdfor_s: str = ""
-                let cmd_s: str = ""
-                let poptgt_s: str = ""
-                let disabled_s: str = ""
-                let has_event: bool = false
-                let i: u32 = 0u32
-                while i < args.len {
-                    let ca = ast.call_args[(args.start + i).to_u64()]
-                    if ca.kind == 1u8 {
-                        let lbl = ast.idents[ca.label.to_u64()].name
-                        let val_s = expr_compact_str(ast, ca.value)
-                        if lbl == "kind" {
-                            kind_s = val_s
-                        } else if lbl == "href" {
-                            href_s = val_s
-                        } else if lbl == "action" {
-                            if href_s.len() == 0u64 { href_s = val_s }
-                        } else if lbl == "commandfor" || lbl == "command_for" {
-                            cmdfor_s = val_s
-                        } else if lbl == "command" {
-                            cmd_s = val_s
-                        } else if lbl == "popovertarget" || lbl == "popover_target" {
-                            poptgt_s = val_s
-                        } else if lbl == "disabled" {
-                            disabled_s = val_s
-                        } else if taut_core.is_html_event_attr(lbl) {
-                            has_event = true
-                            if trig_buf.len() > 0u64 { trig_buf.push_str(", ") }
-                            if lbl != "on_click" && lbl != "on_press" {
-                                trig_buf.push_str(lbl)
-                                trig_buf.push_byte(58u8)
-                            }
-                            trig_buf.push_str(val_s)
-                        }
+            } else if !is_text && taut_core.is_html_or_svg_elem(cname) {
+                let (kind_s, href_s, cmdfor_s, cmd_s, poptgt_s, disabled_s): (str, str, str, str, str, str) = ("", "", "", "", "", "")
+                let (trig_buf, has_event) = (std.bytes.Bytes.new(), false)
+                for ca in taut_typecheck.slice_of(ast.call_args, args) {
+                    if ca.kind != 1 { continue }
+                    let lbl: view str = ast.idents[ca.label.to_u64()].name
+                    let val_s = expr_compact_str(ast, ca.value)
+                    if lbl == "kind" { kind_s = val_s }
+                    else if lbl == "href" { href_s = val_s }
+                    else if lbl == "action" { if href_s.is_empty() { href_s = val_s } }
+                    else if lbl == "commandfor" || lbl == "command_for" { cmdfor_s = val_s }
+                    else if lbl == "command" { cmd_s = val_s }
+                    else if lbl == "popovertarget" || lbl == "popover_target" { poptgt_s = val_s }
+                    else if lbl == "disabled" { disabled_s = val_s }
+                    else if taut_core.is_html_event_attr(lbl) {
+                        has_event = true
+                        if !trig_buf.is_empty() { trig_buf.push_str(", ") }
+                        if lbl != "on_click" && lbl != "on_press" { trig_buf.push_str("${lbl}:") }
+                        trig_buf.push_str(val_s)
                     }
-                    i = i + 1u32
                 }
-                let is_interactive = taut_core.html_elem_is_witness_interactive(cname) || has_event || cmdfor_s.len() > 0u64 || poptgt_s.len() > 0u64
-                if is_interactive {
-                    let role: str = if cname == "button" {
-                        if kind_s.len() > 0u64 { kind_s } else { "button" }
-                    } else if cname == "a" {
-                        "link"
-                    } else {
-                        cname.clone()
-                    }
-                    if disabled_s.len() > 0u64 && disabled_s != "false" {
-                        let rb = std.bytes.Bytes.new()
-                        rb.push_str(role)
-                        rb.push_str(",disabled=")
-                        rb.push_str(disabled_s)
-                        role = try { std.bytes.Bytes.into_str(move rb)? } catch { std.Malformed { .. } => role }
-                    }
+                if taut_core.html_elem_is_witness_interactive(cname) || has_event || !cmdfor_s.is_empty() || !poptgt_s.is_empty() {
+                    let role = if cname == "button" { if !kind_s.is_empty() { kind_s } else { "button" } }
+                        else if cname == "a" { "link" } else { cname.clone() }
+                    if !disabled_s.is_empty() && disabled_s != "false" { role = "${role},disabled=${disabled_s}" }
                     let txt_buf = std.bytes.Bytes.new()
-                    if trailing_block != taut_syntax.NO_ID {
-                        vw_extract_text_rec(ast, trailing_block, 0u32, mut txt_buf)
-                    }
-                    let label = try { std.bytes.Bytes.into_str(move txt_buf)? } catch { std.Malformed { .. } => "" }
-                    let trig: str = if trig_buf.len() > 0u64 {
-                        try { std.bytes.Bytes.into_str(move trig_buf)? } catch { std.Malformed { .. } => "" }
-                    } else if cmdfor_s.len() > 0u64 {
-                        let cb = std.bytes.Bytes.new()
-                        cb.push_str("commandfor:")
-                        cb.push_str(cmdfor_s)
-                        if cmd_s.len() > 0u64 {
-                            cb.push_byte(47u8)
-                            cb.push_str(cmd_s)
-                        }
-                        try { std.bytes.Bytes.into_str(move cb)? } catch { std.Malformed { .. } => cmdfor_s }
-                    } else if poptgt_s.len() > 0u64 {
-                        let pb = std.bytes.Bytes.new()
-                        pb.push_str("popovertarget:")
-                        pb.push_str(poptgt_s)
-                        try { std.bytes.Bytes.into_str(move pb)? } catch { std.Malformed { .. } => poptgt_s }
-                    } else if href_s.len() > 0u64 {
-                        href_s
-                    } else {
-                        ""
-                    }
+                    if trailing_block != taut_syntax.NO_ID { vw_extract_text_rec(ast, trailing_block, 0, mut txt_buf) }
+                    let trig = if !trig_buf.is_empty() { trig_buf.into_str_lossy() }
+                        else if !cmdfor_s.is_empty() {
+                            if !cmd_s.is_empty() { "commandfor:${cmdfor_s}/${cmd_s}" } else { "commandfor:${cmdfor_s}" }
+                        } else if !poptgt_s.is_empty() { "popovertarget:${poptgt_s}" }
+                        else { href_s }
                     rows.push(ViewWitnessRow {
-                        state_branch: if branch.len() == 0u64 { "*" } else { branch.to_owned() },
-                        element: cname,
-                        kind_or_role: role,
-                        label,
-                        trigger: trig,
+                        state_branch: br, element: cname, kind_or_role: role, label: txt_buf.into_str_lossy(), trigger: trig,
                     })
                 }
             } else {
-                // Recurse into helper call arguments (e.g. View.map(child, ...), View.fragment([...]))
-                let i: u32 = 0u32
-                while i < args.len {
-                    vw_walk_expr(ast, ast.call_args[(args.start + i).to_u64()].value, branch, depth + 1u32, mut rows)
-                    i = i + 1u32
-                }
+                for ca in taut_typecheck.slice_of(ast.call_args, args) { vw_walk_expr(ast, ca.value, branch, depth + 1, mut rows) }
             }
-            if trailing_block != taut_syntax.NO_ID {
-                vw_walk_expr(ast, trailing_block, branch, depth + 1u32, mut rows)
-            }
-        }
-        _ => {}
+            if trailing_block != taut_syntax.NO_ID { vw_walk_expr(ast, trailing_block, branch, depth + 1, mut rows) }
+        },
+        _ => {},
     }
 }
 
-pub fn vw_content_labels_str(ast: taut_syntax.Ast, labels: taut_syntax.SliceRange) -> str {
+pub fn vw_content_labels_str(ast: view taut_syntax.Ast, labels: taut_syntax.SliceRange) -> str {
     let out = std.bytes.Bytes.new()
-    let i: u32 = 0u32
-    while i < labels.len {
-        if i > 0u32 { out.push_str(", ") }
+    for i in 0..labels.len {
+        if i > 0 { out.push_str(", ") }
         let iid = ast.id_pool[(labels.start + i).to_u64()]
-        if iid.to_u64() < ast.idents.len() {
-            out.push_str(ast.idents[iid.to_u64()].name)
-        }
-        i = i + 1u32
+        if iid.to_u64() < ast.idents.len() { out.push_str(ast.idents[iid.to_u64()].name) }
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    out.into_str_lossy()
 }
 
-pub fn extract_view_witnesses(mod_name: str, ast: taut_syntax.Ast) -> Vec<ViewWitnessTable> {
+pub fn extract_view_witnesses(mod_name: str, ast: view taut_syntax.Ast) -> Vec<ViewWitnessTable> {
     let tables: Vec<ViewWitnessTable> = Vec.new()
-    let di: u64 = 0u64
-    while di < ast.decls.len() {
-        match ast.decls[di] {
-            taut_syntax.TopDecl.View(vd) => {
-                let vname = ast.idents[vd.name.to_u64()].name.clone()
-                let clabels = vw_content_labels_str(ast, vd.content_labels)
-                let rows: Vec<ViewWitnessRow> = Vec.new()
-                if vd.body != taut_syntax.NO_ID {
-                    vw_walk_expr(ast, vd.body, "*", 0u32, mut rows)
-                }
-                tables.push(ViewWitnessTable {
-                    module_name: mod_name.clone(),
-                    view_name: vname,
-                    content_labels: clabels,
-                    rows,
-                })
-            }
-            _ => {}
+    for d in ast.decls {
+        if d is taut_syntax.TopDecl.View(vd) {
+            let rows: Vec<ViewWitnessRow> = Vec.new()
+            if vd.body != taut_syntax.NO_ID { vw_walk_expr(ast, vd.body, "*", 0, mut rows) }
+            tables.push(ViewWitnessTable {
+                module_name: mod_name.clone(), view_name: ast.idents[vd.name.to_u64()].name.clone(),
+                content_labels: vw_content_labels_str(ast, vd.content_labels), rows,
+            })
         }
-        di = di + 1u64
     }
     tables
 }
 
-pub fn witness_rows_equal(a: [ViewWitnessRow], b: [ViewWitnessRow]) -> bool {
-    if !same_wiring(a, b) { return false }
-    let i = 0u64
-    while i < a.len() {
-        if a[i].label != b[i].label { return false }
-        i = i + 1u64
+pub fn same_wiring(a: [ViewWitnessRow], b: [ViewWitnessRow]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].state_branch != b[i].state_branch || a[i].element != b[i].element
+            || a[i].kind_or_role != b[i].kind_or_role || a[i].trigger != b[i].trigger { return false }
     }
     true
 }
 
-/// Same controls, in the same states, sending the same messages. Labels may differ.
-pub fn same_wiring(a: [ViewWitnessRow], b: [ViewWitnessRow]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len() {
-        let ra = a[i]
-        let rb = b[i]
-        if ra.state_branch != rb.state_branch
-            || ra.element != rb.element
-            || ra.kind_or_role != rb.kind_or_role
-            || ra.trigger != rb.trigger
-        {
-            return false
-        }
-        i = i + 1u64
-    }
+pub fn witness_rows_equal(a: [ViewWitnessRow], b: [ViewWitnessRow]) -> bool {
+    if !same_wiring(a, b) { return false }
+    for i in 0..a.len() { if a[i].label != b[i].label { return false } }
     true
 }
 
 pub fn format_witnesses_human(tables: [ViewWitnessTable]) -> str {
     let out = std.bytes.Bytes.new()
-    let ti: u64 = 0u64
-    while ti < tables.len() {
-        let t = tables[ti]
-        out.push_str("View Witness Table: ")
-        out.push_str(t.module_name)
-        out.push_byte(46u8)
-        out.push_str(t.view_name)
-        if t.content_labels.len() > 0u64 {
-            out.push_str(" content { ")
-            out.push_str(t.content_labels)
-            out.push_str(" }")
-        }
-        out.push_byte(10u8)
-        if t.rows.len() == 0u64 {
-            out.push_str("  (no interactive controls)\n")
-        } else {
+    for t in tables {
+        let cl = if t.content_labels.is_empty() { "" } else { " content { ${t.content_labels} }" }
+        out.push_str("View Witness Table: ${t.module_name}.${t.view_name}${cl}\n")
+        if t.rows.is_empty() { out.push_str("  (no interactive controls)\n") } else {
             out.push_str("  State | Element | Label | Trigger\n")
-            let ri: u64 = 0u64
-            while ri < t.rows.len() {
-                let r = t.rows[ri]
-                out.push_str("  ")
-                out.push_str(r.state_branch)
-                out.push_str(": ")
-                out.push_str(r.element)
-                if r.kind_or_role.len() > 0u64 {
-                    out.push_byte(40u8)
-                    out.push_str(r.kind_or_role)
-                    out.push_byte(41u8)
-                }
-                if r.label.len() > 0u64 {
-                    out.push_str(" \"")
-                    out.push_str(r.label)
-                    out.push_byte(34u8)
-                }
-                if r.trigger.len() > 0u64 {
-                    out.push_str(" -> ")
-                    out.push_str(r.trigger)
-                }
-                out.push_byte(10u8)
-                ri = ri + 1u64
+            for r in t.rows {
+                let role = if r.kind_or_role.is_empty() { "" } else { "(${r.kind_or_role})" }
+                let lbl = if r.label.is_empty() { "" } else { " \"${r.label}\"" }
+                let trig = if r.trigger.is_empty() { "" } else { " -> ${r.trigger}" }
+                out.push_str("  ${r.state_branch}: ${r.element}${role}${lbl}${trig}\n")
             }
         }
-        ti = ti + 1u64
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    out.into_str_lossy()
 }
 
 pub fn format_witnesses_json(tables: [ViewWitnessTable]) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"views\":[")
-    let ti: u64 = 0u64
-    while ti < tables.len() {
-        if ti > 0u64 { out.push_byte(44u8) }
+    for ti in 0..tables.len() {
+        if ti > 0 { out.push_byte(',') }
         let t = tables[ti]
-        out.push_str("{\"module\":")
-        push_json_str(mut out, t.module_name)
-        out.push_str(",\"view\":")
-        push_json_str(mut out, t.view_name)
-        out.push_str(",\"content\":")
-        push_json_str(mut out, t.content_labels)
-        out.push_str(",\"rows\":[")
-        let ri: u64 = 0u64
-        while ri < t.rows.len() {
-            if ri > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"module\":${json_str(t.module_name)},\"view\":${json_str(t.view_name)},\"content\":${json_str(t.content_labels)},\"rows\":[")
+        for ri in 0..t.rows.len() {
+            if ri > 0 { out.push_byte(',') }
             let r = t.rows[ri]
-            out.push_str("{\"state_branch\":")
-            push_json_str(mut out, r.state_branch)
-            out.push_str(",\"element\":")
-            push_json_str(mut out, r.element)
-            out.push_str(",\"kind_or_role\":")
-            push_json_str(mut out, r.kind_or_role)
-            out.push_str(",\"label\":")
-            push_json_str(mut out, r.label)
-            out.push_str(",\"trigger\":")
-            push_json_str(mut out, r.trigger)
-            out.push_byte(125u8)
-            ri = ri + 1u64
+            out.push_str("{\"state_branch\":${json_str(r.state_branch)},\"element\":${json_str(r.element)},")
+            out.push_str("\"kind_or_role\":${json_str(r.kind_or_role)},\"label\":${json_str(r.label)},\"trigger\":${json_str(r.trigger)}}")
         }
         out.push_str("]}")
-        ti = ti + 1u64
     }
     out.push_str("]}")
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"views\":[]}" }
+    out.into_str_lossy()
 }
 
-// ============================================================================
-// Gate 2 Track 3 — Detailed View Control, Style & Region Read Analysis
-// ============================================================================
+// ---------------------------------------------------------------------------
+// Detailed View Control, Style & Region Read Analysis
+// ---------------------------------------------------------------------------
 
 pub struct ViewControlDetail {
-    pub state_branch: str,
-    pub element: str,
-    pub event: str,
-    pub kind_or_role: str,
-    pub label: str,
-    pub trigger_expr: str,
-    pub msg_ctor: str,
-    pub disabled_expr: str,
-    pub class_attr: str,
-    pub region_id: str,
-    pub is_foreign: bool,
-    pub foreign_kind: str,
-    pub line: u32,
+    pub state_branch: str, pub element: str, pub event: str, pub kind_or_role: str,
+    pub label: str, pub trigger_expr: str, pub msg_ctor: str, pub disabled_expr: str,
+    pub class_attr: str, pub region_id: str, pub is_foreign: bool, pub foreign_kind: str, pub line: u32,
 }
 
 pub struct ViewRegionRead {
-    pub region_id: str,
-    pub state_branch: str,
-    pub read_fields: Vec<str>,
-    pub opaque_helpers: Vec<str>,
-    pub read_mask: u64,
+    pub region_id: str, pub state_branch: str,
+    pub read_fields: Vec<str>, pub opaque_helpers: Vec<str>, pub read_mask: u64,
 }
 
 pub struct ViewStyleNode {
-    pub state_branch: str,
-    pub element: str,
-    pub id_attr: str,
-    pub class_attr: str,
-    pub text_content: str,
+    pub state_branch: str, pub element: str, pub id_attr: str, pub class_attr: str, pub text_content: str,
 }
 
 pub struct ViewAnalysis {
-    pub module_name: str,
-    pub view_name: str,
-    pub state_param: str,
-    pub state_type: str,
-    pub msg_type: str,
-    pub controls: Vec<ViewControlDetail>,
-    pub regions: Vec<ViewRegionRead>,
-    pub style_nodes: Vec<ViewStyleNode>,
-    pub state_fields_read: Vec<str>,
-    pub opaque_helpers: Vec<str>,
+    pub module_name: str, pub view_name: str, pub state_param: str, pub state_type: str, pub msg_type: str,
+    pub controls: Vec<ViewControlDetail>, pub regions: Vec<ViewRegionRead>, pub style_nodes: Vec<ViewStyleNode>,
+    pub state_fields_read: Vec<str>, pub opaque_helpers: Vec<str>,
 }
 
-pub fn str_slice_contains(xs: [str], s: view str) -> bool {
-    let i: u64 = 0u64
-    while i < xs.len() {
-        if xs[i] == s { return true }
-        i = i + 1u64
-    }
-    false
-}
-
-pub fn push_str_dedup(mut xs: Vec<str>, s: view str) {
-    if s.len() == 0u64 { return }
-    if !str_slice_contains(xs.view_of(), s) {
-        xs.push(s.to_owned())
-    }
-}
-
-@inline(never)
-pub fn push_json_str_list(mut out: std.bytes.Bytes, xs: [str]) {
-    out.push_byte(91u8)
-    let i: u64 = 0u64
-    while i < xs.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        push_json_str(mut out, xs[i])
-        i = i + 1u64
-    }
-    out.push_byte(93u8)
-}
-
-pub fn extract_str_lit_val(ast: taut_syntax.Ast, expr_id: u32) -> str {
+pub fn extract_str_lit_val(ast: view taut_syntax.Ast, expr_id: u32) -> str {
     let eid = unwrap_paren(ast, expr_id)
-    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() {
-        return ""
-    }
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { return "" }
     match ast.exprs[eid.to_u64()].kind {
-        taut_syntax.ExprKind.StrLit { val } => val.clone(),
-        taut_syntax.ExprKind.MultilineStrLit { val, .. } => val.clone(),
+        taut_syntax.ExprKind.StrLit { val } | taut_syntax.ExprKind.MultilineStrLit { val, .. } => val.clone(),
         _ => "",
     }
 }
 
-pub fn extract_msg_ctor_name(ast: taut_syntax.Ast, expr_id: u32) -> str {
+pub fn extract_msg_ctor_name(ast: view taut_syntax.Ast, expr_id: u32) -> str {
     let eid = unwrap_paren(ast, expr_id)
-    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() {
-        return ""
-    }
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { return "" }
     match ast.exprs[eid.to_u64()].kind {
         taut_syntax.ExprKind.Lambda { body, .. } => extract_msg_ctor_name(ast, body),
-        taut_syntax.ExprKind.Block { tail, .. } => {
-            if tail != taut_syntax.NO_ID { extract_msg_ctor_name(ast, tail) } else { "" }
-        }
-        taut_syntax.ExprKind.Call { callee, .. } => {
-            let nm = vw_callee_name(ast, callee)
-            if vw_is_upper_start(nm) { nm } else { "" }
-        }
-        taut_syntax.ExprKind.StructLit { path, .. } => {
+        taut_syntax.ExprKind.Block { tail, .. } => if tail != taut_syntax.NO_ID { extract_msg_ctor_name(ast, tail) } else { "" },
+        taut_syntax.ExprKind.Call { callee, .. } => { let nm = vw_callee_name(ast, callee); if is_upper_ascii_start(nm) { nm } else { "" } },
+        taut_syntax.ExprKind.StructLit { path, .. } | taut_syntax.ExprKind.PathExpr { path } => {
             let nm = last_path_seg(ast, path)
-            if vw_is_upper_start(nm) { nm.to_owned() } else { "" }
-        }
-        taut_syntax.ExprKind.PathExpr { path } => {
-            let nm = last_path_seg(ast, path)
-            if vw_is_upper_start(nm) { nm.to_owned() } else { "" }
-        }
+            if is_upper_ascii_start(nm) { nm.to_owned() } else { "" }
+        },
         taut_syntax.ExprKind.Var { name } => {
-            let nm = ast.idents[name.to_u64()].name
-            if vw_is_upper_start(nm) { nm.clone() } else { "" }
-        }
+            let nm: view str = ast.idents[name.to_u64()].name
+            if is_upper_ascii_start(nm) { nm.to_owned() } else { "" }
+        },
         _ => "",
     }
 }
 
 fn vw_first_class_token(cls: view str) -> str {
-    let b: [u8] = cls
-    let i: u64 = 0u64
-    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+    let i: u64 = 0
+    while i < cls.len() && (cls.byte(i) == ' ' || cls.byte(i) == '\t') { i = i + 1 }
     let start = i
-    while i < b.len() && b[i] != 32u8 && b[i] != 9u8 { i = i + 1u64 }
+    while i < cls.len() && cls.byte(i) != ' ' && cls.byte(i) != '\t' { i = i + 1 }
     if i > start { cls[start..i] } else { "" }
 }
 
 fn vw_is_region_container(tag: view str) -> bool {
-    tag == "div" || tag == "section" || tag == "main" || tag == "aside"
-        || tag == "header" || tag == "footer" || tag == "nav" || tag == "article"
-        || tag == "form" || tag == "ul" || tag == "ol" || tag == "table"
-        || tag == "tbody" || tag == "dialog" || tag == "fieldset" || tag == "p"
-        || tag == "span"
+    tag == "div" || tag == "section" || tag == "main" || tag == "aside" || tag == "header" || tag == "footer"
+        || tag == "nav" || tag == "article" || tag == "form" || tag == "ul" || tag == "ol" || tag == "table"
+        || tag == "tbody" || tag == "dialog" || tag == "fieldset" || tag == "p" || tag == "span"
 }
 
-fn vw_callee_full_path(ast: taut_syntax.Ast, callee_id: u32) -> str {
+fn vw_callee_full_path(ast: view taut_syntax.Ast, callee_id: u32) -> str {
     let cid = unwrap_paren(ast, callee_id)
-    if cid == taut_syntax.NO_ID || cid.to_u64() >= ast.exprs.len() {
-        return ""
-    }
+    if cid == taut_syntax.NO_ID || cid.to_u64() >= ast.exprs.len() { return "" }
     match ast.exprs[cid.to_u64()].kind {
         taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
         taut_syntax.ExprKind.PathExpr { path } => ast.path_str(path),
         taut_syntax.ExprKind.Field { target, field } => {
             let pfx = vw_callee_full_path(ast, target)
-            let fld = ast.idents[field.to_u64()].name
-            if pfx.len() > 0u64 { "${pfx}.${fld}" } else { fld.clone() }
-        }
+            let fld: view str = ast.idents[field.to_u64()].name
+            if !pfx.is_empty() { "${pfx}.${fld}" } else { fld.to_owned() }
+        },
         _ => "",
     }
 }
 
 fn vw_is_known_pure_builtin_path(full: view str, short: view str) -> bool {
-    if short == "text" || short == "fragment" || short == "empty" || short == "keyed" {
-        return true
-    }
-    let dot_opt: Option<u64> = try { Option.Some(full.find(".")?) } catch { std.NotFound { .. } => Option.None }
-    match dot_opt {
-        Option.Some(pos) => {
-            let pfx = full[0u64..pos]
-            vw_is_builtin_ns(pfx) || pfx == "Std" || pfx == "Resource" || pfx == "Pending" || pfx == "Router" || pfx == "Form" || pfx == "Gesture"
-        }
-        Option.None => false,
-    }
+    if short == "text" || short == "fragment" || short == "empty" || short == "keyed" { return true }
+    let pos = try { full.find(".")? } catch { _ => return false }
+    let pfx: view str = full[0..pos]
+    vw_is_builtin_ns(pfx) || pfx == "Std" || pfx == "Resource" || pfx == "Pending" || pfx == "Router" || pfx == "Form" || pfx == "Gesture"
 }
 
-fn vw_find_project_helper_view(asts: [taut_syntax.Ast], cur_mod_idx: u64, full: view str, short: view str) -> Option<(u64, u64)> {
-    let cur = asts[cur_mod_idx]
-    // Check same module first if unqualified
-    if full == short {
-        let di: u64 = 0u64
-        while di < cur.decls.len() {
-            match cur.decls[di] {
-                taut_syntax.TopDecl.View(vd) => {
-                    if cur.idents[vd.name.to_u64()].name == short { return Option.Some((cur_mod_idx, di)) }
-                }
-                _ => {}
-            }
-            di = di + 1u64
-        }
-        return Option.None
-    }
-    // Qualified: match module suffix + view name
-    let last_dot: u64 = 0u64
-    let fb: [u8] = full
-    let k: u64 = 0u64
-    while k < fb.len() {
-        if fb[k] == 46u8 { last_dot = k }
-        k = k + 1u64
-    }
-    if last_dot == 0u64 { return Option.None }
-    let mod_pfx = full[0u64..last_dot]
-    let mi: u64 = 0u64
-    while mi < asts.len() {
-        let mname = asts[mi].path_str(asts[mi].header.name)
-        let suffix_match = mname == mod_pfx || mname.ends_with(".${mod_pfx}")
-        if suffix_match {
-            let di: u64 = 0u64
-            while di < asts[mi].decls.len() {
-                match asts[mi].decls[di] {
-                    taut_syntax.TopDecl.View(vd) => {
-                        if asts[mi].idents[vd.name.to_u64()].name == short {
-                            return Option.Some((mi, di))
-                        }
-                    }
-                    _ => {}
-                }
-                di = di + 1u64
-            }
-        }
-        mi = mi + 1u64
-    }
-    Option.None
-}
-
-fn vw_find_project_helper_fn(asts: [taut_syntax.Ast], cur_mod_idx: u64, full: view str, short: view str) -> Option<(u64, u64)> {
-    let cur = asts[cur_mod_idx]
-    if full == short {
-        let di: u64 = 0u64
-        while di < cur.decls.len() {
-            match cur.decls[di] {
-                taut_syntax.TopDecl.Fn(fd) => {
-                    if cur.idents[fd.name.to_u64()].name == short { return Option.Some((cur_mod_idx, di)) }
-                }
-                _ => {}
-            }
-            di = di + 1u64
-        }
-        return Option.None
-    }
-    let last_dot: u64 = 0u64
-    let fb: [u8] = full
-    let k: u64 = 0u64
-    while k < fb.len() {
-        if fb[k] == 46u8 { last_dot = k }
-        k = k + 1u64
-    }
-    if last_dot == 0u64 { return Option.None }
-    let mod_pfx = full[0u64..last_dot]
-    let mi: u64 = 0u64
-    while mi < asts.len() {
-        let mname = asts[mi].path_str(asts[mi].header.name)
-        if mname == mod_pfx || mname.ends_with(".${mod_pfx}") {
-            let di: u64 = 0u64
-            while di < asts[mi].decls.len() {
-                match asts[mi].decls[di] {
-                    taut_syntax.TopDecl.Fn(fd) => {
-                        if asts[mi].idents[fd.name.to_u64()].name == short {
-                            return Option.Some((mi, di))
-                        }
-                    }
-                    _ => {}
-                }
-                di = di + 1u64
-            }
-        }
-        mi = mi + 1u64
-    }
-    Option.None
-}
-
-fn vw_expr_uses_var(ast: taut_syntax.Ast, expr_id: u32, var_name: view str, depth: u32) -> bool {
-    if var_name.len() == 0u64 || expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 24u32 {
-        return false
-    }
-    let e = ast.exprs[expr_id.to_u64()]
-    match e.kind {
+fn vw_expr_uses_var(ast: view taut_syntax.Ast, expr_id: u32, var_name: view str, depth: u32) -> bool {
+    if var_name.is_empty() || expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 24 { return false }
+    match ast.exprs[expr_id.to_u64()].kind {
         taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == var_name,
-        taut_syntax.ExprKind.Paren { inner } => vw_expr_uses_var(ast, inner, var_name, depth + 1u32),
-        taut_syntax.ExprKind.Field { target, .. } => vw_expr_uses_var(ast, target, var_name, depth + 1u32),
-        taut_syntax.ExprKind.TupleIndex { target, .. } => vw_expr_uses_var(ast, target, var_name, depth + 1u32),
-        taut_syntax.ExprKind.Unary { operand, .. } => vw_expr_uses_var(ast, operand, var_name, depth + 1u32),
-        taut_syntax.ExprKind.Binary { left, right, .. } => {
-            vw_expr_uses_var(ast, left, var_name, depth + 1u32) || vw_expr_uses_var(ast, right, var_name, depth + 1u32)
-        }
+        taut_syntax.ExprKind.Paren { inner: e } | taut_syntax.ExprKind.Field { target: e, .. }
+        | taut_syntax.ExprKind.TupleIndex { target: e, .. } | taut_syntax.ExprKind.Unary { operand: e, .. } =>
+            vw_expr_uses_var(ast, e, var_name, depth + 1),
+        taut_syntax.ExprKind.Binary { left, right, .. } =>
+            vw_expr_uses_var(ast, left, var_name, depth + 1) || vw_expr_uses_var(ast, right, var_name, depth + 1),
         taut_syntax.ExprKind.Call { args, .. } => {
-            let i: u32 = 0u32
-            while i < args.len {
-                if vw_expr_uses_var(ast, ast.call_args[(args.start + i).to_u64()].value, var_name, depth + 1u32) {
-                    return true
-                }
-                i = i + 1u32
+            for a in taut_typecheck.slice_of(ast.call_args, args) {
+                if vw_expr_uses_var(ast, a.value, var_name, depth + 1) { return true }
             }
             false
-        }
+        },
         _ => false,
     }
 }
 
-fn vw_collect_pat_field_aliases(
-    ast: taut_syntax.Ast,
-    pat_id: u32,
-    mut alias_vars: Vec<str>,
-    mut alias_fields: Vec<str>,
-) {
+fn vw_collect_field_pat_aliases(ast: view taut_syntax.Ast, fields: taut_syntax.SliceRange, mut av: Vec<str>, mut af: Vec<str>) {
+    for fp in taut_typecheck.slice_of(ast.field_pats, fields) {
+        let fname: view str = ast.idents[fp.name.to_u64()].name
+        if fp.pat != taut_syntax.NO_ID && fp.pat.to_u64() < ast.pats.len() {
+            if ast.pats[fp.pat.to_u64()].kind is taut_syntax.PatKind.Var { name } {
+                av.push(ast.idents[name.to_u64()].name.clone()); af.push(fname.to_owned())
+            }
+        } else if fp.shorthand { av.push(fname.to_owned()); af.push(fname.to_owned()) }
+    }
+}
+
+fn vw_collect_pat_field_aliases(ast: view taut_syntax.Ast, pat_id: u32, mut av: Vec<str>, mut af: Vec<str>) {
     if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() { return }
     match ast.pats[pat_id.to_u64()].kind {
         taut_syntax.PatKind.Ctor { is_record, is_tuple, args, fields, .. } => {
-            if is_record {
-                let fi: u32 = 0u32
-                while fi < fields.len {
-                    let fp = ast.field_pats[(fields.start + fi).to_u64()]
-                    let fname = ast.idents[fp.name.to_u64()].name
-                    if fp.pat != taut_syntax.NO_ID && fp.pat.to_u64() < ast.pats.len() {
-                        match ast.pats[fp.pat.to_u64()].kind {
-                            taut_syntax.PatKind.Var { name } => {
-                                alias_vars.push(ast.idents[name.to_u64()].name.clone())
-                                alias_fields.push(fname.clone())
-                            }
-                            _ => {}
-                        }
-                    } else if fp.shorthand {
-                        alias_vars.push(fname.clone())
-                        alias_fields.push(fname.clone())
+            if is_record { vw_collect_field_pat_aliases(ast, fields, mut av, mut af) }
+            else if is_tuple {
+                for pid in taut_typecheck.slice_of(ast.id_pool, args) {
+                    if pid != taut_syntax.NO_ID && pid.to_u64() < ast.pats.len() && ast.pats[pid.to_u64()].kind is taut_syntax.PatKind.Var { name } {
+                        av.push(ast.idents[name.to_u64()].name.clone()); af.push("$$payload")
                     }
-                    fi = fi + 1u32
-                }
-            } else if is_tuple {
-                let ai: u32 = 0u32
-                while ai < args.len {
-                    let pid = ast.id_pool[(args.start + ai).to_u64()]
-                    if pid != taut_syntax.NO_ID && pid.to_u64() < ast.pats.len() {
-                        match ast.pats[pid.to_u64()].kind {
-                            taut_syntax.PatKind.Var { name } => {
-                                alias_vars.push(ast.idents[name.to_u64()].name.clone())
-                                alias_fields.push("$$payload")
-                            }
-                            _ => {}
-                        }
-                    }
-                    ai = ai + 1u32
                 }
             }
-        }
-        taut_syntax.PatKind.Record { fields, .. } => {
-            let fi: u32 = 0u32
-            while fi < fields.len {
-                let fp = ast.field_pats[(fields.start + fi).to_u64()]
-                let fname = ast.idents[fp.name.to_u64()].name
-                if fp.pat != taut_syntax.NO_ID && fp.pat.to_u64() < ast.pats.len() {
-                    match ast.pats[fp.pat.to_u64()].kind {
-                        taut_syntax.PatKind.Var { name } => {
-                            alias_vars.push(ast.idents[name.to_u64()].name.clone())
-                            alias_fields.push(fname.clone())
-                        }
-                        _ => {}
-                    }
-                } else if fp.shorthand {
-                    alias_vars.push(fname.clone())
-                    alias_fields.push(fname.clone())
-                }
-                fi = fi + 1u32
-            }
-        }
-        _ => {}
+        },
+        taut_syntax.PatKind.Record { fields, .. } => vw_collect_field_pat_aliases(ast, fields, mut av, mut af),
+        _ => {},
     }
 }
 
-fn vw_lookup_alias_field(alias_vars: [str], alias_fields: [str], v: view str) -> Option<str> {
-    let i: u64 = alias_vars.len()
-    while i > 0u64 {
-        i = i - 1u64
-        if alias_vars[i] == v {
-            return Option.Some(alias_fields[i].clone())
-        }
-    }
-    Option.None
+fn vw_lookup_alias_field(av: [str], af: [str], v: view str) -> Option<str> {
+    let i = av.len()
+    while i > 0 { i = i - 1; if av[i] == v { return .Some(af[i].clone()) } }
+    .None
 }
 
-fn vw_record_region_read(
-    mut regions: Vec<ViewRegionRead>,
-    region_id: view str,
-    branch: view str,
-    field: view str,
-) {
-    if field.len() == 0u64 { return }
-    let eff_reg: view str = if region_id.len() > 0u64 { region_id } else if branch.len() > 0u64 && branch != "*" { branch } else { "root" }
-    let eff_br: view str = if branch.len() > 0u64 { branch } else { "*" }
-    let i: u64 = 0u64
-    while i < regions.len() {
+fn vw_record_region(mut regions: Vec<ViewRegionRead>, region_id: view str, branch: view str, val: view str, is_opaque: bool) {
+    if val.is_empty() { return }
+    let eff_reg: view str = if !region_id.is_empty() { region_id } else if !branch.is_empty() && branch != "*" { branch } else { "root" }
+    let eff_br: view str = if !branch.is_empty() { branch } else { "*" }
+    for i in 0..regions.len() {
         if regions[i].region_id == eff_reg && regions[i].state_branch == eff_br {
-            push_str_dedup(mut regions[i].read_fields, field)
+            if is_opaque { push_str_dedup(mut regions[i].opaque_helpers, val) } else { push_str_dedup(mut regions[i].read_fields, val) }
             return
         }
-        i = i + 1u64
     }
-    let rf: Vec<str> = Vec.new()
-    rf.push(field.to_owned())
     regions.push(ViewRegionRead {
-        region_id: eff_reg.to_owned(),
-        state_branch: eff_br.to_owned(),
-        read_fields: rf,
-        opaque_helpers: Vec.new(),
-        read_mask: 0u64,
-    })
-}
-
-fn vw_record_region_opaque(
-    mut regions: Vec<ViewRegionRead>,
-    region_id: view str,
-    branch: view str,
-    helper: view str,
-) {
-    if helper.len() == 0u64 { return }
-    let eff_reg: view str = if region_id.len() > 0u64 { region_id } else if branch.len() > 0u64 && branch != "*" { branch } else { "root" }
-    let eff_br: view str = if branch.len() > 0u64 { branch } else { "*" }
-    let i: u64 = 0u64
-    while i < regions.len() {
-        if regions[i].region_id == eff_reg && regions[i].state_branch == eff_br {
-            push_str_dedup(mut regions[i].opaque_helpers, helper)
-            return
-        }
-        i = i + 1u64
-    }
-    let oh: Vec<str> = Vec.new()
-    oh.push(helper.to_owned())
-    regions.push(ViewRegionRead {
-        region_id: eff_reg.to_owned(),
-        state_branch: eff_br.to_owned(),
-        read_fields: Vec.new(),
-        opaque_helpers: oh,
-        read_mask: 0u64,
+        region_id: eff_reg.to_owned(), state_branch: eff_br.to_owned(),
+        read_fields: if is_opaque { Vec.new() } else { [val.to_owned()] },
+        opaque_helpers: if is_opaque { [val.to_owned()] } else { Vec.new() },
+        read_mask: 0,
     })
 }
 
 fn vw_scan_expr_reads(
-    asts: [taut_syntax.Ast],
-    mod_idx: u64,
-    expr_id: u32,
-    state_param: view str,
-    alias_vars: [str],
-    alias_fields: [str],
-    region_id: view str,
-    branch: view str,
-    depth: u32,
-    mut regions: Vec<ViewRegionRead>,
-    mut all_reads: Vec<str>,
-    mut all_opaque: Vec<str>,
+    asts: [taut_syntax.Ast], mod_idx: u64, expr_id: u32, state_param: view str,
+    av: [str], af: [str], region_id: view str, branch: view str, depth: u32,
+    mut regions: Vec<ViewRegionRead>, mut all_reads: Vec<str>, mut all_opaque: Vec<str>,
 ) {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= asts[mod_idx].exprs.len() || depth > 32u32 {
-        return
-    }
     let ast = asts[mod_idx]
-    let e = ast.exprs[expr_id.to_u64()]
-    match e.kind {
-        taut_syntax.ExprKind.Paren { inner } => {
-            vw_scan_expr_reads(asts, mod_idx, inner, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-        }
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 32 { return }
+    match ast.exprs[expr_id.to_u64()].kind {
         taut_syntax.ExprKind.Field { target, field } => {
             let tid = unwrap_paren(ast, target)
-            let fname = ast.idents[field.to_u64()].name
-            if tid != taut_syntax.NO_ID && tid.to_u64() < ast.exprs.len() {
-                match ast.exprs[tid.to_u64()].kind {
-                    taut_syntax.ExprKind.Var { name } => {
-                        let vname = ast.idents[name.to_u64()].name
-                        if state_param.len() > 0u64 && vname == state_param {
-                            vw_record_region_read(mut regions, region_id, branch, fname)
-                            push_str_dedup(mut all_reads, fname)
-                            return
-                        }
-                        match vw_lookup_alias_field(alias_vars, alias_fields, vname) {
-                            Option.Some(af) => {
-                                vw_record_region_read(mut regions, region_id, branch, af)
-                                push_str_dedup(mut all_reads, af)
-                                vw_record_region_read(mut regions, region_id, branch, fname)
-                                push_str_dedup(mut all_reads, fname)
-                                return
-                            }
-                            Option.None => {}
-                        }
-                    }
-                    _ => {}
+            let fname: view str = ast.idents[field.to_u64()].name
+            if tid != taut_syntax.NO_ID && tid.to_u64() < ast.exprs.len() && ast.exprs[tid.to_u64()].kind is taut_syntax.ExprKind.Var { name } {
+                let vname: view str = ast.idents[name.to_u64()].name
+                if !state_param.is_empty() && vname == state_param {
+                    vw_record_region(mut regions, region_id, branch, fname, false); push_str_dedup(mut all_reads, fname); return
+                }
+                if vw_lookup_alias_field(av, af, vname) is .Some(alf) {
+                    vw_record_region(mut regions, region_id, branch, alf, false); push_str_dedup(mut all_reads, alf)
+                    vw_record_region(mut regions, region_id, branch, fname, false); push_str_dedup(mut all_reads, fname)
+                    return
                 }
             }
-            vw_scan_expr_reads(asts, mod_idx, target, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-        }
+            vw_scan_expr_reads(asts, mod_idx, target, state_param, av, af, region_id, branch, depth + 1, mut regions, mut all_reads, mut all_opaque)
+        },
         taut_syntax.ExprKind.Var { name } => {
-            let vname = ast.idents[name.to_u64()].name
-            match vw_lookup_alias_field(alias_vars, alias_fields, vname) {
-                Option.Some(af) => {
-                    vw_record_region_read(mut regions, region_id, branch, af)
-                    push_str_dedup(mut all_reads, af)
-                }
-                Option.None => {}
+            if vw_lookup_alias_field(av, af, ast.idents[name.to_u64()].name) is .Some(alf) {
+                vw_record_region(mut regions, region_id, branch, alf, false); push_str_dedup(mut all_reads, alf)
             }
-        }
-        taut_syntax.ExprKind.Unary { operand, .. } => {
-            vw_scan_expr_reads(asts, mod_idx, operand, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-        }
-        taut_syntax.ExprKind.Binary { left, right, .. } | taut_syntax.ExprKind.Pipe { left, right } => {
-            vw_scan_expr_reads(asts, mod_idx, left, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-            vw_scan_expr_reads(asts, mod_idx, right, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-        }
-        taut_syntax.ExprKind.Index { target, index } => {
-            vw_scan_expr_reads(asts, mod_idx, target, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-            vw_scan_expr_reads(asts, mod_idx, index, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-        }
-        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                vw_scan_expr_reads(asts, mod_idx, ast.id_pool[(elems.start + i).to_u64()], state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-                i = i + 1u32
-            }
-        }
+        },
         taut_syntax.ExprKind.Call { callee, args, .. } => {
-            let full = vw_callee_full_path(ast, callee)
-            let short = vw_callee_name(ast, callee)
-            let passes_whole_state: bool = false
-            let i: u32 = 0u32
-            while i < args.len {
-                let av = unwrap_paren(ast, ast.call_args[(args.start + i).to_u64()].value)
-                if av != taut_syntax.NO_ID && av.to_u64() < ast.exprs.len() {
-                    match ast.exprs[av.to_u64()].kind {
-                        taut_syntax.ExprKind.Var { name } => {
-                            if state_param.len() > 0u64 && ast.idents[name.to_u64()].name == state_param {
-                                passes_whole_state = true
-                            }
-                        }
-                        _ => {}
+            let (full, short) = (vw_callee_full_path(ast, callee), vw_callee_name(ast, callee))
+            let passes_whole = false
+            for a in taut_typecheck.slice_of(ast.call_args, args) {
+                let av_e = unwrap_paren(ast, a.value)
+                if av_e != taut_syntax.NO_ID && av_e.to_u64() < ast.exprs.len() && ast.exprs[av_e.to_u64()].kind is taut_syntax.ExprKind.Var { name } {
+                    if !state_param.is_empty() && ast.idents[name.to_u64()].name == state_param { passes_whole = true }
+                }
+                vw_scan_expr_reads(asts, mod_idx, av_e, state_param, av, af, region_id, branch, depth + 1, mut regions, mut all_reads, mut all_opaque)
+            }
+            if passes_whole && !short.is_empty() && !is_upper_ascii_start(short)
+                && !vw_is_known_pure_builtin_path(full, short) && !taut_core.is_html_or_svg_elem(short)
+            {
+                let inlined = false
+                if ix_resolve_fn(asts, mod_idx, full) is .Some((h_mi, h_di)) && asts[h_mi].decls[h_di] is taut_syntax.TopDecl.Fn(hfd) {
+                    if hfd.body != taut_syntax.NO_ID && depth < 12 {
+                        let hast = asts[h_mi]
+                        let hp = if hfd.params.len > 0 { hast.idents[hast.fn_params[hfd.params.start.to_u64()].name.to_u64()].name.clone() } else { "" }
+                        let ev: Vec<str> = Vec.new()
+                        vw_scan_expr_reads(asts, h_mi, hfd.body, hp, ev.view_of(), ev.view_of(), region_id, branch, depth + 1,
+                            mut regions, mut all_reads, mut all_opaque)
+                        inlined = true
                     }
                 }
-                vw_scan_expr_reads(asts, mod_idx, av, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-                i = i + 1u32
+                if !inlined { vw_record_region(mut regions, region_id, branch, full, true); push_str_dedup(mut all_opaque, full) }
             }
-            if passes_whole_state && short.len() > 0u64 && !vw_is_upper_start(short) && !vw_is_known_pure_builtin_path(full, short) && !vw_is_html_elem(short) {
-                match vw_find_project_helper_fn(asts, mod_idx, full, short) {
-                    Option.Some((h_mi, h_di)) => {
-                        match asts[h_mi].decls[h_di] {
-                            taut_syntax.TopDecl.Fn(hfd) => {
-                                if hfd.body != taut_syntax.NO_ID && depth < 12u32 {
-                                    let h_param: str = if hfd.params.len > 0u32 {
-                                        asts[h_mi].idents[asts[h_mi].fn_params[hfd.params.start.to_u64()].name.to_u64()].name.clone()
-                                    } else { "" }
-                                    let empty_v: Vec<str> = Vec.new()
-                                    vw_scan_expr_reads(asts, h_mi, hfd.body, h_param, empty_v.view_of(), empty_v.view_of(), region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-                                } else {
-                                    vw_record_region_opaque(mut regions, region_id, branch, full)
-                                    push_str_dedup(mut all_opaque, full)
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Option.None => {
-                        vw_record_region_opaque(mut regions, region_id, branch, full)
-                        push_str_dedup(mut all_opaque, full)
-                    }
-                }
-            }
-        }
+        },
         taut_syntax.ExprKind.Match { scrutinee, arms } => {
-            if vw_expr_uses_var(ast, scrutinee, state_param, 0u32) {
-                vw_record_region_read(mut regions, region_id, branch, "$$variant")
-                push_str_dedup(mut all_reads, "$$variant")
+            let uses_st = vw_expr_uses_var(ast, scrutinee, state_param, 0)
+            if uses_st { vw_record_region(mut regions, region_id, branch, "$$variant", false); push_str_dedup(mut all_reads, "$$variant") }
+            vw_scan_expr_reads(asts, mod_idx, scrutinee, state_param, av, af, region_id, branch, depth + 1, mut regions, mut all_reads, mut all_opaque)
+            for arm in taut_typecheck.slice_of(ast.match_arms, arms) {
+                let (nv, nf) = (av.to_vec(), af.to_vec())
+                if uses_st { vw_collect_pat_field_aliases(ast, arm.pat, mut nv, mut nf) }
+                vw_scan_expr_reads(asts, mod_idx, arm.body, state_param, nv.view_of(), nf.view_of(), region_id, branch, depth + 1,
+                    mut regions, mut all_reads, mut all_opaque)
             }
-            vw_scan_expr_reads(asts, mod_idx, scrutinee, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-            let ai: u32 = 0u32
-            while ai < arms.len {
-                let arm = ast.match_arms[(arms.start + ai).to_u64()]
-                let av: Vec<str> = Vec.new()
-                let af: Vec<str> = Vec.new()
-                let k: u64 = 0u64
-                while k < alias_vars.len() { av.push(alias_vars[k].clone()); af.push(alias_fields[k].clone()); k = k + 1u64 }
-                if vw_expr_uses_var(ast, scrutinee, state_param, 0u32) {
-                    vw_collect_pat_field_aliases(ast, arm.pat, mut av, mut af)
-                }
-                vw_scan_expr_reads(asts, mod_idx, arm.body, state_param, av.view_of(), af.view_of(), region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-                ai = ai + 1u32
+        },
+        taut_syntax.ExprKind.Paren { .. } | taut_syntax.ExprKind.Unary { .. } | taut_syntax.ExprKind.Binary { .. }
+        | taut_syntax.ExprKind.Pipe { .. } | taut_syntax.ExprKind.Index { .. } | taut_syntax.ExprKind.Tuple { .. }
+        | taut_syntax.ExprKind.Array { .. } | taut_syntax.ExprKind.If { .. } | taut_syntax.ExprKind.Block { .. } => {
+            for ch in taut_typecheck.child_exprs(ast, expr_id) {
+                vw_scan_expr_reads(asts, mod_idx, ch, state_param, av, af, region_id, branch, depth + 1, mut regions, mut all_reads, mut all_opaque)
             }
-        }
-        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            vw_scan_expr_reads(asts, mod_idx, cond, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-            vw_scan_expr_reads(asts, mod_idx, then_blk, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-            if else_expr != taut_syntax.NO_ID {
-                vw_scan_expr_reads(asts, mod_idx, else_expr, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-            }
-        }
-        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-            let si: u32 = 0u32
-            while si < stmts.len {
-                match ast.stmts[(stmts.start + si).to_u64()].kind {
-                    taut_syntax.StmtKind.Let { value, .. } => {
-                        vw_scan_expr_reads(asts, mod_idx, value, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-                    }
-                    taut_syntax.StmtKind.Expr { expr } => {
-                        vw_scan_expr_reads(asts, mod_idx, expr, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-                    }
-                }
-                si = si + 1u32
-            }
-            if tail != taut_syntax.NO_ID {
-                vw_scan_expr_reads(asts, mod_idx, tail, state_param, alias_vars, alias_fields, region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-            }
-        }
-        _ => {}
+        },
+        _ => {},
     }
 }
 
 fn vw_walk_detailed(
-    asts: [taut_syntax.Ast],
-    mod_idx: u64,
-    expr_id: u32,
-    state_param: view str,
-    alias_vars: [str],
-    alias_fields: [str],
-    branch: view str,
-    region_id: view str,
-    has_explicit_id: bool,
-    depth: u32,
-    mut controls: Vec<ViewControlDetail>,
-    mut regions: Vec<ViewRegionRead>,
-    mut styles: Vec<ViewStyleNode>,
-    mut all_reads: Vec<str>,
-    mut all_opaque: Vec<str>,
+    asts: [taut_syntax.Ast], mod_idx: u64, expr_id: u32, state_param: view str,
+    av: [str], af: [str], branch: view str, region_id: view str, has_explicit_id: bool, depth: u32,
+    mut controls: Vec<ViewControlDetail>, mut regions: Vec<ViewRegionRead>,
+    mut styles: Vec<ViewStyleNode>, mut all_reads: Vec<str>, mut all_opaque: Vec<str>,
 ) {
-    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= asts[mod_idx].exprs.len() || depth > 48u32 {
-        return
-    }
     let ast = asts[mod_idx]
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 48 { return }
     let e = ast.exprs[expr_id.to_u64()]
     match e.kind {
-        taut_syntax.ExprKind.Paren { inner } => {
-            vw_walk_detailed(asts, mod_idx, inner, state_param, alias_vars, alias_fields, branch, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
-        }
+        taut_syntax.ExprKind.Paren { inner } => vw_walk_detailed(asts, mod_idx, inner, state_param, av, af, branch,
+            region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque),
         taut_syntax.ExprKind.Block { stmts, tail, .. } => {
-            let av: Vec<str> = Vec.new()
-            let af: Vec<str> = Vec.new()
-            let k: u64 = 0u64
-            while k < alias_vars.len() { av.push(alias_vars[k].clone()); af.push(alias_fields[k].clone()); k = k + 1u64 }
-            let i: u32 = 0u32
-            while i < stmts.len {
-                match ast.stmts[(stmts.start + i).to_u64()].kind {
+            let (nv, nf) = (av.to_vec(), af.to_vec())
+            for st in taut_typecheck.slice_of(ast.stmts, stmts) {
+                match st.kind {
                     taut_syntax.StmtKind.Let { pat, value, .. } => {
-                        vw_scan_expr_reads(asts, mod_idx, value, state_param, av.view_of(), af.view_of(), region_id, branch, 0u32, mut regions, mut all_reads, mut all_opaque)
-                        // Track simple `let x = state.field` alias
+                        vw_scan_expr_reads(asts, mod_idx, value, state_param, nv.view_of(), nf.view_of(), region_id, branch, 0,
+                            mut regions, mut all_reads, mut all_opaque)
                         let vid = unwrap_paren(ast, value)
-                        if pat != taut_syntax.NO_ID && pat.to_u64() < ast.pats.len() && vid != taut_syntax.NO_ID && vid.to_u64() < ast.exprs.len() {
-                            match ast.pats[pat.to_u64()].kind {
-                                taut_syntax.PatKind.Var { name: pnm } => {
-                                    match ast.exprs[vid.to_u64()].kind {
-                                        taut_syntax.ExprKind.Field { target, field } => {
-                                            let tid = unwrap_paren(ast, target)
-                                            if tid != taut_syntax.NO_ID && tid.to_u64() < ast.exprs.len() {
-                                                match ast.exprs[tid.to_u64()].kind {
-                                                    taut_syntax.ExprKind.Var { name: tnm } => {
-                                                        if ast.idents[tnm.to_u64()].name == state_param {
-                                                            av.push(ast.idents[pnm.to_u64()].name.clone())
-                                                            af.push(ast.idents[field.to_u64()].name.clone())
-                                                        }
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                _ => {}
+                        if pat != taut_syntax.NO_ID && pat.to_u64() < ast.pats.len() && vid != taut_syntax.NO_ID && vid.to_u64() < ast.exprs.len()
+                            && ast.pats[pat.to_u64()].kind is taut_syntax.PatKind.Var { name: pnm }
+                            && ast.exprs[vid.to_u64()].kind is taut_syntax.ExprKind.Field { target, field }
+                        {
+                            let tid = unwrap_paren(ast, target)
+                            if tid != taut_syntax.NO_ID && tid.to_u64() < ast.exprs.len()
+                                && ast.exprs[tid.to_u64()].kind is taut_syntax.ExprKind.Var { name: tnm }
+                                && ast.idents[tnm.to_u64()].name == state_param
+                            {
+                                nv.push(ast.idents[pnm.to_u64()].name.clone()); nf.push(ast.idents[field.to_u64()].name.clone())
                             }
                         }
-                        vw_walk_detailed(asts, mod_idx, value, state_param, av.view_of(), af.view_of(), branch, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
-                    }
-                    taut_syntax.StmtKind.Expr { expr } => {
-                        vw_walk_detailed(asts, mod_idx, expr, state_param, av.view_of(), af.view_of(), branch, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
-                    }
+                        vw_walk_detailed(asts, mod_idx, value, state_param, nv.view_of(), nf.view_of(), branch,
+                            region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => vw_walk_detailed(asts, mod_idx, expr, state_param, nv.view_of(), nf.view_of(), branch,
+                        region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque),
                 }
-                i = i + 1u32
             }
             if tail != taut_syntax.NO_ID {
-                vw_walk_detailed(asts, mod_idx, tail, state_param, av.view_of(), af.view_of(), branch, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
+                vw_walk_detailed(asts, mod_idx, tail, state_param, nv.view_of(), nf.view_of(), branch,
+                    region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
             }
-        }
+        },
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            vw_scan_expr_reads(asts, mod_idx, cond, state_param, alias_vars, alias_fields, region_id, branch, 0u32, mut regions, mut all_reads, mut all_opaque)
-            let cond_s = expr_compact_str(ast, cond)
-            let tb = vw_join_branch(branch, "if ${cond_s}")
-            vw_walk_detailed(asts, mod_idx, then_blk, state_param, alias_vars, alias_fields, tb, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
+            vw_scan_expr_reads(asts, mod_idx, cond, state_param, av, af, region_id, branch, 0, mut regions, mut all_reads, mut all_opaque)
+            vw_walk_detailed(asts, mod_idx, then_blk, state_param, av, af, vw_join_branch(branch, "if ${expr_compact_str(ast, cond)}"),
+                region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
             if else_expr != taut_syntax.NO_ID {
-                let eb = vw_join_branch(branch, "else")
-                vw_walk_detailed(asts, mod_idx, else_expr, state_param, alias_vars, alias_fields, eb, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
+                vw_walk_detailed(asts, mod_idx, else_expr, state_param, av, af, vw_join_branch(branch, "else"),
+                    region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
             }
-        }
+        },
         taut_syntax.ExprKind.Match { scrutinee, arms } => {
-            let matches_state = vw_expr_uses_var(ast, scrutinee, state_param, 0u32)
-            vw_scan_expr_reads(asts, mod_idx, scrutinee, state_param, alias_vars, alias_fields, region_id, branch, 0u32, mut regions, mut all_reads, mut all_opaque)
-            let i: u32 = 0u32
-            while i < arms.len {
-                let arm = ast.match_arms[(arms.start + i).to_u64()]
-                let p_lbl = vw_extract_pat_label(ast, arm.pat)
-                let ab = vw_join_branch(branch, p_lbl)
-                let av: Vec<str> = Vec.new()
-                let af: Vec<str> = Vec.new()
-                let k: u64 = 0u64
-                while k < alias_vars.len() { av.push(alias_vars[k].clone()); af.push(alias_fields[k].clone()); k = k + 1u64 }
-                if matches_state {
-                    vw_collect_pat_field_aliases(ast, arm.pat, mut av, mut af)
-                    push_str_dedup(mut all_reads, "$$variant")
-                }
-                let before_reg_len = regions.len()
-                vw_walk_detailed(asts, mod_idx, arm.body, state_param, av.view_of(), af.view_of(), ab, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
-                if matches_state && regions.len() == before_reg_len {
-                    vw_record_region_read(mut regions, region_id, ab, "$$variant")
-                }
-                i = i + 1u32
+            let matches_state = vw_expr_uses_var(ast, scrutinee, state_param, 0)
+            vw_scan_expr_reads(asts, mod_idx, scrutinee, state_param, av, af, region_id, branch, 0, mut regions, mut all_reads, mut all_opaque)
+            for arm in taut_typecheck.slice_of(ast.match_arms, arms) {
+                let ab = vw_join_branch(branch, vw_extract_pat_label(ast, arm.pat))
+                let (nv, nf) = (av.to_vec(), af.to_vec())
+                if matches_state { vw_collect_pat_field_aliases(ast, arm.pat, mut nv, mut nf); push_str_dedup(mut all_reads, "$$variant") }
+                let before = regions.len()
+                vw_walk_detailed(asts, mod_idx, arm.body, state_param, nv.view_of(), nf.view_of(), ab,
+                    region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
+                if matches_state && regions.len() == before { vw_record_region(mut regions, region_id, ab, "$$variant", false) }
             }
-        }
+        },
         taut_syntax.ExprKind.For { iter, key, body, .. } => {
-            vw_scan_expr_reads(asts, mod_idx, iter, state_param, alias_vars, alias_fields, region_id, branch, 0u32, mut regions, mut all_reads, mut all_opaque)
+            vw_scan_expr_reads(asts, mod_idx, iter, state_param, av, af, region_id, branch, 0, mut regions, mut all_reads, mut all_opaque)
             if key != taut_syntax.NO_ID {
-                vw_scan_expr_reads(asts, mod_idx, key, state_param, alias_vars, alias_fields, region_id, branch, 0u32, mut regions, mut all_reads, mut all_opaque)
+                vw_scan_expr_reads(asts, mod_idx, key, state_param, av, af, region_id, branch, 0, mut regions, mut all_reads, mut all_opaque)
             }
-            vw_walk_detailed(asts, mod_idx, body, state_param, alias_vars, alias_fields, branch, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
-        }
+            vw_walk_detailed(asts, mod_idx, body, state_param, av, af, branch,
+                region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
+        },
         taut_syntax.ExprKind.Array { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                vw_walk_detailed(asts, mod_idx, ast.id_pool[(elems.start + i).to_u64()], state_param, alias_vars, alias_fields, branch, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
-                i = i + 1u32
+            for eid in taut_typecheck.slice_of(ast.id_pool, elems) {
+                vw_walk_detailed(asts, mod_idx, eid, state_param, av, af, branch,
+                    region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
             }
-        }
+        },
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            let full = vw_callee_full_path(ast, callee)
-            let cname = vw_callee_name(ast, callee)
-            let is_text_comb = cname == "text" && args.len == 1u32 && ast.call_args[args.start.to_u64()].kind == 0u8 && trailing_block == taut_syntax.NO_ID
-            if is_text_comb {
-                vw_scan_expr_reads(asts, mod_idx, ast.call_args[args.start.to_u64()].value, state_param, alias_vars, alias_fields, region_id, branch, 0u32, mut regions, mut all_reads, mut all_opaque)
+            let (full, cname) = (vw_callee_full_path(ast, callee), vw_callee_name(ast, callee))
+            if cname == "text" && args.len == 1 && ast.call_args[args.start.to_u64()].kind == 0 && trailing_block == taut_syntax.NO_ID {
+                vw_scan_expr_reads(asts, mod_idx, ast.call_args[args.start.to_u64()].value, state_param, av, af, region_id, branch, 0,
+                    mut regions, mut all_reads, mut all_opaque)
                 return
             }
-            let fe_tag_opt = vw_lookup_foreign_elem_tag(ast, cname)
+            let fe_tag = vw_lookup_foreign_elem_tag(ast, cname)
             let is_fsurf = vw_is_foreign_surface(ast, cname)
-            let is_fc = (fe_tag_opt is Option.None) && !is_fsurf && (vw_is_foreign_comp(ast, cname) || vw_is_qualified_foreign_comp(ast, callee, args))
-            let is_html = (fe_tag_opt is Option.None) && !is_fsurf && vw_is_html_elem(cname)
-            let eff_branch: str = if branch.len() == 0u64 { "*" } else { branch.to_owned() }
+            let is_fc = (fe_tag is .None) && !is_fsurf && (vw_is_foreign_comp(ast, cname) || vw_is_qualified_foreign_comp(ast, callee))
+            let eff_branch = if branch.is_empty() { "*" } else { branch.to_owned() }
 
-            if !(fe_tag_opt is Option.None) || is_fsurf || is_fc {
-                let fkind: str = if !(fe_tag_opt is Option.None) { "foreign_element" } else if is_fsurf { "foreign_surface" } else { "foreign_component" }
-                let ev_name: str = ""
-                let trig_s: str = ""
-                let msg_c: str = ""
-                let i: u32 = 0u32
-                while i < args.len {
-                    let ca = ast.call_args[(args.start + i).to_u64()]
-                    vw_scan_expr_reads(asts, mod_idx, ca.value, state_param, alias_vars, alias_fields, region_id, branch, 0u32, mut regions, mut all_reads, mut all_opaque)
-                    if vw_expr_uses_var(ast, ca.value, state_param, 0u32) {
-                        vw_record_region_opaque(mut regions, region_id, branch, "${fkind}:${cname}")
+            if !(fe_tag is .None) || is_fsurf || is_fc {
+                let fkind = if !(fe_tag is .None) { "foreign_element" } else if is_fsurf { "foreign_surface" } else { "foreign_component" }
+                let (ev_name, trig_s, msg_c): (str, str, str) = ("", "", "")
+                for ca in taut_typecheck.slice_of(ast.call_args, args) {
+                    vw_scan_expr_reads(asts, mod_idx, ca.value, state_param, av, af, region_id, branch, 0, mut regions, mut all_reads, mut all_opaque)
+                    if vw_expr_uses_var(ast, ca.value, state_param, 0) {
+                        vw_record_region(mut regions, region_id, branch, "${fkind}:${cname}", true)
                         push_str_dedup(mut all_opaque, "${fkind}:${cname}")
                     }
-                    if ca.kind == 1u8 {
-                        let lbl = ast.idents[ca.label.to_u64()].name
+                    if ca.kind == 1 {
+                        let lbl: view str = ast.idents[ca.label.to_u64()].name
                         if vw_is_event_label(lbl) || lbl == "on_msg" {
-                            if ev_name.len() == 0u64 { ev_name = lbl.clone() }
-                            if trig_s.len() == 0u64 { trig_s = expr_compact_str(ast, ca.value) }
-                            if msg_c.len() == 0u64 { msg_c = extract_msg_ctor_name(ast, ca.value) }
+                            if ev_name.is_empty() { ev_name = lbl.to_owned() }
+                            if trig_s.is_empty() { trig_s = expr_compact_str(ast, ca.value) }
+                            if msg_c.is_empty() { msg_c = extract_msg_ctor_name(ast, ca.value) }
                         }
                     }
-                    i = i + 1u32
                 }
                 controls.push(ViewControlDetail {
-                    state_branch: eff_branch,
-                    element: "${fkind}:${cname}",
-                    event: if ev_name.len() > 0u64 { ev_name } else { "foreign" },
-                    kind_or_role: "Assumed",
-                    label: "",
-                    trigger_expr: trig_s,
-                    msg_ctor: msg_c,
-                    disabled_expr: "",
-                    class_attr: "",
-                    region_id: if region_id.len() > 0u64 { region_id.to_owned() } else { cname.clone() },
-                    is_foreign: true,
-                    foreign_kind: fkind,
-                    line: e.span.line,
+                    state_branch: eff_branch, element: "${fkind}:${cname}", event: if !ev_name.is_empty() { ev_name } else { "foreign" },
+                    kind_or_role: "Assumed", label: "", trigger_expr: trig_s, msg_ctor: msg_c, disabled_expr: "", class_attr: "",
+                    region_id: if !region_id.is_empty() { region_id.to_owned() } else { cname.clone() },
+                    is_foreign: true, foreign_kind: fkind, line: e.span.line,
                 })
-            } else if is_html {
-                let id_s: str = ""
-                let cls_s: str = ""
-                let kind_s: str = ""
-                let href_s: str = ""
-                let disabled_s: str = ""
-                let cmdfor_s: str = ""
-                let poptgt_s: str = ""
-                let ev_names: Vec<str> = Vec.new()
-                let ev_exprs: Vec<str> = Vec.new()
-                let ev_ctors: Vec<str> = Vec.new()
-                let i: u32 = 0u32
-                while i < args.len {
-                    let ca = ast.call_args[(args.start + i).to_u64()]
-                    if ca.kind == 1u8 {
-                        let lbl = ast.idents[ca.label.to_u64()].name
-                        let val_s = expr_compact_str(ast, ca.value)
-                        if lbl == "id" {
-                            let lit = extract_str_lit_val(ast, ca.value)
-                            id_s = if lit.len() > 0u64 { lit } else { val_s }
-                        } else if lbl == "class" {
-                            let lit = extract_str_lit_val(ast, ca.value)
-                            cls_s = if lit.len() > 0u64 { lit } else { val_s }
-                        } else if lbl == "kind" {
-                            kind_s = val_s
-                        } else if lbl == "href" || lbl == "action" {
-                            if href_s.len() == 0u64 { href_s = val_s }
-                        } else if lbl == "disabled" {
-                            disabled_s = val_s
-                        } else if lbl == "commandfor" || lbl == "command_for" {
-                            cmdfor_s = val_s
-                        } else if lbl == "popovertarget" || lbl == "popover_target" {
-                            poptgt_s = val_s
-                        } else if taut_core.is_html_event_attr(lbl) {
-                            ev_names.push(lbl.clone())
-                            ev_exprs.push(val_s)
-                            ev_ctors.push(extract_msg_ctor_name(ast, ca.value))
-                        }
+            } else if taut_core.is_html_or_svg_elem(cname) {
+                let (id_s, cls_s, kind_s, href_s, disabled_s, cmdfor_s, poptgt_s): (str, str, str, str, str, str, str) = ("", "", "", "", "", "", "")
+                let (ev_names, ev_exprs, ev_ctors): (Vec<str>, Vec<str>, Vec<str>) = (Vec.new(), Vec.new(), Vec.new())
+                for ca in taut_typecheck.slice_of(ast.call_args, args) {
+                    if ca.kind != 1 { continue }
+                    let lbl: view str = ast.idents[ca.label.to_u64()].name
+                    let val_s = expr_compact_str(ast, ca.value)
+                    if lbl == "id" { let lit = extract_str_lit_val(ast, ca.value); id_s = if !lit.is_empty() { lit } else { val_s } }
+                    else if lbl == "class" { let lit = extract_str_lit_val(ast, ca.value); cls_s = if !lit.is_empty() { lit } else { val_s } }
+                    else if lbl == "kind" { kind_s = val_s }
+                    else if lbl == "href" || lbl == "action" { if href_s.is_empty() { href_s = val_s } }
+                    else if lbl == "disabled" { disabled_s = val_s }
+                    else if lbl == "commandfor" || lbl == "command_for" { cmdfor_s = val_s }
+                    else if lbl == "popovertarget" || lbl == "popover_target" { poptgt_s = val_s }
+                    else if taut_core.is_html_event_attr(lbl) {
+                        ev_names.push(lbl.to_owned()); ev_exprs.push(val_s); ev_ctors.push(extract_msg_ctor_name(ast, ca.value))
                     }
-                    i = i + 1u32
                 }
-                let next_reg: str = region_id.to_owned()
-                let next_has_id: bool = has_explicit_id
-                if id_s.len() > 0u64 {
-                    next_reg = id_s.clone()
-                    next_has_id = true
-                } else if !has_explicit_id && vw_is_region_container(cname) && cls_s.len() > 0u64 {
+                let (next_reg, next_has_id) = (region_id.to_owned(), has_explicit_id)
+                let reg_from_elem = false
+                if !id_s.is_empty() { next_reg = id_s.clone(); next_has_id = true; reg_from_elem = true }
+                else if !has_explicit_id && vw_is_region_container(cname) && !cls_s.is_empty() {
                     let tok = vw_first_class_token(cls_s)
-                    if tok.len() > 0u64 { next_reg = tok }
+                    if !tok.is_empty() { next_reg = tok; reg_from_elem = true }
                 }
-                if next_reg.len() > 0u64 && branch.len() > 0u64 && branch != "*" && (id_s.len() > 0u64 || (!has_explicit_id && vw_is_region_container(cname) && cls_s.len() > 0u64)) {
-                    vw_record_region_read(mut regions, next_reg, branch, "$$variant")
+                if !next_reg.is_empty() && !branch.is_empty() && branch != "*" && reg_from_elem {
+                    vw_record_region(mut regions, next_reg, branch, "$$variant", false)
                 }
-                // Scan attribute expressions for state field reads in this region
-                let ai: u32 = 0u32
-                while ai < args.len {
-                    vw_scan_expr_reads(asts, mod_idx, ast.call_args[(args.start + ai).to_u64()].value, state_param, alias_vars, alias_fields, next_reg, branch, 0u32, mut regions, mut all_reads, mut all_opaque)
-                    ai = ai + 1u32
+                for ca in taut_typecheck.slice_of(ast.call_args, args) {
+                    vw_scan_expr_reads(asts, mod_idx, ca.value, state_param, av, af, next_reg, branch, 0, mut regions, mut all_reads, mut all_opaque)
                 }
                 let txt_buf = std.bytes.Bytes.new()
-                if trailing_block != taut_syntax.NO_ID {
-                    vw_extract_text_rec(ast, trailing_block, 0u32, mut txt_buf)
-                }
-                let label = try { std.bytes.Bytes.into_str(move txt_buf)? } catch { std.Malformed { .. } => "" }
-                if id_s.len() > 0u64 || cls_s.len() > 0u64 || label.len() > 0u64 {
+                if trailing_block != taut_syntax.NO_ID { vw_extract_text_rec(ast, trailing_block, 0, mut txt_buf) }
+                let label = txt_buf.into_str_lossy()
+                if !id_s.is_empty() || !cls_s.is_empty() || !label.is_empty() {
                     styles.push(ViewStyleNode {
-                        state_branch: eff_branch.clone(),
-                        element: cname.clone(),
-                        id_attr: id_s.clone(),
-                        class_attr: cls_s.clone(),
-                        text_content: label.clone(),
+                        state_branch: eff_branch.clone(), element: cname.clone(),
+                        id_attr: id_s.clone(), class_attr: cls_s.clone(), text_content: label.clone(),
                     })
                 }
-                let is_interactive = taut_core.html_elem_is_witness_interactive(cname) || ev_names.len() > 0u64 || cmdfor_s.len() > 0u64 || poptgt_s.len() > 0u64
-                if is_interactive {
-                    let role: str = if cname == "button" {
-                        if kind_s.len() > 0u64 { kind_s } else { "button" }
-                    } else if cname == "a" {
-                        "link"
-                    } else {
-                        cname.clone()
-                    }
-                    if ev_names.len() > 0u64 {
-                        let ei: u64 = 0u64
-                        while ei < ev_names.len() {
+                if taut_core.html_elem_is_witness_interactive(cname) || !ev_names.is_empty() || !cmdfor_s.is_empty() || !poptgt_s.is_empty() {
+                    let role = if cname == "button" { if !kind_s.is_empty() { kind_s } else { "button" } }
+                        else if cname == "a" { "link" } else { cname.clone() }
+                    if !ev_names.is_empty() {
+                        for ei in 0..ev_names.len() {
                             controls.push(ViewControlDetail {
-                                state_branch: eff_branch.clone(),
-                                element: cname.clone(),
-                                event: ev_names[ei].clone(),
-                                kind_or_role: role.clone(),
-                                label: label.clone(),
-                                trigger_expr: ev_exprs[ei].clone(),
-                                msg_ctor: ev_ctors[ei].clone(),
-                                disabled_expr: disabled_s.clone(),
-                                class_attr: cls_s.clone(),
-                                region_id: if next_reg.len() > 0u64 { next_reg.clone() } else { eff_branch.clone() },
-                                is_foreign: false,
-                                foreign_kind: "",
-                                line: e.span.line,
+                                state_branch: eff_branch.clone(), element: cname.clone(), event: ev_names[ei].clone(),
+                                kind_or_role: role.clone(), label: label.clone(), trigger_expr: ev_exprs[ei].clone(),
+                                msg_ctor: ev_ctors[ei].clone(), disabled_expr: disabled_s.clone(), class_attr: cls_s.clone(),
+                                region_id: if !next_reg.is_empty() { next_reg.clone() } else { eff_branch.clone() },
+                                is_foreign: false, foreign_kind: "", line: e.span.line,
                             })
-                            ei = ei + 1u64
                         }
                     } else {
-                        let ev_fallback: str = if cmdfor_s.len() > 0u64 {
-                            "commandfor"
-                        } else if poptgt_s.len() > 0u64 {
-                            "popovertarget"
-                        } else if href_s.len() > 0u64 {
-                            "href"
-                        } else if disabled_s.len() > 0u64 {
-                            "disabled"
-                        } else {
-                            ""
-                        }
-                        let trig_fb: str = if cmdfor_s.len() > 0u64 { cmdfor_s } else if poptgt_s.len() > 0u64 { poptgt_s } else { href_s }
+                        let ev_fb = if !cmdfor_s.is_empty() { "commandfor" } else if !poptgt_s.is_empty() { "popovertarget" }
+                            else if !href_s.is_empty() { "href" } else if !disabled_s.is_empty() { "disabled" } else { "" }
+                        let trig_fb = if !cmdfor_s.is_empty() { cmdfor_s } else if !poptgt_s.is_empty() { poptgt_s } else { href_s }
                         controls.push(ViewControlDetail {
-                            state_branch: eff_branch,
-                            element: cname.clone(),
-                            event: ev_fallback,
-                            kind_or_role: role,
-                            label,
-                            trigger_expr: trig_fb,
-                            msg_ctor: "",
-                            disabled_expr: disabled_s,
-                            class_attr: cls_s,
-                            region_id: if next_reg.len() > 0u64 { next_reg.clone() } else { cname.clone() },
-                            is_foreign: false,
-                            foreign_kind: "",
-                            line: e.span.line,
+                            state_branch: eff_branch, element: cname.clone(), event: ev_fb, kind_or_role: role, label,
+                            trigger_expr: trig_fb, msg_ctor: "", disabled_expr: disabled_s, class_attr: cls_s,
+                            region_id: if !next_reg.is_empty() { next_reg.clone() } else { cname.clone() },
+                            is_foreign: false, foreign_kind: "", line: e.span.line,
                         })
                     }
                 }
                 if trailing_block != taut_syntax.NO_ID {
-                    vw_walk_detailed(asts, mod_idx, trailing_block, state_param, alias_vars, alias_fields, branch, next_reg, next_has_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
+                    vw_walk_detailed(asts, mod_idx, trailing_block, state_param, av, af, branch,
+                        next_reg, next_has_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
                 }
                 return
             } else {
-                // Helper view or function call inside a view body
-                let passes_state: bool = false
-                let i: u32 = 0u32
-                while i < args.len {
-                    let av = ast.call_args[(args.start + i).to_u64()].value
-                    if vw_expr_uses_var(ast, av, state_param, 0u32) { passes_state = true }
-                    vw_walk_detailed(asts, mod_idx, av, state_param, alias_vars, alias_fields, branch, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
-                    i = i + 1u32
+                let passes_state = false
+                for ca in taut_typecheck.slice_of(ast.call_args, args) {
+                    if vw_expr_uses_var(ast, ca.value, state_param, 0) { passes_state = true }
+                    vw_walk_detailed(asts, mod_idx, ca.value, state_param, av, af, branch,
+                        region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
                 }
-                if cname.len() > 0u64 && !vw_is_upper_start(cname) && !vw_is_known_pure_builtin_path(full, cname) {
-                    match vw_find_project_helper_view(asts, mod_idx, full, cname) {
-                        Option.Some((v_mi, v_di)) => {
-                            if depth < 12u32 {
-                                match asts[v_mi].decls[v_di] {
-                                    taut_syntax.TopDecl.View(hvd) => {
-                                        let h_sp: str = if hvd.params.len > 0u32 {
-                                            asts[v_mi].idents[asts[v_mi].fn_params[hvd.params.start.to_u64()].name.to_u64()].name.clone()
-                                        } else { "" }
-                                        let h_reg: str = if has_explicit_id { region_id.to_owned() } else { cname.clone() }
-                                        let empty_v: Vec<str> = Vec.new()
-                                        vw_walk_detailed(asts, v_mi, hvd.body, h_sp, empty_v.view_of(), empty_v.view_of(), branch, h_reg, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
-                                    }
-                                    _ => {}
+                if !cname.is_empty() && !is_upper_ascii_start(cname) && !vw_is_known_pure_builtin_path(full, cname) {
+                    match ix_resolve_view(asts, mod_idx, full) {
+                        .Some((v_mi, v_di)) => if depth < 12 && asts[v_mi].decls[v_di] is taut_syntax.TopDecl.View(hvd) {
+                            let vast = asts[v_mi]
+                            let h_sp = if hvd.params.len > 0 { vast.idents[vast.fn_params[hvd.params.start.to_u64()].name.to_u64()].name.clone() } else { "" }
+                            let h_reg = if has_explicit_id { region_id.to_owned() } else { cname.clone() }
+                            let ev: Vec<str> = Vec.new()
+                            vw_walk_detailed(asts, v_mi, hvd.body, h_sp, ev.view_of(), ev.view_of(), branch,
+                                h_reg, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
+                        },
+                        .None => if passes_state {
+                            let inlined = false
+                            if ix_resolve_fn(asts, mod_idx, full) is .Some((f_mi, f_di)) && asts[f_mi].decls[f_di] is taut_syntax.TopDecl.Fn(hfd) {
+                                if hfd.body != taut_syntax.NO_ID && depth < 12 {
+                                    let fast = asts[f_mi]
+                                    let h_sp = if hfd.params.len > 0 { fast.idents[fast.fn_params[hfd.params.start.to_u64()].name.to_u64()].name.clone() } else { "" }
+                                    let ev: Vec<str> = Vec.new()
+                                    vw_scan_expr_reads(asts, f_mi, hfd.body, h_sp, ev.view_of(), ev.view_of(), region_id, branch, depth + 1,
+                                        mut regions, mut all_reads, mut all_opaque)
+                                    inlined = true
                                 }
                             }
-                        }
-                        Option.None => {
-                            if passes_state {
-                                match vw_find_project_helper_fn(asts, mod_idx, full, cname) {
-                                    Option.Some((f_mi, f_di)) => {
-                                        match asts[f_mi].decls[f_di] {
-                                            taut_syntax.TopDecl.Fn(hfd) => {
-                                                if hfd.body != taut_syntax.NO_ID && depth < 12u32 {
-                                                    let h_sp: str = if hfd.params.len > 0u32 {
-                                                        asts[f_mi].idents[asts[f_mi].fn_params[hfd.params.start.to_u64()].name.to_u64()].name.clone()
-                                                    } else { "" }
-                                                    let empty_v: Vec<str> = Vec.new()
-                                                    vw_scan_expr_reads(asts, f_mi, hfd.body, h_sp, empty_v.view_of(), empty_v.view_of(), region_id, branch, depth + 1u32, mut regions, mut all_reads, mut all_opaque)
-                                                } else {
-                                                    vw_record_region_opaque(mut regions, region_id, branch, full)
-                                                    push_str_dedup(mut all_opaque, full)
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                    Option.None => {
-                                        vw_record_region_opaque(mut regions, region_id, branch, full)
-                                        push_str_dedup(mut all_opaque, full)
-                                    }
-                                }
-                            }
-                        }
+                            if !inlined { vw_record_region(mut regions, region_id, branch, full, true); push_str_dedup(mut all_opaque, full) }
+                        },
                     }
                 }
             }
             if trailing_block != taut_syntax.NO_ID {
-                vw_walk_detailed(asts, mod_idx, trailing_block, state_param, alias_vars, alias_fields, branch, region_id, has_explicit_id, depth + 1u32, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
+                vw_walk_detailed(asts, mod_idx, trailing_block, state_param, av, af, branch,
+                    region_id, has_explicit_id, depth + 1, mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
             }
-        }
-        _ => {}
+        },
+        _ => {},
     }
 }
 
 pub fn analyze_view_decl(asts: [taut_syntax.Ast], mod_idx: u64, vd: taut_syntax.ViewDecl) -> ViewAnalysis {
     let ast = asts[mod_idx]
-    let mname = ast.path_str(ast.header.name)
-    let vname = ast.idents[vd.name.to_u64()].name.clone()
-    let sp: str = ""
-    let st: str = ""
-    if vd.params.len > 0u32 {
+    let (sp, st): (str, str) = if vd.params.len > 0 {
         let p0 = ast.fn_params[vd.params.start.to_u64()]
-        sp = ast.idents[p0.name.to_u64()].name.clone()
-        if p0.ty != taut_syntax.NO_ID {
-            st = type_compact_str(ast, p0.ty)
-        }
+        (ast.idents[p0.name.to_u64()].name.clone(), type_text(ast, p0.ty))
+    } else { ("", "") }
+    let mt = ""
+    if vd.ret_type != taut_syntax.NO_ID && vd.ret_type.to_u64() < ast.types.len()
+        && ast.types[vd.ret_type.to_u64()].kind is taut_syntax.TypeKind.Named { args, .. } && args.len > 0
+    {
+        let a0 = ast.type_args[args.start.to_u64()]
+        if !a0.is_int && a0.ty != taut_syntax.NO_ID { mt = type_compact_str(ast, a0.ty) }
     }
-    let mt: str = ""
-    if vd.ret_type != taut_syntax.NO_ID && vd.ret_type.to_u64() < ast.types.len() {
-        match ast.types[vd.ret_type.to_u64()].kind {
-            taut_syntax.TypeKind.Named { args, .. } => {
-                if args.len > 0u32 {
-                    let a0 = ast.type_args[args.start.to_u64()]
-                    if !a0.is_int && a0.ty != taut_syntax.NO_ID {
-                        mt = type_compact_str(ast, a0.ty)
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let controls: Vec<ViewControlDetail> = Vec.new()
-    let regions: Vec<ViewRegionRead> = Vec.new()
-    let styles: Vec<ViewStyleNode> = Vec.new()
-    let all_reads: Vec<str> = Vec.new()
-    let all_opaque: Vec<str> = Vec.new()
-    let empty_v: Vec<str> = Vec.new()
+    let (controls, regions, styles): (Vec<ViewControlDetail>, Vec<ViewRegionRead>, Vec<ViewStyleNode>) = (Vec.new(), Vec.new(), Vec.new())
+    let (all_reads, all_opaque, ev): (Vec<str>, Vec<str>, Vec<str>) = (Vec.new(), Vec.new(), Vec.new())
     if vd.body != taut_syntax.NO_ID {
-        vw_walk_detailed(
-            asts,
-            mod_idx,
-            vd.body,
-            sp,
-            empty_v.view_of(),
-            empty_v.view_of(),
-            "*",
-            "",
-            false,
-            0u32,
-            mut controls,
-            mut regions,
-            mut styles,
-            mut all_reads,
-            mut all_opaque,
-        )
+        vw_walk_detailed(asts, mod_idx, vd.body, sp, ev.view_of(), ev.view_of(), "*", "", false, 0,
+            mut controls, mut regions, mut styles, mut all_reads, mut all_opaque)
     }
     ViewAnalysis {
-        module_name: mname,
-        view_name: vname,
-        state_param: sp,
-        state_type: st,
-        msg_type: mt,
-        controls,
-        regions,
-        style_nodes: styles,
-        state_fields_read: all_reads,
-        opaque_helpers: all_opaque,
+        module_name: ast.path_str(ast.header.name), view_name: ast.idents[vd.name.to_u64()].name.clone(),
+        state_param: sp, state_type: st, msg_type: mt, controls, regions, style_nodes: styles,
+        state_fields_read: all_reads, opaque_helpers: all_opaque,
     }
 }

@@ -45,10 +45,9 @@ export interface CsrfCheckOptions {
   readonly cookieAuth?: boolean;
 }
 
-export interface CsrfCheckResult {
-  readonly ok: boolean;
-  readonly reason: string;
-}
+export type CsrfCheckResult =
+  | { readonly ok: true; readonly reason: "SafeMethod" | "NotCookieAuth" | "OriginMatched" | "SecFetchSameOrigin" }
+  | { readonly ok: false; readonly reason: "NoAllowedOriginConfigured" | "OriginNull" | "OriginMismatch" | "MissingOrigin" };
 
 export type AuthVerifyResult<P = unknown> =
   | P
@@ -186,12 +185,6 @@ export interface SseResponseOptions {
   readonly extraHeaders?: Readonly<Record<string, string>> | null;
 }
 
-export interface BoundedBodyResult {
-  readonly ok: boolean;
-  readonly status: number;
-  readonly bytes: Uint8Array | null;
-}
-
 export interface MultipartLimits {
   readonly maxFileBytes?: number;
   readonly maxFiles?: number;
@@ -211,37 +204,7 @@ export interface MultipartPart {
   text(): Promise<string>;
 }
 
-export interface CompiledRouteSegment {
-  readonly dynamic: boolean;
-  readonly name?: string;
-  readonly value?: string;
-}
-
-export interface CompiledRoute {
-  readonly route: HttpRouteDescriptor;
-  readonly method: string;
-  readonly path: string;
-  readonly segs: readonly CompiledRouteSegment[];
-  readonly staticWeight: number;
-}
-
-export interface RouteMatchEntry {
-  readonly compiled: CompiledRoute;
-  readonly params: Record<string, string>;
-}
-
-export interface RouteMatchResult {
-  readonly matches: readonly RouteMatchEntry[];
-  readonly invalidEncoding: boolean;
-}
-
 export declare function checkCsrf(req: Request, opts?: CsrfCheckOptions): CsrfCheckResult;
-export declare function createRequestScope(parentSignal?: AbortSignal | null): RequestScope;
-export declare function matchRoute(
-  compiledRoutes: readonly CompiledRoute[],
-  pathname: string,
-): RouteMatchResult;
-export declare function readBoundedBody(req: Request, maxBytes?: number): Promise<BoundedBodyResult>;
 export declare function createSseResponse<T = unknown>(
   source: SseSource<T>,
   opts?: SseResponseOptions,
@@ -277,34 +240,25 @@ export interface TautHttpServerHandler extends FetchHttpHandler {
   flushOtlp(timeoutMs?: number): Promise<void>;
 }
 
-export interface ServeModulesOptions {
+/** The options of a JS host. */
+interface ServeModulesHostOptions
+  extends Pick<CreateHttpHandlerOptions, "allowedOrigin" | "maxBodyBytes" | "keepAliveMs">,
+    Omit<CreateTautHttpServerOptions, keyof CreateHttpHandlerOptions | "baseDir"> {
   readonly hostname?: string;
   readonly port?: number;
-  readonly allowed_origin?: string;
-  readonly allowedOrigin?: string | readonly string[] | null;
-  readonly max_body_bytes?: number;
-  readonly maxBodyBytes?: number;
-  readonly keep_alive_ms?: number;
-  readonly keepAliveMs?: number;
-  readonly static_dir?: string | TautOption<string> | null;
-  readonly staticDir?: string | null;
-  readonly spa_fallback?: string | TautOption<string> | null;
-  readonly spaFallback?: string | null;
-  readonly health_path?: string | TautOption<string> | null;
-  readonly healthPath?: string | null;
-  readonly metrics_path?: string | TautOption<string> | null;
-  readonly metricsPath?: string | null;
-  readonly metrics_bearer_token?: SecretTextLike | TautOption<SecretTextLike> | null;
-  readonly metricsBearerToken?: SecretTextLike | null;
-  readonly otlp_endpoint?: string | TautOption<string> | null;
-  readonly otlpEndpoint?: string | null;
-  readonly otlp_service_name?: string | TautOption<string> | null;
-  readonly otlpServiceName?: string | null;
-  readonly graceful_shutdown_ms?: number;
-  readonly gracefulShutdownMs?: number;
-  readonly install_signal_handlers?: boolean;
   readonly installSignalHandlers?: boolean;
 }
+
+type SnakeCase<S extends string> = S extends `${infer Head}${infer Tail}`
+  ? `${Head extends Lowercase<Head> ? Head : `_${Lowercase<Head>}`}${SnakeCase<Tail>}`
+  : S;
+
+/** Also accepts `Std.HttpServer.ServeOptions`: snake_case names and Taut `Option` values. */
+export type ServeModulesOptions = ServeModulesHostOptions & {
+  readonly [K in keyof ServeModulesHostOptions as SnakeCase<K>]?:
+    | ServeModulesHostOptions[K]
+    | TautOption<NonNullable<ServeModulesHostOptions[K]>>;
+};
 
 export interface RawServeModulesResult {
   readonly ok: boolean;

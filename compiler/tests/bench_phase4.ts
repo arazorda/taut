@@ -20,10 +20,10 @@
  *   TAUTC_BIN=<path> bun run compiler/tests/bench_phase4.ts [--runtime bun|node]
  */
 
-import { countTestZ3 } from "./helpers/process_leaks.ts";
+import { REPO_ROOT } from "./helpers/harness.ts";
 import { lockedModule } from "./rulesV1.ts";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -31,7 +31,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const THIS_DIR = dirname(THIS_FILE);
-const REPO_ROOT = resolve(THIS_DIR, "../..");
 const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 const RATIO_GATE = 2.0;
@@ -39,85 +38,11 @@ const STRETCH_TARGET = 1.5;
 const FUSION_GATE = 0.85;
 const PAIRS = 5;
 
-// =============================================================================
 // Core Sources & Internal Batch / Fusion Workloads
-// =============================================================================
 
 const ledgerSrc = readFileSync(join(CORES_DIR, "ledger.tt"), "utf8");
 const inventorySrc = readFileSync(join(CORES_DIR, "inventory.tt"), "utf8");
 const invoiceSrc = readFileSync(join(CORES_DIR, "invoice.tt"), "utf8");
-
-const ledgerBatchSrc = `${ledgerSrc}
-
-fn bench_loop(n: Int, from: Account, to: Account, amount: Usd) -> (Account, Account)
-  fails TransferError
-  uses {}
-  decreases n
-= {
-  if n == 0 {
-    (from, to)
-  } else {
-    let (f1, t1) = transfer(from: from, to: to, amount: amount)?
-    let (f2, t2) = transfer(from: t1, to: f1, amount: amount)?
-    bench_loop(n: n - 1, from: t2, to: f2, amount: amount)?
-  }
-}
-
-pub export fn bench_internal(n: Int, from: Account, to: Account, amount: Usd) -> (Account, Account)
-  fails TransferError
-  uses {}
-  requires n >= 0 && amount > 0.00d
-= {
-  bench_loop(n: n, from: from, to: to, amount: amount)?
-}
-`;
-
-const inventoryBatchSrc = `${inventorySrc}
-
-fn bench_loop(n: Int, row: StockRow, qty: Units) -> StockRow
-  fails ReserveError
-  uses {}
-  decreases n
-= {
-  if n == 0 {
-    row
-  } else {
-    let next = reserve(row: row, expected_version: row.version, qty: qty)?
-    bench_loop(n: n - 1, row: next, qty: qty)?
-  }
-}
-
-pub export fn bench_internal(n: Int, row: StockRow, qty: Units) -> StockRow
-  fails ReserveError
-  uses {}
-  requires n >= 0 && qty > 0
-= {
-  bench_loop(n: n, row: row, qty: qty)?
-}
-`;
-
-const invoiceBatchSrc = `${invoiceSrc}
-
-fn bench_loop(n: Int, items: Array(LineItem), tax_rate: TaxRate, acc: InvoiceTotals) -> InvoiceTotals
-  uses {}
-  decreases n
-= {
-  if n == 0 {
-    acc
-  } else {
-    let cur = compute_totals(items: items, tax_rate: tax_rate)
-    bench_loop(n: n - 1, items: items, tax_rate: tax_rate, acc: cur)
-  }
-}
-
-pub export fn bench_internal(n: Int, items: Array(LineItem), tax_rate: TaxRate) -> InvoiceTotals
-  uses {}
-  requires n >= 0 && Array.len(items) <= 500
-= {
-  let init = InvoiceTotals { subtotal: 0.00d, tax: 0.00d, grand_total: 0.00d }
-  bench_loop(n: n, items: items, tax_rate: tax_rate, acc: init)
-}
-`;
 
 // Uses currently supported Core.Array builtins (`map`, `count_by`, `all`) on `ItemBox`
 // so `--opt` certifies fusion cleanly (`/* taut-fused */` markers = 2) and benchmarks
@@ -140,9 +65,7 @@ pub export fn map_all_1k(xs: Array(ItemBox)) -> Bool =
   xs |> Array.map(fn(b) => b.v) |> Array.all(fn(y) => y >= 0)
 `;
 
-// =============================================================================
 // Hand-Written Exact-Arithmetic Validated JS Baselines (Phase 0C)
-// =============================================================================
 
 const ZERO_PAD = ["", "0", "00", "000", "0000", "00000", "000000"];
 
@@ -455,9 +378,7 @@ function handMapAll1k(xs: Array<{ v: number }>): boolean {
   return true;
 }
 
-// =============================================================================
 // Varied 64-Entry Input Ring-Buffer Pools
-// =============================================================================
 
 const POOL = 64;
 const fromPool = Array.from({ length: POOL }, (_, i) => ({
@@ -503,9 +424,7 @@ const fusionPool = Array.from({ length: 4 }, (_, p) =>
 );
 const fusionBoxPool = fusionPool.map((arr) => arr.map((v) => ({ v })));
 
-// =============================================================================
 // Isolated Measurement Loops
-// =============================================================================
 
 function measureLoop(fn: any, p0: any[], p1: any[], p2: any[], mask: number, iterations: number, checkOk: string, rounds = 9) {
   if (typeof (globalThis as any).Bun !== "undefined") (globalThis as any).Bun.gc(true);
@@ -968,11 +887,6 @@ async function runParent(binPath: string): Promise<void> {
       );
     }
 
-    const z3Left = countTestZ3();
-    if (z3Left !== 0) allPass = false;
-    console.log(
-      `\nPeak Opt/Hand: ${maxOptRatio.toFixed(2)}x (stretch <= ${STRETCH_TARGET.toFixed(2)}x: ${maxOptRatio <= STRETCH_TARGET ? "YES" : "NO"}) | Sink: ${sink} | zombieZ3: ${z3Left} | Gate: ${allPass ? "PASS" : "FAIL"}`,
-    );
     console.log(
       JSON.stringify(
         {

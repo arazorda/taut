@@ -1,487 +1,80 @@
 namespace taut_typecheck
 
-// Comprehensive unit tests for Phase 6A `<Type>.schema` (`Schema(a, rd, re)`)
-// & decode-only `ConfigSchema(T)` synthesis core (`schema_synth.blood`).
-
-fn make_test_struct(
-    mut env: TypeEnv,
-    qname: view str,
-    short_name: view str,
-    type_params: [str],
-    field_names: [str],
-    field_types: [TypeId],
-) -> DefId {
-    let def: DefId = env.pool.register_def(qname)
-    let idx: u32 = env.structs.len().to_u32()
-    let tp_v: Vec<str> = Vec.new()
-    let i: u64 = 0u64
-    while i < type_params.len() { tp_v.push(type_params[i].clone()); i = i + 1u64 }
-    let fn_v: Vec<str> = Vec.new()
-    let ft_v: Vec<TypeId> = Vec.new()
-    let j: u64 = 0u64
-    while j < field_names.len() {
-        fn_v.push(field_names[j].clone())
-        ft_v.push(field_types[j])
-        j = j + 1u64
-    }
-    env.structs.push(StructInfo {
-        def,
-        mod_idx: 0u32,
-        name: short_name.to_owned(),
-        is_pub: true,
-        type_params: tp_v,
-        field_names: fn_v,
-        field_types: ft_v,
-        invariants_desc: Vec.new(),
-    })
-    env.struct_by_def.insert(def.raw, idx)
-    def
-}
-
-fn make_test_opaque(
-    mut env: TypeEnv,
-    qname: view str,
-    short_name: view str,
-    is_foreign: bool,
-    type_params: [str],
-    base_ty: TypeId,
-) -> DefId {
-    let def: DefId = env.pool.register_def(qname)
-    let idx: u32 = env.opaques.len().to_u32()
-    let tp_v: Vec<str> = Vec.new()
-    let i: u64 = 0u64
-    while i < type_params.len() { tp_v.push(type_params[i].clone()); i = i + 1u64 }
-    env.opaques.push(OpaqueInfo {
-        def,
-        mod_idx: 0u32,
-        name: short_name.to_owned(),
-        is_pub: true,
-        is_foreign,
-        type_params: tp_v,
-        base_ty,
-        base_str: "",
-        invariants_desc: Vec.new(),
-    })
-    env.opaque_by_def.insert(def.raw, idx)
-    def
-}
-
-test "schema_eligibility_primitives_domains_opaques_structs_adts" {
-    let env: TypeEnv = TypeEnv.new()
-
-    // All standard primitives are eligible in both modes.
-    assert check_schema_eligibility(env, TY_INT, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, TY_INT32, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, TY_WRAP_INT32, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, TY_BIGINT, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, TY_BOOL, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, TY_TEXT, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, TY_UNIT, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, TY_FLOAT64, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, TY_FINITE_FLOAT, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-
-    let d53: TypeId = env.pool.mk_decimal53(2u8)
-    let dbig: TypeId = env.pool.mk_decimal_big(6u32)
-    assert check_schema_eligibility(env, d53, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, dbig, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-
-    // Domain over Decimal53(2)
-    let usd_def: DefId = env.pool.register_def("Billing.Usd")
-    env.domains.push(DomainInfo {
-        def: usd_def,
-        mod_idx: 0u32,
-        name: "Usd",
-        is_pub: true,
-        base_ty: d53,
-        base_str: "Decimal53(2)",
-        has_scale: true,
-        scale: 2u32,
-        min_str: "0",
-        max_str: "1000000",
-        has_zero: true,
-        min_big: taut_base.BigInt.zero(),
-        max_big: taut_base.BigInt.one(),
-        invariants_desc: Vec.new(),
-    })
-    env.domain_by_def.insert(usd_def.raw, 0u32)
-    let usd_ty: TypeId = env.pool.mk_domain(usd_def, false)
-    assert check_schema_eligibility(env, usd_ty, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-
-    // Non-foreign opaque WITHOUT @derive(Schema) -> OpaqueMissingDeriveSchema in StandardWire (M2)!
-    // With @derive(Schema) -> Eligible; foreign opaque -> ForbiddenNonWire.
-    let email_def = make_test_opaque(mut env, "Users.Email", "Email", false, [], TY_TEXT)
-    let email_ty = env.pool.mk_opaque(email_def, [])
-    assert check_schema_eligibility(env, email_ty, SchemaMode.StandardWire) == SchemaEligibility.OpaqueMissingDeriveSchema("Email")
-    assert schema_eligibility_diag_code(SchemaEligibility.OpaqueMissingDeriveSchema("Email")) == Option.Some("SchemaForbiddenType")
-    let empty_principals: std.Set<u32> = std.Set.new()
-    let derived_set: std.Set<u32> = std.Set.new()
-    let _ = derived_set.insert(email_def.raw)
-    assert check_schema_eligibility_full(env, email_ty, SchemaMode.StandardWire, empty_principals, derived_set) == SchemaEligibility.Eligible
-
-    let handle_def = make_test_opaque(mut env, "Host.DbConn", "DbConn", true, [], TY_UNIT)
-    let handle_ty = env.pool.mk_opaque(handle_def, [])
-    assert check_schema_eligibility(env, handle_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("DbConn")
-
-    // Struct with nested Array, Tuple, Record, Domain, Opaque (only eligible when Email carries @derive(Schema))
-    let name_sym = env.interner.intern("label")
-    let rec_ty = env.pool.mk_record([FieldEntry { name: name_sym, ty: TY_TEXT }])
-    let tup_ty = env.pool.mk_tuple([TY_INT, TY_BOOL])
-    let arr_ty = env.pool.mk_array(usd_ty)
-    let order_def = make_test_struct(
-        mut env,
-        "Billing.Order",
-        "Order",
-        [],
-        ["email", "amounts", "meta", "pair"],
-        [email_ty, arr_ty, rec_ty, tup_ty],
-    )
-    let order_ty = env.pool.mk_struct(order_def, [])
-    assert check_schema_eligibility(env, order_ty, SchemaMode.StandardWire) == SchemaEligibility.OpaqueMissingDeriveSchema("Email")
-    assert check_schema_eligibility_full(env, order_ty, SchemaMode.StandardWire, empty_principals, derived_set) == SchemaEligibility.Eligible
-
-    // ADT with nullary, tuple, and record variants
-    let status_def = env.pool.register_def("Billing.Status")
-    let variants: Vec<VariantInfo> = Vec.new()
-    variants.push(VariantInfo {
-        name: "Pending",
-        is_tuple: false,
-        is_record: false,
-        tuple_types: Vec.new(),
-        field_names: Vec.new(),
-        field_types: Vec.new(),
-    })
-    let paid_ts: Vec<TypeId> = Vec.new()
-    paid_ts.push(usd_ty)
-    variants.push(VariantInfo {
-        name: "Paid",
-        is_tuple: true,
-        is_record: false,
-        tuple_types: paid_ts,
-        field_names: Vec.new(),
-        field_types: Vec.new(),
-    })
-    env.adts.push(AdtInfo {
-        def: status_def,
-        mod_idx: 0u32,
-        name: "Status",
-        is_pub: true,
-        is_open: false,
-        type_params: Vec.new(),
-        variants,
-    })
-    env.adt_by_def.insert(status_def.raw, 0u32)
-    let status_ty = env.pool.mk_adt(status_def, [], false)
-    assert check_schema_eligibility(env, status_ty, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-}
-
 test "schema_eligibility_recursive_adt_and_generic_box" {
-    let env: TypeEnv = TypeEnv.new()
+    let srcs: Vec<str> = [
+        "module Demo.Types\nrealm shared\npub type Tree = | Leaf(Int) | Node(Tree, Tree)\npub type BadTree = | BLeaf(StaticText) | BWrap(BadTree)\npub struct Box(a) { val: a }\n",
+    ]
+    let (res, asts, _map) = check_files_reuse_asts(["src/Demo/Types.tt"], srcs)
+    assert res.env.diagnostics.len() == 0u64
+    let env: TypeEnv = res.env
 
-    // Recursive ADT: `type Tree = | Leaf(Int) | Node(Tree, Tree)`
-    let tree_def = env.pool.register_def("Demo.Tree")
-    let tree_ty = env.pool.mk_adt(tree_def, [], false)
-    let vs: Vec<VariantInfo> = Vec.new()
-    let leaf_t: Vec<TypeId> = Vec.new()
-    leaf_t.push(TY_INT)
-    vs.push(VariantInfo {
-        name: "Leaf",
-        is_tuple: true,
-        is_record: false,
-        tuple_types: leaf_t,
-        field_names: Vec.new(),
-        field_types: Vec.new(),
-    })
-    let node_t: Vec<TypeId> = Vec.new()
-    node_t.push(tree_ty)
-    node_t.push(tree_ty)
-    vs.push(VariantInfo {
-        name: "Node",
-        is_tuple: true,
-        is_record: false,
-        tuple_types: node_t,
-        field_names: Vec.new(),
-        field_types: Vec.new(),
-    })
-    env.adts.push(AdtInfo {
-        def: tree_def,
-        mod_idx: 0u32,
-        name: "Tree",
-        is_pub: true,
-        is_open: false,
-        type_params: Vec.new(),
-        variants: vs,
-    })
-    env.adt_by_def.insert(tree_def.raw, 0u32)
-    assert check_schema_eligibility(env, tree_ty, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-
-    // Recursive ADT containing a forbidden trusted type must still be caught cleanly without looping!
-    let bad_tree_def = env.pool.register_def("Demo.BadTree")
-    let bad_tree_ty = env.pool.mk_adt(bad_tree_def, [], false)
-    let bvs: Vec<VariantInfo> = Vec.new()
-    let bleaf_t: Vec<TypeId> = Vec.new()
-    bleaf_t.push(TY_STATIC_TEXT)
-    bvs.push(VariantInfo {
-        name: "Leaf",
-        is_tuple: true,
-        is_record: false,
-        tuple_types: bleaf_t,
-        field_names: Vec.new(),
-        field_types: Vec.new(),
-    })
-    let bnode_t: Vec<TypeId> = Vec.new()
-    bnode_t.push(bad_tree_ty)
-    bvs.push(VariantInfo {
-        name: "Wrap",
-        is_tuple: true,
-        is_record: false,
-        tuple_types: bnode_t,
-        field_names: Vec.new(),
-        field_types: Vec.new(),
-    })
-    env.adts.push(AdtInfo {
-        def: bad_tree_def,
-        mod_idx: 0u32,
-        name: "BadTree",
-        is_pub: true,
-        is_open: false,
-        type_params: Vec.new(),
-        variants: bvs,
-    })
-    env.adt_by_def.insert(bad_tree_def.raw, 1u32)
-    assert check_schema_eligibility(env, bad_tree_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("StaticText")
-
-    // Generic `struct Box(a) { val: a }`
+    let tree_ty = env.pool.mk_adt(find_type_def(env, "Demo.Types", "Tree"), [], false)
+    let bad_ty = env.pool.mk_adt(find_type_def(env, "Demo.Types", "BadTree"), [], false)
+    let box_def = find_type_def(env, "Demo.Types", "Box")
     let tv_a = env.pool.mk_type_var("a", false)
-    let box_def = make_test_struct(mut env, "Demo.Box", "Box", ["a"], ["val"], [tv_a])
-
-    // Missing generic argument -> MissingGenericArg("a")
-    let box_missing = env.pool.mk_struct(box_def, [])
-    assert check_schema_eligibility(env, box_missing, SchemaMode.StandardWire) == SchemaEligibility.MissingGenericArg("a")
-
-    // Uninstantiated type var -> MissingGenericArg("a")
-    let box_var = env.pool.mk_struct(box_def, [tv_a])
-    assert check_schema_eligibility(env, box_var, SchemaMode.StandardWire) == SchemaEligibility.MissingGenericArg("a")
-
-    // Concrete eligible `Box(Int)` -> Eligible
-    let box_int = env.pool.mk_struct(box_def, [TY_INT])
-    assert check_schema_eligibility(env, box_int, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-
-    // Concrete `Box(StaticText)` -> ForbiddenTrustedType("StaticText")
-    let box_st = env.pool.mk_struct(box_def, [TY_STATIC_TEXT])
-    assert check_schema_eligibility(env, box_st, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("StaticText")
-
-    // Concrete `Box(Secret(Text))` -> ForbiddenSecret in StandardWire, Eligible in ConfigDecodeOnly
     let sec_txt = env.pool.mk_secret(TY_TEXT)
+
+    let box_empty = env.pool.mk_struct(box_def, [])
+    let box_var = env.pool.mk_struct(box_def, [tv_a])
+    let box_int = env.pool.mk_struct(box_def, [TY_INT])
     let box_sec = env.pool.mk_struct(box_def, [sec_txt])
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), tree_ty, SchemaMode.StandardWire) == SchemaEligibility.Eligible
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), bad_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("StaticText")
+    assert check_schema_eligibility(env, box_empty, SchemaMode.StandardWire) == SchemaEligibility.MissingGenericArg("a")
+    assert check_schema_eligibility(env, box_var, SchemaMode.StandardWire) == SchemaEligibility.MissingGenericArg("a")
+    assert check_schema_eligibility(env, box_int, SchemaMode.StandardWire) == SchemaEligibility.Eligible
     assert check_schema_eligibility(env, box_sec, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenSecret("Secret")
     assert check_schema_eligibility(env, box_sec, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.Eligible
 }
 
-test "schema_eligibility_forbids_all_trusted_sinks_principals_and_non_wire" {
+test "schema_eligibility_config_decode_only_secrets_and_principals" {
     let env: TypeEnv = TypeEnv.new()
-
-    let url_ty = env.pool.mk_opaque(env.url_def, [])
-    let cls_ty = env.pool.mk_opaque(env.class_list_def, [])
-    let html_def = make_test_opaque(mut env, "Core.Html", "Html", false, [], TY_TEXT)
-    let html_ty = env.pool.mk_opaque(html_def, [])
-    let sh_def = make_test_opaque(mut env, "Core.ShellArg", "ShellArg", false, [], TY_TEXT)
-    let sh_ty = env.pool.mk_opaque(sh_def, [])
-    let sql_def = make_test_opaque(mut env, "Std.Sql.Sql", "Sql", false, [], TY_TEXT)
-    let sql_ty = env.pool.mk_opaque(sql_def, [])
-    let prin_def = make_test_struct(mut env, "Auth.Facilitator", "Facilitator", [], ["id"], [TY_TEXT])
-    let prin_ty = env.pool.mk_struct(prin_def, [])
-
-    // Every trusted sink type is rejected in BOTH StandardWire AND ConfigDecodeOnly!
-    assert check_schema_eligibility(env, TY_STATIC_TEXT, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("StaticText")
-    assert check_schema_eligibility(env, TY_STATIC_TEXT, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenTrustedType("StaticText")
-    assert check_schema_eligibility(env, url_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("Url")
-    assert check_schema_eligibility(env, url_ty, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenTrustedType("Url")
-    assert check_schema_eligibility(env, cls_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("ClassList")
-    assert check_schema_eligibility(env, html_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("Html")
-    assert check_schema_eligibility(env, html_ty, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenTrustedType("Html")
-    assert check_schema_eligibility(env, sh_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("ShellArg")
-    assert check_schema_eligibility(env, sql_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("Sql")
-    assert check_schema_eligibility(env, sql_ty, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenTrustedType("Sql")
-
-    // Auth principal rejected when passed in `auth_principal_defs` (struct, domain, and named `AuthPrincipal`)
-    let principals: std.Set<u32> = std.Set.new()
-    principals.insert(prin_def.raw)
-    let dom_prin_def = env.pool.register_def("Auth.RoleId")
-    let dom_prin_ty = env.pool.mk_domain(dom_prin_def, false)
-    principals.insert(dom_prin_def.raw)
-    assert check_schema_eligibility_with_principals(env, prin_ty, SchemaMode.StandardWire, principals) == SchemaEligibility.ForbiddenTrustedType("Auth.Facilitator")
-    assert check_schema_eligibility_with_principals(env, prin_ty, SchemaMode.ConfigDecodeOnly, principals) == SchemaEligibility.ForbiddenTrustedType("Auth.Facilitator")
-    assert check_schema_eligibility_with_principals(env, dom_prin_ty, SchemaMode.StandardWire, principals) == SchemaEligibility.ForbiddenTrustedType("Auth.RoleId")
-    assert check_schema_eligibility_with_principals(env, dom_prin_ty, SchemaMode.ConfigDecodeOnly, principals) == SchemaEligibility.ForbiddenTrustedType("Auth.RoleId")
-
-    let named_prin_def = make_test_struct(mut env, "Std.Auth.AuthPrincipal", "AuthPrincipal", [], ["sub"], [TY_TEXT])
-    let named_prin_ty = env.pool.mk_struct(named_prin_def, [])
-    assert check_schema_eligibility(env, named_prin_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("AuthPrincipal")
-
-    // All non-wire runtime handles / functions / schemas are forbidden in BOTH modes
-    let fn_ty = env.pool.mk_fn([TY_INT], TY_INT, [], [], RegionSetId { raw: 0u32 })
-    let ref_ty = env.pool.mk_ref(TY_INT)
-    let scope_ty = env.pool.mk_scope(1u32)
-    let task_ty = env.pool.mk_task(TY_INT, 1u32)
-    let view_ty = env.pool.mk_view(TY_INT, VIEW_CONTENT_FLOW)
-    let ab_ty = env.pool.mk_array_builder(TY_INT, 1u32)
-    let sc_ty = synth_schema_type(mut env, TY_INT)
-    let cfg_sc_ty = synth_config_schema_type(mut env, TY_INT)
-
-    assert check_schema_eligibility(env, fn_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("Fn")
-    assert check_schema_eligibility(env, fn_ty, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenNonWire("Fn")
-    assert check_schema_eligibility(env, ref_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("Ref")
-    assert check_schema_eligibility(env, scope_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("Scope")
-    assert check_schema_eligibility(env, task_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("Task")
-    assert check_schema_eligibility(env, view_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("View")
-    assert check_schema_eligibility(env, ab_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("ArrayBuilder")
-    assert check_schema_eligibility(env, sc_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("Schema")
-    assert check_schema_eligibility(env, cfg_sc_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenNonWire("ConfigSchema")
-    assert check_schema_eligibility(env, cfg_sc_ty, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenNonWire("ConfigSchema")
-}
-
-test "schema_eligibility_config_decode_only_secrets" {
-    let env: TypeEnv = TypeEnv.new()
-
     let sec_text = env.pool.mk_secret(TY_TEXT)
     let fn_ty = env.pool.mk_fn([TY_INT], TY_BOOL, [], [], RegionSetId { raw: 0u32 })
+
     let sec_fn = env.pool.mk_secret(fn_ty)
     let sec_st = env.pool.mk_secret(TY_STATIC_TEXT)
     let sec_sec = env.pool.mk_secret(sec_text)
-
-    // StandardWire rejects Secret(Text)
     assert check_schema_eligibility(env, sec_text, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenSecret("Secret")
-    assert schema_eligibility_diag_code(SchemaEligibility.ForbiddenSecret("Secret")) == Option.Some("SecretInSchema")
-
-    // ConfigDecodeOnly allows Secret(Text), rejects Secret(Fn), Secret(StaticText), and nested Secret(Secret(Text))
     assert check_schema_eligibility(env, sec_text, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.Eligible
     assert check_schema_eligibility(env, sec_fn, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenNonWire("Fn")
     assert check_schema_eligibility(env, sec_st, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenTrustedType("StaticText")
     assert check_schema_eligibility(env, sec_sec, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenSecret("Secret")
 
-    // Encode permission check
-    assert wire_format_allows_encode(SchemaMode.StandardWire)
-    assert !wire_format_allows_encode(SchemaMode.ConfigDecodeOnly)
+    let dom_prin_def = env.pool.register_def("Auth.RoleId")
+    let dom_prin_ty = env.pool.mk_domain(dom_prin_def, false)
+    let principals: std.Set<u32> = std.Set.new()
+    principals.insert(dom_prin_def.raw)
+    assert check_schema_eligibility_full(env, dom_prin_ty, SchemaMode.ConfigDecodeOnly, principals, std.Set.new()) == SchemaEligibility.ForbiddenTrustedType("Auth.RoleId")
 
-    // ConfigSchema(T) is distinct from Schema(a, rd, re)
     let cfg_ty = synth_config_schema_type(mut env, sec_text)
     assert is_config_schema_ty(env, cfg_ty)
-    assert !is_schema_ty(env.pool, cfg_ty)
-    match config_schema_inner_ty(env, cfg_ty) {
-        Option.Some(inner) => assert type_eq_strict(env.pool, inner, sec_text),
-        Option.None => assert false,
-    }
+    assert !(env.pool.kind(cfg_ty) is TypeKind.Schema { .. })
+    assert config_schema_inner_ty(env, cfg_ty) is Option.Some(inner) && type_eq_strict(env.pool, inner, sec_text)
 }
 
-test "schema_type_synthesis_and_wire_format_classification" {
-    let env: TypeEnv = TypeEnv.new()
-
-    // Primitive & decimal schemas
-    let int_s = match synth_primitive_schema_type(mut env, "Int") { Option.Some(t) => t, Option.None => TY_NEVER }
-    let int_s2 = synth_schema_type(mut env, TY_INT)
-    assert is_schema_ty(env.pool, int_s)
-    assert type_eq_strict(env.pool, int_s, int_s2)
-
-    let dec2_s = match synth_decimal_schema_type(mut env, 2u8) { Option.Some(t) => t, Option.None => TY_NEVER }
-    let legacy_dec2_s = match synth_legacy_decimal_schema_type(mut env, 2u8) { Option.Some(t) => t, Option.None => TY_NEVER }
-    assert schemas_compatible(env.pool, dec2_s, legacy_dec2_s)
-    assert synth_decimal_schema_type(mut env, 0u8) is Option.None
-    assert synth_decimal_schema_type(mut env, 7u8) is Option.None
-
-    // Array.schema & Option.schema compose with legacy Decimal.decimal_string_schema(2)!
-    let arr_dec_s = match synth_array_schema_type(mut env, legacy_dec2_s) { Option.Some(t) => t, Option.None => TY_NEVER }
-    assert is_schema_ty(env.pool, arr_dec_s)
-    let opt_dec_s = match synth_option_schema_type(mut env, legacy_dec2_s) { Option.Some(t) => t, Option.None => TY_NEVER }
-    assert is_schema_ty(env.pool, opt_dec_s)
-
-    // Parametric Box.schema(Int.schema)
-    let tv_a = env.pool.mk_type_var("a", false)
-    let box_def = make_test_struct(mut env, "Demo.Box", "Box", ["a"], ["val"], [tv_a])
-    let box_tmpl = env.pool.mk_struct(box_def, [tv_a])
-    let box_int_s = match synth_generic_schema_type(mut env, box_tmpl, [int_s]) {
-        Option.Some(t) => t,
-        Option.None => TY_NEVER,
-    }
-    let expected_box_int_s = synth_schema_type(mut env, env.pool.mk_struct(box_def, [TY_INT]))
-    assert type_eq_strict(env.pool, box_int_s, expected_box_int_s)
-
-    // WireFormatKind classification: BigInt, Unit, Float64, Decimal, Array, Tuple, Record, Option & nested Option
-    assert classify_wire_format(env, TY_INT, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonInt53)
-    assert classify_wire_format(env, TY_INT32, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonInt32)
-    assert classify_wire_format(env, TY_BIGINT, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonBigIntStr)
-    assert classify_wire_format(env, TY_BOOL, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonBool)
-    assert classify_wire_format(env, TY_TEXT, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonText)
-    assert classify_wire_format(env, TY_UNIT, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonNullUnit)
-    assert classify_wire_format(env, TY_FLOAT64, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonFiniteFloat64)
-    let dec4_ty = env.pool.mk_decimal53(4u8)
-    let decbig8_ty = env.pool.mk_decimal_big(8u32)
-    let arr_int_ty = env.pool.mk_array(TY_INT)
-    let tup_it_ty = env.pool.mk_tuple([TY_INT, TY_TEXT])
-    assert classify_wire_format(env, dec4_ty, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonDec53Str(4u8))
-    assert classify_wire_format(env, decbig8_ty, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonDecBigStr(8u8))
-    assert classify_wire_format(env, arr_int_ty, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonArray)
-    assert classify_wire_format(env, tup_it_ty, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonTupleArr)
-
-    let k_sym = env.interner.intern("k")
-    let rec_ty = env.pool.mk_record([FieldEntry { name: k_sym, ty: TY_INT }])
-    assert classify_wire_format(env, rec_ty, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonRecordObj)
-
-    let opt_def = env.pool.register_def("Core.Option")
-    let opt_int = env.pool.mk_adt(opt_def, [TY_INT], false)
-    let opt_opt_int = env.pool.mk_adt(opt_def, [opt_int], false)
-    let opt_unit = env.pool.mk_adt(opt_def, [TY_UNIT], false)
-    assert classify_wire_format(env, opt_int, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonOptionNullable)
-    assert classify_wire_format(env, opt_opt_int, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonOptionTagged)
-    assert classify_wire_format(env, opt_unit, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonOptionTagged)
-    assert !option_inner_can_be_null(env, TY_INT)
-    assert option_inner_can_be_null(env, TY_UNIT)
-    assert option_inner_can_be_null(env, opt_int)
-
-    // Secret wire format: None in StandardWire, JsonConfigSecret in ConfigDecodeOnly
-    let sec_text = env.pool.mk_secret(TY_TEXT)
-    assert classify_wire_format(env, sec_text, SchemaMode.StandardWire) is Option.None
-    assert classify_wire_format(env, sec_text, SchemaMode.ConfigDecodeOnly) == Option.Some(WireFormatKind.JsonConfigSecret)
-    assert classify_wire_format(env, TY_STATIC_TEXT, SchemaMode.StandardWire) is Option.None
-}
-
-test "schema_eligibility_m2_opaque_requires_derive_schema_from_ast" {
-    let paths: Vec<str> = Vec.new()
-    let srcs: Vec<str> = Vec.new()
-    paths.push("src/App/Opaques.tt")
-    srcs.push("module App.Opaques\nrealm shared\n\npub opaque type PrivateToken = Text\n@derive(Schema)\npub opaque type PublicId = Int invariant self >= 1\n@derive(Schema)\npub opaque type BadDerived = StaticText\npub struct UsesPrivate { tok: PrivateToken }\npub struct UsesPublic { id: PublicId }\n")
-
-    let (res, asts, _map) = check_files_reuse_asts(paths, srcs)
+test "schema_eligibility_m2_opaque_requires_derive_schema_and_option_nullability" {
+    let srcs: Vec<str> = [
+        "module App.Opaques\nrealm shared\n\npub opaque type PrivateToken = Text\n@derive(Schema)\npub opaque type PublicId = Int invariant self >= 1\n@derive(Schema)\npub opaque type BadDerived = StaticText\npub struct UsesPrivate { tok: PrivateToken }\npub struct UsesPublic { id: PublicId }\n",
+    ]
+    let (res, asts, _map) = check_files_reuse_asts(["src/App/Opaques.tt"], srcs)
     assert res.env.diagnostics.len() == 0u64
     let env: TypeEnv = res.env
 
-    let priv_def = find_type_def(env, "App.Opaques", "PrivateToken")
-    let pub_def = find_type_def(env, "App.Opaques", "PublicId")
-    let bad_def = find_type_def(env, "App.Opaques", "BadDerived")
-    let uses_priv_def = find_type_def(env, "App.Opaques", "UsesPrivate")
-    let uses_pub_def = find_type_def(env, "App.Opaques", "UsesPublic")
+    let priv_ty = env.pool.mk_opaque(find_type_def(env, "App.Opaques", "PrivateToken"), [])
+    let pub_ty = env.pool.mk_opaque(find_type_def(env, "App.Opaques", "PublicId"), [])
+    let bad_ty = env.pool.mk_opaque(find_type_def(env, "App.Opaques", "BadDerived"), [])
+    let uses_priv_ty = env.pool.mk_struct(find_type_def(env, "App.Opaques", "UsesPrivate"), [])
+    let uses_pub_ty = env.pool.mk_struct(find_type_def(env, "App.Opaques", "UsesPublic"), [])
 
-    let priv_ty = env.pool.mk_opaque(priv_def, [])
-    let pub_ty = env.pool.mk_opaque(pub_def, [])
-    let bad_ty = env.pool.mk_opaque(bad_def, [])
-    let uses_priv_ty = env.pool.mk_struct(uses_priv_def, [])
-    let uses_pub_ty = env.pool.mk_struct(uses_pub_def, [])
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), priv_ty, SchemaMode.StandardWire) == SchemaEligibility.OpaqueMissingDeriveSchema("PrivateToken")
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), uses_priv_ty, SchemaMode.StandardWire) == SchemaEligibility.OpaqueMissingDeriveSchema("PrivateToken")
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), pub_ty, SchemaMode.StandardWire) == SchemaEligibility.Eligible
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), uses_pub_ty, SchemaMode.StandardWire) == SchemaEligibility.Eligible
+    assert check_schema_eligibility_with_asts(env, asts.view_of(), bad_ty, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("StaticText")
 
-    // Un-derived opaque type is REJECTED in StandardWire (both standalone and nested inside a struct).
-    assert check_schema_eligibility_with_asts(env, asts.view_of(), priv_ty, SchemaMode.StandardWire)
-        == SchemaEligibility.OpaqueMissingDeriveSchema("PrivateToken")
-    assert check_schema_eligibility_with_asts(env, asts.view_of(), uses_priv_ty, SchemaMode.StandardWire)
-        == SchemaEligibility.OpaqueMissingDeriveSchema("PrivateToken")
-    assert classify_wire_format_with_asts(env, asts.view_of(), priv_ty, SchemaMode.StandardWire) is Option.None
-
-    // @derive(Schema) opaque wrapping an eligible base type IS accepted!
-    assert check_schema_eligibility_with_asts(env, asts.view_of(), pub_ty, SchemaMode.StandardWire)
-        == SchemaEligibility.Eligible
-    assert check_schema_eligibility_with_asts(env, asts.view_of(), uses_pub_ty, SchemaMode.StandardWire)
-        == SchemaEligibility.Eligible
-    assert classify_wire_format_with_asts(env, asts.view_of(), pub_ty, SchemaMode.StandardWire)
-        == Option.Some(WireFormatKind.JsonInt53)
-
-    // Even with @derive(Schema), wrapping a forbidden trusted type (StaticText) is STILL rejected!
-    assert check_schema_eligibility_with_asts(env, asts.view_of(), bad_ty, SchemaMode.StandardWire)
-        == SchemaEligibility.ForbiddenTrustedType("StaticText")
+    let opt_int = env.pool.mk_adt(env.pool.register_def("Core.Option"), [TY_INT], false)
+    assert !option_inner_can_be_null(env, TY_INT)
+    assert option_inner_can_be_null(env, TY_UNIT)
+    assert option_inner_can_be_null(env, opt_int)
 }

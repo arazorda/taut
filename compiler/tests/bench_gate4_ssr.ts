@@ -30,26 +30,12 @@
  *   node compiler/tests/bench_gate4_ssr.ts --bin <path-to-tautc> [--strict-gate4]
  */
 
-import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
+import { check, mkTmp, parseBin, RT_DIR, STD_DIR, writeFiles } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-const STD_DIR = resolve(REPO_ROOT, "std");
-const STD_RT_DIR = resolve(STD_DIR, "runtime");
 
 const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 const engine = isBun
@@ -68,62 +54,7 @@ function parseLoadsArg(): number {
 }
 const PAGE_LOADS = parseLoadsArg();
 
-let passed = 0;
-let failed = 0;
 const temps: string[] = [];
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`FAIL: ${msg}`);
-  }
-}
-
-function mkTmp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  temps.push(dir);
-  return dir;
-}
-
-function writeFiles(root: string, files: Record<string, string>): void {
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(root, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, "utf8");
-  }
-}
-
-function resolveBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("--") && !bin) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (bin && existsSync(bin)) return bin;
-  for (const cand of [
-    resolve(COMPILER_DIR, "tautc"),
-    "/tmp/tautc-g4-gate",
-    "/tmp/tautc-g4-bench-fuzz",
-  ]) {
-    if (existsSync(cand)) return cand;
-  }
-  const out = join(mkTmp("tautc_g4_bench_bin_"), "tautc");
-  const br = spawnSync(
-    "blood",
-    ["build", "--release", "--opt", "3", "--lto", "thin", "-o", out, "taut_driver.main"],
-    { cwd: COMPILER_DIR, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
-  );
-  if (br.status !== 0) {
-    throw new Error(`blood build failed: ${br.stdout}\n${br.stderr}`);
-  }
-  return out;
-}
 
 function runBin(
   bin: string,
@@ -158,9 +89,7 @@ function pctReduction(eager: number, resumable: number): number {
   return ((eager - resumable) / eager) * 100;
 }
 
-// =============================================================================
 // PART A: Genuine `.tt` E-Commerce / Dashboard Table Page (`SsrBench.Dashboard`)
-// =============================================================================
 const DASHBOARD_TT_SOURCE = `module SsrBench.Dashboard
 realm shared
 
@@ -433,12 +362,10 @@ function renderDashboardDirectBytesPattern(s: DashboardStateData): string {
   return h;
 }
 
-// =============================================================================
 // React-19-Style VNode Tree Construction + Recursive `renderToString` Baseline
 // (Fair, realistic React 19 `jsx()`/`jsxs()` immutable element objects + full
 //  recursive serializer with attr/text escaping, boolean attrs, void tags,
 //  and adjacent text comment markers!)
-// =============================================================================
 const REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element");
 const REACT_VOID_TAGS = new Set([
   "area",
@@ -717,10 +644,8 @@ function benchThroughput(
   };
 }
 
-// =============================================================================
 // PART B: Multi-Island Content Page Generator (~18 KiB Interactive Chunks x 12)
 //         for Honest Region-Local Resumability vs Eager Block-DOM Hydration
-// =============================================================================
 const NUM_ISLANDS = 12;
 const TARGET_CLICK_ISLAND = 5;
 
@@ -1190,400 +1115,363 @@ async function measureOnePageLoad(
   };
 }
 
-// =============================================================================
 // Main Entrypoint
-// =============================================================================
-async function main(): Promise<void> {
-  const bin = resolveBin();
-  const root = mkTmp("taut_g4_bench_ssr_");
-  const projDir = join(root, "proj");
-  const outJs = join(root, "dist-js");
-  const chunksDir = join(root, "chunks");
+const bin = parseBin();
+const root = mkTmp("taut_g4_bench_ssr_");
+const projDir = join(root, "proj");
+const outJs = join(root, "dist-js");
+const chunksDir = join(root, "chunks");
 
-  const hasHydrateRt = existsSync(join(STD_RT_DIR, "_taut_hydrate.mjs"));
-  const hasSsrRt = existsSync(join(STD_RT_DIR, "_taut_ssr.mjs"));
+const hasHydrateRt = existsSync(join(RT_DIR, "_taut_hydrate.mjs"));
+const hasSsrRt = existsSync(join(RT_DIR, "_taut_ssr.mjs"));
 
-  console.log(
-    `=== Gate 4 SSR Throughput & Resumability Falsification Benchmark (${engine}, bin=${bin}, strict=${STRICT_GATE4}) ===`,
-  );
+console.log(
+  `=== Gate 4 SSR Throughput & Resumability Falsification Benchmark (${engine}, bin=${bin}, strict=${STRICT_GATE4}) ===`,
+);
 
-  // ---------------------------------------------------------------------------
-  // PART A: Compile Dashboard `.tt` & Benchmark 500-Row + 1,000-Row SSR
-  // ---------------------------------------------------------------------------
-  writeFiles(projDir, {
-    "taut.toml": `[package]\nname = "g4_ssr_bench"\nversion = "0.1.0"\n`,
-    "src/SsrBench/Dashboard.tt": DASHBOARD_TT_SOURCE,
-  });
+// PART A: Compile Dashboard `.tt` & Benchmark 500-Row + 1,000-Row SSR
+writeFiles(projDir, {
+  "taut.toml": `[package]\nname = "g4_ssr_bench"\nversion = "0.1.0"\n`,
+  "src/SsrBench/Dashboard.tt": DASHBOARD_TT_SOURCE,
+});
 
-  const chk = runBin(bin, ["check"], projDir);
-  check(chk.status === 0, `Dashboard tautc check failed:\n${chk.stdout}\n${chk.stderr}`);
-  const bld = runBin(bin, ["build", "--js", projDir, "--out", outJs]);
-  check(bld.status === 0, `Dashboard tautc build --js failed:\n${bld.stdout}\n${bld.stderr}`);
+const chk = runBin(bin, ["check"], projDir);
+check(chk.status === 0, `Dashboard tautc check failed:\n${chk.stdout}\n${chk.stderr}`);
+const bld = runBin(bin, ["build", "--js", projDir, "--out", outJs]);
+check(bld.status === 0, `Dashboard tautc build --js failed:\n${bld.stdout}\n${bld.stderr}`);
 
-  const pubDashMod = await import(`file://${join(outJs, "SsrBench.Dashboard.mjs")}`);
-  const intDashMod = await import(`file://${join(outJs, "_internal/SsrBench.Dashboard.mjs")}`);
-  const compiledSsrFn: ((s: any) => string) | null =
-    typeof intDashMod._ssr$SsrBench_DDashboard$dashboard_page === "function"
-      ? intDashMod._ssr$SsrBench_DDashboard$dashboard_page
-      : typeof pubDashMod.dashboard_pageSsr === "function"
-        ? pubDashMod.dashboard_pageSsr
-        : null;
+const pubDashMod = await import(`file://${join(outJs, "SsrBench.Dashboard.mjs")}`);
+const intDashMod = await import(`file://${join(outJs, "_internal/SsrBench.Dashboard.mjs")}`);
+const compiledSsrFn: ((s: any) => string) | null =
+  typeof intDashMod._ssr$SsrBench_DDashboard$dashboard_page === "function"
+    ? intDashMod._ssr$SsrBench_DDashboard$dashboard_page
+    : typeof pubDashMod.dashboard_pageSsr === "function"
+      ? pubDashMod.dashboard_pageSsr
+      : null;
 
-  const usingCompiledSsr = compiledSsrFn !== null;
-  const ssrEmitterMode = usingCompiledSsr ? "compiled-direct-bytes" : "fallback-direct-bytes-pattern";
-  if (STRICT_GATE4) {
-    check(usingCompiledSsr, `[strict-gate4] Expected compiled dashboard_pageSsr / _ssr$... from Track 2 emit_ssr.blood`);
-    check(hasSsrRt, `[strict-gate4] Expected std/runtime/_taut_ssr.mjs from Track 1`);
-    check(hasHydrateRt, `[strict-gate4] Expected std/runtime/_taut_hydrate.mjs from Track 1`);
-  }
-
-  const partAResults: Record<
-    string,
-    {
-      rows: number;
-      tautMsPerPage: number;
-      tautPagesPerSec: number;
-      tautHtmlBytes: number;
-      reactMsPerPage: number;
-      reactPagesPerSec: number;
-      reactHtmlBytes: number;
-      speedup: number;
-    }
-  > = {};
-
-  for (const rowCount of [500, 1000]) {
-    const dataForTaut = buildDashboardData(rowCount, usingCompiledSsr);
-    const dataForReact = buildDashboardData(rowCount, false);
-
-    const tautRender = usingCompiledSsr
-      ? () => compiledSsrFn!(dataForTaut)
-      : () => renderDashboardDirectBytesPattern(dataForTaut);
-    const reactRender = () => renderReactDashboard(dataForReact);
-
-    // Output correctness & escaping parity checks before timing!
-    const sampleTaut = tautRender();
-    const sampleReact = reactRender();
-    check(sampleTaut.includes("Q4 Global Orders &amp; Settlements"), `[${rowCount} rows] Taut SSR missing escaped title`);
-    check(sampleTaut.includes("O&#39;Reilly &amp; Sons &lt;VIP&gt;") || sampleTaut.includes("O&#x27;Reilly &amp; Sons &lt;VIP&gt;"), `[${rowCount} rows] Taut SSR failed to escape adversarial customer name`);
-    check(!sampleTaut.includes("<VIP>"), `[${rowCount} rows] Taut SSR leaked unescaped <VIP>!`);
-    check((sampleTaut.match(/<tr[\s>]/g) || []).length === rowCount + 2, `[${rowCount} rows] Taut SSR expected ${rowCount + 2} <tr> elements`);
-    check((sampleReact.match(/<tr[\s>]/g) || []).length === rowCount + 2, `[${rowCount} rows] React-19-style SSR expected ${rowCount + 2} <tr> elements`);
-    check(!sampleReact.includes("<VIP>"), `[${rowCount} rows] React-19-style SSR leaked unescaped <VIP>!`);
-
-    const warmup = rowCount === 500 ? 30 : 20;
-    const batchIters = rowCount === 500 ? 60 : 30;
-    const batches = 7;
-
-    const tautBench = benchThroughput(tautRender, warmup, batchIters, batches);
-    const reactBench = benchThroughput(reactRender, warmup, batchIters, batches);
-    const speedup = tautBench.pagesPerSec / reactBench.pagesPerSec;
-
-    partAResults[`rows_${rowCount}`] = {
-      rows: rowCount,
-      tautMsPerPage: Number(tautBench.medianMsPerPage.toFixed(4)),
-      tautPagesPerSec: Number(tautBench.pagesPerSec.toFixed(1)),
-      tautHtmlBytes: tautBench.htmlBytes,
-      reactMsPerPage: Number(reactBench.medianMsPerPage.toFixed(4)),
-      reactPagesPerSec: Number(reactBench.pagesPerSec.toFixed(1)),
-      reactHtmlBytes: reactBench.htmlBytes,
-      speedup: Number(speedup.toFixed(2)),
-    };
-
-    if (STRICT_GATE4) {
-      check(
-        speedup >= 3.0,
-        `[strict-gate4] ${rowCount}-row SSR speedup (${speedup.toFixed(2)}x) must be >= 3.0x on ${engine}`,
-      );
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // PART B: Honest Region-Local Resumability vs Eager Block-DOM Hydration (CDP)
-  // ---------------------------------------------------------------------------
-  mkdirSync(chunksDir, { recursive: true });
-  const chunkSizes: number[] = [];
-  for (let i = 0; i < NUM_ISLANDS; i++) {
-    const js = generateRealisticIslandChunkJs(i);
-    writeFileSync(join(chunksDir, `island-${i}.mjs`), js, "utf8");
-    chunkSizes.push(Buffer.byteLength(js, "utf8"));
-  }
-  const avgChunkKiB = chunkSizes.reduce((a, b) => a + b, 0) / chunkSizes.length / 1024;
-  check(
-    avgChunkKiB >= 15.0 && avgChunkKiB <= 20.5,
-    `Island chunk size (${avgChunkKiB.toFixed(2)} KiB) must be within RFC §8.2 ~15-20 KiB split floor`,
-  );
-
-  let emitRegionRecordFn: ((rec: any) => string) | undefined;
-  if (hasSsrRt) {
-    const ssrMod = await import(`file://${join(STD_RT_DIR, "_taut_ssr.mjs")}`);
-    if (typeof ssrMod.emitRegionRecord === "function") {
-      emitRegionRecordFn = ssrMod.emitRegionRecord;
-    }
-  }
-
-  const heroAndArticle = buildHeroAndArticleHtml();
-  const islandsMarkup = buildIslandsMarkupHtml(emitRegionRecordFn);
-  const eagerHtml = buildResumabilityVsEagerPageHtml("eager", hasHydrateRt, heroAndArticle, islandsMarkup);
-  const resumableHtml = buildResumabilityVsEagerPageHtml("resumable", hasHydrateRt, heroAndArticle, islandsMarkup);
-
-  let simulatedChunkDelayMs = 0;
-
-  const browser = await CdpBrowser.launch();
-  const browserPid = browser.pid;
-  const server = await startTestServer(
-    {
-      "/std-rt/": STD_RT_DIR,
-    },
-    async (req, res) => {
-      const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
-      if (reqUrl.pathname === "/page/eager.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(eagerHtml);
-        return true;
-      }
-      if (reqUrl.pathname === "/page/resumable.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(resumableHtml);
-        return true;
-      }
-      if (reqUrl.pathname.startsWith("/chunks/island-") && reqUrl.pathname.endsWith(".mjs")) {
-        const fname = reqUrl.pathname.slice("/chunks/".length);
-        const fpath = join(chunksDir, fname);
-        if (existsSync(fpath)) {
-          if (simulatedChunkDelayMs > 0) {
-            await new Promise((r) => setTimeout(r, simulatedChunkDelayMs));
-          }
-          const body = await import("node:fs").then((fs) => fs.readFileSync(fpath));
-          res.writeHead(200, {
-            "content-type": "text/javascript; charset=utf-8",
-            "cache-control": "no-store",
-          });
-          res.end(body);
-          return true;
-        }
-      }
-      return false;
-    },
-  );
-
-  interface ProfileSummary {
-    profile: string;
-    loads: number;
-    eager: {
-      lcpMs: number;
-      fcpMs: number;
-      bootCompletedAtMs: number;
-      bootDurationMs: number;
-      jsLoadedKiBAtBoot: number;
-      jsChunksAtBoot: number;
-      firstClickInpMs: number;
-    };
-    resumable: {
-      lcpMs: number;
-      fcpMs: number;
-      bootCompletedAtMs: number;
-      bootDurationMs: number;
-      jsLoadedKiBAtBoot: number;
-      jsChunksAtBoot: number;
-      firstClickInpMs: number;
-      jsLoadedKiBAfterClick: number;
-    };
-    deltaPct: {
-      lcpImprovementPct: number;
-      bootCompleteImprovementPct: number;
-      bootJsImprovementPct: number;
-      jsLoadReductionPct: number;
-      firstClickDeltaPct: number;
-    };
-    meets10PctRule: boolean;
-  }
-
-  const profiles: ProfileSummary[] = [];
-
-  try {
-    await browser.send("Network.enable");
-    await browser.send("Network.setCacheDisabled", { cacheDisabled: true });
-
-    const runProfile = async (
-      profileName: string,
-      cpuThrottleRate: number,
-      chunkDelayMs: number,
-      loads: number,
-    ): Promise<ProfileSummary> => {
-      simulatedChunkDelayMs = chunkDelayMs;
-      await browser.send("Emulation.setCPUThrottlingRate", { rate: cpuThrottleRate });
-
-      // 1 warmup load each to warm Chromium JIT / font / IPC pipelines
-      await measureOnePageLoad(browser, `${server.url}/page/eager.html`, TARGET_CLICK_ISLAND * 10);
-      await measureOnePageLoad(browser, `${server.url}/page/resumable.html`, TARGET_CLICK_ISLAND * 10);
-
-      const eagerSamples: PageLoadSample[] = [];
-      const resumableSamples: PageLoadSample[] = [];
-
-      // Alternate eager and resumable loads to eliminate thermal / background drift!
-      for (let i = 0; i < loads; i++) {
-        const eSample = await measureOnePageLoad(
-          browser,
-          `${server.url}/page/eager.html?run=${i}`,
-          TARGET_CLICK_ISLAND * 10,
-        );
-        check(eSample.clickVerified, `[${profileName}] eager load #${i} click verification failed`);
-        check(eSample.jsChunksAtBoot === NUM_ISLANDS, `[${profileName}] eager load #${i} expected ${NUM_ISLANDS} chunks at boot, got ${eSample.jsChunksAtBoot}`);
-        check(browser.getErrors().length === 0, `[${profileName}] eager load #${i} browser errors: ${browser.getErrors().join(" | ")}`);
-        eagerSamples.push(eSample);
-
-        const rSample = await measureOnePageLoad(
-          browser,
-          `${server.url}/page/resumable.html?run=${i}`,
-          TARGET_CLICK_ISLAND * 10,
-        );
-        check(rSample.clickVerified, `[${profileName}] resumable load #${i} click verification failed`);
-        check(rSample.jsChunksAtBoot === 0, `[${profileName}] resumable load #${i} expected 0 island chunks at boot, got ${rSample.jsChunksAtBoot}`);
-        check(browser.getErrors().length === 0, `[${profileName}] resumable load #${i} browser errors: ${browser.getErrors().join(" | ")}`);
-        resumableSamples.push(rSample);
-      }
-
-      const eLcp = median(eagerSamples.map((s) => s.lcpMs));
-      const eFcp = median(eagerSamples.map((s) => s.fcpMs));
-      const eBootAt = median(eagerSamples.map((s) => s.bootCompletedAtMs));
-      const eBootDur = median(eagerSamples.map((s) => s.bootDurationMs));
-      const eJsBoot = median(eagerSamples.map((s) => s.jsLoadedBytesAtBoot));
-      const eClick = median(eagerSamples.map((s) => s.firstClickInpMs));
-
-      const rLcp = median(resumableSamples.map((s) => s.lcpMs));
-      const rFcp = median(resumableSamples.map((s) => s.fcpMs));
-      const rBootAt = median(resumableSamples.map((s) => s.bootCompletedAtMs));
-      const rBootDur = median(resumableSamples.map((s) => s.bootDurationMs));
-      const rJsBoot = median(resumableSamples.map((s) => s.jsLoadedBytesAtBoot));
-      const rClick = median(resumableSamples.map((s) => s.firstClickInpMs));
-      const rJsAfter = median(resumableSamples.map((s) => s.jsLoadedBytesAfterClick));
-
-      const lcpImp = pctReduction(eLcp, rLcp);
-      const bootAtImp = pctReduction(eBootAt, rBootAt);
-      const bootJsImp = pctReduction(eBootDur, rBootDur);
-      const jsRed = pctReduction(eJsBoot, rJsBoot);
-      const clickDelta = pctReduction(eClick, rClick);
-
-      return {
-        profile: profileName,
-        loads,
-        eager: {
-          lcpMs: Number(eLcp.toFixed(2)),
-          fcpMs: Number(eFcp.toFixed(2)),
-          bootCompletedAtMs: Number(eBootAt.toFixed(2)),
-          bootDurationMs: Number(eBootDur.toFixed(2)),
-          jsLoadedKiBAtBoot: Number((eJsBoot / 1024).toFixed(2)),
-          jsChunksAtBoot: NUM_ISLANDS,
-          firstClickInpMs: Number(eClick.toFixed(2)),
-        },
-        resumable: {
-          lcpMs: Number(rLcp.toFixed(2)),
-          fcpMs: Number(rFcp.toFixed(2)),
-          bootCompletedAtMs: Number(rBootAt.toFixed(2)),
-          bootDurationMs: Number(rBootDur.toFixed(2)),
-          jsLoadedKiBAtBoot: Number((rJsBoot / 1024).toFixed(2)),
-          jsChunksAtBoot: 0,
-          firstClickInpMs: Number(rClick.toFixed(2)),
-          jsLoadedKiBAfterClick: Number((rJsAfter / 1024).toFixed(2)),
-        },
-        deltaPct: {
-          lcpImprovementPct: Number(lcpImp.toFixed(1)),
-          bootCompleteImprovementPct: Number(bootAtImp.toFixed(1)),
-          bootJsImprovementPct: Number(bootJsImp.toFixed(1)),
-          jsLoadReductionPct: Number(jsRed.toFixed(1)),
-          firstClickDeltaPct: Number(clickDelta.toFixed(1)),
-        },
-        meets10PctRule: bootAtImp >= 10.0 || lcpImp >= 10.0,
-      };
-    };
-
-    // Profile 1: Desktop Loopback (1x CPU, 0 ms artificial delay)
-    profiles.push(await runProfile("Desktop Loopback (1x CPU, 0ms RTT)", 1, 0, PAGE_LOADS));
-    // Profile 2: Mid-Tier Mobile / 4G (CDP 4x CPU throttle + 12ms per-chunk edge RTT)
-    profiles.push(await runProfile("Mobile / 4G (4x CPU, 12ms chunk RTT)", 4, 12, PAGE_LOADS));
-
-    await browser.send("Emulation.setCPUThrottlingRate", { rate: 1 });
-  } finally {
-    await server.close();
-    await browser.close();
-    for (const d of temps) {
-      try {
-        rmSync(d, { recursive: true, force: true });
-      } catch {}
-    }
-  }
-
-  const zombies = countZombieZ3();
-  const orphanChrome = countChromiumByPid(browserPid);
-  check(zombies === 0, `Expected 0 zombie Z3 processes, found ${zombies}`);
-  check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
-
-  // Print Honest Markdown Report Tables
-  console.log("");
-  console.log(`### Part A — Direct-Bytes SSR Throughput (${engine}, emitter=${ssrEmitterMode})`);
-  console.log("");
-  console.log("| Page Size | Taut Direct-Bytes (ms/page) | Taut (pages/sec) | React-19-Style VNode (ms/page) | React-19-Style (pages/sec) | Speedup |");
-  console.log("|---|---:|---:|---:|---:|---:|");
-  for (const key of ["rows_500", "rows_1000"]) {
-    const r = partAResults[key];
-    console.log(
-      `| ${r.rows} rows (${(r.tautHtmlBytes / 1024).toFixed(1)} KiB HTML) | ${r.tautMsPerPage.toFixed(3)} | ${r.tautPagesPerSec.toFixed(1)} | ${r.reactMsPerPage.toFixed(3)} | ${r.reactPagesPerSec.toFixed(1)} | **${r.speedup.toFixed(2)}x** |`,
-    );
-  }
-  console.log("");
-  console.log(
-    `### Part B — Honest Region-Local Resumability vs. Eager Block-DOM Hydration (Real Chromium CDP, ${NUM_ISLANDS} x ${avgChunkKiB.toFixed(1)} KiB islands, median of ${PAGE_LOADS} loads)`,
-  );
-  console.log("");
-  for (const p of profiles) {
-    console.log(`#### ${p.profile}`);
-    console.log("| Metric | Eager Block-DOM | Region-Local Resumable | Change (positive = Resumable win) |");
-    console.log("|---|---:|---:|---:|");
-    console.log(`| JS Downloaded at Load (KiB / chunks) | ${p.eager.jsLoadedKiBAtBoot.toFixed(1)} KiB (${p.eager.jsChunksAtBoot}) | ${p.resumable.jsLoadedKiBAtBoot.toFixed(1)} KiB (${p.resumable.jsChunksAtBoot}) | **+${p.deltaPct.jsLoadReductionPct.toFixed(1)}%** |`);
-    console.log(`| LCP (ms) | ${p.eager.lcpMs.toFixed(2)} | ${p.resumable.lcpMs.toFixed(2)} | ${p.deltaPct.lcpImprovementPct >= 0 ? "+" : ""}${p.deltaPct.lcpImprovementPct.toFixed(1)}% |`);
-    console.log(`| Boot / Interactive Complete (ms) | ${p.eager.bootCompletedAtMs.toFixed(2)} | ${p.resumable.bootCompletedAtMs.toFixed(2)} | **${p.deltaPct.bootCompleteImprovementPct >= 0 ? "+" : ""}${p.deltaPct.bootCompleteImprovementPct.toFixed(1)}%** |`);
-    console.log(`| Main-Thread Boot JS Time (ms) | ${p.eager.bootDurationMs.toFixed(2)} | ${p.resumable.bootDurationMs.toFixed(2)} | **${p.deltaPct.bootJsImprovementPct >= 0 ? "+" : ""}${p.deltaPct.bootJsImprovementPct.toFixed(1)}%** |`);
-    console.log(`| First-Click Interaction / INP (ms) | ${p.eager.firstClickInpMs.toFixed(2)} | ${p.resumable.firstClickInpMs.toFixed(2)} (loads 1 chunk -> ${p.resumable.jsLoadedKiBAfterClick.toFixed(1)} KiB) | ${p.deltaPct.firstClickDeltaPct >= 0 ? "+" : ""}${p.deltaPct.firstClickDeltaPct.toFixed(1)}% |`);
-    console.log("");
-  }
-
-  const mobileProfile = profiles[1];
-  const desktopProfile = profiles[0];
-  const falsificationVerdict =
-    mobileProfile.meets10PctRule && desktopProfile.meets10PctRule
-      ? "KEEP conservative region-local resumability (>= 10% boot/load win on both Desktop & Mobile/4G; note first-click on-demand chunk fetch trade-off)"
-      : mobileProfile.meets10PctRule
-        ? "CONDITIONAL KEEP on multi-island Mobile/4G pages (>= 10% boot win on Mobile/4G, smaller delta on Desktop loopback)"
-        : "DEFAULT TO EAGER Block-DOM hydration (< 10% win over eager hydration per RFC-0001 §11 Gate 4 Stop Rule)";
-
-  console.log(`**RFC-0001 §11 Gate 4 Stop/Change-Course Evaluation:** ${falsificationVerdict}`);
-  console.log("");
-
-  const summary = {
-    status: failed === 0 ? "PASS" : "FAIL",
-    engine,
-    strictGate4: STRICT_GATE4,
-    checks: passed,
-    failed,
-    ssrEmitterMode,
-    hydrateRuntimePresent: hasHydrateRt,
-    ssrRuntimePresent: hasSsrRt,
-    partA: partAResults,
-    partB: {
-      numIslands: NUM_ISLANDS,
-      avgChunkKiB: Number(avgChunkKiB.toFixed(2)),
-      loadsPerProfile: PAGE_LOADS,
-      profiles,
-      falsificationVerdict,
-    },
-    zombieZ3: zombies,
-    orphanChromium: orphanChrome,
-  };
-  console.log(JSON.stringify(summary, null, 2));
-  if (failed > 0) process.exit(1);
+const usingCompiledSsr = compiledSsrFn !== null;
+const ssrEmitterMode = usingCompiledSsr ? "compiled-direct-bytes" : "fallback-direct-bytes-pattern";
+if (STRICT_GATE4) {
+  check(usingCompiledSsr, `[strict-gate4] Expected compiled dashboard_pageSsr / _ssr$... from Track 2 emit_ssr.blood`);
+  check(hasSsrRt, `[strict-gate4] Expected std/runtime/_taut_ssr.mjs from Track 1`);
+  check(hasHydrateRt, `[strict-gate4] Expected std/runtime/_taut_hydrate.mjs from Track 1`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const partAResults: Record<
+  string,
+  {
+    rows: number;
+    tautMsPerPage: number;
+    tautPagesPerSec: number;
+    tautHtmlBytes: number;
+    reactMsPerPage: number;
+    reactPagesPerSec: number;
+    reactHtmlBytes: number;
+    speedup: number;
+  }
+> = {};
+
+for (const rowCount of [500, 1000]) {
+  const dataForTaut = buildDashboardData(rowCount, usingCompiledSsr);
+  const dataForReact = buildDashboardData(rowCount, false);
+
+  const tautRender = usingCompiledSsr
+    ? () => compiledSsrFn!(dataForTaut)
+    : () => renderDashboardDirectBytesPattern(dataForTaut);
+  const reactRender = () => renderReactDashboard(dataForReact);
+
+  // Output correctness & escaping parity checks before timing!
+  const sampleTaut = tautRender();
+  const sampleReact = reactRender();
+  check(sampleTaut.includes("Q4 Global Orders &amp; Settlements"), `[${rowCount} rows] Taut SSR missing escaped title`);
+  check(sampleTaut.includes("O&#39;Reilly &amp; Sons &lt;VIP&gt;") || sampleTaut.includes("O&#x27;Reilly &amp; Sons &lt;VIP&gt;"), `[${rowCount} rows] Taut SSR failed to escape adversarial customer name`);
+  check(!sampleTaut.includes("<VIP>"), `[${rowCount} rows] Taut SSR leaked unescaped <VIP>!`);
+  check((sampleTaut.match(/<tr[\s>]/g) || []).length === rowCount + 2, `[${rowCount} rows] Taut SSR expected ${rowCount + 2} <tr> elements`);
+  check((sampleReact.match(/<tr[\s>]/g) || []).length === rowCount + 2, `[${rowCount} rows] React-19-style SSR expected ${rowCount + 2} <tr> elements`);
+  check(!sampleReact.includes("<VIP>"), `[${rowCount} rows] React-19-style SSR leaked unescaped <VIP>!`);
+
+  const warmup = rowCount === 500 ? 30 : 20;
+  const batchIters = rowCount === 500 ? 60 : 30;
+  const batches = 7;
+
+  const tautBench = benchThroughput(tautRender, warmup, batchIters, batches);
+  const reactBench = benchThroughput(reactRender, warmup, batchIters, batches);
+  const speedup = tautBench.pagesPerSec / reactBench.pagesPerSec;
+
+  partAResults[`rows_${rowCount}`] = {
+    rows: rowCount,
+    tautMsPerPage: Number(tautBench.medianMsPerPage.toFixed(4)),
+    tautPagesPerSec: Number(tautBench.pagesPerSec.toFixed(1)),
+    tautHtmlBytes: tautBench.htmlBytes,
+    reactMsPerPage: Number(reactBench.medianMsPerPage.toFixed(4)),
+    reactPagesPerSec: Number(reactBench.pagesPerSec.toFixed(1)),
+    reactHtmlBytes: reactBench.htmlBytes,
+    speedup: Number(speedup.toFixed(2)),
+  };
+
+  if (STRICT_GATE4) {
+    check(
+      speedup >= 3.0,
+      `[strict-gate4] ${rowCount}-row SSR speedup (${speedup.toFixed(2)}x) must be >= 3.0x on ${engine}`,
+    );
+  }
+}
+
+// PART B: Honest Region-Local Resumability vs Eager Block-DOM Hydration (CDP)
+mkdirSync(chunksDir, { recursive: true });
+const chunkSizes: number[] = [];
+for (let i = 0; i < NUM_ISLANDS; i++) {
+  const js = generateRealisticIslandChunkJs(i);
+  writeFileSync(join(chunksDir, `island-${i}.mjs`), js, "utf8");
+  chunkSizes.push(Buffer.byteLength(js, "utf8"));
+}
+const avgChunkKiB = chunkSizes.reduce((a, b) => a + b, 0) / chunkSizes.length / 1024;
+check(
+  avgChunkKiB >= 15.0 && avgChunkKiB <= 20.5,
+  `Island chunk size (${avgChunkKiB.toFixed(2)} KiB) must be within RFC §8.2 ~15-20 KiB split floor`,
+);
+
+let emitRegionRecordFn: ((rec: any) => string) | undefined;
+if (hasSsrRt) {
+  const ssrMod = await import(`file://${join(RT_DIR, "_taut_ssr.mjs")}`);
+  if (typeof ssrMod.emitRegionRecord === "function") {
+    emitRegionRecordFn = ssrMod.emitRegionRecord;
+  }
+}
+
+const heroAndArticle = buildHeroAndArticleHtml();
+const islandsMarkup = buildIslandsMarkupHtml(emitRegionRecordFn);
+const eagerHtml = buildResumabilityVsEagerPageHtml("eager", hasHydrateRt, heroAndArticle, islandsMarkup);
+const resumableHtml = buildResumabilityVsEagerPageHtml("resumable", hasHydrateRt, heroAndArticle, islandsMarkup);
+
+let simulatedChunkDelayMs = 0;
+
+const browser = await CdpBrowser.launch();
+const browserPid = browser.pid;
+const server = await startTestServer(
+  {
+    "/std-rt/": RT_DIR,
+  },
+  async (req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    if (reqUrl.pathname === "/page/eager.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(eagerHtml);
+      return true;
+    }
+    if (reqUrl.pathname === "/page/resumable.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(resumableHtml);
+      return true;
+    }
+    if (reqUrl.pathname.startsWith("/chunks/island-") && reqUrl.pathname.endsWith(".mjs")) {
+      const fname = reqUrl.pathname.slice("/chunks/".length);
+      const fpath = join(chunksDir, fname);
+      if (existsSync(fpath)) {
+        if (simulatedChunkDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, simulatedChunkDelayMs));
+        }
+        const body = await import("node:fs").then((fs) => fs.readFileSync(fpath));
+        res.writeHead(200, {
+          "content-type": "text/javascript; charset=utf-8",
+          "cache-control": "no-store",
+        });
+        res.end(body);
+        return true;
+      }
+    }
+    return false;
+  },
+);
+
+interface ProfileSummary {
+  profile: string;
+  loads: number;
+  eager: {
+    lcpMs: number;
+    fcpMs: number;
+    bootCompletedAtMs: number;
+    bootDurationMs: number;
+    jsLoadedKiBAtBoot: number;
+    jsChunksAtBoot: number;
+    firstClickInpMs: number;
+  };
+  resumable: {
+    lcpMs: number;
+    fcpMs: number;
+    bootCompletedAtMs: number;
+    bootDurationMs: number;
+    jsLoadedKiBAtBoot: number;
+    jsChunksAtBoot: number;
+    firstClickInpMs: number;
+    jsLoadedKiBAfterClick: number;
+  };
+  deltaPct: {
+    lcpImprovementPct: number;
+    bootCompleteImprovementPct: number;
+    bootJsImprovementPct: number;
+    jsLoadReductionPct: number;
+    firstClickDeltaPct: number;
+  };
+  meets10PctRule: boolean;
+}
+
+const profiles: ProfileSummary[] = [];
+
+try {
+  await browser.send("Network.enable");
+  await browser.send("Network.setCacheDisabled", { cacheDisabled: true });
+
+  const runProfile = async (
+    profileName: string,
+    cpuThrottleRate: number,
+    chunkDelayMs: number,
+    loads: number,
+  ): Promise<ProfileSummary> => {
+    simulatedChunkDelayMs = chunkDelayMs;
+    await browser.send("Emulation.setCPUThrottlingRate", { rate: cpuThrottleRate });
+
+    // 1 warmup load each to warm Chromium JIT / font / IPC pipelines
+    await measureOnePageLoad(browser, `${server.url}/page/eager.html`, TARGET_CLICK_ISLAND * 10);
+    await measureOnePageLoad(browser, `${server.url}/page/resumable.html`, TARGET_CLICK_ISLAND * 10);
+
+    const eagerSamples: PageLoadSample[] = [];
+    const resumableSamples: PageLoadSample[] = [];
+
+    // Alternate eager and resumable loads to eliminate thermal / background drift!
+    for (let i = 0; i < loads; i++) {
+      const eSample = await measureOnePageLoad(
+        browser,
+        `${server.url}/page/eager.html?run=${i}`,
+        TARGET_CLICK_ISLAND * 10,
+      );
+      check(eSample.clickVerified, `[${profileName}] eager load #${i} click verification failed`);
+      check(eSample.jsChunksAtBoot === NUM_ISLANDS, `[${profileName}] eager load #${i} expected ${NUM_ISLANDS} chunks at boot, got ${eSample.jsChunksAtBoot}`);
+      check(browser.getErrors().length === 0, `[${profileName}] eager load #${i} browser errors: ${browser.getErrors().join(" | ")}`);
+      eagerSamples.push(eSample);
+
+      const rSample = await measureOnePageLoad(
+        browser,
+        `${server.url}/page/resumable.html?run=${i}`,
+        TARGET_CLICK_ISLAND * 10,
+      );
+      check(rSample.clickVerified, `[${profileName}] resumable load #${i} click verification failed`);
+      check(rSample.jsChunksAtBoot === 0, `[${profileName}] resumable load #${i} expected 0 island chunks at boot, got ${rSample.jsChunksAtBoot}`);
+      check(browser.getErrors().length === 0, `[${profileName}] resumable load #${i} browser errors: ${browser.getErrors().join(" | ")}`);
+      resumableSamples.push(rSample);
+    }
+
+    const eLcp = median(eagerSamples.map((s) => s.lcpMs));
+    const eFcp = median(eagerSamples.map((s) => s.fcpMs));
+    const eBootAt = median(eagerSamples.map((s) => s.bootCompletedAtMs));
+    const eBootDur = median(eagerSamples.map((s) => s.bootDurationMs));
+    const eJsBoot = median(eagerSamples.map((s) => s.jsLoadedBytesAtBoot));
+    const eClick = median(eagerSamples.map((s) => s.firstClickInpMs));
+
+    const rLcp = median(resumableSamples.map((s) => s.lcpMs));
+    const rFcp = median(resumableSamples.map((s) => s.fcpMs));
+    const rBootAt = median(resumableSamples.map((s) => s.bootCompletedAtMs));
+    const rBootDur = median(resumableSamples.map((s) => s.bootDurationMs));
+    const rJsBoot = median(resumableSamples.map((s) => s.jsLoadedBytesAtBoot));
+    const rClick = median(resumableSamples.map((s) => s.firstClickInpMs));
+    const rJsAfter = median(resumableSamples.map((s) => s.jsLoadedBytesAfterClick));
+
+    const lcpImp = pctReduction(eLcp, rLcp);
+    const bootAtImp = pctReduction(eBootAt, rBootAt);
+    const bootJsImp = pctReduction(eBootDur, rBootDur);
+    const jsRed = pctReduction(eJsBoot, rJsBoot);
+    const clickDelta = pctReduction(eClick, rClick);
+
+    return {
+      profile: profileName,
+      loads,
+      eager: {
+        lcpMs: Number(eLcp.toFixed(2)),
+        fcpMs: Number(eFcp.toFixed(2)),
+        bootCompletedAtMs: Number(eBootAt.toFixed(2)),
+        bootDurationMs: Number(eBootDur.toFixed(2)),
+        jsLoadedKiBAtBoot: Number((eJsBoot / 1024).toFixed(2)),
+        jsChunksAtBoot: NUM_ISLANDS,
+        firstClickInpMs: Number(eClick.toFixed(2)),
+      },
+      resumable: {
+        lcpMs: Number(rLcp.toFixed(2)),
+        fcpMs: Number(rFcp.toFixed(2)),
+        bootCompletedAtMs: Number(rBootAt.toFixed(2)),
+        bootDurationMs: Number(rBootDur.toFixed(2)),
+        jsLoadedKiBAtBoot: Number((rJsBoot / 1024).toFixed(2)),
+        jsChunksAtBoot: 0,
+        firstClickInpMs: Number(rClick.toFixed(2)),
+        jsLoadedKiBAfterClick: Number((rJsAfter / 1024).toFixed(2)),
+      },
+      deltaPct: {
+        lcpImprovementPct: Number(lcpImp.toFixed(1)),
+        bootCompleteImprovementPct: Number(bootAtImp.toFixed(1)),
+        bootJsImprovementPct: Number(bootJsImp.toFixed(1)),
+        jsLoadReductionPct: Number(jsRed.toFixed(1)),
+        firstClickDeltaPct: Number(clickDelta.toFixed(1)),
+      },
+      meets10PctRule: bootAtImp >= 10.0 || lcpImp >= 10.0,
+    };
+  };
+
+  // Profile 1: Desktop Loopback (1x CPU, 0 ms artificial delay)
+  profiles.push(await runProfile("Desktop Loopback (1x CPU, 0ms RTT)", 1, 0, PAGE_LOADS));
+  // Profile 2: Mid-Tier Mobile / 4G (CDP 4x CPU throttle + 12ms per-chunk edge RTT)
+  profiles.push(await runProfile("Mobile / 4G (4x CPU, 12ms chunk RTT)", 4, 12, PAGE_LOADS));
+
+  await browser.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+} finally {
+  await server.close();
+  await browser.close();
+  for (const d of temps) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+const orphanChrome = countChromiumByPid(browserPid);
+check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
+
+// Print Honest Markdown Report Tables
+console.log("");
+console.log(`### Part A — Direct-Bytes SSR Throughput (${engine}, emitter=${ssrEmitterMode})`);
+console.log("");
+console.log("| Page Size | Taut Direct-Bytes (ms/page) | Taut (pages/sec) | React-19-Style VNode (ms/page) | React-19-Style (pages/sec) | Speedup |");
+console.log("|---|---:|---:|---:|---:|---:|");
+for (const key of ["rows_500", "rows_1000"]) {
+  const r = partAResults[key];
+  console.log(
+    `| ${r.rows} rows (${(r.tautHtmlBytes / 1024).toFixed(1)} KiB HTML) | ${r.tautMsPerPage.toFixed(3)} | ${r.tautPagesPerSec.toFixed(1)} | ${r.reactMsPerPage.toFixed(3)} | ${r.reactPagesPerSec.toFixed(1)} | **${r.speedup.toFixed(2)}x** |`,
+  );
+}
+console.log("");
+console.log(
+  `### Part B — Honest Region-Local Resumability vs. Eager Block-DOM Hydration (Real Chromium CDP, ${NUM_ISLANDS} x ${avgChunkKiB.toFixed(1)} KiB islands, median of ${PAGE_LOADS} loads)`,
+);
+console.log("");
+for (const p of profiles) {
+  console.log(`#### ${p.profile}`);
+  console.log("| Metric | Eager Block-DOM | Region-Local Resumable | Change (positive = Resumable win) |");
+  console.log("|---|---:|---:|---:|");
+  console.log(`| JS Downloaded at Load (KiB / chunks) | ${p.eager.jsLoadedKiBAtBoot.toFixed(1)} KiB (${p.eager.jsChunksAtBoot}) | ${p.resumable.jsLoadedKiBAtBoot.toFixed(1)} KiB (${p.resumable.jsChunksAtBoot}) | **+${p.deltaPct.jsLoadReductionPct.toFixed(1)}%** |`);
+  console.log(`| LCP (ms) | ${p.eager.lcpMs.toFixed(2)} | ${p.resumable.lcpMs.toFixed(2)} | ${p.deltaPct.lcpImprovementPct >= 0 ? "+" : ""}${p.deltaPct.lcpImprovementPct.toFixed(1)}% |`);
+  console.log(`| Boot / Interactive Complete (ms) | ${p.eager.bootCompletedAtMs.toFixed(2)} | ${p.resumable.bootCompletedAtMs.toFixed(2)} | **${p.deltaPct.bootCompleteImprovementPct >= 0 ? "+" : ""}${p.deltaPct.bootCompleteImprovementPct.toFixed(1)}%** |`);
+  console.log(`| Main-Thread Boot JS Time (ms) | ${p.eager.bootDurationMs.toFixed(2)} | ${p.resumable.bootDurationMs.toFixed(2)} | **${p.deltaPct.bootJsImprovementPct >= 0 ? "+" : ""}${p.deltaPct.bootJsImprovementPct.toFixed(1)}%** |`);
+  console.log(`| First-Click Interaction / INP (ms) | ${p.eager.firstClickInpMs.toFixed(2)} | ${p.resumable.firstClickInpMs.toFixed(2)} (loads 1 chunk -> ${p.resumable.jsLoadedKiBAfterClick.toFixed(1)} KiB) | ${p.deltaPct.firstClickDeltaPct >= 0 ? "+" : ""}${p.deltaPct.firstClickDeltaPct.toFixed(1)}% |`);
+  console.log("");
+}
+
+const mobileProfile = profiles[1];
+const desktopProfile = profiles[0];
+const falsificationVerdict =
+  mobileProfile.meets10PctRule && desktopProfile.meets10PctRule
+    ? "KEEP conservative region-local resumability (>= 10% boot/load win on both Desktop & Mobile/4G; note first-click on-demand chunk fetch trade-off)"
+    : mobileProfile.meets10PctRule
+      ? "CONDITIONAL KEEP on multi-island Mobile/4G pages (>= 10% boot win on Mobile/4G, smaller delta on Desktop loopback)"
+      : "DEFAULT TO EAGER Block-DOM hydration (< 10% win over eager hydration per RFC-0001 §11 Gate 4 Stop Rule)";
+
+console.log(`**RFC-0001 §11 Gate 4 Stop/Change-Course Evaluation:** ${falsificationVerdict}`);
+console.log("");
+

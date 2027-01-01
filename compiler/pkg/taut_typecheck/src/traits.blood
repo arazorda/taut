@@ -1,7 +1,6 @@
 namespace taut_typecheck
 
-// Built-in traits (`Eq`, `Ord`, `Hash`, `Debug`), numeric op typing,
-// and nominal domain `.min` / `.max` / `.zero` rules (SPEC §2.2, §3.2, §5.1).
+// Built-in traits, arithmetic result types and domain constants (SPEC §2.2, §3.2, §5.1).
 
 @derive(Copy, Eq, Show)
 pub enum BuiltinTrait {
@@ -11,27 +10,14 @@ pub enum BuiltinTrait {
     Debug,
 }
 
-pub fn BuiltinTrait.as_str(tr: BuiltinTrait) -> str {
-    match tr {
-        BuiltinTrait.Eq => "Eq",
-        BuiltinTrait.Ord => "Ord",
-        BuiltinTrait.Hash => "Hash",
-        BuiltinTrait.Debug => "Debug",
-    }
-}
-
 pub fn BuiltinTrait.from_name(name: view str) -> Option<BuiltinTrait> {
-    if name == "Eq" {
-        .Some(BuiltinTrait.Eq)
-    } else if name == "Ord" {
-        .Some(BuiltinTrait.Ord)
-    } else if name == "Hash" {
-        .Some(BuiltinTrait.Hash)
-    } else if name == "Debug" {
-        .Some(BuiltinTrait.Debug)
-    } else {
-        .None
-    }
+    Option.Some(match name {
+        "Eq" => BuiltinTrait.Eq,
+        "Ord" => BuiltinTrait.Ord,
+        "Hash" => BuiltinTrait.Hash,
+        "Debug" => BuiltinTrait.Debug,
+        _ => return Option.None,
+    })
 }
 
 /// Trait check outcome with exact Phase 0A diagnostic code on failure.
@@ -63,95 +49,101 @@ fn trait_err(tr: BuiltinTrait) -> TraitCheckResult {
     }
 }
 
-/// Optional flat registry of nominal payload types (populated by `TypeEnv` in `check_decls.blood`).
-/// Allows cycle-safe recursive trait checks across structs, ADTs, errors, and opaques.
+/// The types that each nominal declaration stores, by `DefId`, and the ids of its type parameters.
 pub struct NominalPayloadTable {
-    pub struct_fields: std.Map<u32, Vec<TypeId>>,
-    pub struct_param_ids: std.Map<u32, Vec<u32>>,
-    pub adt_payloads: std.Map<u32, Vec<TypeId>>,
-    pub adt_param_ids: std.Map<u32, Vec<u32>>,
-    pub error_payloads: std.Map<u32, Vec<TypeId>>,
-    pub opaque_bases: std.Map<u32, TypeId>,
-    pub opaque_param_ids: std.Map<u32, Vec<u32>>,
+    pub struct_fields: std.Map<u32, Vec<TypeId>> = std.Map.new(),
+    pub struct_param_ids: std.Map<u32, Vec<u32>> = std.Map.new(),
+    pub adt_payloads: std.Map<u32, Vec<TypeId>> = std.Map.new(),
+    pub adt_param_ids: std.Map<u32, Vec<u32>> = std.Map.new(),
+    pub error_payloads: std.Map<u32, Vec<TypeId>> = std.Map.new(),
+    pub opaque_bases: std.Map<u32, TypeId> = std.Map.new(),
+    pub opaque_param_ids: std.Map<u32, Vec<u32>> = std.Map.new(),
 }
 
 pub fn NominalPayloadTable.new() -> NominalPayloadTable {
-    NominalPayloadTable {
-        struct_fields: std.Map.new(),
-        struct_param_ids: std.Map.new(),
-        adt_payloads: std.Map.new(),
-        adt_param_ids: std.Map.new(),
-        error_payloads: std.Map.new(),
-        opaque_bases: std.Map.new(),
-        opaque_param_ids: std.Map.new(),
+    NominalPayloadTable {}
+}
+
+/// Returns the types that the declaration of `kind` stores: fields, variant payloads or the base type.
+fn NominalPayloadTable.stored_types(table: NominalPayloadTable, kind: TypeKind) -> Vec<TypeId> {
+    match kind {
+        TypeKind.Struct { def, .. } => {
+            if table.struct_fields.get_view(def.raw) is Option.Some(tys) { return tys.to_owned() }
+        },
+        TypeKind.Adt { def, .. } => {
+            if table.adt_payloads.get_view(def.raw) is Option.Some(tys) { return tys.to_owned() }
+        },
+        TypeKind.Error { def } => {
+            if table.error_payloads.get_view(def.raw) is Option.Some(tys) { return tys.to_owned() }
+        },
+        TypeKind.Opaque { def, .. } => {
+            if table.opaque_bases.get_view(def.raw) is Option.Some(base) { return [base.to_owned()] }
+        },
+        _ => {},
     }
+    Vec.new()
 }
 
-/// Checks whether `ty` satisfies built-in trait `tr`.
-/// Enforces:
-/// - `Float64`: banned from `Eq`, `Ord`, `Hash` (allowed for `Debug`).
-/// - `Secret(a)`: banned from ALL 4 (`Eq`, `Ord`, `Hash`, `Debug`).
-/// - `Fn`: banned from `Eq`, `Ord`, `Hash` (allowed for `Debug`).
-/// - `ArrayBuilder`: banned from ALL 4.
-/// - `TypeVar`: rigid var must carry `tr` in `where_bounds` (`Ord` implies `Eq`).
-@derive(Copy, Eq)
-struct TraitSubstEntry {
-    ty: TypeId,
-    eval_frame: u32,
-}
-
-struct TraitSubstFrame {
-    map: std.Map<u32, TraitSubstEntry>,
-}
-
-struct TraitSubstEnv {
-    frames: Vec<TraitSubstFrame>,
-}
-
-fn TraitSubstEnv.new() -> TraitSubstEnv {
-    let frames: Vec<TraitSubstFrame> = Vec.new()
-    frames.push(TraitSubstFrame { map: std.Map.new() })
-    TraitSubstEnv { frames }
-}
-
-fn TraitSubstEnv.push_child(
-    mut env: TraitSubstEnv,
-    pool: TypePool,
-    param_map: std.Map<u32, Vec<u32>>,
-    def_raw: u32,
-    args: TyRange,
-    eval_frame: u32,
-) -> u32 {
-    if args.len == 0u32 {
-        return 0u32
+/// Returns the ids of the type parameters that the declaration of `kind` has.
+fn NominalPayloadTable.param_ids(table: NominalPayloadTable, kind: TypeKind) -> Vec<u32> {
+    let ids: Option<view Vec<u32>> = match kind {
+        TypeKind.Struct { def, .. } => table.struct_param_ids.get_view(def.raw),
+        TypeKind.Adt { def, .. } => table.adt_param_ids.get_view(def.raw),
+        TypeKind.Opaque { def, .. } => table.opaque_param_ids.get_view(def.raw),
+        _ => Option.None,
     }
-    let frame_map: std.Map<u32, TraitSubstEntry> = std.Map.new()
-    match param_map.get_view(def_raw) {
-        .Some(pids) => {
-            let i: u32 = 0u32
-            while i < args.len && i.to_u64() < pids.len() {
-                let raw_arg = pool.id_at(args, i)
-                frame_map.insert(pids[i.to_u64()], TraitSubstEntry { ty: raw_arg, eval_frame })
-                i = i + 1u32
-            }
+    if ids is Option.Some(v) { v.to_owned() } else { Vec.new() }
+}
+
+/// Like `stored_types`, with the type arguments of `kind` in place of the type parameters.
+fn NominalPayloadTable.instantiate(table: NominalPayloadTable, mut pool: TypePool, kind: TypeKind) -> Vec<TypeId> {
+    let args: TyRange = match kind {
+        TypeKind.Struct { args, .. } | TypeKind.Adt { args, .. } | TypeKind.Opaque { args, .. } => args,
+        _ => return table.stored_types(kind),
+    }
+    let params: Vec<u32> = table.param_ids(kind)
+    let subst = SubstMap.new()
+    for i in 0..std.num.min(args.len, params.len().to_u32()) { subst.set(params[i.to_u64()], pool.id_at(args, i)) }
+    let tys: Vec<TypeId> = table.stored_types(kind)
+    if subst.map.len() == 0u64 { tys } else { [substitute_ty(mut pool, ty, subst) for ty in tys] }
+}
+
+/// What `type_contains` does with a type that it reaches.
+enum Search {
+    Found,
+    Skip,
+    /// Look at its parts, its errors if it is a function, and the types that its declaration stores.
+    Enter,
+    Only { part: TypeId },
+}
+
+/// Searches `ty` and every type reachable from it, depth first and in source order.
+fn type_contains(pool: TypePool, payloads: NominalPayloadTable, ty: TypeId, search: (TypeKind) -> Search) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    let todo: Vec<TypeId> = [ty]
+    while todo.try_pop() is Option.Some(cur) {
+        if !seen.insert(cur.raw) { continue }
+        let kind: TypeKind = pool.kind(cur)
+        let next: Vec<TypeId> = match search(kind) {
+            Search.Found => return true,
+            Search.Skip => continue,
+            Search.Only { part } => [part],
+            Search.Enter => {
+                let parts: Vec<TypeId> = pool.parts(cur)
+                if kind is TypeKind.Fn { fails, .. } {
+                    for raw in pool.raw_ids(fails) { parts.push(TypeId { raw }) }
+                }
+                parts.append_copy(payloads.stored_types(kind))
+                parts
+            },
         }
-        .None => {}
+        next.reverse()
+        todo.append_copy(next)
     }
-    let id: u32 = env.frames.len().to_u32()
-    env.frames.push(TraitSubstFrame { map: frame_map })
-    id
+    false
 }
 
-fn TraitSubstEnv.get(env: TraitSubstEnv, frame_id: u32, var_id: u32) -> Option<TraitSubstEntry> {
-    if frame_id == 0u32 || frame_id.to_u64() >= env.frames.len() {
-        return .None
-    }
-    match env.frames[frame_id.to_u64()].map.get_view(var_id) {
-        .Some(v) => .Some(v.to_owned()),
-        .None => .None,
-    }
-}
-
+/// Checks whether `ty` has the built-in trait `tr`. A type variable needs it in `where_bounds`; `Ord` implies `Eq`.
 pub fn check_trait(
     pool: TypePool,
     payloads: NominalPayloadTable,
@@ -159,10 +151,39 @@ pub fn check_trait(
     tr: BuiltinTrait,
     where_bounds: std.Map<u32, u8>,
 ) -> TraitCheckResult {
-    let seen_tys: std.Set<u32> = std.Set.new()
-    let seen_defs: std.Set<u64> = std.Set.new()
-    let subst_env = TraitSubstEnv.new()
-    check_trait_rec(pool, payloads, ty, tr, where_bounds, mut subst_env, 0u32, mut seen_tys, mut seen_defs)
+    // The type arguments are checked here, so the type parameters of a declaration hold types with the trait.
+    for t in pool.types_inside(ty, { _ => true }) {
+        if pool.kind(t) is TypeKind.TypeVar { id, is_infer } && (is_infer || !has_bound(where_bounds, id, tr)) { return trait_err(tr) }
+    }
+    let is_missing: bool = type_contains(pool, payloads, ty) { kind => if lacks_trait(kind, tr) { Search.Found } else { Search.Enter } }
+    if is_missing { trait_err(tr) } else { TraitCheckResult.Ok }
+}
+
+/// Tells whether no type with this constructor has the trait. `Ord` is only for scalars and opaque types over them.
+fn lacks_trait(kind: TypeKind, tr: BuiltinTrait) -> bool {
+    match kind {
+        TypeKind.Secret { .. }
+        | TypeKind.Fn { .. }
+        | TypeKind.Schema { .. }
+        | TypeKind.ArrayBuilder { .. }
+        | TypeKind.Scope { .. }
+        | TypeKind.Task { .. }
+        | TypeKind.Ref { .. }
+        | TypeKind.View { .. }
+        | TypeKind.ErrorTy => true,
+        TypeKind.Float64 => tr != BuiltinTrait.Debug,
+        TypeKind.Bool
+        | TypeKind.Unit
+        | TypeKind.RoundingMode
+        | TypeKind.Array { .. }
+        | TypeKind.Tuple { .. }
+        | TypeKind.Record { .. }
+        | TypeKind.Struct { .. }
+        | TypeKind.Adt { .. }
+        | TypeKind.Error { .. }
+        | TypeKind.ErrorSet { .. } => tr == BuiltinTrait.Ord,
+        _ => false,
+    }
 }
 
 /// Trait bitmask stored in `where_bounds`: `Eq=1, Ord=2, Hash=4, Debug=8`.
@@ -172,10 +193,7 @@ pub const BOUND_HASH: u8 = 4u8
 pub const BOUND_DEBUG: u8 = 8u8
 
 fn has_bound(where_bounds: std.Map<u32, u8>, var_id: u32, tr: BuiltinTrait) -> bool {
-    let bits: u8 = match where_bounds.get_view(var_id) {
-        .Some(v) => v,
-        .None => 0u8,
-    }
+    let bits: u8 = where_bounds.get_view(var_id) ?? 0u8
     match tr {
         BuiltinTrait.Eq => (bits & (BOUND_EQ | BOUND_ORD)) != 0u8,
         BuiltinTrait.Ord => (bits & BOUND_ORD) != 0u8,
@@ -184,288 +202,27 @@ fn has_bound(where_bounds: std.Map<u32, u8>, var_id: u32, tr: BuiltinTrait) -> b
     }
 }
 
-fn check_trait_rec(
-    pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    tr: BuiltinTrait,
-    where_bounds: std.Map<u32, u8>,
-    mut subst_env: TraitSubstEnv,
-    frame_id: u32,
-    mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-) -> TraitCheckResult {
-    let no_subst: bool = frame_id == 0u32
-    if no_subst && seen_tys.contains(ty.raw) {
-        return TraitCheckResult.Ok
-    }
-    match pool.kind(ty) {
-        TypeKind.Never => return TraitCheckResult.Ok,
-        TypeKind.Int => return TraitCheckResult.Ok,
-        TypeKind.Int32 => return TraitCheckResult.Ok,
-        TypeKind.WrapInt32 => return TraitCheckResult.Ok,
-        TypeKind.BigInt => return TraitCheckResult.Ok,
-        TypeKind.Decimal53 { .. } => return TraitCheckResult.Ok,
-        TypeKind.DecimalBig { .. } => return TraitCheckResult.Ok,
-        TypeKind.FiniteFloat => return TraitCheckResult.Ok,
-        TypeKind.Bool => {
-            return match tr {
-                BuiltinTrait.Ord => TraitCheckResult.ErrNonOrd,
-                _ => TraitCheckResult.Ok,
-            }
-        }
-        TypeKind.Text => return TraitCheckResult.Ok,
-        TypeKind.StaticText => return TraitCheckResult.Ok,
-        TypeKind.Unit => {
-            return match tr {
-                BuiltinTrait.Ord => TraitCheckResult.ErrNonOrd,
-                _ => TraitCheckResult.Ok,
-            }
-        }
-        TypeKind.RoundingMode => {
-            return match tr {
-                BuiltinTrait.Ord => TraitCheckResult.ErrNonOrd,
-                _ => TraitCheckResult.Ok,
-            }
-        }
-        TypeKind.Domain { .. } => return TraitCheckResult.Ok,
-        TypeKind.Float64 => {
-            return match tr {
-                BuiltinTrait.Debug => TraitCheckResult.Ok,
-                _ => trait_err(tr),
-            }
-        }
-        TypeKind.Secret { .. } => return trait_err(tr),
-        TypeKind.Fn { .. } => return trait_err(tr),
-        TypeKind.Schema { .. } => return trait_err(tr),
-        TypeKind.ArrayBuilder { .. } => return trait_err(tr),
-        TypeKind.Scope { .. } => return trait_err(tr),
-        TypeKind.Task { .. } => return trait_err(tr),
-        TypeKind.Ref { .. } => return trait_err(tr),
-        TypeKind.View { .. } => return trait_err(tr),
-        TypeKind.ErrorTy => return trait_err(tr),
-        TypeKind.TypeVar { id, is_infer } => {
-            match subst_env.get(frame_id, id) {
-                .Some(entry) => {
-                    return check_trait_rec(pool, payloads, entry.ty, tr, where_bounds, mut subst_env, entry.eval_frame, mut seen_tys, mut seen_defs)
-                }
-                .None => {}
-            }
-            if !is_infer && has_bound(where_bounds, id, tr) {
-                return TraitCheckResult.Ok
-            }
-            return trait_err(tr)
-        }
-        _ => {}
-    }
-    if no_subst {
-        seen_tys.insert(ty.raw)
-    }
-    check_trait_compound(pool, payloads, ty, tr, where_bounds, mut subst_env, frame_id, mut seen_tys, mut seen_defs)
-}
-
-@inline(never)
-fn check_trait_compound(
-    pool: TypePool,
-    payloads: NominalPayloadTable,
-    ty: TypeId,
-    tr: BuiltinTrait,
-    where_bounds: std.Map<u32, u8>,
-    mut subst_env: TraitSubstEnv,
-    frame_id: u32,
-    mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-) -> TraitCheckResult {
-    // Phase 0A `assertSupportsOrd` (`typecheck.ts:4796-4808`): `Ord` is ONLY valid on
-    // scalars (`Int`, `Int32`, `WrapInt32`, `BigInt`, `Decimal*`, `FiniteFloat`, `Domain`, `Text`),
-    // `Opaque` (recursing into base/args), and `Ord`-bounded `TypeVar`s.
-    if tr == BuiltinTrait.Ord {
-        match pool.kind(ty) {
-            TypeKind.Opaque { .. } => {}
-            _ => return TraitCheckResult.ErrNonOrd,
-        }
-    }
-    match pool.kind(ty) {
-        TypeKind.Array { elem } => check_trait_rec(pool, payloads, elem, tr, where_bounds, mut subst_env, frame_id, mut seen_tys, mut seen_defs),
-        TypeKind.Tuple { elems } => check_trait_range(pool, payloads, elems, tr, where_bounds, mut subst_env, frame_id, mut seen_tys, mut seen_defs),
-        TypeKind.ErrorSet { errs } => check_trait_range(pool, payloads, errs, tr, where_bounds, mut subst_env, frame_id, mut seen_tys, mut seen_defs),
-        TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                let r = check_trait_rec(pool, payloads, pool.field_at(fields, i).ty, tr, where_bounds, mut subst_env, frame_id, mut seen_tys, mut seen_defs)
-                if r != TraitCheckResult.Ok { return r }
-                i = i + 1u32
-            }
-            TraitCheckResult.Ok
-        }
-        TypeKind.Struct { def, args } => {
-            let ra = check_trait_range(pool, payloads, args, tr, where_bounds, mut subst_env, frame_id, mut seen_tys, mut seen_defs)
-            if ra != TraitCheckResult.Ok { return ra }
-            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return TraitCheckResult.Ok }
-            seen_defs.insert(dk)
-            let child_frame = subst_env.push_child(pool, payloads.struct_param_ids, def.raw, args, frame_id)
-            let res: TraitCheckResult = TraitCheckResult.Ok
-            match payloads.struct_fields.get_view(def.raw) {
-                .Some(fs) => {
-                    let i: u64 = 0u64
-                    while i < fs.len() {
-                        let r = check_trait_rec(pool, payloads, fs[i], tr, where_bounds, mut subst_env, child_frame, mut seen_tys, mut seen_defs)
-                        if r != TraitCheckResult.Ok {
-                            res = r
-                            break
-                        }
-                        i = i + 1u64
-                    }
-                }
-                .None => {}
-            }
-            if args.len > 0u32 { seen_defs.remove(dk) }
-            res
-        }
-        TypeKind.Adt { def, args, .. } => {
-            let ra = check_trait_range(pool, payloads, args, tr, where_bounds, mut subst_env, frame_id, mut seen_tys, mut seen_defs)
-            if ra != TraitCheckResult.Ok { return ra }
-            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return TraitCheckResult.Ok }
-            seen_defs.insert(dk)
-            let child_frame = subst_env.push_child(pool, payloads.adt_param_ids, def.raw, args, frame_id)
-            let res: TraitCheckResult = TraitCheckResult.Ok
-            match payloads.adt_payloads.get_view(def.raw) {
-                .Some(ps) => {
-                    let i: u64 = 0u64
-                    while i < ps.len() {
-                        let r = check_trait_rec(pool, payloads, ps[i], tr, where_bounds, mut subst_env, child_frame, mut seen_tys, mut seen_defs)
-                        if r != TraitCheckResult.Ok {
-                            res = r
-                            break
-                        }
-                        i = i + 1u64
-                    }
-                }
-                .None => {}
-            }
-            if args.len > 0u32 { seen_defs.remove(dk) }
-            res
-        }
-        TypeKind.Error { def } => {
-            let dk: u64 = (3u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return TraitCheckResult.Ok }
-            seen_defs.insert(dk)
-            match payloads.error_payloads.get_view(def.raw) {
-                .Some(ps) => {
-                    let i: u64 = 0u64
-                    while i < ps.len() {
-                        let r = check_trait_rec(pool, payloads, ps[i], tr, where_bounds, mut subst_env, 0u32, mut seen_tys, mut seen_defs)
-                        if r != TraitCheckResult.Ok { return r }
-                        i = i + 1u64
-                    }
-                }
-                .None => {}
-            }
-            TraitCheckResult.Ok
-        }
-        TypeKind.Opaque { def, args } => {
-            let ra = check_trait_range(pool, payloads, args, tr, where_bounds, mut subst_env, frame_id, mut seen_tys, mut seen_defs)
-            if ra != TraitCheckResult.Ok { return ra }
-            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return TraitCheckResult.Ok }
-            seen_defs.insert(dk)
-            let child_frame = subst_env.push_child(pool, payloads.opaque_param_ids, def.raw, args, frame_id)
-            let res: TraitCheckResult = match payloads.opaque_bases.get_view(def.raw) {
-                .Some(base) => check_trait_rec(pool, payloads, base.to_owned(), tr, where_bounds, mut subst_env, child_frame, mut seen_tys, mut seen_defs),
-                .None => TraitCheckResult.Ok,
-            }
-            if args.len > 0u32 { seen_defs.remove(dk) }
-            res
-        }
-        _ => TraitCheckResult.Ok,
+/// Returns the result type of an arithmetic operator. Two values of one domain give the unnarrowed domain (SPEC §3.2).
+pub fn check_numeric_binop(mut pool: TypePool, lhs: TypeId, rhs: TypeId) -> Option<TypeId> {
+    match (pool.kind(lhs), pool.kind(rhs)) {
+        (TypeKind.Domain { def: a, .. }, TypeKind.Domain { def: b, .. }) if a == b => Option.Some(pool.mk_domain(a, true)),
+        (TypeKind.Int, _)
+        | (TypeKind.Int32, _)
+        | (TypeKind.WrapInt32, _)
+        | (TypeKind.BigInt, _)
+        | (TypeKind.Decimal53 { .. }, _)
+        | (TypeKind.DecimalBig { .. }, _)
+        | (TypeKind.Float64, _)
+        | (TypeKind.FiniteFloat, _) if type_eq_strict(pool, lhs, rhs) => Option.Some(lhs),
+        _ => Option.None,
     }
 }
 
-fn check_trait_range(
-    pool: TypePool,
-    payloads: NominalPayloadTable,
-    r: TyRange,
-    tr: BuiltinTrait,
-    where_bounds: std.Map<u32, u8>,
-    mut subst_env: TraitSubstEnv,
-    frame_id: u32,
-    mut seen_tys: std.Set<u32>,
-    mut seen_defs: std.Set<u64>,
-) -> TraitCheckResult {
-    let i: u32 = 0u32
-    while i < r.len {
-        let res = check_trait_rec(pool, payloads, pool.id_at(r, i), tr, where_bounds, mut subst_env, frame_id, mut seen_tys, mut seen_defs)
-        if res != TraitCheckResult.Ok { return res }
-        i = i + 1u32
-    }
-    TraitCheckResult.Ok
-}
-
-/// Checks whether a numeric binary arithmetic operator is allowed for `(lhs, rhs)`,
-/// returning the resulting `TypeId` (producing unnarrowed `D~` for nominal domains per SPEC §3.2!).
-pub fn check_numeric_binop(
-    mut pool: TypePool,
-    lhs: TypeId,
-    rhs: TypeId,
-) -> Option<TypeId> {
-    let kl = pool.kind(lhs)
-    let kr = pool.kind(rhs)
-    match kl {
-        TypeKind.Int => {
-            match kr { TypeKind.Int => .Some(TY_INT), _ => .None }
-        }
-        TypeKind.Int32 => {
-            match kr { TypeKind.Int32 => .Some(TY_INT32), _ => .None }
-        }
-        TypeKind.WrapInt32 => {
-            match kr { TypeKind.WrapInt32 => .Some(TY_WRAP_INT32), _ => .None }
-        }
-        TypeKind.BigInt => {
-            match kr { TypeKind.BigInt => .Some(TY_BIGINT), _ => .None }
-        }
-        TypeKind.Decimal53 { scale: sa } => {
-            match kr {
-                TypeKind.Decimal53 { scale: sb } => if sa == sb { .Some(lhs) } else { .None },
-                _ => .None,
-            }
-        }
-        TypeKind.DecimalBig { scale: sa } => {
-            match kr {
-                TypeKind.DecimalBig { scale: sb } => if sa == sb { .Some(lhs) } else { .None },
-                _ => .None,
-            }
-        }
-        TypeKind.Float64 => {
-            match kr { TypeKind.Float64 => .Some(TY_FLOAT64), _ => .None }
-        }
-        TypeKind.FiniteFloat => {
-            match kr { TypeKind.FiniteFloat => .Some(TY_FINITE_FLOAT), _ => .None }
-        }
-        TypeKind.Domain { def: dl, .. } => {
-            match kr {
-                TypeKind.Domain { def: dr, .. } => {
-                    if dl.raw == dr.raw {
-                        .Some(pool.mk_domain(dl, true))
-                    } else {
-                        .None
-                    }
-                }
-                _ => .None,
-            }
-        }
-        _ => .None,
-    }
-}
-
-/// Checks if a nominal domain exposes `.min`, `.max`, or `.zero` (`.zero` requires `0 ∈ min..=max`).
+/// Returns whether a domain has the constant `member`. `zero` exists when it is in range.
 pub fn check_domain_const(meta: DomainMeta, member: view str) -> bool {
-    if member == "min" || member == "max" {
-        true
-    } else if member == "zero" {
-        meta.has_zero
-    } else {
-        false
+    match member {
+        "min" | "max" => true,
+        "zero" => meta.has_zero,
+        _ => false,
     }
 }

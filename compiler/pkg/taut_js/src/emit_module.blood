@@ -1,8 +1,7 @@
 namespace taut_js
 
-// Commit 51: ES Module emission (`emit_module.blood`) — frozen-shape ES classes for
-// structs/ADTs/errors, SMI nullary data enums, singleton nullary error instances,
-// deterministic `top_level_let_order`, cross-module imports, and `build_js_*` entrypoints.
+// Writes the JS of a program: per module `_internal/<Mod>.mjs`, which the modules link to, and `<Mod>.mjs`,
+// the checked entry point for other JavaScript.
 
 pub struct EmittedJsFile {
     pub module_name: str,
@@ -30,2696 +29,1223 @@ pub struct JsBuildResult {
     pub needs_async_runtime: bool,
 }
 
+/// JSON string that, unlike `fg_json_str`, has no short form for \b and \f, as in the other JSON output of `tautc`.
 @inline(never)
-fn push_json_escaped(mut out: std.bytes.Bytes, s: view str) {
-    let b: [u8] = s
-    dom_pc(mut out, 34u8) // '"'
-    let i: u64 = 0u64
-    while i < b.len() {
-        let ch: u8 = b[i]
-        if ch == 34u8 { jw(mut out, "\\\"") }
-        else if ch == 92u8 { jw(mut out, "\\\\") }
-        else if ch == 10u8 { jw(mut out, "\\n") }
-        else if ch == 13u8 { jw(mut out, "\\r") }
-        else if ch == 9u8 { jw(mut out, "\\t") }
-        else if ch < 32u8 {
-            jw(mut out, "\\u00")
-            let hi: u8 = (ch >> 4u8) & 0x0fu8
-            let lo: u8 = ch & 0x0fu8
-            dom_pc(mut out, if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
-            dom_pc(mut out, if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
-        } else {
-            dom_pc(mut out, ch)
+fn cli_json_str(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        match c {
+            34u8 => out.push_str("\\\""),
+            92u8 => out.push_str("\\\\"),
+            10u8 => out.push_str("\\n"),
+            13u8 => out.push_str("\\r"),
+            9u8 => out.push_str("\\t"),
+            _ if c < 32u8 => {
+                out.push_str("\\u00${c >> 4u8}")
+                out.push_byte("0123456789abcdef".byte((c & 15u8).to_u64()))
+            }
+            _ => out.push_byte(c),
         }
-        i = i + 1u64
     }
-    dom_pc(mut out, 34u8)
+    out.push_byte(34u8)
+    std.bytes.Bytes.into_str(move out) ?? "\"\""
+}
+
+@inline(never)
+fn module_json(f: view EmittedJsFile) -> str {
+    let exports = std.text.join([cli_json_str(e) for e in f.exports], ",")
+    let caps = std.text.join(["{\"fn\":${cli_json_str(h.fn_name)},\"param_idx\":${h.param_idx},\"max_len\":${h.max_len}}" for h in f.hoisted_len_caps], ",")
+    let files = "\"file\":${cli_json_str(f.file_name)},\"dts_file\":${cli_json_str(f.dts_file_name)},\"map_file\":${cli_json_str(f.map_file_name)}"
+    "{\"name\":${cli_json_str(f.module_name)},${files},\"exports\":[${exports}],\"hoisted_len_caps\":[${caps}]}"
 }
 
 @inline(never)
 pub fn dump_js_build_json(res: JsBuildResult, out_dir: view str, runtime_check_specs: bool) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    jw(mut out, "{\"ok\":")
-    jw(mut out, if res.ok { "true" } else { "false" })
-    jw(mut out, ",\"out_dir\":")
-    push_json_escaped(mut out, out_dir)
-    jw(mut out, ",\"runtime_check_specs\":")
-    jw(mut out, if runtime_check_specs { "true" } else { "false" })
-    jw(mut out, ",\"modules\":[")
-    let fi: u64 = 0u64
-    while fi < res.files.len() {
-        if fi > 0u64 { dom_pc(mut out, 44u8) }
-        let f: view EmittedJsFile = res.files[fi]
-        jw(mut out, "{\"name\":")
-        push_json_escaped(mut out, f.module_name)
-        jw(mut out, ",\"file\":")
-        push_json_escaped(mut out, f.file_name)
-        jw(mut out, ",\"dts_file\":")
-        push_json_escaped(mut out, f.dts_file_name)
-        jw(mut out, ",\"map_file\":")
-        push_json_escaped(mut out, f.map_file_name)
-        jw(mut out, ",\"exports\":[")
-        let ei: u64 = 0u64
-        while ei < f.exports.len() {
-            if ei > 0u64 { dom_pc(mut out, 44u8) }
-            push_json_escaped(mut out, f.exports[ei])
-            ei = ei + 1u64
-        }
-        jw(mut out, "],\"hoisted_len_caps\":[")
-        let hi: u64 = 0u64
-        while hi < f.hoisted_len_caps.len() {
-            if hi > 0u64 { dom_pc(mut out, 44u8) }
-            let h: view HoistedLenCap = f.hoisted_len_caps[hi]
-            jw(mut out, "{\"fn\":")
-            push_json_escaped(mut out, h.fn_name)
-            jw(mut out, ",\"param_idx\":")
-            jwu(mut out, h.param_idx.to_u64())
-            jw2(mut out, ",\"max_len\":", h.max_len)
-            dom_pc(mut out, 125u8)
-            hi = hi + 1u64
-        }
-        jw(mut out, "]}")
-        fi = fi + 1u64
-    }
-    jw(mut out, "],\"diagnostics\":[")
-    let di: u64 = 0u64
-    while di < res.diagnostics.len() {
-        if di > 0u64 { dom_pc(mut out, 44u8) }
-        let d: view taut_typecheck.DeclDiag = res.diagnostics[di]
-        jw(mut out, "{\"code\":")
-        push_json_escaped(mut out, d.code)
-        jw(mut out, ",\"file\":")
-        push_json_escaped(mut out, d.file)
-        jw(mut out, ",\"line\":")
-        jwu(mut out, d.line.to_u64())
-        jw(mut out, ",\"col\":")
-        jwu(mut out, d.col.to_u64())
-        jw(mut out, ",\"message\":")
-        push_json_escaped(mut out, d.message)
-        dom_pc(mut out, 125u8)
-        di = di + 1u64
-    }
-    jw(mut out, "]}")
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+    let modules = std.text.join([module_json(f) for f in res.files], ",")
+    let diagnostics = std.text.join([
+        "{\"code\":${cli_json_str(d.code)},\"file\":${cli_json_str(d.file)},\"line\":${d.line},\"col\":${d.col},\"message\":${cli_json_str(d.message)}}"
+        for d in res.diagnostics
+    ], ",")
+    "{\"ok\":${res.ok},\"out_dir\":${cli_json_str(out_dir)},\"runtime_check_specs\":${runtime_check_specs},\"modules\":[${modules}],\"diagnostics\":[${diagnostics}]}"
 }
 
-@inline(never)
-fn find_domain_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Domain(d) => {
-                if ast.idents[d.name.to_u64()].name == name { return Option.Some(i) }
-            },
-            _ => {},
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-@inline(never)
-fn find_struct_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Struct(s) => {
-                if ast.idents[s.name.to_u64()].name == name { return Option.Some(i) }
-            },
-            _ => {},
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-@inline(never)
-fn find_opaque_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Opaque(o) => {
-                if ast.idents[o.name.to_u64()].name == name { return Option.Some(i) }
-            },
-            _ => {},
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-@inline(never)
-fn find_fn_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Fn(f) => {
-                if ast.idents[f.name.to_u64()].name == name { return Option.Some(i) }
-            },
-            _ => {},
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-@inline(never)
-fn find_let_decl(ast: taut_syntax.Ast, name: view str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < ast.decls.len() {
-        match ast.decls[i] {
-            taut_syntax.TopDecl.Let(l) => {
-                if ast.idents[l.name.to_u64()].name == name { return Option.Some(i) }
-            },
-            _ => {},
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-@inline(never)
 fn is_js_ident_cont_b(ch: u8) -> bool {
-    (ch >= 65u8 && ch <= 90u8)
-        || (ch >= 97u8 && ch <= 122u8)
-        || (ch >= 48u8 && ch <= 57u8)
-        || ch == 95u8
-        || ch == 36u8
+    (ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 95u8 || ch == 36u8
 }
 
-/// Scans `body` for identifier tokens starting with `_` and emits `import { ... } from "<rt_rel>";`
-/// containing ONLY the runtime helpers actually referenced (R0-6: eliminates ~170-184 unconditional imports).
+/// `{ a, b }` over several lines, for an import or export statement.
+fn name_list_js(names: Vec<str>) -> str { "{\n  ${std.text.join(names, ",\n  ")}\n}" }
+
+/// Imports the runtime helpers that `body` mentions, plus `always`.
 @inline(never)
-fn emit_used_runtime_imports_from(
-    mut out: std.bytes.Bytes,
-    rt_rel: view str,
-    body: view str,
-    include_fail_trap: bool,
-) {
+fn runtime_import_js(path: view str, body: view str, always: [str]) -> str {
     let used: std.Set<str> = std.Set.new()
-    if include_fail_trap {
-        let _ = used.insert("_Fail")
-        let _ = used.insert("_TautTrap")
-    }
-    let b: [u8] = body
-    let n: u64 = b.len()
-    let i: u64 = 0u64
+    for name in always { used.insert(name.clone()) }
+    let n = body.len()
+    let i = 0u64
     while i < n {
-        if b[i] == 95u8 && (i == 0u64 || !is_js_ident_cont_b(b[i - 1u64])) {
-            let start: u64 = i
-            i = i + 1u64
-            while i < n && is_js_ident_cont_b(b[i]) {
-                i = i + 1u64
-            }
-            if i - start >= 3u64 && i - start <= 28u64 {
-                let _ = used.insert(body[start..i].clone())
-            }
-        } else {
-            i = i + 1u64
-        }
+        let start = i
+        i = i + 1u64
+        if body.byte(start) != 95u8 || (start > 0u64 && is_js_ident_cont_b(body.byte(start - 1u64))) { continue }
+        while i < n && is_js_ident_cont_b(body.byte(i)) { i = i + 1u64 }
+        used.insert(body[start..i].clone())
     }
-    let all_names: Vec<str> = runtime_export_names()
-    let kept: Vec<str> = Vec.new()
-    let ni: u64 = 0u64
-    while ni < all_names.len() {
-        if used.contains(all_names[ni]) {
-            kept.push(all_names[ni].clone())
-        }
-        ni = ni + 1u64
-    }
-    if kept.len() == 0u64 {
-        return
-    }
-    jw(mut out, "import {\n")
-    let ki: u64 = 0u64
-    while ki < kept.len() {
-        jw(mut out, "  ")
-        jw(mut out, kept[ki])
-        if ki + 1u64 < kept.len() { dom_pc(mut out, 44u8) }
-        dom_pc(mut out, 10u8)
-        ki = ki + 1u64
-    }
-    jw3(mut out, "} from \"", rt_rel, "\";\n\n")
+    let names = [x.clone() for x in runtime_export_names() if used.contains(x)]
+    if names.is_empty() { "" } else { "import ${name_list_js(names)} from \"${path}\";\n\n" }
 }
 
 @inline(never)
 fn count_newlines_u32(data: [u8]) -> u32 {
-    let cnt: u32 = 0u32
-    let i: u64 = 0u64
-    let n: u64 = data.len()
-    while i < n {
-        if data[i] == 10u8 { cnt = cnt + 1u32 }
-        i = i + 1u64
+    let count = 0u32
+    for i in 0..data.len() {
+        if data[i] == 10u8 { count = count + 1u32 }
     }
-    cnt
+    count
 }
 
 @inline(never)
-fn ty_needs_raw_domain_check_memo(
-    env: taut_typecheck.TypeEnv,
-    ty: taut_typecheck.TypeId,
-    mut seen: std.Set<u32>,
-) -> bool {
-    if ty.raw == taut_typecheck.NO_TYPE || seen.contains(ty.raw) { return false }
-    seen.insert(ty.raw)
-    match env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Domain { unnarrowed, .. } => !unnarrowed,
-        taut_typecheck.TypeKind.Secret { inner } => ty_needs_raw_domain_check_memo(env, inner, mut seen),
-        taut_typecheck.TypeKind.Array { elem } => ty_needs_raw_domain_check_memo(env, elem, mut seen),
-        taut_typecheck.TypeKind.Tuple { elems } => {
-            let i: u32 = 0u32
-            while i < elems.len {
-                if ty_needs_raw_domain_check_memo(env, env.pool.id_at(elems, i), mut seen) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        taut_typecheck.TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                if ty_needs_raw_domain_check_memo(env, env.pool.field_at(fields, i).ty, mut seen) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        taut_typecheck.TypeKind.Opaque { def, args } => {
-            match env.opaque_by_def.get_view(def.raw) {
-                .Some(oi) => {
-                    let op = env.opaques[oi.to_u64()]
-                    if op.invariants_desc.len() > 0u64 { return true }
-                    if op.base_ty.raw != taut_typecheck.NO_TYPE && ty_needs_raw_domain_check_memo(env, op.base_ty, mut seen) { return true }
-                }
-                .None => {}
-            }
-            let i: u32 = 0u32
-            while i < args.len {
-                if ty_needs_raw_domain_check_memo(env, env.pool.id_at(args, i), mut seen) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        // Non-generic structs already validate all field domains in `_mk$<Struct>` & facade ingress!
-        // Generic structs (e.g. `Box(Qty)`) must still be checked when any type argument needs narrowing.
-        taut_typecheck.TypeKind.Struct { args, .. } => {
-            if args.len == 0u32 { return false }
-            let i: u32 = 0u32
-            while i < args.len {
-                if ty_needs_raw_domain_check_memo(env, env.pool.id_at(args, i), mut seen) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        taut_typecheck.TypeKind.Adt { args, .. } => {
-            if args.len == 0u32 { return false }
-            let i: u32 = 0u32
-            while i < args.len {
-                if ty_needs_raw_domain_check_memo(env, env.pool.id_at(args, i), mut seen) { return true }
-                i = i + 1u32
-            }
-            false
-        },
-        _ => false,
-    }
+fn emit_domain_check_for_ty(mut ctx: JsEmitCtx, val_js: view str, ty: taut_typecheck.TypeId) {
+    if ty_needs_cbv_narrow(ctx.type_env, ty) { emit_narrow_val_for_ty(mut ctx, val_js, ty) }
 }
 
+/// The imports of a module that are modules of the output, each once.
 @inline(never)
-fn ty_needs_raw_domain_check(
-    env: taut_typecheck.TypeEnv,
-    ty: taut_typecheck.TypeId,
-    _depth: u32,
-) -> bool {
-    if ty.raw == taut_typecheck.NO_TYPE { return false }
-    let seen: std.Set<u32> = std.Set.new()
-    ty_needs_raw_domain_check_memo(env, ty, mut seen)
-}
-
-@inline(never)
-fn emit_domain_check_for_ty(
-    mut ctx: JsEmitCtx,
-    env: taut_typecheck.TypeEnv,
-    val_js: view str,
-    ty: taut_typecheck.TypeId,
-) {
-    if !ty_needs_raw_domain_check(env, ty, 0u32) { return }
-    emit_narrow_val_for_ty(mut ctx, val_js, ty)
-}
-
-@inline(never)
-fn emit_param_nominal_checks(
-    mut ctx: JsEmitCtx,
-    env: taut_typecheck.TypeEnv,
-    val_js: view str,
-    ty: taut_typecheck.TypeId,
-    mod_idx: u32,
-    depth: u32,
-) {
-    if depth > 4u32 || ty.raw == taut_typecheck.NO_TYPE { return }
-    match env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Opaque { def, .. } => {
-            match env.opaque_by_def.get_view(def.raw) {
-                Option.Some(oidx_v) => {
-                    let op: view taut_typecheck.OpaqueInfo = env.opaques[oidx_v.to_u64()]
-                    if op.mod_idx == mod_idx && op.invariants_desc.len() > 0u64 {
-                        let mpref: str = mangle_mod_prefix(env.modules[mod_idx.to_u64()].name)
-                        ctx.emit_indent()
-                        ctx.emit_str("_checkOpaque$")
-                        ctx.emit_str(mpref)
-                        ctx.emit_str("$")
-                        ctx.emit_str(op.name)
-                        ctx.emit_str("(")
-                        ctx.emit_str(val_js)
-                        ctx.emit_str(");\n")
-                    }
-                },
-                Option.None => {},
-            }
-        },
-        taut_typecheck.TypeKind.Struct { def, .. } => {
-            match env.struct_by_def.get_view(def.raw) {
-                Option.Some(sidx_v) => {
-                    let st: view taut_typecheck.StructInfo = env.structs[sidx_v.to_u64()]
-                    if st.mod_idx == mod_idx {
-                        if st.invariants_desc.len() > 0u64 {
-                            let mpref: str = mangle_mod_prefix(env.modules[mod_idx.to_u64()].name)
-                            ctx.emit_indent()
-                            ctx.emit_str("_checkStruct$")
-                            ctx.emit_str(mpref)
-                            ctx.emit_str("$")
-                            ctx.emit_str(st.name)
-                            ctx.emit_str("(")
-                            ctx.emit_str(val_js)
-                            ctx.emit_str(");\n")
-                        }
-                        let fi: u64 = 0u64
-                        while fi < st.field_names.len() {
-                            let fty: taut_typecheck.TypeId = st.field_types[fi]
-                            let mf: str = mangle_js_field(st.field_names[fi])
-                            let sub_js: str = "${val_js}.${mf}"
-                            emit_param_nominal_checks(mut ctx, env, sub_js, fty, mod_idx, depth + 1u32)
-                            fi = fi + 1u64
-                        }
-                    }
-                },
-                Option.None => {},
-            }
-        },
-        _ => {},
-    }
-}
-
-@inline(never)
-fn collect_transitive_imports(env: taut_typecheck.TypeEnv, mod_idx: u64) -> Vec<str> {
-    let self_name: view str = env.modules[mod_idx].name
-    let seen: std.Set<str> = std.Set.new()
-    let queue: Vec<str> = Vec.new()
+fn linked_imports(env: taut_typecheck.TypeEnv, mod_idx: u32) -> Vec<str> {
     let out: Vec<str> = Vec.new()
-    seen.insert(self_name.to_owned())
-    let i0: u64 = 0u64
-    while i0 < env.modules[mod_idx].imports.len() {
-        let imp: view str = env.modules[mod_idx].imports[i0]
-        if (!taut_core.is_core_module(imp) || env.mod_name_to_idx.contains(imp.to_owned())) && !seen.contains(imp) {
-            seen.insert(imp.to_owned())
-            queue.push(imp.to_owned())
-            out.push(imp.to_owned())
-        }
-        i0 = i0 + 1u64
-    }
-    let qi: u64 = 0u64
-    while qi < queue.len() {
-        let cur_nm: str = queue[qi].clone()
-        qi = qi + 1u64
-        let mi: u64 = 0u64
-        while mi < env.modules.len() {
-            if env.modules[mi].name == cur_nm {
-                let ij: u64 = 0u64
-                while ij < env.modules[mi].imports.len() {
-                    let sub: view str = env.modules[mi].imports[ij]
-                    if (!taut_core.is_core_module(sub) || env.mod_name_to_idx.contains(sub.to_owned())) && !seen.contains(sub) {
-                        seen.insert(sub.to_owned())
-                        queue.push(sub.to_owned())
-                        out.push(sub.to_owned())
-                    }
-                    ij = ij + 1u64
-                }
-                break
-            }
-            mi = mi + 1u64
-        }
-    }
-    // Simple deterministic lexicographical insertion sort.
-    let si: u64 = 1u64
-    while si < out.len() {
-        let key: str = out[si].clone()
-        let j: u64 = si
-        while j > 0u64 && out[j - 1u64] > key {
-            out[j] = out[j - 1u64].clone()
-            j = j - 1u64
-        }
-        out[j] = key
-        si = si + 1u64
+    for name in env.modules[mod_idx.to_u64()].imports {
+        if env.mod_name_to_idx.contains(name) && !out.contains(name) { out.push(name.clone()) }
     }
     out
 }
 
+/// Every module of the output that `mod_idx` imports, directly or through another, sorted by name.
 @inline(never)
-fn emit_foreign_fn_wrapper(
+fn collect_transitive_imports(env: taut_typecheck.TypeEnv, mod_idx: u32) -> Vec<str> {
+    let seen: std.Set<str> = std.Set.new()
+    seen.insert(env.modules[mod_idx.to_u64()].name.clone())
+    let out: Vec<str> = Vec.new()
+    let next = 0u64
+    let from: Option<u32> = .Some(mod_idx)
+    while from is .Some(at) {
+        for name in linked_imports(env, at) {
+            if seen.insert(name.clone()) { out.push(name.clone()) }
+        }
+        from = if next < out.len() { find_mod_idx(env, out[next]) } else { .None }
+        next = next + 1u64
+    }
+    out.sort()
+    out
+}
+
+/// How a value crosses between Taut and a foreign function.
+enum ForeignCodec {
+    Plain,
+    /// `T.schema`: as the public form of a type. Holds the expression `T`.
+    Schema(u32),
+    /// Through a function written in the declaration.
+    With(u32),
+}
+
+struct ForeignClauses {
+    access: str,
+    is_idempotent: bool,
+    cancel: str,
+    passes_signal: bool,
+    grace: str,
+    timeout: str,
+    encode: ForeignCodec,
+    decode: ForeignCodec,
+}
+
+fn foreign_codec(ast: taut_syntax.Ast, value: u32) -> ForeignCodec {
+    match ast.exprs[value.to_u64()].kind {
+        taut_syntax.ExprKind.Field { target, field } if ast.idents[field.to_u64()].name == "schema" => .Schema(target),
+        _ => .With(value),
+    }
+}
+
+/// Reads clauses that the type checker has already accepted.
+@inline(never)
+fn foreign_clauses(ast: taut_syntax.Ast, decl: view taut_syntax.ForeignFnDecl) -> ForeignClauses {
+    let out = ForeignClauses {
+        access: "read", is_idempotent: false, cancel: "AbortSignal", passes_signal: false, grace: "", timeout: "", encode: .Plain, decode: .Plain,
+    }
+    for i in 0..decl.clauses.len {
+        let clause = ast.foreign_clauses[(decl.clauses.start + i).to_u64()]
+        let text = taut_typecheck.expr_brief_str(ast, clause.value, 0u32)
+        match ast.idents[clause.name.to_u64()].name {
+            "access" => out.access = text,
+            "idempotent" => out.is_idempotent = text == "true",
+            "encode" => out.encode = foreign_codec(ast, clause.value),
+            "decode" => out.decode = foreign_codec(ast, clause.value),
+            "timeout" => out.timeout = ", timeout: ${parse_duration_ms(text)}",
+            "cancel" => {
+                out.passes_signal = text == "AbortSignal"
+                if text.starts_with("none(grace: ") { out.grace = ", grace: ${parse_duration_ms(text[12u64..text.len() - 1u64])}" }
+                out.cancel = if text.contains("(") { text[0u64..text.find("(") ?? 0u64].clone() } else { text }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The parameters that `encode T.schema` applies to.
+@inline(never)
+fn schema_params(env: taut_typecheck.TypeEnv, mod_idx: u32, f: view taut_typecheck.FnInfo, schema_of: view str) -> Vec<u64> {
+    let segs = taut_typecheck.split_dot_path(schema_of)
+    let owner = taut_typecheck.resolve_symbol_path(env, mod_idx, segs).mod_idx
+    let want = "${mod_name_of_idx(env, owner)}.${segs[segs.len() - 1u64]}"
+    [i for i in 0u64..f.param_types.len() if match env.pool.kind(f.param_types[i]) {
+        taut_typecheck.TypeKind.Struct { def, .. }
+        | taut_typecheck.TypeKind.Domain { def, .. }
+        | taut_typecheck.TypeKind.Opaque { def, .. }
+        | taut_typecheck.TypeKind.Adt { def, .. } => env.pool.def_name(def) == want,
+        _ => false,
+    }]
+}
+
+/// Emits the internal function that calls a `foreign fn`.
+@inline(never)
+fn ModuleEmit.foreign_fn(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, f: view taut_typecheck.FnInfo, decl: view taut_syntax.ForeignFnDecl) {
+    let clauses = foreign_clauses(me.ctx.ast, decl)
+    let id = "${me.prefix}$$ff$$${sanitize_js_sym(f.name)}"
+    let encoded = match clauses.encode {
+        .Schema(of) => schema_params(env, me.ctx.mod_idx, f, taut_typecheck.expr_brief_str(me.ctx.ast, of, 0u32)),
+        _ => Vec.new(),
+    }
+    let arity = f.param_names.len()
+    if !encoded.is_empty() || clauses.decode is .Schema(_) { emit_foreign_codecs(mut me.ctx, env, f, id, encoded, clauses.decode is .Schema(_)) }
+
+    let root = f.name[0u64..f.name.find(".") ?? f.name.len()]
+    let target = if me.npm.contains(root) { "_ffi$$${f.name}" } else if root == f.name { mangle_js_ident(f.name) } else { f.name.clone() }
+    let sym = fn_raw_sym(me.name, f.name)
+    let params = [mangle_js_ident(p) for p in f.param_names]
+    let is_async = fn_info_is_async(f) || foreign_fn_decl_is_async(me.ctx.ast, decl)
+    let encode_js = match clauses.encode {
+        .Schema(_) => if encoded.is_empty() { "" } else { "_ffEnc$$${id}" },
+        // A synchronous call only runs the encoder on a single argument.
+        .With(e) if is_async || arity == 1u64 => capture_expr_js(mut me.ctx, e),
+        _ => "",
+    }
+    if is_async {
+        let decode_js = foreign_decode_js(mut me.ctx, clauses.decode, id)
+        me.ctx.uses_async_runtime = true
+        let options = "name: ${cli_json_str(f.name)}, op: \"foreign\", access: ${cli_json_str(clauses.access)}, idempotent: ${clauses.is_idempotent}, cancel: ${cli_json_str(clauses.cancel)}, box: ${is_foreign_opaque_ty(env, f.ret_type, 0u32)}"
+        let signal = if clauses.passes_signal { ", passSignal: true" } else { "" }
+        let encode = if encode_js.is_empty() { "" } else { ", encode: ${encode_js}" }
+        let decode = if decode_js.is_empty() { "" } else { ", decode: ${decode_js}" }
+        let args = std.text.join([", ${p}" for p in params], "")
+        me.ctx.emit_str("""
+            export async function ${sym}(_ctx${args}) {
+              return await _ctx.callForeign({ ${options}${signal}${clauses.grace}${clauses.timeout}${encode}${decode} }, ${target}${args});
+            }
+
+
+            """)
+    } else {
+        let args = params.clone()
+        for i in encoded { args[i] = "${encode_js}(${params[i]}, ${i})" }
+        if clauses.encode is .With(_) && arity == 1u64 { args[0u64] = "(${encode_js})(${params[0u64]})" }
+        let decode_js = foreign_decode_js(mut me.ctx, clauses.decode, id)
+        let result = match clauses.decode {
+            .Plain => "_ffOut",
+            .Schema(_) => "${decode_js}(_ffOut)",
+            .With(_) => "(${decode_js})(_ffOut)",
+        }
+        me.ctx.emit_str("""
+            export function ${sym}(${std.text.join(params, ", ")}) {
+              const _ffOut = ${target}(${std.text.join(args, ", ")});
+              return ${result};
+            }
+
+
+            """)
+    }
+    me.internal_exports.push(sym.clone())
+    if f.is_pub { me.exports.push(sym) }
+}
+
+/// Emits `_ffEnc`, which encodes the parameters in `encoded`, and with `decodes` also `_ffDec`, which decodes the result or traps.
+@inline(never)
+fn emit_foreign_codecs(
     mut ctx: JsEmitCtx,
     env: taut_typecheck.TypeEnv,
-    ast: taut_syntax.Ast,
-    finfo: view taut_typecheck.FnInfo,
-    ff: view taut_syntax.ForeignFnDecl,
-    mprefix: view str,
-    foreign_npm_bindings: std.Map<str, str>,
-    mut internal_exports: Vec<str>,
-    mut exports: Vec<str>,
-) -> bool {
-    let raw_sym: str = "_fn$$${mprefix}$$${sanitize_js_sym(finfo.name)}$$raw"
-    let is_async_ff: bool = fn_info_is_async(finfo) || foreign_fn_decl_is_async(ast, ff)
-    let is_foreign_ret: bool = is_foreign_opaque_ty(env, finfo.ret_type, 0u32)
-
-    let access_s: str = "read"
-    let has_idem: bool = false
-    let idem_val: bool = false
-    let cancel_s: str = "AbortSignal"
-    let explicit_cancel_abort: bool = false
-    let grace_ms: u64 = 5000u64
-    let has_grace: bool = false
-    let timeout_ms: u64 = 0u64
-    let has_timeout: bool = false
-    let encode_expr_id: u32 = taut_syntax.NO_ID
-    let decode_expr_id: u32 = taut_syntax.NO_ID
-    let encode_schema: bool = false
-    let encode_schema_mod: str = ""
-    let encode_schema_name: str = ""
-    let decode_schema: bool = false
-
-    let ci: u32 = 0u32
-    while ci < ff.clauses.len {
-        let fc: view taut_syntax.ForeignClause = ast.foreign_clauses[(ff.clauses.start + ci).to_u64()]
-        let cname: view str = ast.idents[fc.name.to_u64()].name
-        let val_node = ast.exprs[fc.value.to_u64()]
-        if cname == "access" {
-            match val_node.kind {
-                taut_syntax.ExprKind.Var { name } => access_s = ast.idents[name.to_u64()].name.clone(),
-                taut_syntax.ExprKind.StrLit { val } => access_s = val.clone(),
-                _ => {},
-            }
-        } else if cname == "idempotent" {
-            has_idem = true
-            match val_node.kind {
-                taut_syntax.ExprKind.BoolLit { val } => idem_val = val,
-                _ => {},
-            }
-        } else if cname == "encode" {
-            let is_schema_prop: bool = match val_node.kind {
-                taut_syntax.ExprKind.Field { target, field } => {
-                    if ast.idents[field.to_u64()].name == "schema" {
-                        encode_schema_name = match ast.exprs[target.to_u64()].kind {
-                            taut_syntax.ExprKind.Var { name: tn } => ast.idents[tn.to_u64()].name.clone(),
-                            taut_syntax.ExprKind.PathExpr { path: tp } => {
-                                let (pre_t, last_t) = path_parts(ast, tp)
-                                encode_schema_mod = pre_t
-                                last_t
-                            },
-                            _ => "",
-                        }
-                        true
-                    } else { false }
-                },
-                _ => false,
-            }
-            if is_schema_prop {
-                encode_schema = true
-            } else {
-                encode_expr_id = fc.value
-            }
-        } else if cname == "decode" {
-            let is_schema_prop: bool = match val_node.kind {
-                taut_syntax.ExprKind.Field { field, .. } => ast.idents[field.to_u64()].name == "schema",
-                _ => false,
-            }
-            if is_schema_prop {
-                decode_schema = true
-            } else {
-                decode_expr_id = fc.value
-            }
-        } else if cname == "cancel" {
-            match val_node.kind {
-                taut_syntax.ExprKind.Var { name } => {
-                    cancel_s = ast.idents[name.to_u64()].name.clone()
-                    if cancel_s == "AbortSignal" {
-                        explicit_cancel_abort = true
-                    }
-                },
-                taut_syntax.ExprKind.PathExpr { path } => {
-                    cancel_s = taut_syntax.Ast.path_str(ast, path)
-                    if cancel_s == "AbortSignal" {
-                        explicit_cancel_abort = true
-                    }
-                },
-                taut_syntax.ExprKind.Call { callee, args, .. } => {
-                    match ast.exprs[callee.to_u64()].kind {
-                        taut_syntax.ExprKind.Var { name } => {
-                            let cn = ast.idents[name.to_u64()].name
-                            cancel_s = cn.clone()
-                            if cn == "none" && args.len >= 1u32 {
-                                let arg_v = ast.call_args[args.start.to_u64()].value
-                                match ast.exprs[arg_v.to_u64()].kind {
-                                    taut_syntax.ExprKind.Var { name: dn } => {
-                                        grace_ms = parse_duration_ms(ast.idents[dn.to_u64()].name)
-                                        has_grace = true
-                                    },
-                                    taut_syntax.ExprKind.IntLit { raw, .. } => {
-                                        grace_ms = parse_duration_ms(raw)
-                                        has_grace = true
-                                    },
-                                    _ => {},
-                                }
-                            }
-                        },
-                        _ => {},
-                    }
-                },
-                _ => {},
-            }
-        } else if cname == "timeout" {
-            match val_node.kind {
-                taut_syntax.ExprKind.Var { name: dn } => {
-                    timeout_ms = parse_duration_ms(ast.idents[dn.to_u64()].name)
-                    has_timeout = true
-                },
-                taut_syntax.ExprKind.IntLit { raw, .. } => {
-                    timeout_ms = parse_duration_ms(raw)
-                    has_timeout = true
-                },
-                _ => {},
-            }
-        }
-        ci = ci + 1u32
-    }
-
-    let js_callee: str = if finfo.name.contains(".") {
-        let dot: u64 = 0u64
-        let i: u64 = 0u64
-        while i < finfo.name.len() {
-            if finfo.name.byte(i) == 46u8 { dot = i; break }
-            i = i + 1u64
-        }
-        let pre: view str = finfo.name[0u64..dot]
-        let rest: view str = finfo.name[(dot + 1u64)..]
-        match foreign_npm_bindings.get_view(pre.to_owned()) {
-            .Some(_) => "_ffi$$${pre}.${rest}",
-            .None => finfo.name.clone(),
-        }
-    } else {
-        match foreign_npm_bindings.get_view(finfo.name) {
-            .Some(_) => "_ffi$$${finfo.name}",
-            .None => mangle_js_ident(finfo.name),
-        }
-    }
-
-    let ff_enc_sym: str = ""
-    let ff_enc_idxs: Vec<u64> = Vec.new()
-    let ff_enc_ty: taut_typecheck.TypeId = js_no_type()
-    if encode_schema {
-        let want_def: u32 = taut_typecheck.NO_DEF
-        if !encode_schema_name.is_empty() {
-            let target_mi: Option<u32> = if encode_schema_mod.is_empty() {
-                .Some(ctx.mod_idx)
-            } else {
-                resolve_mod_idx_js(env, ctx.mod_idx, encode_schema_mod)
-            }
-            match target_mi {
-                .Some(tmi) => {
-                    let tm = env.modules[tmi.to_u64()]
-                    let k: u64 = 0u64
-                    while k < tm.struct_ids.len() {
-                        let st = env.structs[tm.struct_ids[k].to_u64()]
-                        if st.name == encode_schema_name { want_def = st.def.raw; break }
-                        k = k + 1u64
-                    }
-                    if want_def == taut_typecheck.NO_DEF {
-                        k = 0u64
-                        while k < tm.domain_ids.len() {
-                            let dm = env.domains[tm.domain_ids[k].to_u64()]
-                            if dm.name == encode_schema_name { want_def = dm.def.raw; break }
-                            k = k + 1u64
-                        }
-                    }
-                    if want_def == taut_typecheck.NO_DEF {
-                        k = 0u64
-                        while k < tm.opaque_ids.len() {
-                            let op = env.opaques[tm.opaque_ids[k].to_u64()]
-                            if op.name == encode_schema_name { want_def = op.def.raw; break }
-                            k = k + 1u64
-                        }
-                    }
-                    if want_def == taut_typecheck.NO_DEF {
-                        k = 0u64
-                        while k < tm.adt_ids.len() {
-                            let ad = env.adts[tm.adt_ids[k].to_u64()]
-                            if ad.name == encode_schema_name { want_def = ad.def.raw; break }
-                            k = k + 1u64
-                        }
-                    }
-                },
-                .None => {},
-            }
-        }
-        let ep_i: u64 = 0u64
-        while ep_i < finfo.param_types.len() {
-            let pty_e = finfo.param_types[ep_i]
-            let matches_e: bool = if want_def != taut_typecheck.NO_DEF {
-                match env.pool.kind(pty_e) {
-                    taut_typecheck.TypeKind.Struct { def, .. }
-                    | taut_typecheck.TypeKind.Domain { def, .. }
-                    | taut_typecheck.TypeKind.Opaque { def, .. }
-                    | taut_typecheck.TypeKind.Adt { def, .. } => def.raw == want_def,
-                    _ => false,
-                }
-            } else {
-                finfo.param_types.len() == 1u64 || encode_schema_name.is_empty()
-            }
-            if matches_e {
-                if ff_enc_idxs.len() == 0u64 {
-                    ff_enc_ty = pty_e
-                }
-                ff_enc_idxs.push(ep_i)
-            }
-            ep_i = ep_i + 1u64
-        }
-    }
-    let ff_dec_sym: str = ""
-    if ff_enc_idxs.len() > 0u64 || (decode_schema && finfo.ret_type.raw != taut_typecheck.NO_TYPE) {
-        let ff_hns = "${mprefix}$$ff$$${sanitize_js_sym(finfo.name)}"
-        let ff_fg = FacadeGen.new(env, ctx.mod_name, mprefix, ff_hns, ctx.mod_idx, ctx.runtime_check_specs)
-        let enc_body: str = if ff_enc_idxs.len() > 0u64 {
-            fg_emit_egress_call(mut ff_fg, env, ff_enc_ty, "_v")
-        } else { "" }
-        let dec_call: str = if decode_schema && finfo.ret_type.raw != taut_typecheck.NO_TYPE {
-            let need_b = fg_needs_budget(env, finfo.ret_type, 0u32)
-            let bjs: view str = if need_b { "_b" } else { "null" }
-            let cs = fg_emit_ingress_call(mut ff_fg, env, finfo.ret_type, "_v", "0", bjs, "false")
-            let gd = fg_ingress_fail_guard(env, ff_fg.pool, finfo.ret_type, "_d")
-            let bpfx: view str = if need_b { "const _b = new _Budget(); " } else { "" }
-            "${bpfx}const _d = ${cs}; if (${gd}) throw new _TautTrap(\"ForeignDecodeError\", _d.root(\"return\").message); return _d;"
-        } else { "" }
-        if ff_fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
-        let fi_i: u64 = 0u64
-        while fi_i < ff_fg.ingress_fns.len() {
-            ctx.emit_str(ff_fg.ingress_fns[fi_i])
-            fi_i = fi_i + 1u64
-        }
-        let fe_i: u64 = 0u64
-        while fe_i < ff_fg.egress_fns.len() {
-            ctx.emit_str(ff_fg.egress_fns[fe_i])
-            fe_i = fe_i + 1u64
-        }
-        if enc_body.len() > 0u64 {
-            ff_enc_sym = "_ffEnc$$${ff_hns}"
-            if finfo.param_types.len() > 1u64 && ff_enc_idxs.len() > 0u64 {
-                ctx.emit_str("const ${ff_enc_sym} = (_v, _i) => (_i == null")
-                let ei_c: u64 = 0u64
-                while ei_c < ff_enc_idxs.len() {
-                    ctx.emit_str(" || _i === ${ff_enc_idxs[ei_c]}")
-                    ei_c = ei_c + 1u64
-                }
-                ctx.emit_str(") ? (${enc_body}) : _v;\n")
-            } else {
-                ctx.emit_str("const ${ff_enc_sym} = (_v) => (${enc_body});\n")
-            }
-        }
-        if dec_call.len() > 0u64 {
-            ff_dec_sym = "_ffDec$$${ff_hns}"
-            ctx.emit_str("const ${ff_dec_sym} = (_v) => { ${dec_call} };\n")
-        }
-    }
-
-    internal_exports.push(raw_sym.clone())
-    if is_async_ff {
-        ctx.uses_async_runtime = true
-        ctx.emit_str("export async function ${raw_sym}(_ctx")
-    } else {
-        ctx.emit_str("export function ${raw_sym}(")
-    }
-    let pi: u64 = 0u64
-    while pi < finfo.param_names.len() {
-        if is_async_ff || pi > 0u64 { ctx.emit_str(", ") }
-        ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-        pi = pi + 1u64
-    }
-    ctx.emit_str(") {\n")
-    if is_async_ff {
-        let idem_js: view str = if has_idem && idem_val { "true" } else { "false" }
-        let box_js: view str = if is_foreign_ret { "true" } else { "false" }
-        ctx.emit_str("  return await _ctx.callForeign({ name: ")
-        push_json_escaped(mut ctx.out, finfo.name)
-        ctx.emit_str(", op: \"foreign\", access: ")
-        push_json_escaped(mut ctx.out, access_s)
-        ctx.emit_str(", idempotent: ${idem_js}, cancel: ")
-        push_json_escaped(mut ctx.out, cancel_s)
-        ctx.emit_str(", box: ${box_js}")
-        if explicit_cancel_abort {
-            ctx.emit_str(", passSignal: true")
-        }
-        if has_grace {
-            ctx.emit_str(", grace: ")
-            jwu(mut ctx.out, grace_ms)
-        }
-        if has_timeout {
-            ctx.emit_str(", timeout: ")
-            jwu(mut ctx.out, timeout_ms)
-        }
-        if ff_enc_sym.len() > 0u64 {
-            ctx.emit_str(", encode: ${ff_enc_sym}")
-        } else if encode_expr_id != taut_syntax.NO_ID {
-            let enc_js: str = capture_expr_js(mut ctx, encode_expr_id)
-            ctx.emit_str(", encode: ${enc_js}")
-        }
-        if ff_dec_sym.len() > 0u64 {
-            ctx.emit_str(", decode: ${ff_dec_sym}")
-        } else if decode_expr_id != taut_syntax.NO_ID {
-            let dec_js: str = capture_expr_js(mut ctx, decode_expr_id)
-            ctx.emit_str(", decode: ${dec_js}")
-        }
-        ctx.emit_str(" }, ${js_callee}")
-        pi = 0u64
-        while pi < finfo.param_names.len() {
-            ctx.emit_str(", ")
-            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-            pi = pi + 1u64
-        }
-        ctx.emit_str(");\n}\n\n")
-    } else {
-        if ff_enc_sym.len() > 0u64 && ff_enc_idxs.len() > 0u64 {
-            ctx.emit_str("  const _ffOut = ${js_callee}(")
-            pi = 0u64
-            while pi < finfo.param_names.len() {
-                if pi > 0u64 { ctx.emit_str(", ") }
-                let pn_e = mangle_js_ident(finfo.param_names[pi])
-                let pi_matched: bool = false
-                let eik: u64 = 0u64
-                while eik < ff_enc_idxs.len() {
-                    if ff_enc_idxs[eik] == pi { pi_matched = true; break }
-                    eik = eik + 1u64
-                }
-                if pi_matched {
-                    ctx.emit_str("${ff_enc_sym}(${pn_e}, ${pi})")
-                } else {
-                    ctx.emit_str(pn_e)
-                }
-                pi = pi + 1u64
-            }
-            ctx.emit_str(");\n")
-        } else if encode_expr_id != taut_syntax.NO_ID && finfo.param_names.len() == 1u64 {
-            let p0 = mangle_js_ident(finfo.param_names[0])
-            let enc_js: str = capture_expr_js(mut ctx, encode_expr_id)
-            ctx.emit_str("  const _ffOut = ${js_callee}((${enc_js})(${p0}));\n")
+    f: view taut_typecheck.FnInfo,
+    id: view str,
+    encoded: [u64],
+    decodes: bool,
+) {
+    let fg = FacadeGen.in_module(env, id, ctx.mod_idx)
+    let codecs = ""
+    if !encoded.is_empty() {
+        let value = fg_emit_egress_call(mut fg, env, f.param_types[encoded[0u64]], "_v")
+        let applies = std.text.join([" || _i === ${i}" for i in encoded], "")
+        codecs = if f.param_names.len() > 1u64 {
+            "const _ffEnc$$${id} = (_v, _i) => (_i == null${applies}) ? (${value}) : _v;\n"
         } else {
-            ctx.emit_str("  const _ffOut = ${js_callee}(")
-            pi = 0u64
-            while pi < finfo.param_names.len() {
-                if pi > 0u64 { ctx.emit_str(", ") }
-                ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                pi = pi + 1u64
-            }
-            ctx.emit_str(");\n")
-        }
-        if ff_dec_sym.len() > 0u64 {
-            ctx.emit_str("  return ${ff_dec_sym}(_ffOut);\n}\n\n")
-        } else if decode_expr_id != taut_syntax.NO_ID {
-            let dec_js: str = capture_expr_js(mut ctx, decode_expr_id)
-            ctx.emit_str("  return (${dec_js})(_ffOut);\n}\n\n")
-        } else {
-            ctx.emit_str("  return _ffOut;\n}\n\n")
+            "const _ffEnc$$${id} = (_v) => (${value});\n"
         }
     }
-    if finfo.is_pub { exports.push(raw_sym) }
-    is_async_ff
+    if decodes {
+        let needs_budget = fg_needs_budget(env, f.ret_type, 0u32)
+        let call = fg_emit_ingress_call(mut fg, env, f.ret_type, "_v", "0", if needs_budget { "_b" } else { "null" }, "false")
+        let failed = fg_ingress_fail_guard(env, fg.pool, f.ret_type, "_d")
+        let budget_js = if needs_budget { "const _b = new _Budget(); " } else { "" }
+        codecs.push("const _ffDec$$${id} = (_v) => { ${budget_js}const _d = ${call}; if (${failed}) throw new _TautTrap(\"ForeignDecodeError\", _d.root(\"return\").message); return _d; };\n")
+    }
+    fg.flush_helpers(mut ctx)
+    ctx.emit_str(codecs)
 }
 
 @inline(never)
-fn emit_module_js_opt(
-    env: taut_typecheck.TypeEnv,
-    mod_idx: u64,
-    ast: taut_syntax.Ast,
-    mod_expr_types: Vec<taut_typecheck.TypeId>,
-    mod_expr_hint_only: Vec<bool>,
-    mod_expr_expected_tys: Vec<taut_typecheck.TypeId>,
-    mod_try_err_tys: Vec<taut_typecheck.TypeId>,
-    runtime_check_specs: bool,
-    source_path: view str,
-    source_content: view str,
-    sim_runtime_import: bool,
-    opt: JsOptConfig,
-) -> EmittedJsFile {
-    emit_module_js_opt_sm(env, mod_idx, ast, mod_expr_types, mod_expr_hint_only, mod_expr_expected_tys, mod_try_err_tys, runtime_check_specs, source_path, source_content, sim_runtime_import, opt, true)
+fn foreign_decode_js(mut ctx: JsEmitCtx, decode: ForeignCodec, id: view str) -> str {
+    match decode {
+        .Plain => "",
+        .Schema(_) => "_ffDec$$${id}",
+        .With(e) => capture_expr_js(mut ctx, e),
+    }
 }
 
-@inline(never)
-fn emit_module_js_opt_sm(
-    env: taut_typecheck.TypeEnv,
-    mod_idx: u64,
-    ast: taut_syntax.Ast,
-    mod_expr_types: Vec<taut_typecheck.TypeId>,
-    mod_expr_hint_only: Vec<bool>,
-    mod_expr_expected_tys: Vec<taut_typecheck.TypeId>,
-    mod_try_err_tys: Vec<taut_typecheck.TypeId>,
+/// One module while its two files are written.
+struct ModuleEmit {
+    /// Writes `_internal/<Mod>.mjs`.
+    ctx: JsEmitCtx,
+    /// Writes `<Mod>.mjs`.
+    pub_ctx: JsEmitCtx,
+    name: str,
+    prefix: str,
+    /// Only what the program reaches of a standard library module is emitted.
+    is_std: bool,
+    /// Index of each declaration in the `Ast`, by name.
+    decls: std.Map<str, u64>,
+    /// Names bound by `foreign npm`.
+    npm: std.Set<str>,
+    /// What `<Mod>.mjs` imports from the internal file.
+    internal_exports: Vec<str>,
+    /// Every public symbol of the module, as the build report lists them.
+    exports: Vec<str>,
+    /// Internal values that `<Mod>.mjs` exports as they are.
+    reexports: Vec<str>,
+    hoisted_len_caps: Vec<HoistedLenCap>,
+    pub_map: SourceMapBuilder,
+    dom: DomEmitState,
+    ssr: SsrEmitState,
+    pub_dom_mask: u32,
+    /// Import statements of foreign components.
+    component_imports: std.bytes.Bytes,
+    /// Rows of the tables that a server reads from `<Mod>.mjs`.
+    remote_handlers: Vec<str>,
+    http_routes: Vec<str>,
+    auth_verifiers: Vec<str>,
+    /// Decoders shared by the HTTP clients of the internal and of the public file.
+    http_readers: Vec<FacadeGen>,
+    uses_sse: bool,
+    pub_uses_sse: bool,
+}
+
+struct ModuleOptions {
     runtime_check_specs: bool,
-    source_path: view str,
-    source_content: view str,
     sim_runtime_import: bool,
     opt: JsOptConfig,
     emit_sourcemap: bool,
-) -> EmittedJsFile {
-    let empty_reach = taut_typecheck.ReachabilityResult {
-        reachable_fns: std.Set.new(),
-        reachable_lets: std.Set.new(),
-        reachable_types: std.Set.new(),
-        reachable_caps: std.Set.new(),
-        reachable_layers: std.Set.new(),
-        reachable_intrinsics: std.Set.new(),
-        reachable_mods: std.Set.new(),
-        unreached_std_let_traps: Vec.new(),
-    }
-    let empty_traps: std.Set<str> = std.Set.new()
-    emit_module_js_opt_sm_reach(
-        env, mod_idx, ast, mod_expr_types, mod_expr_hint_only, mod_expr_expected_tys,
-        mod_try_err_tys, runtime_check_specs, source_path, source_content, sim_runtime_import,
-        opt, emit_sourcemap, false, empty_reach, empty_traps, true,
-    )
-}
-
-@inline(never)
-fn emit_module_js_opt_sm_reach(
-    env: taut_typecheck.TypeEnv,
-    mod_idx: u64,
-    ast: taut_syntax.Ast,
-    mod_expr_types: Vec<taut_typecheck.TypeId>,
-    mod_expr_hint_only: Vec<bool>,
-    mod_expr_expected_tys: Vec<taut_typecheck.TypeId>,
-    mod_try_err_tys: Vec<taut_typecheck.TypeId>,
-    runtime_check_specs: bool,
-    source_path: view str,
-    source_content: view str,
-    sim_runtime_import: bool,
-    opt: JsOptConfig,
-    emit_sourcemap: bool,
-    prune_std: bool,
-    reach: view taut_typecheck.ReachabilityResult,
-    std_let_traps: view std.Set<str>,
     hydrate: bool,
-) -> EmittedJsFile {
-    let m: view taut_typecheck.ModuleEnv = env.modules[mod_idx]
-    let mname: str = m.name.clone()
-    let is_pruned_std_mod: bool = prune_std && taut_core.is_std_namespace(mname)
-    let mprefix: str = mangle_mod_prefix(mname)
-    let file_name: str = "${mname}.mjs"
-    let internal_file_name: str = "_internal/${mname}.mjs"
-    let dts_file_name: str = "${mname}.d.ts"
-    let dmts_file_name: str = "${mname}.d.mts"
-    let map_file_name: str = "${mname}.mjs.map"
-    let internal_map_file_name: str = "_internal/${mname}.mjs.map"
-    let exports: Vec<str> = Vec.new()
-    let internal_exports: Vec<str> = Vec.new()
-    let pub_reexports: Vec<str> = Vec.new()
-    let hoisted_all: Vec<HoistedLenCap> = Vec.new()
+}
 
-    // Pre-index all top-level AST declarations once (eliminates O(n^2) scans!).
-    let dom_decl_map: std.Map<str, u64> = std.Map.new()
-    let op_decl_map: std.Map<str, u64> = std.Map.new()
-    let st_decl_map: std.Map<str, u64> = std.Map.new()
-    let fn_decl_map: std.Map<str, u64> = std.Map.new()
-    let foreign_fn_map: std.Map<str, u64> = std.Map.new()
-    let foreign_npm_bindings: std.Map<str, str> = std.Map.new()
-    let foreign_npm_list: Vec<(str, str)> = Vec.new()
-    let layer_decl_idxs: Vec<u64> = Vec.new()
-    let test_decl_idxs: Vec<(u64, bool)> = Vec.new()
-    let let_decl_map: std.Map<str, u64> = std.Map.new()
-    let view_decl_map: std.Map<str, u64> = std.Map.new()
-    let fc_decl_map: std.Map<str, u64> = std.Map.new()
-    let fc_imports_out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let remote_handler_entries: Vec<(str, str)> = Vec.new()
-    let http_route_entries: Vec<str> = Vec.new()
-    let auth_verifier_entries: Vec<(str, str)> = Vec.new()
-    let http_readers: Vec<FacadeGen> = Vec.new()
-    let uses_sse_client_int: bool = false
-    let uses_sse_client_pub: bool = false
-    let td_i: u64 = 0u64
-    while td_i < ast.decls.len() {
-        match ast.decls[td_i] {
-            taut_syntax.TopDecl.Domain(d) => dom_decl_map.insert(ast.idents[d.name.to_u64()].name.clone(), td_i),
-            taut_syntax.TopDecl.Opaque(o) => op_decl_map.insert(ast.idents[o.name.to_u64()].name.clone(), td_i),
-            taut_syntax.TopDecl.Struct(s) => st_decl_map.insert(ast.idents[s.name.to_u64()].name.clone(), td_i),
-            taut_syntax.TopDecl.Fn(f) => fn_decl_map.insert(ast.idents[f.name.to_u64()].name.clone(), td_i),
-            taut_syntax.TopDecl.View(v) => view_decl_map.insert(ast.idents[v.name.to_u64()].name.clone(), td_i),
-            taut_syntax.TopDecl.ForeignComponent(fc) => fc_decl_map.insert(ast.idents[fc.name.to_u64()].name.clone(), td_i),
-            taut_syntax.TopDecl.ForeignFn(ff) => foreign_fn_map.insert(taut_syntax.Ast.path_str(ast, ff.target), td_i),
-            taut_syntax.TopDecl.ForeignNpm(fnm) => {
-                let bnm = ast.idents[fnm.binding.to_u64()].name.clone()
-                foreign_npm_bindings.insert(bnm.clone(), fnm.pkg_name.clone())
-                foreign_npm_list.push((bnm, fnm.pkg_name.clone()))
-            },
-            taut_syntax.TopDecl.Layer(_) => layer_decl_idxs.push(td_i),
-            taut_syntax.TopDecl.Test(_) => test_decl_idxs.push((td_i, false)),
-            taut_syntax.TopDecl.Simulate(_) => test_decl_idxs.push((td_i, true)),
-            taut_syntax.TopDecl.Let(l) => let_decl_map.insert(ast.idents[l.name.to_u64()].name.clone(), td_i),
-            _ => {},
-        }
-        td_i = td_i + 1u64
-    }
+fn module_ctx(
+    env: taut_typecheck.TypeEnv,
+    mod_idx: u32,
+    ast: taut_syntax.Ast,
+    report: view taut_typecheck.ModuleCheckReport,
+    options: view ModuleOptions,
+) -> JsEmitCtx {
+    let ctx = JsEmitCtx.new(env.modules[mod_idx.to_u64()].name, env, ast, mod_idx, options.runtime_check_specs)
+    ctx.sim_runtime_import = options.sim_runtime_import
+    ctx.expr_types = report.expr_types.clone()
+    ctx.expr_hint_only = report.expr_hint_only.clone()
+    ctx.expr_expected_tys = report.expr_expected_tys.clone()
+    ctx.try_err_tys = report.try_err_tys.clone()
+    ctx
+}
 
-    let ctx: JsEmitCtx = JsEmitCtx.new(mname, env, ast, mod_idx.to_u32(), runtime_check_specs)
-    ctx.compact_spa = !hydrate
-    ctx.sim_runtime_import = sim_runtime_import
-    ctx.opt = opt.clone()
-    ctx.expr_types = mod_expr_types.clone()
-    ctx.expr_hint_only = mod_expr_hint_only.clone()
-    ctx.expr_expected_tys = mod_expr_expected_tys.clone()
-    ctx.try_err_tys = mod_try_err_tys.clone()
-    ctx.smap = SourceMapBuilder.new(internal_file_name, source_path, source_content)
-    ctx.emit_str("// Generated by tautc (taut_js) — internal module ")
-    ctx.emit_str(mname)
-    ctx.emit_str(" (package-private; do NOT import from consumer TypeScript)\n")
+@inline(never)
+fn ModuleEmit.new(
+    env: taut_typecheck.TypeEnv,
+    mod_idx: u32,
+    ast: taut_syntax.Ast,
+    report: view taut_typecheck.ModuleCheckReport,
+    options: view ModuleOptions,
+    source: view str,
+) -> ModuleEmit {
+    let m = env.modules[mod_idx.to_u64()]
+    let file = "${m.name}.mjs"
+    let path_from_internal = if m.path.is_empty() || m.path.starts_with("/") { m.path.clone() } else { "../${m.path}" }
+    let me = ModuleEmit {
+        ctx: module_ctx(env, mod_idx, ast, report, options),
+        pub_ctx: module_ctx(env, mod_idx, ast, report, options),
+        name: m.name.clone(),
+        prefix: mangle_mod_prefix(m.name),
+        is_std: taut_core.is_std_namespace(m.name),
+        decls: std.Map.new(),
+        npm: std.Set.new(),
+        internal_exports: Vec.new(),
+        exports: Vec.new(),
+        reexports: Vec.new(),
+        hoisted_len_caps: Vec.new(),
+        pub_map: SourceMapBuilder.new(file, m.path, source),
+        dom: DomEmitState.new(),
+        ssr: SsrEmitState.new(),
+        pub_dom_mask: 0u32,
+        component_imports: std.bytes.Bytes.new(),
+        remote_handlers: Vec.new(),
+        http_routes: Vec.new(),
+        auth_verifiers: Vec.new(),
+        http_readers: Vec.new(),
+        uses_sse: false,
+        pub_uses_sse: false,
+    }
+    me.ctx.compact_spa = !options.hydrate
+    me.ctx.opt = options.opt.clone()
+    me.ctx.smap = SourceMapBuilder.new(file, path_from_internal, source)
+    me.dom.hydrate = options.hydrate
+    for i in 0..ast.decls.len() { me.decls.insert(ast.decl_name_str(ast.decls[i]), i) }
+    me
+}
 
-    // Record position for pruned core runtime + optional referenced transitive imports (spliced after body emission).
-    let int_imp_insert_pos: u64 = ctx.out.len()
-    let direct_set: std.Set<str> = std.Set.new()
-    let trans_imports: Vec<str> = collect_transitive_imports(env, mod_idx)
-    let ii: u64 = 0u64
-    while ii < m.imports.len() {
-        let imp: view str = m.imports[ii]
-        if (!taut_core.is_core_module(imp) || env.mod_name_to_idx.contains(imp.to_owned())) && !direct_set.contains(imp) {
-            direct_set.insert(imp.to_owned())
-            let imp_prefix: str = mangle_mod_prefix(imp)
-            ctx.emit_str("import * as _M$")
-            ctx.emit_str(imp_prefix)
-            ctx.emit_str(" from \"./")
-            ctx.emit_str(imp)
-            ctx.emit_str(".mjs\";\n")
-        }
-        ii = ii + 1u64
-    }
-    if direct_set.len() > 0u64 {
-        ctx.emit_str("\n")
-    }
-    let fni: u64 = 0u64
-    while fni < foreign_npm_list.len() {
-        let (bnm, pkg_nm) = foreign_npm_list[fni]
-        ctx.emit_str("import * as _ffi$$${bnm} from ")
-        push_json_escaped(mut ctx.out, pkg_nm)
-        ctx.emit_str(";\n")
-        fni = fni + 1u64
-    }
-    if foreign_npm_list.len() > 0u64 {
-        ctx.emit_str("\n")
-    }
+/// Maps the next line of the internal file to a declaration.
+fn ModuleEmit.mark(mut me: ModuleEmit, span: taut_syntax.NodeSpan, name: view str) {
+    me.ctx.sync_smap()
+    me.ctx.smap.record_span(span, name)
+}
 
-    // 1. Domain constants & check functions
-    let di: u64 = 0u64
-    while di < m.domain_ids.len() {
-        let dinfo: view taut_typecheck.DomainInfo = env.domains[m.domain_ids[di].to_u64()]
-        let is_big: bool = dinfo.base_str == "BigInt" || dinfo.base_str.starts_with("DecimalBig")
-        let sfx: view str = if is_big { "n" } else { "" }
-        let d_min_sym: str = "_D$$${mprefix}$$${dinfo.name}$$min"
-        let d_max_sym: str = "_D$$${mprefix}$$${dinfo.name}$$max"
-        let d_chk_sym: str = "_checkDom$$${mprefix}$$${dinfo.name}"
-        internal_exports.push(d_min_sym.clone())
-        internal_exports.push(d_max_sym.clone())
-        ctx.emit_str("export const ")
-        ctx.emit_str(d_min_sym)
-        ctx.emit_str(" = ")
-        ctx.emit_str(dinfo.min_str)
-        ctx.emit_str(sfx)
-        ctx.emit_str(";\n")
-        ctx.emit_str("export const ")
-        ctx.emit_str(d_max_sym)
-        ctx.emit_str(" = ")
-        ctx.emit_str(dinfo.max_str)
-        ctx.emit_str(sfx)
-        ctx.emit_str(";\n")
-        if dinfo.has_zero {
-            let d_zero_sym: str = "_D$$${mprefix}$$${dinfo.name}$$zero"
-            internal_exports.push(d_zero_sym.clone())
-            ctx.emit_str("export const ")
-            ctx.emit_str(d_zero_sym)
-            ctx.emit_str(" = ")
-            ctx.emit_str(if is_big { "0n" } else { "0" })
-            ctx.emit_str(";\n")
-        }
-        match dom_decl_map.get_view(dinfo.name) {
-            Option.Some(decl_iv) => {
-                match ast.decls[decl_iv] {
-                    taut_syntax.TopDecl.Domain(dd) => {
-                        if emit_sourcemap { ctx.sync_smap(); ctx.smap.record_span(dd.span, dinfo.name) }
-                        emit_domain_check_fn(mut ctx, dinfo, dd, mprefix)
-                        internal_exports.push(d_chk_sym)
-                    },
-                    _ => {},
-                }
-            },
-            Option.None => {},
-        }
-        di = di + 1u64
-    }
+fn module_import_js(dir: view str, name: view str) -> str { "import * as _M$$${mangle_mod_prefix(name)} from \"${dir}${name}.mjs\";\n" }
 
-    // 2. Opaque type check functions
-    let oi: u64 = 0u64
-    while oi < m.opaque_ids.len() {
-        let oinfo: view taut_typecheck.OpaqueInfo = env.opaques[m.opaque_ids[oi].to_u64()]
-        match op_decl_map.get_view(oinfo.name) {
-            Option.Some(decl_iv) => {
-                match ast.decls[decl_iv] {
-                    taut_syntax.TopDecl.Opaque(od) => {
-                        if emit_sourcemap { ctx.sync_smap(); ctx.smap.record_span(od.span, oinfo.name) }
-                        emit_opaque_check_fn(mut ctx, oinfo, od, mprefix)
-                        if od.invariants.len > 0u32 {
-                            internal_exports.push("_checkOpaque$$${mprefix}$$${oinfo.name}")
-                        }
-                    },
-                    _ => {},
-                }
-            },
-            Option.None => {},
-        }
-        oi = oi + 1u64
+@inline(never)
+fn ModuleEmit.imports(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, ast: taut_syntax.Ast) {
+    let modules = [module_import_js("./", name) for name in linked_imports(env, me.ctx.mod_idx)]
+    let packages: Vec<str> = Vec.new()
+    for d in ast.decls {
+        let taut_syntax.TopDecl.ForeignNpm(npm) = d else { continue }
+        let binding = ast.idents[npm.binding.to_u64()].name
+        packages.push("import * as _ffi$$${binding} from ${cli_json_str(npm.pkg_name)};\n")
+        me.npm.insert(binding.clone())
     }
-
-    // 3. Structs — frozen-shape ES classes (fixed field order, mangled dangerous names, NEVER Object.create(null))
-    let si: u64 = 0u64
-    while si < m.struct_ids.len() {
-        let sinfo: view taut_typecheck.StructInfo = env.structs[m.struct_ids[si].to_u64()]
-        let cls_sym: str = "_S$$${mprefix}$$${sinfo.name}"
-        let is_core_bytes_struct: bool = mname == "Core.Bytes" && sinfo.name == "Bytes" && foreign_npm_bindings.contains("BytesRt")
-        let has_inv: bool = false
-        let st_decl_idx: u64 = 0u64
-        match st_decl_map.get_view(sinfo.name) {
-            Option.Some(decl_iv) => match ast.decls[decl_iv] {
-                taut_syntax.TopDecl.Struct(sd) => {
-                    if is_core_bytes_struct {
-                        // Opus P0-9: normalize `{ data: [...] }` / `Uint8Array` into canonical `TautBytes`
-                        // so JS boundary ingress, JSON decode, and struct literals match `Bytes.from_utf8` in `_tautEq`.
-                        let chk_sym_cb: str = "_checkStruct$$${mprefix}$$${sinfo.name}"
-                        let cinv_sym_cb: str = "_cInv$$${mprefix}$$${sinfo.name}"
-                        ctx.emit_str("export function ")
-                        ctx.emit_str(chk_sym_cb)
-                        ctx.emit_str("(self) {\n  if (self instanceof _ffi$$BytesRt.TautBytes) return self;\n  if (self instanceof Uint8Array) return _ffi$$BytesRt.from_u8_copy(self);\n  const _d = self && self.data;\n  if (!Array.isArray(_d)) _trapInvariant(\"Struct invariant violated: Bytes\");\n  for (let _i = 0; _i < _d.length; _i++) {\n    const _b = _d[_i];\n    if (typeof _b !== \"number\" || !Number.isInteger(_b) || _b < 0 || _b > 255) _trapInvariant(\"Struct invariant violated: Bytes\");\n  }\n  return _ffi$$BytesRt.from_array(_d);\n}\n\n")
-                        ctx.emit_str("export function ")
-                        ctx.emit_str(cinv_sym_cb)
-                        ctx.emit_str("(self) {\n  if (self instanceof _ffi$$BytesRt.TautBytes) return self;\n  if (self instanceof Uint8Array) return _ffi$$BytesRt.from_u8_copy(self);\n  const _d = self && self.data;\n  if (!Array.isArray(_d)) _trapInvariant(\"Struct invariant violated: Bytes\");\n  const _arr = new Array(_d.length);\n  for (let _i = 0; _i < _d.length; _i++) {\n    const _b = _d[_i];\n    if (typeof _b === \"bigint\") {\n      if (_b < 0n || _b > 255n) _trapInvariant(\"Struct invariant violated: Bytes\");\n      _arr[_i] = Number(_b);\n    } else if (typeof _b !== \"number\" || !Number.isInteger(_b) || _b < 0 || _b > 255) {\n      _trapInvariant(\"Struct invariant violated: Bytes\");\n    } else {\n      _arr[_i] = _b;\n    }\n  }\n  return _ffi$$BytesRt.from_array(_arr);\n}\n\n")
-                        internal_exports.push(chk_sym_cb)
-                        internal_exports.push(cinv_sym_cb)
-                        has_inv = true
-                        st_decl_idx = decl_iv
-                    } else {
-                        emit_struct_check_fn(mut ctx, sinfo, sd, mprefix)
-                        if sd.invariants.len > 0u32 {
-                            internal_exports.push("_checkStruct$$${mprefix}$$${sinfo.name}")
-                            internal_exports.push("_cInv$$${mprefix}$$${sinfo.name}")
-                            has_inv = true
-                            st_decl_idx = decl_iv
-                        }
-                    }
-                },
-                _ => {},
-            },
-            Option.None => {},
-        }
-        internal_exports.push(cls_sym.clone())
-        ctx.emit_str("export class ")
-        ctx.emit_str(cls_sym)
-        ctx.emit_str(" {\n  constructor(")
-        let fi: u64 = 0u64
-        while fi < sinfo.field_names.len() {
-            if fi > 0u64 { ctx.emit_str(", ") }
-            ctx.emit_str("_p")
-            jwu(mut ctx.out, fi)
-            fi = fi + 1u64
-        }
-        ctx.emit_str(") {\n")
-        fi = 0u64
-        while fi < sinfo.field_names.len() {
-            let mf: str = mangle_js_field(sinfo.field_names[fi])
-            ctx.emit_str("    this.")
-            ctx.emit_str(mf)
-            ctx.emit_str(" = _p")
-            jwu(mut ctx.out, fi)
-            ctx.emit_str(";\n")
-            fi = fi + 1u64
-        }
-        ctx.emit_str("  }\n}\n")
-        // Constructor factory checking inline field domain bounds + struct invariants!
-        let mk_sym: str = "_mk$$${mprefix}$$${sinfo.name}"
-        internal_exports.push(mk_sym.clone())
-        ctx.emit_str("export function ")
-        ctx.emit_str(mk_sym)
-        ctx.emit_str("(")
-        fi = 0u64
-        while fi < sinfo.field_names.len() {
-            if fi > 0u64 { ctx.emit_str(", ") }
-            ctx.emit_str("_p")
-            jwu(mut ctx.out, fi)
-            fi = fi + 1u64
-        }
-        ctx.emit_str(") {\n")
-        ctx.indent = 1u32
-        fi = 0u64
-        while fi < sinfo.field_names.len() {
-            emit_domain_check_for_ty(mut ctx, env, "_p${fi}", sinfo.field_types[fi])
-            fi = fi + 1u64
-        }
-        ctx.indent = 0u32
-        ctx.emit_str("  const self = new ")
-        ctx.emit_str(cls_sym)
-        ctx.emit_str("(")
-        fi = 0u64
-        while fi < sinfo.field_names.len() {
-            if fi > 0u64 { ctx.emit_str(", ") }
-            ctx.emit_str("_p")
-            jwu(mut ctx.out, fi)
-            fi = fi + 1u64
-        }
-        ctx.emit_str(");\n")
-        if has_inv {
-            let inlined_inv: bool = false
-            if !is_core_bytes_struct {
-                match ast.decls[st_decl_idx] {
-                    taut_syntax.TopDecl.Struct(sd) => {
-                        if sd.invariants.len == 1u32 {
-                            let inv_id: u32 = ctx.ast.id_pool[sd.invariants.start.to_u64()]
-                            match try_emit_fast_i53_struct_inv(mut ctx, sinfo, inv_id) {
-                                Option.Some(fast_js) => {
-                                    ctx.emit_str("  if (!(")
-                                    dom_pb(mut ctx.out, fast_js)
-                                    ctx.emit_str(")) _trapInvariant(\"Struct invariant violated: ")
-                                    ctx.emit_str(sinfo.name)
-                                    ctx.emit_str("\");\n  return self;\n")
-                                    inlined_inv = true
-                                },
-                                Option.None => {},
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            if !inlined_inv {
-                ctx.emit_str("  return _checkStruct$")
-                ctx.emit_str(mprefix)
-                ctx.emit_str("$")
-                ctx.emit_str(sinfo.name)
-                ctx.emit_str("(self);\n")
-            }
-        } else {
-            ctx.emit_str("  return self;\n")
-        }
-        ctx.emit_str("}\n\n")
-        if sinfo.is_pub {
-            exports.push(cls_sym)
-            exports.push(mk_sym)
-        }
-        si = si + 1u64
-    }
-
-    // 4. ADTs — nullary-only enums emit contiguous SMIs (0, 1, 2...); payload ADTs emit frozen-shape classes!
-    let ai: u64 = 0u64
-    while ai < m.adt_ids.len() {
-        let ainfo: view taut_typecheck.AdtInfo = env.adts[m.adt_ids[ai].to_u64()]
-        let all_nullary: bool = true
-        let vi: u64 = 0u64
-        while vi < ainfo.variants.len() {
-            if ainfo.variants[vi].is_tuple || ainfo.variants[vi].is_record {
-                all_nullary = false
-                break
-            }
-            vi = vi + 1u64
-        }
-        if all_nullary {
-            vi = 0u64
-            while vi < ainfo.variants.len() {
-                let vnm: view str = ainfo.variants[vi].name
-                let vsym: str = "_V$$${mprefix}$$${ainfo.name}$$${vnm}"
-                internal_exports.push(vsym.clone())
-                ctx.emit_str("export const ")
-                ctx.emit_str(vsym)
-                ctx.emit_str(" = ")
-                jwu(mut ctx.out, vi)
-                ctx.emit_str(";\n")
-                if ainfo.is_pub { exports.push(vsym) }
-                vi = vi + 1u64
-            }
-            ctx.emit_str("\n")
-        } else {
-            vi = 0u64
-            while vi < ainfo.variants.len() {
-                let v: view taut_typecheck.VariantInfo = ainfo.variants[vi]
-                let vcls: str = "_A$$${mprefix}$$${ainfo.name}$$${v.name}"
-                internal_exports.push(vcls.clone())
-                ctx.emit_str("export class ")
-                ctx.emit_str(vcls)
-                ctx.emit_str(" {\n  constructor(")
-                if v.is_tuple {
-                    let ti: u64 = 0u64
-                    while ti < v.tuple_types.len() {
-                        if ti > 0u64 { ctx.emit_str(", ") }
-                        ctx.emit_str("_")
-                        jwu(mut ctx.out, ti)
-                        ti = ti + 1u64
-                    }
-                    ctx.emit_str(") {\n")
-                    ctx.indent = 2u32
-                    ti = 0u64
-                    while ti < v.tuple_types.len() {
-                        emit_domain_check_for_ty(mut ctx, env, "_${ti}", v.tuple_types[ti])
-                        ti = ti + 1u64
-                    }
-                    ctx.indent = 0u32
-                    ctx.emit_str("    this._tag = ")
-                    jwu(mut ctx.out, vi)
-                    ctx.emit_str(";\n")
-                    ti = 0u64
-                    while ti < v.tuple_types.len() {
-                        ctx.emit_str("    this._")
-                        jwu(mut ctx.out, ti)
-                        ctx.emit_str(" = _")
-                        jwu(mut ctx.out, ti)
-                        ctx.emit_str(";\n")
-                        ti = ti + 1u64
-                    }
-                    ctx.emit_str("  }\n}\n")
-                } else if v.is_record {
-                    let ri: u64 = 0u64
-                    while ri < v.field_names.len() {
-                        if ri > 0u64 { ctx.emit_str(", ") }
-                        ctx.emit_str("_p")
-                        jwu(mut ctx.out, ri)
-                        ri = ri + 1u64
-                    }
-                    ctx.emit_str(") {\n")
-                    ctx.indent = 2u32
-                    ri = 0u64
-                    while ri < v.field_names.len() {
-                        emit_domain_check_for_ty(mut ctx, env, "_p${ri}", v.field_types[ri])
-                        ri = ri + 1u64
-                    }
-                    ctx.indent = 0u32
-                    ctx.emit_str("    this._tag = ")
-                    jwu(mut ctx.out, vi)
-                    ctx.emit_str(";\n")
-                    ri = 0u64
-                    while ri < v.field_names.len() {
-                        let mf: str = mangle_js_field(v.field_names[ri])
-                        ctx.emit_str("    this.")
-                        ctx.emit_str(mf)
-                        ctx.emit_str(" = _p")
-                        jwu(mut ctx.out, ri)
-                        ctx.emit_str(";\n")
-                        ri = ri + 1u64
-                    }
-                    ctx.emit_str("  }\n}\n")
-                } else {
-                    ctx.emit_str(") {\n    this._tag = ")
-                    jwu(mut ctx.out, vi)
-                    ctx.emit_str(";\n  }\n}\n")
-                    let vsym: str = "_V$$${mprefix}$$${ainfo.name}$$${v.name}"
-                    internal_exports.push(vsym.clone())
-                    ctx.emit_str("export const ")
-                    ctx.emit_str(vsym)
-                    ctx.emit_str(" = new ")
-                    ctx.emit_str(vcls)
-                    ctx.emit_str("();\n")
-                    if ainfo.is_pub { exports.push(vsym) }
-                }
-                if ainfo.is_pub { exports.push(vcls) }
-                vi = vi + 1u64
-            }
-            ctx.emit_str("\n")
-        }
-        ai = ai + 1u64
-    }
-
-    // 5. Errors — NEVER erased to raw SMIs! Distinct nominal classes + zero-alloc singletons for nullary variants.
-    let ei: u64 = 0u64
-    while ei < m.error_ids.len() {
-        let einfo: view taut_typecheck.ErrorInfo = env.errors[m.error_ids[ei].to_u64()]
-        let vi: u64 = 0u64
-        while vi < einfo.variants.len() {
-            let v: view taut_typecheck.VariantInfo = einfo.variants[vi]
-            let ecls: str = "_E$$${mprefix}$$${einfo.name}$$${v.name}"
-            internal_exports.push(ecls.clone())
-            let qkind: str = "${mname}.${einfo.name}.${v.name}"
-            ctx.emit_str("export class ")
-            ctx.emit_str(ecls)
-            ctx.emit_str(" {\n  constructor(")
-            if v.is_tuple {
-                let ti: u64 = 0u64
-                while ti < v.tuple_types.len() {
-                    if ti > 0u64 { ctx.emit_str(", ") }
-                    ctx.emit_str("_")
-                    jwu(mut ctx.out, ti)
-                    ti = ti + 1u64
-                }
-                ctx.emit_str(") {\n")
-                ctx.indent = 2u32
-                ti = 0u64
-                while ti < v.tuple_types.len() {
-                    emit_domain_check_for_ty(mut ctx, env, "_${ti}", v.tuple_types[ti])
-                    ti = ti + 1u64
-                }
-                ctx.indent = 0u32
-                ctx.emit_str("    this._tag = ")
-                jwu(mut ctx.out, vi)
-                ctx.emit_str(";\n    this._kind = \"")
-                ctx.emit_str(qkind)
-                ctx.emit_str("\";\n")
-                ti = 0u64
-                while ti < v.tuple_types.len() {
-                    ctx.emit_str("    this._")
-                    jwu(mut ctx.out, ti)
-                    ctx.emit_str(" = _")
-                    jwu(mut ctx.out, ti)
-                    ctx.emit_str(";\n")
-                    ti = ti + 1u64
-                }
-                ctx.emit_str("  }\n}\n")
-            } else if v.is_record {
-                let ri: u64 = 0u64
-                while ri < v.field_names.len() {
-                    if ri > 0u64 { ctx.emit_str(", ") }
-                    ctx.emit_str("_p")
-                    jwu(mut ctx.out, ri)
-                    ri = ri + 1u64
-                }
-                ctx.emit_str(") {\n")
-                ctx.indent = 2u32
-                ri = 0u64
-                while ri < v.field_names.len() {
-                    emit_domain_check_for_ty(mut ctx, env, "_p${ri}", v.field_types[ri])
-                    ri = ri + 1u64
-                }
-                ctx.indent = 0u32
-                ctx.emit_str("    this._tag = ")
-                jwu(mut ctx.out, vi)
-                ctx.emit_str(";\n    this._kind = \"")
-                ctx.emit_str(qkind)
-                ctx.emit_str("\";\n")
-                ri = 0u64
-                while ri < v.field_names.len() {
-                    let mf: str = mangle_js_field(v.field_names[ri])
-                    ctx.emit_str("    this.")
-                    ctx.emit_str(mf)
-                    ctx.emit_str(" = _p")
-                    jwu(mut ctx.out, ri)
-                    ctx.emit_str(";\n")
-                    ri = ri + 1u64
-                }
-                ctx.emit_str("  }\n}\n")
-            } else {
-                ctx.emit_str(") {\n    this._tag = ")
-                jwu(mut ctx.out, vi)
-                ctx.emit_str(";\n    this._kind = \"")
-                ctx.emit_str(qkind)
-                ctx.emit_str("\";\n  }\n}\n")
-                let esing: str = "_EV$$${mprefix}$$${einfo.name}$$${v.name}"
-                internal_exports.push(esing.clone())
-                ctx.emit_str("export const ")
-                ctx.emit_str(esing)
-                ctx.emit_str(" = new ")
-                ctx.emit_str(ecls)
-                ctx.emit_str("();\n")
-                if einfo.is_pub { exports.push(esing) }
-            }
-            if einfo.is_pub { exports.push(ecls) }
-            vi = vi + 1u64
-        }
-        ctx.emit_str("\n")
-        ei = ei + 1u64
-    }
-
-    // 6. Functions — raw internal fast entry (`_fn$<Mod>$<Name>$raw`) in `_internal/<Mod>.mjs`,
-    //    `spec fn`s emitted in contract mode, and public facades into `<Mod>.mjs`!
-    let pub_ctx: JsEmitCtx = JsEmitCtx.new(mname, env, ast, mod_idx.to_u32(), runtime_check_specs)
-    pub_ctx.sim_runtime_import = sim_runtime_import
-    let pub_fn_spans: Vec<(u32, u32, u32, str)> = Vec.new()
-    let ssr_st: SsrEmitState = SsrEmitState.new()
-    pub_ctx.expr_types = mod_expr_types.clone()
-    pub_ctx.expr_hint_only = mod_expr_hint_only.clone()
-    pub_ctx.expr_expected_tys = mod_expr_expected_tys.clone()
-    pub_ctx.try_err_tys = mod_try_err_tys.clone()
-    let fi: u64 = 0u64
-    while fi < m.fn_ids.len() {
-        let finfo: view taut_typecheck.FnInfo = env.fns[m.fn_ids[fi].to_u64()]
-        if finfo.is_spec && !env.contract_proof_calls.contains(finfo.def.raw) {
-            fi = fi + 1u64
-            continue
-        }
-        if is_pruned_std_mod && !taut_typecheck.is_fn_reachable(reach, finfo.def) {
-            fi = fi + 1u64
-            continue
-        }
-        let raw_sym: str = "_fn$$${mprefix}$$${finfo.name}$$raw"
-        let pub_sym: str = mangle_js_ident(finfo.name)
-        match fn_decl_map.get_view(finfo.name) {
-            Option.Some(decl_iv) => {
-                match ast.decls[decl_iv] {
-                    taut_syntax.TopDecl.Fn(fd) => {
-                        if finfo.is_remote_stub {
-                            if finfo.has_remote_http {
-                                if http_readers.len() == 0u64 {
-                                    let internal = FacadeGen.new(env, mname, mprefix, "${mprefix}$$httpstub", ctx.mod_idx, runtime_check_specs)
-                                    let public = FacadeGen.new(env, mname, mprefix, "${mprefix}$$httpstubpub", ctx.mod_idx, runtime_check_specs)
-                                    internal.http = true
-                                    public.http = true
-                                    http_readers.push(internal)
-                                    http_readers.push(public)
-                                }
-                                emit_http_client_stub(mut ctx, env, finfo, mprefix, mname, mut internal_exports, mut exports, mut pub_ctx, mut uses_sse_client_int, mut uses_sse_client_pub, mut http_readers)
-                                ssr_record_http_route_meta(mut ssr_st, env, finfo)
-                            } else {
-                                emit_remote_stub_facade(mut ctx, env, finfo, mprefix, mname, mut internal_exports, mut exports, mut pub_ctx)
-                            }
-                            fi = fi + 1u64
-                            continue
-                        }
-                        if finfo.is_spec {
-                            let prev_c: bool = ctx.in_contract
-                            let prev_cm: bool = ctx.contract_mode
-                            ctx.in_contract = true
-                            ctx.contract_mode = true
-                            ctx.emit_str("export function ")
-                            ctx.emit_str(raw_sym)
-                            ctx.emit_str("(")
-                            let spi: u64 = 0u64
-                            while spi < finfo.param_names.len() {
-                                if spi > 0u64 { ctx.emit_str(", ") }
-                                ctx.emit_str(mangle_js_ident(finfo.param_names[spi]))
-                                spi = spi + 1u64
-                            }
-                            ctx.emit_str(") {\n")
-                            ctx.push_scope()
-                            ctx.cur_fn_ret_ty = finfo.ret_type
-                            ctx.cur_fn_has_fails = false
-                            spi = 0u64
-                            while spi < finfo.param_names.len() {
-                                ctx.bind_local(finfo.param_names[spi], mangle_js_ident(finfo.param_names[spi]), finfo.param_types[spi], false)
-                                spi = spi + 1u64
-                            }
-                            ctx.indent = 1u32
-                            ctx.cur_expected_ty = finfo.ret_type
-                            emit_block_as_body(mut ctx, fd.body, true)
-                            ctx.cur_expected_ty = js_no_type()
-                            ctx.pop_scope()
-                            ctx.indent = 0u32
-                            ctx.emit_str("}\n\n")
-                            ctx.in_contract = prev_c
-                            ctx.contract_mode = prev_cm
-                            internal_exports.push(raw_sym)
-                            fi = fi + 1u64
-                            continue
-                        }
-                        let caps: Vec<HoistedLenCap> = extract_hoisted_len_caps(ast, fd, finfo.param_names.view_of())
-                        let ci: u64 = 0u64
-                        while ci < caps.len() {
-                            hoisted_all.push(HoistedLenCap {
-                                fn_name: caps[ci].fn_name.clone(),
-                                param_idx: caps[ci].param_idx,
-                                max_len: caps[ci].max_len.clone(),
-                            })
-                            ci = ci + 1u64
-                        }
-                        // SPEC v3.4 §B.4: On-demand 3-bit row specialization `(row_async, row_has_caps, row_fallible)`.
-                        let fn_global_idx: u32 = m.fn_ids[fi]
-                        if env.fn_is_row_poly(fn_global_idx) {
-                            let row_specs: Vec<u8> = Vec.new()
-                            let b_cand: u8 = 0u8
-                            while b_cand < 8u8 {
-                                let rkey: u64 = (fn_global_idx.to_u64() << 3u64) | b_cand.to_u64()
-                                if env.reached_row_spec_set.contains(rkey) {
-                                    row_specs.push(b_cand)
-                                }
-                                b_cand = b_cand + 1u8
-                            }
-                            if row_specs.len() == 0u64 && (finfo.is_pub || finfo.is_export) {
-                                row_specs.push(0u8)
-                            }
-                            let rsi: u64 = 0u64
-                            while rsi < row_specs.len() {
-                                let rb: u8 = row_specs[rsi]
-                                let spec_raw_sym: str = fn_raw_row_sym(mname, finfo.name, rb)
-                                let is_async_s: bool = fn_info_is_async(finfo) || ((rb & taut_typecheck.ROW_BIT_ASYNC) != 0u8)
-                                let takes_ctx_s: bool = is_async_s || fn_info_has_caps(finfo) || ((rb & taut_typecheck.ROW_BIT_HAS_CAPS) != 0u8)
-                                let has_fails_s: bool = finfo.fails_defs.len() > 0u64 || ((rb & taut_typecheck.ROW_BIT_FALLIBLE) != 0u8)
-                                let ret_is_fop_s: bool = ty_may_be_thenable(env, finfo.ret_type, 0u32)
-                                let prev_in_async_s: bool = ctx.in_async_fn
-                                let prev_box_ret_s: bool = ctx.box_async_return
-                                let prev_rs_in: bool = ctx.cur_in_row_spec
-                                let prev_rs_b: u8 = ctx.cur_row_bits
-                                ctx.cur_in_row_spec = true
-                                ctx.cur_row_bits = rb
-                                ctx.in_async_fn = is_async_s
-                                ctx.box_async_return = is_async_s && ret_is_fop_s
-                                if is_async_s { ctx.uses_async_runtime = true }
-                                internal_exports.push(spec_raw_sym.clone())
-                                if emit_sourcemap { ctx.sync_smap(); ctx.smap.record_span(fd.span, finfo.name) }
-                                ctx.emit_str(if is_async_s { "export async function " } else { "export function " })
-                                ctx.emit_str(spec_raw_sym)
-                                ctx.emit_str("(")
-                                if takes_ctx_s {
-                                    ctx.emit_str("_ctx")
-                                    if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
-                                }
-                                let spi_r: u64 = 0u64
-                                while spi_r < finfo.param_names.len() {
-                                    if spi_r > 0u64 { ctx.emit_str(", ") }
-                                    ctx.emit_str(mangle_js_ident(finfo.param_names[spi_r]))
-                                    spi_r = spi_r + 1u64
-                                }
-                                ctx.emit_str(") {\n")
-                                ctx.push_scope()
-                                ctx.cur_fn_ret_ty = finfo.ret_type
-                                ctx.cur_fn_has_fails = has_fails_s
-                                spi_r = 0u64
-                                while spi_r < finfo.param_names.len() {
-                                    ctx.bind_local(finfo.param_names[spi_r], mangle_js_ident(finfo.param_names[spi_r]), finfo.param_types[spi_r], false)
-                                    spi_r = spi_r + 1u64
-                                }
-                                ctx.indent = 1u32
-                                spi_r = 0u64
-                                while spi_r < finfo.param_names.len() {
-                                    emit_domain_check_for_ty(mut ctx, env, mangle_js_ident(finfo.param_names[spi_r]), finfo.param_types[spi_r])
-                                    spi_r = spi_r + 1u64
-                                }
-                                emit_require_checks(mut ctx, fd, finfo.name)
-                                ctx.cur_expected_ty = finfo.ret_type
-                                if has_fails_s {
-                                    ensure_jdec_catch_helper(mut ctx)
-                                    ctx.emit_str("  try {\n")
-                                    ctx.indent = ctx.indent + 1u32
-                                }
-                                emit_block_as_body(mut ctx, fd.body, true)
-                                if has_fails_s {
-                                    ctx.indent = ctx.indent - 1u32
-                                    ctx.emit_str("  } catch (_je) { return _jdecCatch(_je); }\n")
-                                }
-                                ctx.cur_expected_ty = js_no_type()
-                                ctx.pop_scope()
-                                ctx.indent = 0u32
-                                ctx.emit_str("}\n")
-                                ctx.cur_in_row_spec = prev_rs_in
-                                ctx.cur_row_bits = prev_rs_b
-                                ctx.in_async_fn = prev_in_async_s
-                                ctx.box_async_return = prev_box_ret_s
-                                rsi = rsi + 1u64
-                            }
-                            fi = fi + 1u64
-                            continue
-                        }
-                        // Internal raw entry (target of direct intra-package & cross-module calls).
-                        let is_async_fn: bool = fn_info_is_async(finfo)
-                        let fn_takes_ctx: bool = is_async_fn || fn_info_has_caps(finfo)
-                        let ret_is_foreign_op: bool = ty_may_be_thenable(env, finfo.ret_type, 0u32)
-                        let prev_in_async: bool = ctx.in_async_fn
-                        let prev_box_ret: bool = ctx.box_async_return
-                        if is_async_fn {
-                            ctx.in_async_fn = true
-                            ctx.box_async_return = ret_is_foreign_op
-                            ctx.uses_async_runtime = true
-                        }
-                        internal_exports.push(raw_sym.clone())
-                        if emit_sourcemap { ctx.sync_smap(); ctx.smap.record_span(fd.span, finfo.name) }
-                        ctx.emit_str(if is_async_fn { "export async function " } else { "export function " })
-                        ctx.emit_str(raw_sym)
-                        ctx.emit_str("(")
-                        let pi: u64 = 0u64
-                        if fn_takes_ctx {
-                            ctx.emit_str("_ctx")
-                            if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
-                        }
-                        while pi < finfo.param_names.len() {
-                            if pi > 0u64 { ctx.emit_str(", ") }
-                            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                            pi = pi + 1u64
-                        }
-                        ctx.emit_str(") {\n")
-                        ctx.push_scope()
-                        ctx.cur_fn_ret_ty = finfo.ret_type
-                        ctx.cur_fn_has_fails = finfo.fails_defs.len() > 0u64
-                        let is_tail_rec: bool = !is_async_fn && expr_has_self_tail_call(ctx, fd.body, finfo.name)
-                        let captures_lam: bool = is_tail_rec && expr_contains_lambda(ctx, fd.body)
-                        let prev_loop_active: bool = ctx.loop_active
-                        let prev_loop_used: bool = ctx.loop_tail_used
-                        ctx.loop_active = is_tail_rec
-                        ctx.loop_tail_used = false
-                        ctx.loop_fn_name = finfo.name.clone()
-                        ctx.loop_params = Vec.new()
-                        ctx.loop_vars = Vec.new()
-                        ctx.loop_param_tys = Vec.new()
-                        pi = 0u64
-                        while pi < finfo.param_names.len() {
-                            let pnm: view str = finfo.param_names[pi]
-                            let pmang: str = mangle_js_ident(pnm)
-                            let pty: taut_typecheck.TypeId = finfo.param_types[pi]
-                            if is_tail_rec {
-                                let lvar: str = "_lp${pi}"
-                                ctx.loop_params.push(pnm.to_owned())
-                                ctx.loop_vars.push(lvar.clone())
-                                ctx.loop_param_tys.push(pty)
-                                if captures_lam {
-                                    ctx.bind_local(pnm, pmang.clone(), pty, false)
-                                } else {
-                                    ctx.bind_local(pnm, lvar, pty, false)
-                                }
-                            } else {
-                                ctx.bind_local(pnm, pmang, pty, false)
-                            }
-                            pi = pi + 1u64
-                        }
-                        ctx.indent = 1u32
-                        let wrap_jdec_fn: bool = ctx.cur_fn_has_fails
-                        if wrap_jdec_fn {
-                            ensure_jdec_catch_helper(mut ctx)
-                            ctx.emit_str("  try {\n")
-                        }
-                        let ret_is_dom: bool = ty_needs_raw_domain_check(env, finfo.ret_type, 0u32)
-                        let need_ens_wrap: bool = ctx.runtime_check_specs && fd.ens_clauses.len > 0u32
-                        let need_ret_wrap: bool = ret_is_dom || need_ens_wrap
-                        if is_tail_rec {
-                            if need_ens_wrap {
-                                ctx.emit_indent()
-                                ctx.emit_str("const _ensStack = [];\n")
-                            }
-                            if need_ret_wrap {
-                                pi = 0u64
-                                while pi < finfo.param_names.len() {
-                                    ctx.emit_indent()
-                                    ctx.emit_str("let _lp")
-                                    jwu(mut ctx.out, pi)
-                                    ctx.emit_str(" = ")
-                                    ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                                    ctx.emit_str(";\n")
-                                    pi = pi + 1u64
-                                }
-                                ctx.emit_indent()
-                                ctx.emit_str("const _res = (() => {\n")
-                                ctx.indent = 2u32
-                            } else {
-                                pi = 0u64
-                                while pi < finfo.param_names.len() {
-                                    ctx.emit_indent()
-                                    ctx.emit_str("let _lp")
-                                    jwu(mut ctx.out, pi)
-                                    ctx.emit_str(" = ")
-                                    ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                                    ctx.emit_str(";\n")
-                                    pi = pi + 1u64
-                                }
-                            }
-                            // Hoist initial parameter domain checks ABOVE `while (true)` so loop-invariant
-                            // params are not re-checked on every tail-call iteration (#2241 #4).
-                            pi = 0u64
-                            while pi < finfo.param_names.len() {
-                                emit_domain_check_for_ty(mut ctx, env, "_lp${pi}", finfo.param_types[pi])
-                                pi = pi + 1u64
-                            }
-                            ctx.emit_indent()
-                            ctx.emit_str("while (true) {\n")
-                            ctx.indent = ctx.indent + 1u32
-                            if need_ens_wrap {
-                                ctx.emit_indent()
-                                ctx.emit_str("_ensStack.push([")
-                                pi = 0u64
-                                while pi < finfo.param_names.len() {
-                                    if pi > 0u64 { ctx.emit_str(", ") }
-                                    ctx.emit_str("_lp")
-                                    jwu(mut ctx.out, pi)
-                                    pi = pi + 1u64
-                                }
-                                ctx.emit_str("]);\n")
-                            }
-                            if captures_lam {
-                                pi = 0u64
-                                while pi < finfo.param_names.len() {
-                                    ctx.emit_indent()
-                                    ctx.emit_str("const ")
-                                    ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                                    ctx.emit_str(" = _lp")
-                                    jwu(mut ctx.out, pi)
-                                    ctx.emit_str(";\n")
-                                    pi = pi + 1u64
-                                }
-                            }
-                            // Re-check preconditions on every tail-call iteration (`Extra.tt:6`)!
-                            emit_require_checks(mut ctx, fd, finfo.name)
-                            ctx.cur_expected_ty = finfo.ret_type
-                            emit_block_as_body(mut ctx, fd.body, true)
-                            ctx.cur_expected_ty = js_no_type()
-                            ctx.indent = ctx.indent - 1u32
-                            ctx.emit_indent()
-                            ctx.emit_str("}\n")
-                            if need_ret_wrap {
-                                ctx.indent = 1u32
-                                ctx.emit_indent()
-                                ctx.emit_str("})();\n")
-                                if ret_is_dom {
-                                    if ctx.cur_fn_has_fails {
-                                        ctx.emit_indent()
-                                        ctx.emit_str("if (!(_res instanceof _Fail)) {\n")
-                                        ctx.indent = 2u32
-                                        emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
-                                        ctx.indent = 1u32
-                                        ctx.emit_indent()
-                                        ctx.emit_str("}\n")
-                                    } else {
-                                        emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
-                                    }
-                                }
-                                if need_ens_wrap {
-                                    ctx.emit_indent()
-                                    ctx.emit_str("while (_ensStack.length > 0) {\n")
-                                    ctx.indent = 2u32
-                                    ctx.emit_indent()
-                                    ctx.emit_str("const _ef = _ensStack.pop();\n")
-                                    pi = 0u64
-                                    while pi < finfo.param_names.len() {
-                                        ctx.emit_indent()
-                                        ctx.emit_str("const _lp")
-                                        jwu(mut ctx.out, pi)
-                                        ctx.emit_str(" = _ef[")
-                                        jwu(mut ctx.out, pi)
-                                        ctx.emit_str("];\n")
-                                        if captures_lam {
-                                            ctx.emit_indent()
-                                            ctx.emit_str("const ")
-                                            ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                                            ctx.emit_str(" = _lp")
-                                            jwu(mut ctx.out, pi)
-                                            ctx.emit_str(";\n")
-                                        }
-                                        pi = pi + 1u64
-                                    }
-                                    emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
-                                    ctx.indent = 1u32
-                                    ctx.emit_indent()
-                                    ctx.emit_str("}\n")
-                                }
-                                ctx.emit_indent()
-                                ctx.emit_str("return _res;\n")
-                            }
-                        } else {
-                            // Enforce domain bounds on internal `$raw` arguments & return values (Opus #1, Astra #1)!
-                            pi = 0u64
-                            while pi < finfo.param_names.len() {
-                                emit_domain_check_for_ty(mut ctx, env, mangle_js_ident(finfo.param_names[pi]), finfo.param_types[pi])
-                                pi = pi + 1u64
-                            }
-                            // Under `--runtime-check-specs`, enforce callee `requires` and `ensures`
-                            // even on direct internal `_fn$...$raw` calls (`Flow.tt:15,23`).
-                            emit_require_checks(mut ctx, fd, finfo.name)
-                            if need_ret_wrap {
-                                ctx.emit_indent()
-                                if is_async_fn {
-                                    ctx.emit_str("const _res = await (async () => {\n")
-                                } else {
-                                    ctx.emit_str("const _res = (() => {\n")
-                                }
-                                ctx.indent = 2u32
-                                ctx.cur_expected_ty = finfo.ret_type
-                                emit_block_as_body(mut ctx, fd.body, true)
-                                ctx.cur_expected_ty = js_no_type()
-                                ctx.indent = 1u32
-                                ctx.emit_indent()
-                                ctx.emit_str("})();\n")
-                                if is_async_fn && ret_is_foreign_op {
-                                    ctx.emit_indent()
-                                    ctx.emit_str("const _resU = (_res && _res._tautFail) ? _res : _tautUnbox(_res);\n")
-                                    if ret_is_dom {
-                                        if ctx.cur_fn_has_fails {
-                                            ctx.emit_indent()
-                                            ctx.emit_str("if (!(_resU instanceof _Fail)) {\n")
-                                            ctx.indent = 2u32
-                                            emit_domain_check_for_ty(mut ctx, env, "_resU", finfo.ret_type)
-                                            ctx.indent = 1u32
-                                            ctx.emit_indent()
-                                            ctx.emit_str("}\n")
-                                        } else {
-                                            emit_domain_check_for_ty(mut ctx, env, "_resU", finfo.ret_type)
-                                        }
-                                    }
-                                    if need_ens_wrap {
-                                        emit_ensure_checks(mut ctx, fd, finfo.name, "_resU")
-                                    }
-                                    ctx.emit_indent()
-                                    ctx.emit_str("return (_resU && _resU._tautFail) ? _resU : _tautBox(_resU);\n")
-                                } else {
-                                    if ret_is_dom {
-                                        if ctx.cur_fn_has_fails {
-                                            ctx.emit_indent()
-                                            ctx.emit_str("if (!(_res instanceof _Fail)) {\n")
-                                            ctx.indent = 2u32
-                                            emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
-                                            ctx.indent = 1u32
-                                            ctx.emit_indent()
-                                            ctx.emit_str("}\n")
-                                        } else {
-                                            emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
-                                        }
-                                    }
-                                    if need_ens_wrap {
-                                        emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
-                                    }
-                                    ctx.emit_indent()
-                                    ctx.emit_str("return _res;\n")
-                                }
-                            } else {
-                                ctx.cur_expected_ty = finfo.ret_type
-                                emit_block_as_body(mut ctx, fd.body, true)
-                                ctx.cur_expected_ty = js_no_type()
-                            }
-                        }
-                        if wrap_jdec_fn {
-                            ctx.emit_str("  } catch (_je) { return _jdecCatch(_je); }\n")
-                        }
-                        ctx.loop_active = prev_loop_active
-                        ctx.loop_tail_used = prev_loop_used
-                        ctx.pop_scope()
-                        ctx.indent = 0u32
-                        ctx.emit_str("}\n")
-                        ctx.in_async_fn = prev_in_async
-                        ctx.box_async_return = prev_box_ret
-
-                        // Exported / module-level entry:
-                        // - `pub export fn` -> full hostile-JS dual-entry public facade emitted into `<Mod>.mjs`!
-                        // - `pub fn` / private `fn` -> fast internal Taut-ABI wrapper strictly inside `_internal/<Mod>.mjs`
-                        //   (Opus #9: NEVER re-export unvalidated non-`export` `pub fn`s or `_fn$...$raw` from public `<Mod>.mjs`!).
-                        if finfo.is_export {
-                            let pl: u32 = emit_public_facade(mut pub_ctx, finfo, fd, caps.view_of(), mprefix)
-                            if fd.span.line > 0u32 {
-                                pub_fn_spans.push((pl, fd.span.line, fd.span.col, finfo.name.clone()))
-                            }
-                        } else {
-                            if finfo.is_pub {
-                                ctx.emit_str(if is_async_fn { "export async function " } else { "export function " })
-                                internal_exports.push(pub_sym.clone())
-                            } else {
-                                ctx.emit_str(if is_async_fn { "async function " } else { "function " })
-                            }
-                            ctx.emit_str(pub_sym)
-                            ctx.emit_str("(")
-                            if fn_takes_ctx {
-                                ctx.emit_str("_ctx")
-                                if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
-                            }
-                            pi = 0u64
-                            while pi < finfo.param_names.len() {
-                                if pi > 0u64 { ctx.emit_str(", ") }
-                                ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                                pi = pi + 1u64
-                            }
-                            ctx.emit_str(") {\n")
-                            ctx.push_scope()
-                            pi = 0u64
-                            while pi < finfo.param_names.len() {
-                                ctx.bind_local(finfo.param_names[pi], mangle_js_ident(finfo.param_names[pi]), finfo.param_types[pi], false)
-                                pi = pi + 1u64
-                            }
-                            ctx.indent = 1u32
-                            if ctx.runtime_check_specs {
-                                emit_hoisted_len_checks(mut ctx, caps.view_of(), finfo.param_names.view_of())
-                            }
-                            pi = 0u64
-                            while pi < finfo.param_names.len() {
-                                let pmang_chk: str = mangle_js_ident(finfo.param_names[pi])
-                                emit_domain_check_for_ty(mut ctx, env, pmang_chk, finfo.param_types[pi])
-                                pi = pi + 1u64
-                            }
-                            emit_require_checks(mut ctx, fd, finfo.name)
-                            ctx.emit_indent()
-                            ctx.emit_str(if is_async_fn { "const _res = await " } else { "const _res = " })
-                            ctx.emit_str(raw_sym)
-                            ctx.emit_str("(")
-                            if fn_takes_ctx {
-                                ctx.emit_str("_ctx")
-                                if finfo.param_names.len() > 0u64 { ctx.emit_str(", ") }
-                            }
-                            pi = 0u64
-                            while pi < finfo.param_names.len() {
-                                if pi > 0u64 { ctx.emit_str(", ") }
-                                ctx.emit_str(mangle_js_ident(finfo.param_names[pi]))
-                                pi = pi + 1u64
-                            }
-                            ctx.emit_str(");\n")
-                            if is_async_fn && ret_is_foreign_op {
-                                ctx.emit_indent()
-                                ctx.emit_str("const _resU = (_res && _res._tautFail) ? _res : _tautUnbox(_res);\n")
-                                if ctx.cur_fn_has_fails && ty_needs_raw_domain_check(env, finfo.ret_type, 0u32) {
-                                    ctx.emit_indent()
-                                    ctx.emit_str("if (!(_resU instanceof _Fail)) {\n")
-                                    ctx.indent = 2u32
-                                    emit_domain_check_for_ty(mut ctx, env, "_resU", finfo.ret_type)
-                                    ctx.indent = 1u32
-                                    ctx.emit_indent()
-                                    ctx.emit_str("}\n")
-                                } else {
-                                    emit_domain_check_for_ty(mut ctx, env, "_resU", finfo.ret_type)
-                                }
-                                emit_ensure_checks(mut ctx, fd, finfo.name, "_resU")
-                                ctx.emit_indent()
-                                ctx.emit_str("return (_resU && _resU._tautFail) ? _resU : _tautBox(_resU);\n")
-                            } else {
-                                if ctx.cur_fn_has_fails && ty_needs_raw_domain_check(env, finfo.ret_type, 0u32) {
-                                    ctx.emit_indent()
-                                    ctx.emit_str("if (!(_res instanceof _Fail)) {\n")
-                                    ctx.indent = 2u32
-                                    emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
-                                    ctx.indent = 1u32
-                                    ctx.emit_indent()
-                                    ctx.emit_str("}\n")
-                                } else {
-                                    emit_domain_check_for_ty(mut ctx, env, "_res", finfo.ret_type)
-                                }
-                                emit_ensure_checks(mut ctx, fd, finfo.name, "_res")
-                                ctx.emit_indent()
-                                ctx.emit_str("return _res;\n")
-                            }
-                            ctx.pop_scope()
-                            ctx.indent = 0u32
-                            ctx.emit_str("}\n\n")
-                        }
-                        if finfo.is_pub || finfo.is_export {
-                            exports.push(pub_sym)
-                        }
-                        if finfo.is_pub && finfo.uses_names.len() == 0u64 && finfo.fails_defs.len() == 0u64 {
-                            let _ = ensure_contract_fn_helper(mut ctx, m.fn_ids[fi])
-                        }
-                        if finfo.auth_verifier_policy_idx != taut_typecheck.NO_DEF {
-                            let pol_nm: str = env.auths[finfo.auth_verifier_policy_idx.to_u64()].name.clone()
-                            auth_verifier_entries.push((pol_nm, raw_sym.clone()))
-                            let has_raw_exp: bool = false
-                            let ie_i: u64 = 0u64
-                            while ie_i < internal_exports.len() {
-                                if internal_exports[ie_i] == raw_sym { has_raw_exp = true; break }
-                                ie_i = ie_i + 1u64
-                            }
-                            if !has_raw_exp { internal_exports.push(raw_sym.clone()) }
-                        }
-                        if finfo.is_remote && !finfo.is_remote_stub {
-                            if finfo.has_remote_http {
-                                let has_raw_exp: bool = false
-                                let ie_i: u64 = 0u64
-                                while ie_i < internal_exports.len() {
-                                    if internal_exports[ie_i] == raw_sym { has_raw_exp = true; break }
-                                    ie_i = ie_i + 1u64
-                                }
-                                if !has_raw_exp { internal_exports.push(raw_sym.clone()) }
-                                emit_http_route_descriptor(mut pub_ctx, env, finfo, mname, mprefix, raw_sym, is_async_fn, mut exports, mut http_route_entries)
-                                ssr_record_http_route_meta(mut ssr_st, env, finfo)
-                            } else {
-                                emit_remote_handler_facade(mut pub_ctx, env, finfo, mname, mprefix, raw_sym, is_async_fn, mut exports, mut remote_handler_entries)
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-            },
-            Option.None => match foreign_fn_map.get_view(finfo.name) {
-                Option.Some(ff_iv) => match ast.decls[ff_iv] {
-                    taut_syntax.TopDecl.ForeignFn(ff) => {
-                        let _ = emit_foreign_fn_wrapper(mut ctx, env, ast, finfo, ff, mprefix, foreign_npm_bindings, mut internal_exports, mut exports)
-                    },
-                    _ => {},
-                },
-                Option.None => {},
-            },
-        }
-        fi = fi + 1u64
-    }
-
-    // 7. Top-level `let` initializers emitted in deterministic `top_level_let_order`!
-    let li: u64 = 0u64
-    while li < m.top_level_let_order.len() {
-        let lnm: view str = m.top_level_let_order[li]
-        match let_decl_map.get_view(lnm.to_owned()) {
-            Option.Some(decl_iv) => {
-                match ast.decls[decl_iv] {
-                    taut_syntax.TopDecl.Let(ld) => {
-                        let lsym: str = mangle_js_ident(lnm)
-                        let l_info_ty: taut_typecheck.TypeId = {
-                            let rt: taut_typecheck.TypeId = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
-                            let lii: u64 = 0u64
-                            while lii < m.let_ids.len() {
-                                let linfo = env.lets[m.let_ids[lii].to_u64()]
-                                if linfo.name == lnm {
-                                    rt = linfo.ty
-                                    break
-                                }
-                                lii = lii + 1u64
-                            }
-                            rt
-                        }
-                        if is_pruned_std_mod {
-                            let l_reached: bool = false
-                            let lii_r: u64 = 0u64
-                            while lii_r < m.let_ids.len() {
-                                let linfo_r = env.lets[m.let_ids[lii_r].to_u64()]
-                                if linfo_r.name == lnm {
-                                    l_reached = taut_typecheck.is_let_reachable(reach, linfo_r.def)
-                                    break
-                                }
-                                lii_r = lii_r + 1u64
-                            }
-                            let q_let: str = "${mname}.${lnm}"
-                            if !l_reached && !std_let_traps.contains(q_let) {
-                                li = li + 1u64
-                                continue
-                            }
-                        }
-                        let has_fn: bool = ty_contains_fn(env, l_info_ty)
-                        if ld.is_pub {
-                            internal_exports.push(lsym.clone())
-                            // SPEC §6.1: functions never cross the untrusted JS boundary except via `pub export fn` (Astra #5).
-                            if !has_fn {
-                                if !emit_pub_let_egress(mut pub_ctx, env, mname, mprefix, mod_idx.to_u32(), runtime_check_specs, lnm, lsym, l_info_ty) {
-                                    pub_reexports.push(lsym.clone())
-                                }
-                                exports.push(lsym.clone())
-                            }
-                        } else {
-                            // Package-private export so public facade contracts can read private top-level `let`s (Astra #5a).
-                            internal_exports.push(lsym.clone())
-                        }
-                        let saved_lp = std.bytes.Bytes.with_capacity(ctx.pending_stmts.len())
-                        dom_pb(mut saved_lp, ctx.pending_stmts)
-                        ctx.pending_stmts = std.bytes.Bytes.new()
-                        let init_js: str = capture_expr_js(mut ctx, ld.value)
-                        // Narrow annotated top-level `let`s against domain/opaque bounds on module load (Astra #1).
-                        let need_top_narrow: bool = ld.ty != taut_syntax.NO_ID && l_info_ty.raw != taut_typecheck.NO_TYPE && ty_contains_domain(env, l_info_ty)
-                        let top_tmp: str = "_top$$${lsym}"
-                        let top_narrow_js: str = if need_top_narrow { capture_narrow_js(mut ctx, top_tmp, l_info_ty) } else { "" }
-                        if ctx.pending_stmts.len() > 0u64 {
-                            // Flush `pending_stmts` BEFORE `export const` (fixes Astra #2 `PipeTop.tt` `ReferenceError`!).
-                            dom_pb(mut ctx.out, ctx.pending_stmts)
-                            ctx.pending_stmts = std.bytes.Bytes.new()
-                        }
-                        if top_narrow_js.len() > 0u64 {
-                            ctx.emit_str("const ${top_tmp} = ${init_js};\n")
-                            ctx.emit_str(top_narrow_js)
-                            ctx.emit_str("export const ${lsym} = ${top_tmp};\n")
-                        } else {
-                            ctx.emit_str("export const ${lsym} = ${init_js};\n")
-                        }
-                        ctx.pending_stmts = move saved_lp
-                        // Emit exact-BigInt contract-mode binding for top-level `let`s holding functions (Astra #4).
-                        if has_fn {
-                            let clet_sym: str = "_cLet$$${mprefix}$$${lnm}"
-                            internal_exports.push(clet_sym.clone())
-                            let prev_c: bool = ctx.in_contract
-                            let prev_cm: bool = ctx.contract_mode
-                            let saved_cp = std.bytes.Bytes.with_capacity(ctx.pending_stmts.len())
-                            dom_pb(mut saved_cp, ctx.pending_stmts)
-                            ctx.pending_stmts = std.bytes.Bytes.new()
-                            ctx.in_contract = true
-                            ctx.contract_mode = true
-                            let cinit_js: str = capture_expr_js(mut ctx, ld.value)
-                            if ctx.pending_stmts.len() > 0u64 {
-                                dom_pb(mut ctx.out, ctx.pending_stmts)
-                                ctx.pending_stmts = std.bytes.Bytes.new()
-                            }
-                            ctx.emit_str("export const ${clet_sym} = ${cinit_js};\n")
-                            ctx.pending_stmts = move saved_cp
-                            ctx.in_contract = prev_c
-                            ctx.contract_mode = prev_cm
-                        }
-                    },
-                    _ => {},
-                }
-            },
-            Option.None => {},
-        }
-        li = li + 1u64
-    }
-
-    // Emit static `layer` declarations as flat zero-reflection JS initializers.
-    let lay_i: u64 = 0u64
-    while lay_i < layer_decl_idxs.len() {
-        match ast.decls[layer_decl_idxs[lay_i]] {
-            taut_syntax.TopDecl.Layer(ld) => {
-                let lname: view str = ast.idents[ld.name.to_u64()].name
-                if is_pruned_std_mod {
-                    let lay_reached: bool = false
-                    let lri: u64 = 0u64
-                    while lri < m.layer_ids.len() {
-                        let li_info = env.layers[m.layer_ids[lri].to_u64()]
-                        if li_info.name == lname {
-                            lay_reached = taut_typecheck.is_layer_reachable(reach, li_info.def)
-                            break
-                        }
-                        lri = lri + 1u64
-                    }
-                    if !lay_reached {
-                        lay_i = lay_i + 1u64
-                        continue
-                    }
-                }
-                let lsym: str = layer_fn_sym(mname, lname)
-                let lay_async: bool = false
-                let lui: u32 = 0u32
-                while lui < ld.uses_clause.len {
-                    let up = ast.id_pool[(ld.uses_clause.start + lui).to_u64()]
-                    if taut_syntax.Ast.path_str(ast, up) == "Async" { lay_async = true }
-                    lui = lui + 1u32
-                }
-                if ld.has_body_expr && expr_init_uses_async_env(env, mod_idx.to_u32(), ast, ld.body_expr) {
-                    lay_async = true
-                }
-                let lbi: u32 = 0u32
-                while lbi < ld.bindings.len {
-                    let lb: view taut_syntax.LayerBinding = ast.layer_bindings[(ld.bindings.start + lbi).to_u64()]
-                    if expr_init_uses_async_env(env, mod_idx.to_u32(), ast, lb.value) { lay_async = true }
-                    lbi = lbi + 1u32
-                }
-                let prev_la: bool = ctx.in_async_fn
-                let prev_lf: bool = ctx.cur_fn_has_fails
-                let prev_lprov: Vec<str> = ctx.cur_layer_provides.clone()
-                let cur_lprov: Vec<str> = Vec.with_capacity(ld.provides.len.to_u64())
-                let lpi: u32 = 0u32
-                while lpi < ld.provides.len {
-                    let pp = ast.id_pool[(ld.provides.start + lpi).to_u64()]
-                    cur_lprov.push(resolve_layer_cap_key(env, mod_idx.to_u32(), taut_syntax.Ast.path_str(ast, pp)))
-                    lpi = lpi + 1u32
-                }
-                ctx.cur_layer_provides = cur_lprov
-                if lay_async {
-                    ctx.in_async_fn = true
-                    ctx.uses_async_runtime = true
-                }
-                ctx.cur_fn_has_fails = ld.fails_clause.len > 0u32
-                internal_exports.push(lsym.clone())
-                let sc_param_js: str = if ld.has_scope_param && ld.scope_param_name != taut_syntax.NO_ID {
-                    mangle_js_ident(ast.idents[ld.scope_param_name.to_u64()].name)
-                } else {
-                    ""
-                }
-                ctx.emit_str(if lay_async { "export async function ${lsym}(_ctx" } else { "export function ${lsym}(_ctx" })
-                ctx.push_scope()
-                if ld.params.len > 0u32 {
-                    let lidx_js_i: i64 = match m.name_to_idx.get_view_str(lname) {
-                        Option.Some(v) => v.to_i64(),
-                        Option.None => -1i64,
-                    }
-                    let lpi_js: u32 = 0u32
-                    while lpi_js < ld.params.len {
-                        let fp_js: view taut_syntax.FnParam = ast.fn_params[(ld.params.start + lpi_js).to_u64()]
-                        let pnm_js: view str = ast.idents[fp_js.name.to_u64()].name
-                        let pmang_js: str = if pnm_js == "_" { ctx.fresh_unused() } else { mangle_js_ident(pnm_js) }
-                        let pty_js: taut_typecheck.TypeId = if lidx_js_i >= 0i64 {
-                            let li_v: view taut_typecheck.LayerInfo = env.layers[lidx_js_i.to_u64()]
-                            if lpi_js.to_u64() < li_v.param_types.len() { li_v.param_types[lpi_js.to_u64()] } else { js_no_type() }
-                        } else {
-                            js_no_type()
-                        }
-                        ctx.emit_str(", ${pmang_js}")
-                        ctx.bind_local(pnm_js, pmang_js, pty_js, false)
-                        lpi_js = lpi_js + 1u32
-                    }
-                } else if ld.has_scope_param && sc_param_js.len() > 0u64 {
-                    ctx.emit_str(", ${sc_param_js}")
-                    ctx.bind_local(ast.idents[ld.scope_param_name.to_u64()].name, sc_param_js.clone(), js_no_type(), false)
-                }
-                ctx.emit_str(") {\n")
-                ctx.indent = 1u32
-                if ld.has_body_expr {
-                    let b_unw = unwrap_paren_expr(ast, ld.body_expr)
-                    if is_layer_combinator_or_ref_js(env, mod_idx.to_u32(), ast, b_unw) {
-                        let lv_js: str = emit_layer_expr_js_str(mut ctx, b_unw, "_ctx", sc_param_js, lay_async)
-                        if ctx.pending_stmts.len() > 0u64 {
-                            dom_pb(mut ctx.out, ctx.pending_stmts)
-                            ctx.pending_stmts = std.bytes.Bytes.new()
-                        }
-                        ctx.emit_str("  return ${lv_js};\n")
-                    } else {
-                        emit_block_as_body(mut ctx, ld.body_expr, true)
-                    }
-                } else {
-                    let b_keys: Vec<str> = Vec.with_capacity(ld.bindings.len.to_u64())
-                    let b_vals: Vec<str> = Vec.with_capacity(ld.bindings.len.to_u64())
-                    lbi = 0u32
-                    while lbi < ld.bindings.len {
-                        let lb: view taut_syntax.LayerBinding = ast.layer_bindings[(ld.bindings.start + lbi).to_u64()]
-                        let cap_nm: view str = ast.idents[lb.cap.to_u64()].name
-                        let cap_key: str = resolve_layer_cap_key(env, mod_idx.to_u32(), cap_nm)
-                        let vjs: str = emit_cap_binding_val_js(mut ctx, cap_nm, lb.value)
-                        if ctx.pending_stmts.len() > 0u64 {
-                            dom_pb(mut ctx.out, ctx.pending_stmts)
-                            ctx.pending_stmts = std.bytes.Bytes.new()
-                        }
-                        b_keys.push(cap_key)
-                        b_vals.push(vjs)
-                        lbi = lbi + 1u32
-                    }
-                    ctx.emit_str("  return Object.freeze({\n")
-                    let ki_l: u64 = 0u64
-                    while ki_l < b_keys.len() {
-                        ctx.emit_str("    ")
-                        ctx.emit_str(fg_json_str(b_keys[ki_l]))
-                        ctx.emit_str(": ${b_vals[ki_l]},\n")
-                        ki_l = ki_l + 1u64
-                    }
-                    ctx.emit_str("  });\n")
-                }
-                ctx.pop_scope()
-                ctx.indent = 0u32
-                ctx.emit_str("}\n\n")
-                ctx.in_async_fn = prev_la
-                ctx.cur_fn_has_fails = prev_lf
-                ctx.cur_layer_provides = prev_lprov
-                if ld.is_pub { exports.push(lsym) }
-            },
-            _ => {},
-        }
-        lay_i = lay_i + 1u64
-    }
-
-    // Emit `test` and `simulate` blocks into `export const __taut_tests = [...]`.
-    if test_decl_idxs.len() > 0u64 {
-        internal_exports.push("__taut_tests")
-        pub_reexports.push("__taut_tests")
-        exports.push("__taut_tests")
-        ctx.emit_str("export const __taut_tests = [\n")
-        let ti_td: u64 = 0u64
-        while ti_td < test_decl_idxs.len() {
-            let (d_idx, is_sim) = test_decl_idxs[ti_td]
-            let (tname, tuses_sr, tfails_sr, tbody): (str, taut_syntax.SliceRange, taut_syntax.SliceRange, u32) = match ast.decls[d_idx] {
-                taut_syntax.TopDecl.Test(td) => (td.name.clone(), td.uses_clause, td.fails_clause, td.body),
-                taut_syntax.TopDecl.Simulate(sd) => (sd.name.clone(), sd.uses_clause, sd.fails_clause, sd.body),
-                _ => ("", taut_syntax.SliceRange { start: 0u32, len: 0u32 }, taut_syntax.SliceRange { start: 0u32, len: 0u32 }, taut_syntax.NO_ID),
-            }
-            let t_async: bool = is_sim || expr_uses_async_env(env, mod_idx.to_u32(), ast, tbody)
-            let ui_t: u32 = 0u32
-            while ui_t < tuses_sr.len {
-                let up = ast.id_pool[(tuses_sr.start + ui_t).to_u64()]
-                if taut_syntax.Ast.path_str(ast, up) == "Async" { t_async = true }
-                ui_t = ui_t + 1u32
-            }
-            let t_pure: bool = tuses_sr.len == 0u32 && !t_async
-            let kind_s: view str = if is_sim { "simulate" } else { "test" }
-            ctx.emit_str("  { name: ")
-            push_json_escaped(mut ctx.out, tname)
-            ctx.emit_str(", kind: \"${kind_s}\", isAsync: ")
-            ctx.emit_str(if t_async { "true" } else { "false" })
-            ctx.emit_str(", isPure: ")
-            ctx.emit_str(if t_pure { "true" } else { "false" })
-            ctx.emit_str(", fn: ")
-            ctx.emit_str(if t_async { "async (_ctx) => {\n" } else { "() => {\n" })
-            let prev_ta: bool = ctx.in_async_fn
-            let prev_tf: bool = ctx.cur_fn_has_fails
-            let prev_tl: bool = ctx.loop_active
-            if t_async {
-                ctx.in_async_fn = true
-                ctx.uses_async_runtime = true
-            }
-            ctx.cur_fn_has_fails = tfails_sr.len > 0u32
-            ctx.loop_active = false
-            ctx.push_scope()
-            ctx.indent = 2u32
-            emit_block_as_body(mut ctx, tbody, true)
-            ctx.pop_scope()
-            ctx.indent = 0u32
-            ctx.in_async_fn = prev_ta
-            ctx.cur_fn_has_fails = prev_tf
-            ctx.loop_active = prev_tl
-            ctx.emit_str("  } },\n")
-            ti_td = ti_td + 1u64
-        }
-        ctx.emit_str("];\n\n")
-    }
-
-    // Emit `machine` internal init/update wrappers (for `pub` & `export`) and public store facades (for `export`, SPEC §5.4 + RFC-0001 §4.1–4.2).
-    let mi_mach: u64 = 0u64
-    while mi_mach < m.machine_ids.len() {
-        let minfo: view taut_typecheck.MachineInfo = env.machines[m.machine_ids[mi_mach].to_u64()]
-        let (mach_sym, init_is_pair) = emit_machine_internal_init(mut ctx, minfo, mprefix)
-        internal_exports.push(mach_sym.clone())
-        if minfo.is_export {
-            let _ml: u32 = emit_machine_facade(mut pub_ctx, minfo, mprefix, mach_sym, init_is_pair)
-            exports.push(minfo.name.clone())
-            exports.push("create${minfo.name}")
-        }
-        mi_mach = mi_mach + 1u64
-    }
-
-    // Emit `app` internal wiring and public `mount` / `createController` facades (SPEC v3.4 §D.4).
-    let dom_st: DomEmitState = DomEmitState.new()
-    dom_st.hydrate = hydrate
-    let pub_dom_mask: u32 = 0u32
-    let ai_app: u64 = 0u64
-    let emitted_top_app_alias: bool = false
-    while ai_app < m.app_ids.len() {
-        let ainfo: view taut_typecheck.AppInfo = env.apps[m.app_ids[ai_app].to_u64()]
-        if ainfo.is_export || ainfo.is_pub {
-            let (app_sym, app_init_pair) = emit_app_internal_init(mut ctx, ainfo, mprefix)
-            internal_exports.push(app_sym.clone())
-            if ainfo.is_export {
-                let emit_alias: bool = !emitted_top_app_alias
-                emitted_top_app_alias = true
-                let _al: u32 = emit_app_facade(mut pub_ctx, ainfo, mprefix, app_sym, app_init_pair, emit_alias, mut pub_dom_mask)
-                exports.push(ainfo.name.clone())
-                exports.push("create${ainfo.name}Controller")
-                exports.push("mount${ainfo.name}")
-                exports.push("hydrate${ainfo.name}")
-                if emit_alias {
-                    exports.push("createController")
-                    exports.push("mount")
-                    exports.push("hydrate")
-                }
-            }
-        }
-        ai_app = ai_app + 1u64
-    }
-
-    // Gate 1: Emit `pub export widget` Custom Element definitions (`defineWidget`, `0 B` React!).
-    let wi_wg: u64 = 0u64
-    while wi_wg < m.widget_ids.len() {
-        let winfo: view taut_typecheck.WidgetInfo = env.widgets[m.widget_ids[wi_wg].to_u64()]
-        if winfo.is_export || winfo.is_pub {
-            emit_widget_facade(mut pub_ctx, winfo, mprefix, mut pub_dom_mask)
-            exports.push(winfo.name.clone())
-            exports.push("register${winfo.name}")
-        }
-        wi_wg = wi_wg + 1u64
-    }
-
-    // Phase 3B.2: Emit `foreign component` wrappers, `view` declarations, and server RPC handler map.
-    let fci_loop: u64 = 0u64
-    while fci_loop < env.foreign_comps.len() {
-        let fci = env.foreign_comps[fci_loop]
-        if fci.mod_idx == mod_idx.to_u32() {
-            match fc_decl_map.get_view(fci.name) {
-                .Some(fc_iv) => match ast.decls[fc_iv] {
-                    taut_syntax.TopDecl.ForeignComponent(fcd) => {
-                        emit_foreign_component_js(mut ctx, ast, fci, fcd, mprefix, foreign_npm_bindings, mut fc_imports_out, mut internal_exports, mut exports, mut pub_ctx)
-                    },
-                    _ => {},
-                },
-                .None => {},
-            }
-        }
-        fci_loop = fci_loop + 1u64
-    }
-    let vi_loop: u64 = 0u64
-    while vi_loop < env.views.len() {
-        let vinfo = env.views[vi_loop]
-        if vinfo.mod_idx == mod_idx.to_u32() {
-            match view_decl_map.get_view(vinfo.name) {
-                .Some(v_iv) => match ast.decls[v_iv] {
-                    taut_syntax.TopDecl.View(vd) => {
-                        if emit_sourcemap { ctx.sync_smap(); ctx.smap.record_span(vd.span, vinfo.name) }
-                        emit_view_decl_js(mut ctx, vinfo, vd, mprefix, mut internal_exports, mut exports, mut pub_ctx)
-                        emit_dom_view_decl_js(mut ctx, mut dom_st, vinfo, vd, mprefix, mut internal_exports, mut exports, mut pub_ctx)
-                        emit_ssr_view_decl_js(mut ctx, mut ssr_st, vinfo, vd, mprefix, mut internal_exports, mut exports, mut pub_ctx)
-                    },
-                    _ => {},
-                },
-                .None => {},
-            }
-        }
-        vi_loop = vi_loop + 1u64
-    }
-    emit_ssr_module_meta(mut pub_ctx, env, m, ssr_st, mut exports)
-    if remote_handler_entries.len() > 0u64 {
-        pub_ctx.emit_str("export const __tautRemoteHandlers = {\n")
-        let rhi: u64 = 0u64
-        while rhi < remote_handler_entries.len() {
-            let (rqnm, rhsym) = remote_handler_entries[rhi]
-            pub_ctx.emit_str("  ${json_quote_str(rqnm)}: ${rhsym},\n")
-            rhi = rhi + 1u64
-        }
-        pub_ctx.emit_str("};\n\n")
-        exports.push("__tautRemoteHandlers")
-    }
-    if http_route_entries.len() > 0u64 {
-        pub_ctx.emit_str("export const __tautHttpRoutes = Object.freeze([\n")
-        let hri: u64 = 0u64
-        while hri < http_route_entries.len() {
-            pub_ctx.emit_str("  ${http_route_entries[hri]},\n")
-            hri = hri + 1u64
-        }
-        pub_ctx.emit_str("]);\n\n")
-        exports.push("__tautHttpRoutes")
-    }
-    if auth_verifier_entries.len() > 0u64 {
-        pub_ctx.emit_str("export const __tautAuthVerifiers = Object.freeze({\n")
-        let avi: u64 = 0u64
-        while avi < auth_verifier_entries.len() {
-            let (apnm, avsym) = auth_verifier_entries[avi]
-            pub_ctx.emit_str("  ${json_quote_str(apnm)}: ${avsym},\n")
-            avi = avi + 1u64
-        }
-        pub_ctx.emit_str("});\n\n")
-        exports.push("__tautAuthVerifiers")
-    }
-
-    // Assemble `_internal/<Mod>.mjs` bytes and finalize real AST-span VLQ sourcemap.
-    ctx.sync_smap()
-    if ctx.uses_schema_prelude {
-        ctx.emit_str("\n")
-        ctx.emit_str(emit_schema_codec_prelude_js())
-    }
-    if ctx.narrow_helpers_out.len() > 0u64 {
-        ctx.emit_str("\n")
-        dom_pb(mut ctx.out, ctx.narrow_helpers_out)
-    }
-    if ctx.contract_helpers_out.len() > 0u64 {
-        ctx.emit_str("\n")
-        dom_pb(mut ctx.out, ctx.contract_helpers_out)
-        if ctx.contract_helper_exports.len() > 0u64 {
-            ctx.emit_str("export { ")
-            let cei: u64 = 0u64
-            while cei < ctx.contract_helper_exports.len() {
-                if cei > 0u64 { ctx.emit_str(", ") }
-                ctx.emit_str(ctx.contract_helper_exports[cei])
-                cei = cei + 1u64
-            }
-            ctx.emit_str(" };\n")
-        }
-    }
-    emit_ssr_helpers(mut ctx.out, ssr_st)
-    if emit_sourcemap {
-        ctx.emit_str("\n//# sourceMappingURL=")
-        ctx.emit_str(mname)
-        ctx.emit_str(".mjs.map\n")
-    }
-    let raw_int_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.out.len())
-    dom_pb(mut raw_int_bytes, ctx.out)
-    let int_body_s: str = try { std.bytes.Bytes.into_str(move raw_int_bytes)? } catch { _ => "" }
-    let extra_int_imps: std.bytes.Bytes = std.bytes.Bytes.new()
-    emit_used_runtime_imports_from(mut extra_int_imps, "../_runtime.mjs", int_body_s, false)
-    let needs_async_rt: bool = ctx.uses_async_runtime || pub_ctx.uses_async_runtime
-    if ctx.uses_async_runtime {
-        let rt_file: view str = if sim_runtime_import { "../_taut_sim.mjs" } else { "../_taut_async.mjs" }
-        jw(mut extra_int_imps, "import { _tautBox, _tautUnbox } from \"${rt_file}\";\n")
-    }
-    if ctx.uses_ui_runtime {
-        emit_ui_runtime_imports(mut extra_int_imps, "../_taut_ui.mjs")
-    }
-    if dom_st.used_mask != 0u32 {
-        emit_dom_runtime_imports(mut extra_int_imps, "../_taut_dom.mjs", dom_st.used_mask)
-    }
-    if dom_st.tpl_decls.len() > 0u64 {
-        dom_pb(mut extra_int_imps, dom_st.tpl_decls)
-    }
-    if ctx.uses_rpc_runtime {
-        emit_rpc_runtime_imports(mut extra_int_imps, "../_taut_rpc.mjs")
-    }
-    if uses_sse_client_int {
-        jw(mut extra_int_imps, "import { subscribeSse as _sse_subscribeSse } from \"../_taut_sse_client.mjs\";\n")
-    }
-    if fc_imports_out.len() > 0u64 {
-        dom_pb(mut extra_int_imps, fc_imports_out)
-    }
-    let ti_int: u64 = 0u64
-    while ti_int < trans_imports.len() {
-        let imp: view str = trans_imports[ti_int]
-        if !direct_set.contains(imp) {
-            let imp_prefix: str = mangle_mod_prefix(imp)
-            let nb: std.bytes.Bytes = std.bytes.Bytes.new()
-            jw2(mut nb, "_M$$", imp_prefix)
-            dom_pc(mut nb, 46u8)
-            let needle: str = try { std.bytes.Bytes.into_str(move nb)? } catch { _ => "" }
-            if !needle.is_empty() && int_body_s.contains(needle) {
-                jw5(mut extra_int_imps, "import * as _M$", imp_prefix, " from \"./", imp, ".mjs\";\n")
-            }
-        }
-        ti_int = ti_int + 1u64
-    }
-    let internal_bytes: std.bytes.Bytes = if extra_int_imps.len() > 0u64 {
-        let extra_lines: u32 = count_newlines_u32(extra_int_imps.view_of())
-        let si_sm: u64 = 0u64
-        while si_sm < ctx.smap.segs.len() {
-            ctx.smap.segs[si_sm].gen_line = ctx.smap.segs[si_sm].gen_line + extra_lines
-            si_sm = si_sm + 1u64
-        }
-        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.out.len() + extra_int_imps.len())
-        b.push_bytes(ctx.out.view_of()[0u64..int_imp_insert_pos])
-        dom_pb(mut b, extra_int_imps)
-        b.push_bytes(ctx.out.view_of()[int_imp_insert_pos..ctx.out.len()])
-        b
-    } else {
-        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.out.len())
-        dom_pb(mut b, ctx.out)
-        b
-    }
-
-    // Assemble public facade `<Mod>.mjs` (NEVER exports `_fn$...$raw` or unvalidated non-`export` `pub fn`s!).
-    let patched_pub_out: str = patch_core_bytes_u8_ingress(pub_ctx.out.view_of(), mname == "Core.Bytes")
-    let has_pub_exports: bool = pub_reexports.len() > 0u64 || patched_pub_out.len() > 0u64
-    let pub_scan_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
-        patched_pub_out.len() + pub_ctx.narrow_helpers_out.len() + pub_ctx.contract_helpers_out.len()
-    )
-    jw(mut pub_scan_b, patched_pub_out)
-    dom_pb(mut pub_scan_b, pub_ctx.narrow_helpers_out)
-    dom_pb(mut pub_scan_b, pub_ctx.contract_helpers_out)
-    let pub_scan_s: str = try { std.bytes.Bytes.into_str(move pub_scan_b)? } catch { _ => "" }
-    let fac_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(patched_pub_out.len() + 512u64)
-    jw2(mut fac_out, "// Generated by tautc (taut_js) — public facade for module ", mname)
-    jw(mut fac_out, "\n")
-    emit_used_runtime_imports_from(mut fac_out, "./_runtime.mjs", pub_scan_s, has_pub_exports)
-    if pub_ctx.uses_async_runtime {
-        if sim_runtime_import {
-            jw(mut fac_out, "import { _tautBox, _tautUnbox, runSimulation } from \"./_taut_sim.mjs\";\n")
-        } else {
-            jw(mut fac_out, "import { _tautBox, _tautUnbox, runAsync } from \"./_taut_async.mjs\";\n")
-        }
-    }
-    if pub_ctx.uses_ui_runtime {
-        emit_ui_runtime_imports(mut fac_out, "./_taut_ui.mjs")
-    }
-    if pub_dom_mask != 0u32 {
-        emit_dom_runtime_imports(mut fac_out, "./_taut_dom.mjs", pub_dom_mask)
-    }
-    if pub_ctx.uses_rpc_runtime {
-        emit_rpc_runtime_imports(mut fac_out, "./_taut_rpc.mjs")
-    }
-    if uses_sse_client_pub {
-        jw(mut fac_out, "import { subscribeSse as _sse_subscribeSse } from \"./_taut_sse_client.mjs\";\n")
-    }
-    if internal_exports.len() > 0u64 {
-        jw(mut fac_out, "import {\n")
-        let ix: u64 = 0u64
-        while ix < internal_exports.len() {
-            jw(mut fac_out, "  ")
-            jw(mut fac_out, internal_exports[ix])
-            if ix + 1u64 < internal_exports.len() { dom_pc(mut fac_out, 44u8) }
-            dom_pc(mut fac_out, 10u8)
-            ix = ix + 1u64
-        }
-        jw3(mut fac_out, "} from \"./_internal/", mname, ".mjs\";\n")
-    }
-    let pi_imp: u64 = 0u64
-    while pi_imp < trans_imports.len() {
-        let imp: view str = trans_imports[pi_imp]
-        let imp_prefix: str = mangle_mod_prefix(imp)
-        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
-        jw2(mut nb, "_M$$", imp_prefix)
-        dom_pc(mut nb, 46u8)
-        let needle: str = try { std.bytes.Bytes.into_str(move nb)? } catch { _ => "" }
-        if direct_set.contains(imp) || (!needle.is_empty() && pub_scan_s.contains(needle)) {
-            jw5(mut fac_out, "import * as _M$", imp_prefix, " from \"./_internal/", imp, ".mjs\";\n")
-        }
-        pi_imp = pi_imp + 1u64
-    }
-    if has_pub_exports {
-        jw(mut fac_out, "export { _Fail, _TautTrap };\n")
-    }
-    if pub_reexports.len() > 0u64 {
-        jw(mut fac_out, "export {\n")
-        let rx: u64 = 0u64
-        while rx < pub_reexports.len() {
-            jw(mut fac_out, "  ")
-            jw(mut fac_out, pub_reexports[rx])
-            if rx + 1u64 < pub_reexports.len() { dom_pc(mut fac_out, 44u8) }
-            dom_pc(mut fac_out, 10u8)
-            rx = rx + 1u64
-        }
-        jw(mut fac_out, "};\n")
-    }
-    jw(mut fac_out, "\n")
-    let hdr_lines: u32 = count_newlines_u32(fac_out.view_of())
-    jw(mut fac_out, patched_pub_out)
-    if pub_ctx.narrow_helpers_out.len() > 0u64 {
-        jw(mut fac_out, "\n")
-        dom_pb(mut fac_out, pub_ctx.narrow_helpers_out)
-    }
-    if pub_ctx.contract_helpers_out.len() > 0u64 {
-        jw(mut fac_out, "\n")
-        dom_pb(mut fac_out, pub_ctx.contract_helpers_out)
-    }
-    if emit_sourcemap {
-        jw3(mut fac_out, "\n//# sourceMappingURL=", map_file_name, "\n")
-    }
-
-    let dts_bytes: std.bytes.Bytes = emit_module_dts(env, mod_idx, ast)
-    // Separate sourcemaps: `_internal/<Mod>.mjs.map` maps internal AST spans;
-    // `<Mod>.mjs.map` maps real public facade export declaration spans!
-    let internal_src_path: str = if source_path.is_empty() || source_path.starts_with("/") {
-        source_path.to_owned()
-    } else {
-        "../${source_path}"
-    }
-    let internal_map_bytes: std.bytes.Bytes = if emit_sourcemap {
-        if ctx.smap.segs.len() > 0u64 {
-            ctx.smap.gen_file = "${mname}.mjs"
-            ctx.smap.src_file = internal_src_path.clone()
-            ctx.smap.to_json()
-        } else {
-            emit_module_sourcemap(mname, "${mname}.mjs", internal_src_path, source_content, internal_bytes.view_of())
-        }
-    } else {
-        std.bytes.Bytes.new()
-    }
-    let map_bytes: std.bytes.Bytes = if emit_sourcemap {
-        let pub_sm = SourceMapBuilder.new(file_name, source_path, source_content)
-        let pfsi: u64 = 0u64
-        while pfsi < pub_fn_spans.len() {
-            let (gl, sl, sc, fnm) = pub_fn_spans[pfsi]
-            let s0: u32 = if sl > 0u32 { sl - 1u32 } else { 0u32 }
-            let c0: u32 = if sc > 0u32 { sc - 1u32 } else { 0u32 }
-            pub_sm.add_mapping(hdr_lines + gl, 0u32, s0, c0, fnm)
-            pfsi = pfsi + 1u64
-        }
-        pub_sm.to_json()
-    } else {
-        std.bytes.Bytes.new()
-    }
-    EmittedJsFile {
-        module_name: mname,
-        file_name,
-        internal_file_name,
-        dts_file_name,
-        dmts_file_name,
-        map_file_name,
-        internal_map_file_name,
-        js: fac_out,
-        internal_js: internal_bytes,
-        dts: dts_bytes,
-        source_map: map_bytes,
-        internal_source_map: internal_map_bytes,
-        exports,
-        hoisted_len_caps: hoisted_all,
-        needs_async_runtime: needs_async_rt,
+    for group in [modules, packages] {
+        if !group.is_empty() { me.ctx.emit_str("${std.text.join(group, "")}\n") }
     }
 }
 
 @inline(never)
-pub fn build_js_files_only_ex_opt(
+fn ModuleEmit.domains(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, ast: taut_syntax.Ast) {
+    for di in env.modules[me.ctx.mod_idx.to_u64()].domain_ids {
+        let d = env.domains[di.to_u64()]
+        let id = "${me.prefix}$$${d.name}"
+        let suffix = if is_big_domain(d) { "n" } else { "" }
+        let constants: Vec<(str, str)> = [("min", d.min_str.clone()), ("max", d.max_str.clone())]
+        if d.has_zero { constants.push(("zero", "0")) }
+        for (name, value) in constants {
+            let sym = "_D$$${id}$$${name}"
+            me.ctx.emit_str("export const ${sym} = ${value}${suffix};\n")
+            me.internal_exports.push(sym)
+        }
+        if me.decls.get_view_str(d.name) is .Some(at) && ast.decls[at] is taut_syntax.TopDecl.Domain(decl) {
+            me.mark(decl.span, d.name)
+            emit_domain_check_fn(mut me.ctx, d, decl, me.prefix)
+            me.internal_exports.push("_checkDom$$${id}")
+        }
+    }
+}
+
+@inline(never)
+fn ModuleEmit.opaques(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, ast: taut_syntax.Ast) {
+    for oi in env.modules[me.ctx.mod_idx.to_u64()].opaque_ids {
+        let o = env.opaques[oi.to_u64()]
+        if me.decls.get_view_str(o.name) is .Some(at) && ast.decls[at] is taut_syntax.TopDecl.Opaque(decl) {
+            me.mark(decl.span, o.name)
+            emit_opaque_check_fn(mut me.ctx, o, decl, me.prefix)
+            if decl.invariants.len > 0u32 { me.internal_exports.push("_checkOpaque$$${me.prefix}$$${o.name}") }
+        }
+    }
+}
+
+/// `Core.Bytes` holds a `TautBytes`. Its checks turn an array or a `Uint8Array` into one, so that equal bytes are always equal values.
+@inline(never)
+fn bytes_check_js(name: view str, item_js: view str, setup: view str, result: view str) -> str {
+    """
+        export function ${name}$$Core_DBytes$$Bytes(self) {
+          if (self instanceof _ffi$$BytesRt.TautBytes) return self;
+          if (self instanceof Uint8Array) return _ffi$$BytesRt.from_u8_copy(self);
+          const _d = self && self.data;
+          if (!Array.isArray(_d)) _trapInvariant("Struct invariant violated: Bytes");
+        ${setup}  for (let _i = 0; _i < _d.length; _i++) {
+            const _b = _d[_i];
+        ${item_js}  }
+          return _ffi$$BytesRt.from_array(${result});
+        }
+
+
+        """
+}
+
+const BYTE_CHECK_JS: str = "    if (typeof _b !== \"number\" || !Number.isInteger(_b) || _b < 0 || _b > 255) _trapInvariant(\"Struct invariant violated: Bytes\");\n"
+const BIG_BYTE_CHECK_JS: str = """
+    if (typeof _b === "bigint") {
+      if (_b < 0n || _b > 255n) _trapInvariant("Struct invariant violated: Bytes");
+      _arr[_i] = Number(_b);
+    } else if (typeof _b !== "number" || !Number.isInteger(_b) || _b < 0 || _b > 255) {
+      _trapInvariant("Struct invariant violated: Bytes");
+    } else {
+      _arr[_i] = _b;
+    }
+
+"""
+
+/// Emits classes with a fixed field order and the `_mk` functions that check fields and invariants.
+@inline(never)
+fn ModuleEmit.structs(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, ast: taut_syntax.Ast) {
+    for si in env.modules[me.ctx.mod_idx.to_u64()].struct_ids {
+        let s = env.structs[si.to_u64()]
+        let .Some(at) = me.decls.get_view_str(s.name) else { continue }
+        let taut_syntax.TopDecl.Struct(decl) = ast.decls[at] else { continue }
+        let id = "${me.prefix}$$${s.name}"
+        if me.name == "Core.Bytes" && s.name == "Bytes" {
+            me.ctx.emit_str(bytes_check_js("_checkStruct", BYTE_CHECK_JS, "", "_d"))
+            me.ctx.emit_str(bytes_check_js("_cInv", BIG_BYTE_CHECK_JS, "  const _arr = new Array(_d.length);\n", "_arr"))
+        } else {
+            emit_struct_check_fn(mut me.ctx, s, decl, me.prefix)
+        }
+        let result = "_checkStruct$$${id}(self)"
+        if decl.invariants.len == 0u32 {
+            result = "self"
+        } else {
+            me.internal_exports.push("_checkStruct$$${id}")
+            me.internal_exports.push("_cInv$$${id}")
+        }
+        let inline_check = ""
+        if decl.invariants.len == 1u32 && me.name != "Core.Bytes" {
+            if small_invariant_js(me.ctx, s, ast.id_pool[decl.invariants.start.to_u64()]) is .Some(cond) {
+                inline_check = "  if (!(${cond})) _trapInvariant(\"Struct invariant violated: ${s.name}\");\n"
+                result = "self"
+            }
+        }
+        let params = numbered("_p", s.field_names.len())
+        let fields = std.text.join(["    this.${mangle_js_field(s.field_names[i])} = _p${i};\n" for i in 0u64..s.field_names.len()], "")
+        me.ctx.emit_str("export class _S$$${id} {\n  constructor(${params}) {\n${fields}  }\n}\nexport function _mk$$${id}(${params}) {\n")
+        me.ctx.indent = 1u32
+        for i in 0..s.field_types.len() { emit_domain_check_for_ty(mut me.ctx, "_p${i}", s.field_types[i]) }
+        me.ctx.indent = 0u32
+        me.ctx.emit_str("  const self = new _S$$${id}(${params});\n${inline_check}  return ${result};\n}\n\n")
+        let made: Vec<str> = ["_S$$${id}", "_mk$$${id}"]
+        me.internal_exports.append_cloned(made)
+        if s.is_pub { me.exports.append_cloned(made) }
+    }
+}
+
+/// Emits a class per variant of an ADT or error, and the one instance of a variant without fields.
+@inline(never)
+fn ModuleEmit.variants(mut me: ModuleEmit, owner: view str, variants: [taut_typecheck.VariantInfo], is_pub: bool, is_error: bool) {
+    for tag in 0..variants.len() {
+        let v = variants[tag]
+        let id = "${me.prefix}$$${owner}$$${v.name}"
+        let cls = if is_error { "_E$$${id}" } else { "_A$$${id}" }
+        let types = if v.is_tuple { v.tuple_types } else { v.field_types }
+        let param = if v.is_tuple { "_" } else { "_p" }
+        me.ctx.emit_str("export class ${cls} {\n  constructor(${numbered(param, types.len())}) {\n")
+        me.ctx.indent = 2u32
+        for i in 0..types.len() { emit_domain_check_for_ty(mut me.ctx, "${param}${i}", types[i]) }
+        me.ctx.indent = 0u32
+        me.ctx.emit_str("    this._tag = ${tag};\n")
+        if is_error { me.ctx.emit_str("    this._kind = \"${me.name}.${owner}.${v.name}\";\n") }
+        for i in 0..types.len() {
+            let field = if v.is_tuple { "_${i}" } else { mangle_js_field(v.field_names[i]) }
+            me.ctx.emit_str("    this.${field} = ${param}${i};\n")
+        }
+        me.ctx.emit_str("  }\n}\n")
+        me.internal_exports.push(cls.clone())
+        if !v.is_tuple && !v.is_record {
+            let only = if is_error { "_EV$$${id}" } else { "_V$$${id}" }
+            me.ctx.emit_str("export const ${only} = new ${cls}();\n")
+            me.internal_exports.push(only.clone())
+            if is_pub { me.exports.push(only) }
+        }
+        if is_pub { me.exports.push(cls) }
+    }
+    me.ctx.emit_str("\n")
+}
+
+/// Emits ADTs and errors. An ADT without any payload is a small integer instead of a class.
+@inline(never)
+fn ModuleEmit.sums(mut me: ModuleEmit, env: taut_typecheck.TypeEnv) {
+    let m = env.modules[me.ctx.mod_idx.to_u64()]
+    for ai in m.adt_ids {
+        let a = env.adts[ai.to_u64()]
+        if !has_only_unit_variants(a) {
+            me.variants(a.name, a.variants, a.is_pub, false)
+            continue
+        }
+        for tag in 0..a.variants.len() {
+            let sym = "_V$$${me.prefix}$$${a.name}$$${a.variants[tag].name}"
+            me.ctx.emit_str("export const ${sym} = ${tag};\n")
+            me.internal_exports.push(sym.clone())
+            if a.is_pub { me.exports.push(sym) }
+        }
+        me.ctx.emit_str("\n")
+    }
+    for ei in m.error_ids {
+        let e = env.errors[ei.to_u64()]
+        me.variants(e.name, e.variants, e.is_pub, true)
+    }
+}
+
+/// What calling one emitted version of a function involves.
+struct FnMode {
+    is_async: bool,
+    takes_ctx: bool,
+    can_fail: bool,
+}
+
+/// `row` holds the effects that callbacks add to a row-polymorphic function.
+fn FnMode.of(f: view taut_typecheck.FnInfo, row: u8) -> FnMode {
+    let is_async = fn_info_is_async(f) || (row & taut_typecheck.ROW_BIT_ASYNC) != 0u8
+    FnMode {
+        is_async,
+        takes_ctx: is_async || fn_info_has_caps(f) || (row & taut_typecheck.ROW_BIT_HAS_CAPS) != 0u8,
+        can_fail: !f.fails_defs.is_empty() || (row & taut_typecheck.ROW_BIT_FALLIBLE) != 0u8,
+    }
+}
+
+fn FnMode.params_js(mode: FnMode, f: view taut_typecheck.FnInfo) -> str {
+    let names: Vec<str> = Vec.new()
+    if mode.takes_ctx { names.push("_ctx") }
+    for name in f.param_names { names.push(mangle_js_ident(name)) }
+    std.text.join(names, ", ")
+}
+
+/// Starts `function sym(...)` and the scope of its body. `head` holds the words before `function`.
+@inline(never)
+fn open_fn(mut ctx: JsEmitCtx, head: view str, sym: view str, f: view taut_typecheck.FnInfo, mode: FnMode) {
+    ctx.emit_str("${head}${if mode.is_async { "async " } else { "" }}function ${sym}(${mode.params_js(f)}) {\n")
+    ctx.push_scope()
+    ctx.cur_fn_ret_ty = f.ret_type
+    ctx.cur_fn_has_fails = mode.can_fail
+    ctx.in_async_fn = mode.is_async
+    // JS would unwrap a promise-like result of an async function, so such a result travels in a box.
+    ctx.box_async_return = mode.is_async && ty_may_be_thenable(ctx.type_env, f.ret_type, 0u32)
+    if mode.is_async { ctx.uses_async_runtime = true }
+    ctx.indent = 1u32
+}
+
+fn close_fn(mut ctx: JsEmitCtx) {
+    ctx.pop_scope()
+    ctx.indent = 0u32
+    ctx.in_async_fn = false
+    ctx.box_async_return = false
+    ctx.emit_str("}\n")
+}
+
+fn bind_params(mut ctx: JsEmitCtx, f: view taut_typecheck.FnInfo) {
+    for i in 0..f.param_names.len() { ctx.bind_local(f.param_names[i], mangle_js_ident(f.param_names[i]), f.param_types[i], false) }
+}
+
+/// Checks the arguments against the domains of the parameters and against `requires`.
+@inline(never)
+fn emit_param_checks(mut ctx: JsEmitCtx, f: view taut_typecheck.FnInfo, decl: view taut_syntax.FnDecl) {
+    for i in 0..f.param_names.len() { emit_domain_check_for_ty(mut ctx, mangle_js_ident(f.param_names[i]), f.param_types[i]) }
+    emit_require_checks(mut ctx, decl, f.name)
+}
+
+fn emit_fn_body(mut ctx: JsEmitCtx, f: view taut_typecheck.FnInfo, decl: view taut_syntax.FnDecl) {
+    ctx.cur_expected_ty = f.ret_type
+    emit_block_as_body(mut ctx, decl.body, true)
+    ctx.cur_expected_ty = js_no_type()
+}
+
+/// Checks the result `res` against its domain; a failure has no result to check.
+@inline(never)
+fn emit_result_check(mut ctx: JsEmitCtx, f: view taut_typecheck.FnInfo, res: view str) {
+    if !ctx.cur_fn_has_fails {
+        emit_domain_check_for_ty(mut ctx, res, f.ret_type)
+    } else if ty_needs_cbv_narrow(ctx.type_env, f.ret_type) {
+        ctx.writeln("if (!(${res} instanceof _Fail)) {")
+        ctx.indent = 2u32
+        emit_narrow_val_for_ty(mut ctx, res, f.ret_type)
+        ctx.indent = 1u32
+        ctx.writeln("}")
+    }
+}
+
+/// Checks `_res` against its domain and `ensures`, then returns it.
+@inline(never)
+fn emit_checked_return(mut ctx: JsEmitCtx, f: view taut_typecheck.FnInfo, decl: view taut_syntax.FnDecl) {
+    let (res, returned) = if ctx.box_async_return {
+        ctx.writeln("const _resU = (_res && _res._tautFail) ? _res : _tautUnbox(_res);")
+        ("_resU", "(_resU && _resU._tautFail) ? _resU : _tautBox(_resU)")
+    } else {
+        ("_res", "_res")
+    }
+    emit_result_check(mut ctx, f, res)
+    emit_ensure_checks(mut ctx, decl, f.name, res)
+    ctx.writeln("return ${returned};")
+}
+
+fn checks_ensures(ctx: JsEmitCtx, decl: view taut_syntax.FnDecl) -> bool { ctx.runtime_check_specs && decl.ens_clauses.len > 0u32 }
+
+/// Emits a function with self tail calls as a loop over `_lp0, _lp1, ...`. With `needs_res` the loop runs in a closure and its result is checked.
+@inline(never)
+fn emit_tail_loop(mut ctx: JsEmitCtx, f: view taut_typecheck.FnInfo, decl: view taut_syntax.FnDecl, needs_res: bool) {
+    // A closure must see the parameters of its own iteration.
+    let binds_params = expr_contains_lambda(ctx, decl.body)
+    let checks_ens = checks_ensures(ctx, decl)
+    let names = [mangle_js_ident(p) for p in f.param_names]
+    let arity = names.len()
+    ctx.loop_active = true
+    ctx.loop_fn_name = f.name.clone()
+    ctx.loop_params = f.param_names.clone()
+    ctx.loop_vars = ["_lp${i}" for i in 0u64..arity]
+    ctx.loop_param_tys = f.param_types.clone()
+    for i in 0..arity {
+        ctx.bind_local(f.param_names[i], if binds_params { names[i].clone() } else { "_lp${i}" }, f.param_types[i], false)
+    }
+    if checks_ens { ctx.writeln("const _ensStack = [];") }
+    for i in 0..arity { ctx.writeln("let _lp${i} = ${names[i]};") }
+    if needs_res {
+        ctx.writeln("const _res = (() => {")
+        ctx.indent = 2u32
+    }
+    // A tail call checks the arguments it passes, so the loop itself does not.
+    for i in 0..arity { emit_domain_check_for_ty(mut ctx, "_lp${i}", f.param_types[i]) }
+    ctx.writeln("while (true) {")
+    ctx.indent = ctx.indent + 1u32
+    if checks_ens { ctx.writeln("_ensStack.push([${numbered("_lp", arity)}]);") }
+    if binds_params {
+        for i in 0..arity { ctx.writeln("const ${names[i]} = _lp${i};") }
+    }
+    emit_require_checks(mut ctx, decl, f.name)
+    emit_fn_body(mut ctx, f, decl)
+    ctx.indent = ctx.indent - 1u32
+    ctx.writeln("}")
+    ctx.loop_active = false
+    if !needs_res { return }
+    ctx.indent = 1u32
+    ctx.writeln("})();")
+    emit_result_check(mut ctx, f, "_res")
+    if checks_ens {
+        ctx.writeln("while (_ensStack.length > 0) {")
+        ctx.indent = 2u32
+        ctx.writeln("const _ef = _ensStack.pop();")
+        for i in 0..arity {
+            ctx.writeln("const _lp${i} = _ef[${i}];")
+            if binds_params { ctx.writeln("const ${names[i]} = _lp${i};") }
+        }
+        emit_ensure_checks(mut ctx, decl, f.name, "_res")
+        ctx.indent = 1u32
+        ctx.writeln("}")
+    }
+    ctx.writeln("return _res;")
+}
+
+/// Emits the function that all direct calls inside the program use. They come from any module, so it checks domains itself.
+@inline(never)
+fn emit_raw_fn(mut ctx: JsEmitCtx, sym: view str, f: view taut_typecheck.FnInfo, decl: view taut_syntax.FnDecl) {
+    let mode = FnMode.of(f, 0u8)
+    open_fn(mut ctx, "export ", sym, f, mode)
+    if mode.can_fail {
+        ensure_jdec_catch_helper(mut ctx)
+        ctx.emit_str("  try {\n")
+    }
+    let needs_res = ty_needs_cbv_narrow(ctx.type_env, f.ret_type) || checks_ensures(ctx, decl)
+    if !mode.is_async && expr_has_self_tail_call(ctx, decl.body, f.name) {
+        emit_tail_loop(mut ctx, f, decl, needs_res)
+    } else {
+        bind_params(mut ctx, f)
+        emit_param_checks(mut ctx, f, decl)
+        if needs_res {
+            ctx.writeln(if mode.is_async { "const _res = await (async () => {" } else { "const _res = (() => {" })
+            ctx.indent = 2u32
+        }
+        emit_fn_body(mut ctx, f, decl)
+        if needs_res {
+            ctx.indent = 1u32
+            ctx.writeln("})();")
+            emit_checked_return(mut ctx, f, decl)
+        }
+    }
+    if mode.can_fail { ctx.emit_str("  } catch (_je) { return _jdecCatch(_je); }\n") }
+    close_fn(mut ctx)
+}
+
+/// Emits a row-polymorphic function for callbacks with the effects `row`.
+@inline(never)
+fn emit_row_fn(mut ctx: JsEmitCtx, sym: view str, f: view taut_typecheck.FnInfo, decl: view taut_syntax.FnDecl, row: u8) {
+    let mode = FnMode.of(f, row)
+    ctx.cur_in_row_spec = true
+    ctx.cur_row_bits = row
+    open_fn(mut ctx, "export ", sym, f, mode)
+    bind_params(mut ctx, f)
+    emit_param_checks(mut ctx, f, decl)
+    if mode.can_fail {
+        ensure_jdec_catch_helper(mut ctx)
+        ctx.writeln("try {")
+        ctx.indent = 2u32
+    }
+    emit_fn_body(mut ctx, f, decl)
+    if mode.can_fail { ctx.emit_str("  } catch (_je) { return _jdecCatch(_je); }\n") }
+    close_fn(mut ctx)
+    ctx.cur_in_row_spec = false
+    ctx.cur_row_bits = 0u8
+}
+
+/// Emits a `spec fn`, which only contracts call.
+@inline(never)
+fn emit_spec_fn(mut ctx: JsEmitCtx, sym: view str, f: view taut_typecheck.FnInfo, decl: view taut_syntax.FnDecl) {
+    let saved = ctx.enter_contract()
+    open_fn(mut ctx, "export ", sym, f, FnMode { is_async: false, takes_ctx: false, can_fail: false })
+    bind_params(mut ctx, f)
+    emit_fn_body(mut ctx, f, decl)
+    close_fn(mut ctx)
+    ctx.emit_str("\n")
+    ctx.leave_contract(move saved)
+}
+
+/// Emits the function that is called through its Taut name, for example as a value.
+@inline(never)
+fn emit_named_fn(mut ctx: JsEmitCtx, raw: view str, f: view taut_typecheck.FnInfo, decl: view taut_syntax.FnDecl, caps: [HoistedLenCap]) {
+    let mode = FnMode.of(f, 0u8)
+    open_fn(mut ctx, if f.is_pub { "export " } else { "" }, mangle_js_ident(f.name), f, mode)
+    bind_params(mut ctx, f)
+    if ctx.runtime_check_specs { emit_hoisted_len_checks(mut ctx, caps, f.param_names) }
+    emit_param_checks(mut ctx, f, decl)
+    ctx.writeln("const _res = ${if mode.is_async { "await " } else { "" }}${raw}(${mode.params_js(f)});")
+    emit_checked_return(mut ctx, f, decl)
+    close_fn(mut ctx)
+    ctx.emit_str("\n")
+}
+
+@inline(never)
+fn ModuleEmit.function(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, fn_idx: u32, decl: view taut_syntax.FnDecl) {
+    let f = env.fns[fn_idx.to_u64()]
+    if f.has_remote_http { ssr_record_http_route_meta(mut me.ssr, env, f) }
+    if f.is_remote_stub {
+        if f.has_remote_http { emit_http_client_stub(mut me, env, f) } else { emit_remote_stub_facade(mut me, env, f) }
+        return
+    }
+    let raw = "_fn$$${me.prefix}$$${f.name}$$raw"
+    if f.is_spec {
+        emit_spec_fn(mut me.ctx, raw, f, decl)
+        me.internal_exports.push(raw)
+        return
+    }
+    let caps = extract_hoisted_len_caps(me.ctx.ast, decl, f.param_names)
+    me.hoisted_len_caps.append_cloned(caps)
+    if env.fn_is_row_poly(fn_idx) {
+        let rows = [row for row in 0u8..8u8 if env.reached_row_spec_set.contains((fn_idx.to_u64() << 3u64) | row.to_u64())]
+        if rows.is_empty() && (f.is_pub || f.is_export) { rows.push(0u8) }
+        for row in rows {
+            let sym = fn_raw_row_sym(me.name, f.name, row)
+            me.mark(decl.span, f.name)
+            emit_row_fn(mut me.ctx, sym, f, decl, row)
+            me.internal_exports.push(sym)
+        }
+        return
+    }
+    me.mark(decl.span, f.name)
+    emit_raw_fn(mut me.ctx, raw, f, decl)
+    me.internal_exports.push(raw.clone())
+    let name = mangle_js_ident(f.name)
+    if f.is_export {
+        me.pub_map.cur_gen_line = emit_public_facade(mut me.pub_ctx, f, decl, caps, me.prefix)
+        me.pub_map.record_span(decl.span, f.name)
+    } else {
+        emit_named_fn(mut me.ctx, raw, f, decl, caps)
+        if f.is_pub { me.internal_exports.push(name.clone()) }
+    }
+    if f.is_pub || f.is_export { me.exports.push(name) }
+    if f.is_pub && f.uses_names.is_empty() && f.fails_defs.is_empty() { let _ = ensure_contract_fn_helper(mut me.ctx, fn_idx) }
+    if f.auth_verifier_policy_idx != taut_typecheck.NO_DEF {
+        me.auth_verifiers.push("${fg_json_str(env.auths[f.auth_verifier_policy_idx.to_u64()].name)}: ${raw}")
+    }
+    if f.has_remote_http {
+        emit_http_route_descriptor(mut me, env, f, raw)
+    } else if f.is_remote {
+        emit_remote_handler_facade(mut me, env, f, raw)
+    }
+}
+
+@inline(never)
+fn ModuleEmit.functions(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, ast: taut_syntax.Ast, reach: view taut_typecheck.ReachabilityResult) {
+    for fn_idx in env.modules[me.ctx.mod_idx.to_u64()].fn_ids {
+        let f = env.fns[fn_idx.to_u64()]
+        if f.is_spec && !env.contract_proof_calls.contains(f.def.raw) { continue }
+        if me.is_std && !taut_typecheck.is_fn_reachable(reach, f.def) { continue }
+        let .Some(at) = me.decls.get_view_str(f.name) else { continue }
+        match ast.decls[at] {
+            taut_syntax.TopDecl.Fn(decl) => me.function(env, fn_idx, decl),
+            taut_syntax.TopDecl.ForeignFn(decl) => me.foreign_fn(env, f, decl),
+            _ => {}
+        }
+    }
+}
+
+/// Emits top-level `let`s in dependency order.
+@inline(never)
+fn ModuleEmit.lets(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, ast: taut_syntax.Ast, reach: view taut_typecheck.ReachabilityResult) {
+    let m = env.modules[me.ctx.mod_idx.to_u64()]
+    for name in m.top_level_let_order {
+        let .Some(li) = m.name_to_idx.get_view_str(name) else { continue }
+        let info = env.lets[li.to_u64()]
+        // An unreached initializer that can trap still has to run.
+        if me.is_std && !taut_typecheck.is_let_reachable(reach, info.def) && !reach.unreached_std_let_traps.contains("${me.name}.${name}") { continue }
+        let .Some(at) = me.decls.get_view_str(name) else { continue }
+        let taut_syntax.TopDecl.Let(decl) = ast.decls[at] else { continue }
+        let sym = mangle_js_ident(name)
+        let has_fn = ty_contains_fn(env, info.ty)
+        me.internal_exports.push(sym.clone())
+        // Only a `pub export fn` lets other JavaScript call a function.
+        if decl.is_pub && !has_fn {
+            if !emit_pub_let_egress(mut me.pub_ctx, me.prefix, name, sym, info.ty) { me.reexports.push(sym.clone()) }
+            me.exports.push(sym.clone())
+        }
+        let value = capture_expr_js(mut me.ctx, decl.value)
+        let checks = if decl.ty != taut_syntax.NO_ID { capture_narrow_js(mut me.ctx, "_top$$${sym}", info.ty) } else { "" }
+        let setup = me.ctx.take_pending()
+        me.ctx.emit_str(if checks.is_empty() {
+            "${setup}export const ${sym} = ${value};\n"
+        } else {
+            "${setup}const _top$$${sym} = ${value};\n${checks}export const ${sym} = _top$$${sym};\n"
+        })
+        // Contracts call the functions in it on exact BigInts.
+        if has_fn {
+            let saved = me.ctx.enter_contract()
+            let exact = capture_expr_js(mut me.ctx, decl.value)
+            let exact_setup = me.ctx.take_pending()
+            me.ctx.leave_contract(move saved)
+            me.ctx.emit_str("${exact_setup}export const _cLet$$${me.prefix}$$${name} = ${exact};\n")
+            me.internal_exports.push("_cLet$$${me.prefix}$$${name}")
+        }
+    }
+}
+
+/// Emits each `layer` as a function that returns its capabilities.
+@inline(never)
+fn ModuleEmit.layers(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, reach: view taut_typecheck.ReachabilityResult) {
+    for li in env.modules[me.ctx.mod_idx.to_u64()].layer_ids {
+        let layer = env.layers[li.to_u64()]
+        if me.is_std && !taut_typecheck.is_layer_reachable(reach, layer.def) { continue }
+        let sym = layer_fn_sym(me.name, layer.name)
+        emit_layer_fn(mut me.ctx, sym, li, layer)
+        me.internal_exports.push(sym.clone())
+        if layer.is_pub { me.exports.push(sym) }
+    }
+}
+
+@inline(never)
+fn emit_layer_fn(mut ctx: JsEmitCtx, sym: view str, li: u32, layer: view taut_typecheck.LayerInfo) {
+    let is_async = layer_info_is_async_js(ctx.type_env, ctx.mod_idx, ctx.ast, li)
+    let had_fails = ctx.cur_fn_has_fails
+    ctx.cur_layer_provides = [resolve_layer_cap_key(ctx.type_env, ctx.mod_idx, cap) for cap in layer.provides]
+    ctx.in_async_fn = is_async
+    if is_async { ctx.uses_async_runtime = true }
+    ctx.cur_fn_has_fails = !layer.fails_names.is_empty()
+    ctx.push_scope()
+    let params = "_ctx"
+    for i in 0..layer.param_names.len() {
+        let name = layer.param_names[i]
+        let js = if name == "_" { ctx.fresh_unused() } else { mangle_js_ident(name) }
+        params.push(", ${js}")
+        ctx.bind_local(name, js, layer.param_types[i], false)
+    }
+    ctx.emit_str("export ${if is_async { "async " } else { "" }}function ${sym}(${params}) {\n")
+    ctx.indent = 1u32
+    if !layer.has_body_expr {
+        let rows = ""
+        for i in 0..layer.binding_caps.len() {
+            let cap = layer.binding_caps[i]
+            let value = emit_cap_binding_val_js(mut ctx, cap, layer.binding_exprs[i])
+            let setup = ctx.take_pending()
+            ctx.emit_str(setup)
+            rows.push("    ${fg_json_str(resolve_layer_cap_key(ctx.type_env, ctx.mod_idx, cap))}: ${value},\n")
+        }
+        ctx.emit_str("  return Object.freeze({\n${rows}  });\n")
+    } else if is_layer_combinator_or_ref_js(ctx.type_env, ctx.mod_idx, ctx.ast, layer.body_expr) {
+        let scope = if layer.is_scoped { mangle_js_ident(layer.scope_param_name) } else { "" }
+        let value = emit_layer_expr_js_str(mut ctx, layer.body_expr, "_ctx", scope, is_async)
+        let setup = ctx.take_pending()
+        ctx.emit_str("${setup}  return ${value};\n")
+    } else {
+        emit_block_as_body(mut ctx, layer.body_expr, true)
+    }
+    close_fn(mut ctx)
+    ctx.emit_str("\n")
+    ctx.cur_fn_has_fails = had_fails
+    ctx.cur_layer_provides = Vec.new()
+}
+
+fn is_test_decl(d: taut_syntax.TopDecl) -> bool { d is taut_syntax.TopDecl.Test(_) | taut_syntax.TopDecl.Simulate(_) }
+
+/// Emits `test` and `simulate` blocks as the list `__taut_tests` that the test runner reads.
+@inline(never)
+fn ModuleEmit.tests(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, ast: taut_syntax.Ast) {
+    if !ast.decls.any(is_test_decl) { return }
+    me.internal_exports.push("__taut_tests")
+    me.reexports.push("__taut_tests")
+    me.exports.push("__taut_tests")
+    me.ctx.emit_str("export const __taut_tests = [\n")
+    for d in ast.decls {
+        let (kind, name, uses, fails, body) = match d {
+            taut_syntax.TopDecl.Test(t) => ("test", t.name.clone(), t.uses_clause, t.fails_clause, t.body),
+            taut_syntax.TopDecl.Simulate(t) => ("simulate", t.name.clone(), t.uses_clause, t.fails_clause, t.body),
+            _ => continue,
+        }
+        let is_async = kind == "simulate"
+            || expr_uses_async_env(env, me.ctx.mod_idx, ast, body)
+            || ast.id_pool[uses.start.to_u64()..(uses.start + uses.len).to_u64()].any { cap => ast.path_str(cap) == "Async" }
+        let is_pure = uses.len == 0u32 && !is_async
+        let head = if is_async { "async (_ctx)" } else { "()" }
+        me.ctx.emit_str("  { name: ${cli_json_str(name)}, kind: \"${kind}\", isAsync: ${is_async}, isPure: ${is_pure}, fn: ${head} => {\n")
+        let had_fails = me.ctx.cur_fn_has_fails
+        me.ctx.in_async_fn = is_async
+        if is_async { me.ctx.uses_async_runtime = true }
+        me.ctx.cur_fn_has_fails = fails.len > 0u32
+        me.ctx.push_scope()
+        me.ctx.indent = 2u32
+        emit_block_as_body(mut me.ctx, body, true)
+        me.ctx.pop_scope()
+        me.ctx.indent = 0u32
+        me.ctx.in_async_fn = false
+        me.ctx.cur_fn_has_fails = had_fails
+        me.ctx.emit_str("  } },\n")
+    }
+    me.ctx.emit_str("];\n\n")
+}
+
+/// Emits machines, apps and widgets: their wiring in the internal file, what a page calls in the public one.
+@inline(never)
+fn ModuleEmit.machines(mut me: ModuleEmit, env: taut_typecheck.TypeEnv) {
+    let m = env.modules[me.ctx.mod_idx.to_u64()]
+    for mi in m.machine_ids {
+        let machine = env.machines[mi.to_u64()]
+        let (sym, init_is_pair) = emit_machine_internal_init(mut me.ctx, machine, me.prefix)
+        me.internal_exports.push(sym.clone())
+        if !machine.is_export { continue }
+        emit_machine_facade(mut me.pub_ctx, machine, me.prefix, sym, init_is_pair)
+        me.exports.push(machine.name.clone())
+        me.exports.push("create${machine.name}")
+    }
+    let has_main_app = false
+    for ai in m.app_ids {
+        let app = env.apps[ai.to_u64()]
+        if !app.is_export && !app.is_pub { continue }
+        let (sym, init_is_pair) = emit_app_internal_init(mut me.ctx, app, me.prefix)
+        me.internal_exports.push(sym.clone())
+        if !app.is_export { continue }
+        // The first app also gets the short names.
+        emit_app_facade(mut me.pub_ctx, app, me.prefix, sym, init_is_pair, !has_main_app, mut me.pub_dom_mask)
+        me.exports.append_cloned([app.name.clone(), "create${app.name}Controller", "mount${app.name}", "hydrate${app.name}"])
+        if !has_main_app { me.exports.append_cloned(["createController", "mount", "hydrate"]) }
+        has_main_app = true
+    }
+    for wi in m.widget_ids {
+        let widget = env.widgets[wi.to_u64()]
+        if !widget.is_export && !widget.is_pub { continue }
+        emit_widget_facade(mut me.pub_ctx, widget, me.prefix, mut me.pub_dom_mask)
+        me.exports.push(widget.name.clone())
+        me.exports.push("register${widget.name}")
+    }
+}
+
+/// Emits foreign components, then each view as a virtual tree, as a DOM block and as a server renderer.
+@inline(never)
+fn ModuleEmit.views(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, ast: taut_syntax.Ast) {
+    for component in env.foreign_comps {
+        if component.mod_idx != me.ctx.mod_idx { continue }
+        if me.decls.get_view_str(component.name) is .Some(at) && ast.decls[at] is taut_syntax.TopDecl.ForeignComponent(decl) {
+            emit_foreign_component_js(mut me, ast, component, decl)
+        }
+    }
+    for v in env.views {
+        if v.mod_idx != me.ctx.mod_idx { continue }
+        if me.decls.get_view_str(v.name) is .Some(at) && ast.decls[at] is taut_syntax.TopDecl.View(decl) {
+            me.mark(decl.span, v.name)
+            emit_view_decl_js(mut me, v, decl)
+            emit_dom_view_decl_js(mut me, v, decl)
+            emit_ssr_view_decl_js(mut me, v, decl)
+        }
+    }
+    emit_ssr_module_meta(mut me.pub_ctx, env, env.modules[me.ctx.mod_idx.to_u64()], me.ssr, mut me.exports)
+}
+
+/// Exports what a server looks up in `<Mod>.mjs`; an empty table is left out.
+@inline(never)
+fn ModuleEmit.server_tables(mut me: ModuleEmit) {
+    for (name, open, rows, close) in [
+        ("__tautRemoteHandlers", "{", me.remote_handlers.clone(), "}"),
+        ("__tautHttpRoutes", "Object.freeze([", me.http_routes.clone(), "])"),
+        ("__tautAuthVerifiers", "Object.freeze({", me.auth_verifiers.clone(), "})"),
+    ] {
+        if rows.is_empty() { continue }
+        me.pub_ctx.emit_str("export const ${name} = ${open}\n  ${std.text.join(rows, ",\n  ")},\n${close};\n\n")
+        me.exports.push(name.clone())
+    }
+}
+
+/// Imports of the optional runtime files that the code in `ctx` uses; `dir` leads to them.
+@inline(never)
+fn optional_runtime_js(ctx: JsEmitCtx, dir: view str, dom_js: view str, uses_sse: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if ctx.uses_async_runtime {
+        let (file, run) = if ctx.sim_runtime_import { ("sim", "runSimulation") } else { ("async", "runAsync") }
+        // Only `<Mod>.mjs` starts a run.
+        let run_js = if dir == "./" { ", ${run}" } else { "" }
+        out.push_str("import { _tautBox, _tautUnbox${run_js} } from \"${dir}_taut_${file}.mjs\";\n")
+    }
+    if ctx.uses_ui_runtime { emit_ui_runtime_imports(mut out, "${dir}_taut_ui.mjs") }
+    out.push_str(dom_js)
+    if ctx.uses_rpc_runtime { emit_rpc_runtime_imports(mut out, "${dir}_taut_rpc.mjs") }
+    if uses_sse { out.push_str("import { subscribeSse as _sse_subscribeSse } from \"${dir}_taut_sse_client.mjs\";\n") }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+fn dom_import_js(path: view str, used_mask: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    emit_dom_runtime_imports(mut out, path, used_mask)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Helpers that `ctx` collected while it wrote its file.
+fn collected_helpers_js(mut ctx: JsEmitCtx) -> str {
+    let narrow = std.bytes.Bytes.into_str(std.mem.take(mut ctx.narrow_helpers_out)) ?? ""
+    let contract = std.bytes.Bytes.into_str(std.mem.take(mut ctx.contract_helpers_out)) ?? ""
+    std.text.join(["\n${js}" for js in [narrow, contract] if !js.is_empty()], "")
+}
+
+/// The complete text of `_internal/<Mod>.mjs`. Keeps the source map in step with what goes in front of the body.
+@inline(never)
+fn ModuleEmit.internal_file(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, emit_sourcemap: bool) -> str {
+    me.ctx.sync_smap()
+    if me.ctx.uses_schema_prelude { me.ctx.emit_str("\n${emit_schema_codec_prelude_js()}") }
+    let helpers = collected_helpers_js(mut me.ctx)
+    me.ctx.emit_str(helpers)
+    if !me.ctx.contract_helper_exports.is_empty() {
+        me.ctx.emit_str("export { ${std.text.join(me.ctx.contract_helper_exports, ", ")} };\n")
+    }
+    emit_ssr_helpers(mut me.ctx.out, me.ssr)
+    if emit_sourcemap { me.ctx.emit_str("\n//# sourceMappingURL=${me.name}.mjs.map\n") }
+    let body = std.bytes.Bytes.into_str(std.mem.take(mut me.ctx.out)) ?? ""
+
+    let head = "// Generated by tautc (taut_js) — internal module ${me.name} (package-private; do NOT import from consumer TypeScript)\n"
+    head.push(runtime_import_js("../_runtime.mjs", body, []))
+    let templates = std.bytes.Bytes.into_str(std.mem.take(mut me.dom.tpl_decls)) ?? ""
+    let dom_js = "${dom_import_js("../_taut_dom.mjs", me.dom.used_mask)}${templates}"
+    head.push(optional_runtime_js(me.ctx, "../", dom_js, me.uses_sse))
+    head.push(std.bytes.Bytes.into_str(std.mem.take(mut me.component_imports)) ?? "")
+    let direct = linked_imports(env, me.ctx.mod_idx)
+    for name in collect_transitive_imports(env, me.ctx.mod_idx) {
+        if !direct.contains(name) && body.contains("_M$$${mangle_mod_prefix(name)}.") { head.push(module_import_js("./", name)) }
+    }
+    me.ctx.smap.move_down(count_newlines_u32(head))
+    "${head}${body}"
+}
+
+/// The complete text of `<Mod>.mjs`. It never exports a `_fn$...$raw` function or a `pub fn` without `export`: neither checks its arguments.
+@inline(never)
+fn ModuleEmit.public_file(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, emit_sourcemap: bool) -> str {
+    let code = std.bytes.Bytes.into_str(std.mem.take(mut me.pub_ctx.out)) ?? ""
+    let has_exports = !me.reexports.is_empty() || !code.is_empty()
+    let body = "${code}${collected_helpers_js(mut me.pub_ctx)}"
+    let always: Vec<str> = if has_exports { ["_Fail", "_TautTrap"] } else { Vec.new() }
+
+    let head = "// Generated by tautc (taut_js) — public facade for module ${me.name}\n"
+    head.push(runtime_import_js("./_runtime.mjs", body, always))
+    head.push(optional_runtime_js(me.pub_ctx, "./", dom_import_js("./_taut_dom.mjs", me.pub_dom_mask), me.pub_uses_sse))
+    if !me.internal_exports.is_empty() { head.push("import ${name_list_js(me.internal_exports)} from \"./_internal/${me.name}.mjs\";\n") }
+    let direct = linked_imports(env, me.ctx.mod_idx)
+    for name in collect_transitive_imports(env, me.ctx.mod_idx) {
+        if direct.contains(name) || body.contains("_M$$${mangle_mod_prefix(name)}.") { head.push(module_import_js("./_internal/", name)) }
+    }
+    if has_exports { head.push("export { _Fail, _TautTrap };\n") }
+    if !me.reexports.is_empty() { head.push("export ${name_list_js(me.reexports)};\n") }
+    head.push("\n")
+    me.pub_map.move_down(count_newlines_u32(head))
+    "${head}${body}${if emit_sourcemap { "\n//# sourceMappingURL=${me.name}.mjs.map\n" } else { "" }}"
+}
+
+@inline(never)
+fn emit_module_js(
+    env: taut_typecheck.TypeEnv,
+    mod_idx: u32,
+    ast: taut_syntax.Ast,
+    report: view taut_typecheck.ModuleCheckReport,
+    reach: view taut_typecheck.ReachabilityResult,
+    options: view ModuleOptions,
+    source: view str,
+) -> EmittedJsFile {
+    let me = ModuleEmit.new(env, mod_idx, ast, report, options, source)
+    me.imports(env, ast)
+    me.domains(env, ast)
+    me.opaques(env, ast)
+    me.structs(env, ast)
+    me.sums(env)
+    me.functions(env, ast, reach)
+    me.lets(env, ast, reach)
+    me.layers(env, reach)
+    me.tests(env, ast)
+    me.machines(env)
+    me.views(env, ast)
+    me.server_tables()
+    let internal_js = me.internal_file(env, options.emit_sourcemap)
+    let js = me.public_file(env, options.emit_sourcemap)
+    let name = me.name
+    EmittedJsFile {
+        file_name: "${name}.mjs",
+        internal_file_name: "_internal/${name}.mjs",
+        dts_file_name: "${name}.d.ts",
+        dmts_file_name: "${name}.d.mts",
+        map_file_name: "${name}.mjs.map",
+        internal_map_file_name: "_internal/${name}.mjs.map",
+        js: std.bytes.Bytes.from_vec(std.bytes.of_str(js)),
+        internal_js: std.bytes.Bytes.from_vec(std.bytes.of_str(internal_js)),
+        dts: emit_module_dts(env, mod_idx.to_u64(), ast),
+        source_map: if options.emit_sourcemap { me.pub_map.to_json() } else { std.bytes.Bytes.new() },
+        internal_source_map: if options.emit_sourcemap { me.ctx.smap.to_json() } else { std.bytes.Bytes.new() },
+        needs_async_runtime: me.ctx.uses_async_runtime || me.pub_ctx.uses_async_runtime,
+        module_name: name,
+        exports: me.exports,
+        hoisted_len_caps: me.hoisted_len_caps,
+    }
+}
+
+/// Whether server-rendered markup can reach any view, so that blocks need the code that adopts it. That is
+/// ruled out only for a client bundle whose single app is its only entry point: any exposed block, function,
+/// widget or decoder of start values can hydrate nested views anywhere in the program.
+@inline(never)
+fn needs_hydration(env: taut_typecheck.TypeEnv, client_only: bool) -> bool {
+    let entries = [i for i in 0u64..env.apps.len() if env.apps[i].is_export]
+    if !client_only || entries.len() != 1u64 { return true }
+    let app = env.apps[entries[0u64]]
+    let m = env.modules[app.mod_idx.to_u64()]
+    if app.view_is_fn || !m.widget_ids.is_empty() || app.machine_idx.to_u64() >= env.machines.len() { return true }
+    let machine = env.machines[app.machine_idx.to_u64()]
+    if machine.has_flags && machine.flags_ty != taut_typecheck.TY_UNIT { return true }
+    let calls_in = m.fn_ids.any { i => is_js_entry(env.fns[i.to_u64()]) }
+    calls_in || env.views.any { v => v.is_pub && has_page_entry(env.modules[v.mod_idx.to_u64()]) }
+}
+
+fn is_js_entry(f: view taut_typecheck.FnInfo) -> bool { f.is_export || (f.is_pub && f.is_remote_stub) }
+
+fn has_page_entry(m: view taut_typecheck.ModuleEnv) -> bool { !m.app_ids.is_empty() || !m.widget_ids.is_empty() }
+
+@inline(never)
+pub fn build_js_files_only_ex(
     rel_paths: Vec<str>,
     contents: Vec<str>,
     runtime_check_specs: bool,
     only_emit: std.Set<str>,
     filter_emit: bool,
     sim_runtime_import: bool,
-    opt: JsOptConfig,
 ) -> JsBuildResult {
-    build_js_files_only_ex_opt_sm(rel_paths, contents, runtime_check_specs, only_emit, filter_emit, sim_runtime_import, opt, true)
+    build_js_target(rel_paths, contents, runtime_check_specs, only_emit, filter_emit, sim_runtime_import, JsOptConfig.none(), true, false)
 }
 
 @inline(never)
@@ -2736,8 +1262,7 @@ pub fn build_js_files_only_ex_opt_sm(
     build_js_target(rel_paths, contents, runtime_check_specs, only_emit, filter_emit, sim_runtime_import, opt, emit_sourcemap, false)
 }
 
-// Only a production SPA with no externally callable hydration entry may omit adoption.
-// Any exposed Block can hydrate nested views across the whole shared graph.
+/// Checks a program and emits its modules, or with `filter_emit` only those in `only_emit`.
 @inline(never)
 pub fn build_js_target(
     rel_paths: Vec<str>,
@@ -2750,326 +1275,32 @@ pub fn build_js_target(
     emit_sourcemap: bool,
     client_only: bool,
 ) -> JsBuildResult {
-    // 1. Single-pass parse + decls + full typecheck reusing checked ASTs!
-    let src_by_path: std.Map<str, str> = std.Map.new()
-    let i: u64 = 0u64
-    while i < rel_paths.len() {
-        src_by_path.insert(rel_paths[i].clone(), contents[i].clone())
-        i = i + 1u64
+    let source_of: std.Map<str, u64> = std.Map.new()
+    for i in 0..rel_paths.len() { source_of.insert(rel_paths[i].clone(), i) }
+    let (checked, asts, ast_of) = taut_typecheck.check_files_reuse_asts(rel_paths, contents)
+    let env = checked.env
+    if !env.diagnostics.is_empty() {
+        return JsBuildResult { ok: false, runtime_js: std.bytes.Bytes.new(), files: Vec.new(), diagnostics: env.diagnostics, needs_async_runtime: false }
     }
-    let (tc_res, parsed_asts, path_to_ast) = taut_typecheck.check_files_reuse_asts(rel_paths, contents)
-    if tc_res.env.diagnostics.len() > 0u64 {
-        return JsBuildResult {
-            ok: false,
-            runtime_js: std.bytes.Bytes.new(),
-            files: Vec.new(),
-            diagnostics: tc_res.env.diagnostics,
-            needs_async_runtime: false,
-        }
-    }
-    let env: taut_typecheck.TypeEnv = tc_res.env
-    let hydrate = !client_only
-    // A retained app facade can now hydrate a *private* root view too.
-    // Only a lone direct entry without independently exported functions,
-    // widgets or a flag decoder may omit the adoption paths.
-    let ai: u64 = 0u64
-    let direct = false
-    while ai < env.apps.len() && !hydrate {
-        let app: view taut_typecheck.AppInfo = env.apps[ai]
-        if app.is_export {
-            let m: view taut_typecheck.ModuleEnv = env.modules[app.mod_idx.to_u64()]
-            hydrate = direct || app.view_is_fn || m.widget_ids.len() > 0u64 || app.machine_idx.to_u64() >= env.machines.len()
-            direct = true
-            if !hydrate {
-                let machine = env.machines[app.machine_idx.to_u64()]
-                hydrate = machine.has_flags && machine.flags_ty.raw != taut_typecheck.TY_UNIT.raw
-            }
-            let fi: u64 = 0u64
-            while fi < m.fn_ids.len() && !hydrate {
-                let f: view taut_typecheck.FnInfo = env.fns[m.fn_ids[fi].to_u64()]
-                hydrate = f.is_export || (f.is_pub && f.is_remote_stub)
-                fi = fi + 1u64
-            }
-        }
-        ai = ai + 1u64
-    }
-    if !direct { hydrate = true }
-    let vi: u64 = 0u64
-    while vi < env.views.len() && !hydrate {
-        let v = env.views[vi]
-        let owner = env.modules[v.mod_idx.to_u64()]
-        hydrate = v.is_pub && (owner.app_ids.len() > 0u64 || owner.widget_ids.len() > 0u64)
-        vi = vi + 1u64
-    }
-    let di_idx: u64 = 0u64
-    while di_idx < env.domains.len() {
-        env.domain_by_def.insert(env.domains[di_idx].def.raw, di_idx.to_u32())
-        di_idx = di_idx + 1u64
-    }
-    let runtime_js: std.bytes.Bytes = emit_runtime_js(runtime_check_specs)
-    // Phase 6A §2.4: Shared `TypeEnv` `DefId` reachability closure for stdlib pruning
-    // (`keep_library_pubs: true`, `include_tests` when any test/simulate exists, `include_runtime_specs`).
-    let has_any_tests: bool = false
-    let tai: u64 = 0u64
-    while tai < parsed_asts.len() && !has_any_tests {
-        let tdi: u64 = 0u64
-        while tdi < parsed_asts[tai].decls.len() {
-            match parsed_asts[tai].decls[tdi] {
-                taut_syntax.TopDecl.Test(_) | taut_syntax.TopDecl.Simulate(_) => {
-                    has_any_tests = true
-                    break
-                },
-                _ => {},
-            }
-            tdi = tdi + 1u64
-        }
-        tai = tai + 1u64
-    }
-    let reach_opts = taut_typecheck.ReachabilityOptions {
-        include_tests: has_any_tests,
+    let options = ModuleOptions { runtime_check_specs, sim_runtime_import, opt: opt.clone(), emit_sourcemap, hydrate: needs_hydration(env, client_only) }
+    let reach = taut_typecheck.compute_reachability(env, asts.view_of(), taut_typecheck.ReachabilityOptions {
+        include_tests: asts.any { a => a.decls.any(is_test_decl) },
         include_runtime_specs: runtime_check_specs,
         keep_library_pubs: true,
-    }
-    let reach: taut_typecheck.ReachabilityResult = taut_typecheck.compute_reachability(env, parsed_asts.view_of(), reach_opts)
-    let std_let_traps: std.Set<str> = std.Set.new()
-    let tr_i: u64 = 0u64
-    while tr_i < reach.unreached_std_let_traps.len() {
-        let _ = std_let_traps.insert(reach.unreached_std_let_traps[tr_i].clone())
-        tr_i = tr_i + 1u64
-    }
-    let files: Vec<EmittedJsFile> = Vec.with_capacity(if filter_emit { only_emit.len() } else { env.modules.len() })
-    let any_async: bool = false
-    let mi: u64 = 0u64
-    while mi < env.modules.len() {
-        if filter_emit && !only_emit.contains(env.modules[mi].name) {
-            mi = mi + 1u64
-            continue
-        }
-        let mpath: view str = env.modules[mi].path
-        let ast_idx: u64 = match path_to_ast.get_view(mpath.to_owned()) {
-            Option.Some(v) => v,
-            Option.None => 0u64,
-        }
-        let src_txt: view str = match src_by_path.get_view(mpath.to_owned()) {
-            Option.Some(sv) => sv,
-            Option.None => "",
-        }
-        let mod_etys: Vec<taut_typecheck.TypeId> = Vec.new()
-        let mod_eho: Vec<bool> = Vec.new()
-        let mod_eexp: Vec<taut_typecheck.TypeId> = Vec.new()
-        let mod_try_errs: Vec<taut_typecheck.TypeId> = Vec.new()
-        let rep_i: u64 = 0u64
-        while rep_i < tc_res.reports.len() {
-            if tc_res.reports[rep_i].name == env.modules[mi].name {
-                let ei_copy: u64 = 0u64
-                while ei_copy < tc_res.reports[rep_i].expr_types.len() {
-                    mod_etys.push(tc_res.reports[rep_i].expr_types[ei_copy])
-                    ei_copy = ei_copy + 1u64
-                }
-                let ho_copy: u64 = 0u64
-                while ho_copy < tc_res.reports[rep_i].expr_hint_only.len() {
-                    mod_eho.push(tc_res.reports[rep_i].expr_hint_only[ho_copy])
-                    ho_copy = ho_copy + 1u64
-                }
-                let ex_copy: u64 = 0u64
-                while ex_copy < tc_res.reports[rep_i].expr_expected_tys.len() {
-                    mod_eexp.push(tc_res.reports[rep_i].expr_expected_tys[ex_copy])
-                    ex_copy = ex_copy + 1u64
-                }
-                let te_copy: u64 = 0u64
-                while te_copy < tc_res.reports[rep_i].try_err_tys.len() {
-                    mod_try_errs.push(tc_res.reports[rep_i].try_err_tys[te_copy])
-                    te_copy = te_copy + 1u64
-                }
-                break
-            }
-            rep_i = rep_i + 1u64
-        }
-        let f: EmittedJsFile = emit_module_js_opt_sm_reach(
-            env, mi, parsed_asts[ast_idx], mod_etys, mod_eho, mod_eexp, mod_try_errs,
-            runtime_check_specs, mpath, src_txt, sim_runtime_import, opt,
-            emit_sourcemap, true, reach, std_let_traps, hydrate,
-        )
-        if f.needs_async_runtime { any_async = true }
-        files.push(f)
-        mi = mi + 1u64
+    })
+    let files: Vec<EmittedJsFile> = Vec.new()
+    for mi in 0..env.modules.len() {
+        let m = env.modules[mi]
+        if filter_emit && !only_emit.contains(m.name) { continue }
+        let ast = asts[ast_of.get_view_str(m.path) ?? asts.len()]
+        let source = contents[source_of.get_view_str(m.path) ?? contents.len()]
+        files.push(emit_module_js(env, mi.to_u32(), ast, checked.reports[mi], reach, options, source))
     }
     JsBuildResult {
         ok: true,
-        runtime_js,
+        runtime_js: emit_runtime_js(runtime_check_specs),
+        needs_async_runtime: files.any { f => f.needs_async_runtime },
         files,
         diagnostics: Vec.new(),
-        needs_async_runtime: any_async,
     }
-}
-
-@inline(never)
-pub fn build_js_files_only_ex(
-    rel_paths: Vec<str>,
-    contents: Vec<str>,
-    runtime_check_specs: bool,
-    only_emit: std.Set<str>,
-    filter_emit: bool,
-    sim_runtime_import: bool,
-) -> JsBuildResult {
-    build_js_files_only_ex_opt(rel_paths, contents, runtime_check_specs, only_emit, filter_emit, sim_runtime_import, JsOptConfig.none())
-}
-
-@inline(never)
-pub fn build_js_files_only_opt(
-    rel_paths: Vec<str>,
-    contents: Vec<str>,
-    runtime_check_specs: bool,
-    only_emit: std.Set<str>,
-    filter_emit: bool,
-    opt: JsOptConfig,
-) -> JsBuildResult {
-    build_js_files_only_ex_opt(rel_paths, contents, runtime_check_specs, only_emit, filter_emit, false, opt)
-}
-
-@inline(never)
-pub fn build_js_files_opt(
-    rel_paths: Vec<str>,
-    contents: Vec<str>,
-    runtime_check_specs: bool,
-    opt: JsOptConfig,
-) -> JsBuildResult {
-    build_js_files_only_opt(rel_paths, contents, runtime_check_specs, std.Set.new(), false, opt)
-}
-
-@inline(never)
-fn find_bytes_from(hay: [u8], needle: [u8], start: u64) -> i64 {
-    let nlen: u64 = needle.len()
-    if nlen == 0u64 || start + nlen > hay.len() { return -1i64 }
-    let limit: u64 = hay.len() - nlen
-    let i: u64 = start
-    while i <= limit {
-        if hay[i] == needle[0u64] {
-            let j: u64 = 1u64
-            let ok: bool = true
-            while j < nlen {
-                if hay[i + j] != needle[j] { ok = false; break }
-                j = j + 1u64
-            }
-            if ok { return i.to_i64() }
-        }
-        i = i + 1u64
-    }
-    -1i64
-}
-
-/// Opus P0-9: Allows `Core.Bytes.Bytes` facade ingress functions (those invoking
-/// `_checkStruct$Core_DBytes$Bytes(_st)`) to also accept raw `Uint8Array` / `TautBytes`
-/// values directly and normalize them via `_checkStruct$Core_DBytes$Bytes(raw)` (defensive copy),
-/// adding zero newlines so public facade sourcemaps stay line-exact.
-@inline(never)
-fn patch_core_bytes_u8_ingress(raw: [u8], is_core_bytes_mod: bool) -> str {
-    let chk_call: str = if is_core_bytes_mod {
-        "_checkStruct$$Core_DBytes$$Bytes"
-    } else {
-        "_M$$Core_DBytes._checkStruct$$Core_DBytes$$Bytes"
-    }
-    let chk_needle_s: str = "${chk_call}(_st)"
-    let chk_needle: [u8] = chk_needle_s
-    let first_hit: i64 = find_bytes_from(raw, chk_needle, 0u64)
-    if first_hit < 0i64 {
-        let copy_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
-        copy_b.push_bytes(raw)
-        return try { std.bytes.Bytes.into_str(move copy_b)? } catch { _ => "" }
-    }
-    let obj_guard_s: str = "if (raw === null || typeof raw !== \"object\") return _bfType(\"Bytes\", secret);"
-    let obj_guard: [u8] = obj_guard_s
-    let fn_hdr: [u8] = "function _in$$"
-    let inject_s: str = "if (raw instanceof Uint8Array) { try { return ${chk_call}(raw); } catch { return _bfInv(\"Bytes\", secret); } } "
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 256u64)
-    let cursor: u64 = 0u64
-    let hit: i64 = first_hit
-    while hit >= 0i64 {
-        let hit_u: u64 = hit.to_u64()
-        // Locate the start of this `_in$` function prior to `hit_u`.
-        let fn_start: i64 = -1i64
-        let scan: u64 = cursor
-        while true {
-            let nxt: i64 = find_bytes_from(raw, fn_hdr, scan)
-            if nxt < 0i64 || nxt.to_u64() >= hit_u { break }
-            fn_start = nxt
-            scan = nxt.to_u64() + 1u64
-        }
-        if fn_start >= 0i64 {
-            let gpos: i64 = find_bytes_from(raw, obj_guard, fn_start.to_u64())
-            if gpos >= 0i64 && gpos.to_u64() < hit_u {
-                let gpos_u: u64 = gpos.to_u64()
-                out.push_bytes(raw[cursor..gpos_u])
-                jw(mut out, inject_s)
-                cursor = gpos_u
-            }
-        }
-        hit = find_bytes_from(raw, chk_needle, hit_u + chk_needle.len())
-    }
-    out.push_bytes(raw[cursor..raw.len()])
-    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
-}
-
-@inline(never)
-pub fn build_js_files_only(
-    rel_paths: Vec<str>,
-    contents: Vec<str>,
-    runtime_check_specs: bool,
-    only_emit: std.Set<str>,
-    filter_emit: bool,
-) -> JsBuildResult {
-    build_js_files_only_ex(rel_paths, contents, runtime_check_specs, only_emit, filter_emit, false)
-}
-
-@inline(never)
-pub fn build_js_files_sim(
-    rel_paths: Vec<str>,
-    contents: Vec<str>,
-    runtime_check_specs: bool,
-) -> JsBuildResult {
-    build_js_files_only_ex(rel_paths, contents, runtime_check_specs, std.Set.new(), false, true)
-}
-
-@inline(never)
-pub fn build_js_files(
-    rel_paths: Vec<str>,
-    contents: Vec<str>,
-    runtime_check_specs: bool,
-) -> JsBuildResult {
-    build_js_files_only(rel_paths, contents, runtime_check_specs, std.Set.new(), false)
-}
-
-@inline(never)
-pub fn build_js_project(
-    root: view str,
-    runtime_check_specs: bool,
-) -> JsBuildResult needs { std.sys.Fs } fails { std.sys.IoError } {
-    let collected: Vec<str> = taut_core.collect_tt_files(root)?
-    let paths: Vec<str> = Vec.with_capacity(collected.len())
-    let contents: Vec<str> = Vec.with_capacity(collected.len())
-    let i: u64 = 0u64
-    while i < collected.len() {
-        let rel: str = collected[i].clone()
-        let full_p: str = "${root}/${rel}"
-        let text: str = try {
-            std.sys.Fs.read_text(full_p)?
-        } catch {
-            std.Malformed { .. } => {
-                let env = taut_typecheck.TypeEnv.new()
-                env.push_diag("UnexpectedChar", rel, 1u32, 1u32, "File is not valid UTF-8")
-                return JsBuildResult {
-                    ok: false,
-                    runtime_js: std.bytes.Bytes.new(),
-                    files: Vec.new(),
-                    diagnostics: env.diagnostics,
-                    needs_async_runtime: false,
-                }
-            },
-            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-        }
-        paths.push(rel)
-        contents.push(text)
-        i = i + 1u64
-    }
-    build_js_files(paths, contents, runtime_check_specs)
 }

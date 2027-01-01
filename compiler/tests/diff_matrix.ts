@@ -15,23 +15,16 @@
  *   bun run compiler/tests/diff_matrix.ts --tautc <path-to-tautc>
  */
 
+import { mkTmp } from "./helpers/harness.ts";
 import { oracleInput, tautInput } from "./oracleInput.ts";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { TautTrap } from "../../phase0/0a-kernel/src/errors.ts";
 import { type TautValue, runModuleFn, vInt } from "../../phase0/0a-kernel/src/interpreter.ts";
 import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
 import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
-
-const tempDirs: string[] = [];
-function makeTempDir(prefix: string): string {
-  const d = mkdtempSync(join(tmpdir(), prefix));
-  tempDirs.push(d);
-  return d;
-}
 
 type EvalOutcome =
   | { status: "ok"; value: unknown }
@@ -235,7 +228,7 @@ async function runRuntimeMatrix(
           if (!outcomesMatch(expected, nat)) {
             failures.push({ id: `${fn.id}-${tag}`, detail: `interp mismatch: expected=${fmtOut(expected)} vs interp=${fmtOut(nat)}` });
           }
-          const outDir = makeTempDir(`dm-${fn.fnName}-${tag}-`);
+          const outDir = mkTmp(`dm-${fn.fnName}-${tag}-`);
           const bArgs = ["build", "--js", "--no-cache", "--stdin", "--out", outDir];
           if (specs) bArgs.push("--runtime-check-specs");
           const br = runTautcSync(bin, bArgs, singleSrc);
@@ -286,7 +279,7 @@ async function runRuntimeMatrix(
           if (!outcomesMatch(oracle, nat)) {
             failures.push({ id: `${fn.id}-${tag}`, detail: `interp mismatch: oracle=${fmtOut(oracle)} vs interp=${fmtOut(nat)}` });
           }
-          const outDir = makeTempDir(`dm-${fn.fnName}-${tag}-`);
+          const outDir = mkTmp(`dm-${fn.fnName}-${tag}-`);
           const bArgs = ["build", "--js", "--no-cache", "--stdin", "--out", outDir];
           if (specs) bArgs.push("--runtime-check-specs");
           const br = runTautcSync(bin, bArgs, singleSrc);
@@ -307,7 +300,7 @@ async function runRuntimeMatrix(
     // 3. Build JS (`default` & `specs`) ONCE for the whole batch module!
     const jsMods: Array<{ specs: boolean; exports: Record<string, (...a: unknown[]) => unknown> | null; err?: string }> = [];
     for (const specs of [false, true]) {
-      const outDir = makeTempDir(`dm-${mod.modName}-${specs ? "s" : "d"}-`);
+      const outDir = mkTmp(`dm-${mod.modName}-${specs ? "s" : "d"}-`);
       const bArgs = ["build", "--js", "--no-cache", "--stdin", "--out", outDir];
       if (specs) bArgs.push("--runtime-check-specs");
       const br = await runTautcAsync(bin, bArgs, combinedSrc);
@@ -324,7 +317,7 @@ async function runRuntimeMatrix(
     }
 
     // 4. Write combined module once to a temp file for fast `__diff-eval` without piping huge stdin each time.
-    const evalDir = makeTempDir(`dm-ev-${mod.modName}-`);
+    const evalDir = mkTmp(`dm-ev-${mod.modName}-`);
     writeFileSync(join(evalDir, "taut.toml"), `[project]\nname = "dm"\n`);
     mkdirSync(join(evalDir, "src"), { recursive: true });
     writeFileSync(join(evalDir, "src", `${mod.modName}.tt`), tautInput(combinedSrc));
@@ -404,9 +397,7 @@ function fmtOut(o: EvalOutcome): string {
   return o.status === "ok" ? `ok(${JSON.stringify(o.value)})` : `trap(${o.kind})`;
 }
 
-// =========================================================================
 // Matrix 1: Context × Shape Runtime Parity (depth 0–2)
-// =========================================================================
 function buildContextShapeMatrix(): MatrixModule[] {
   const HDR = [
     `realm shared`,
@@ -598,9 +589,7 @@ function buildContextShapeMatrix(): MatrixModule[] {
   return mods;
 }
 
-// =========================================================================
 // Matrix 2: Opaque Type Conversion Matrix (`Pos -> Int` & `Int -> Pos`)
-// =========================================================================
 function buildOpaqueMatrix(): MatrixModule[] {
   const HDR = [
     `realm shared`,
@@ -693,9 +682,7 @@ function buildOpaqueMatrix(): MatrixModule[] {
   return mods;
 }
 
-// =========================================================================
 // Matrix 3: `ArrayBuilder` Closure & Alias Soundness Matrix (vs Phase 0A)
-// =========================================================================
 async function runBuilderAliasMatrix(
   bin: string,
   filter: string | null,
@@ -854,9 +841,7 @@ async function runBuilderAliasMatrix(
   return { total: active.length, failures };
 }
 
-// =========================================================================
 // Matrix 4: Commit 86 Runtime Matrix (builder methods, R1/R2/R4/R5, 2-field records)
-// =========================================================================
 function buildCommit86Matrix(): MatrixModule[] {
   const HDR = [
     `realm shared`,
@@ -901,9 +886,7 @@ function buildCommit86Matrix(): MatrixModule[] {
   return [{ modName: "DM4_C86", header: HDR, fns }];
 }
 
-// =========================================================================
 // Matrix 5: Equality Narrowing & Constructor Disambiguation (`Astra P0 #1`)
-// =========================================================================
 function buildEqualityMatrix(): MatrixModule[] {
   const HDR = [
     `realm shared`,
@@ -952,10 +935,8 @@ function buildEqualityMatrix(): MatrixModule[] {
   return [{ modName: "DM5_EQ", header: HDR, fns }];
 }
 
-// =========================================================================
 // Matrix 6: Commit 87 (`#1315`) Symmetric Eq, Scalars, Structs, `Array.contains`,
 //           Piped Builder Push (`Opus B3`), Nullary-First Joins (`Opus B5`)
-// =========================================================================
 function buildCommit87Matrix(): MatrixModule[] {
   const HDR = [
     `realm shared`,
@@ -1959,54 +1940,30 @@ async function runOpaqueBuilderMatrix(
   return { total: active.length, failures };
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  let binPath: string | null = null;
-  let filter: string | null = null;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    if (a === "--tautc" && i + 1 < args.length) binPath = args[++i]!;
-    else if (a === "--filter" && i + 1 < args.length) filter = args[++i]!;
-    else if (!binPath) binPath = a;
-    else throw new Error(`Unexpected arg: ${a}`);
-  }
-  if (!binPath) {
-    console.error("Usage: bun run compiler/tests/diff_matrix.ts <path-to-tautc> [--filter <substr>]");
-    console.error("       node compiler/tests/diff_matrix.ts <path-to-tautc> [--filter <substr>]");
-    process.exit(2);
-  }
-
-  const started = performance.now();
-  try {
-    const m1 = await runRuntimeMatrix(binPath, "matrix1/ctx-shape", buildContextShapeMatrix(), filter);
-    const m2 = await runRuntimeMatrix(binPath, "matrix2/opaque", buildOpaqueMatrix(), filter);
-    const m3 = await runBuilderAliasMatrix(binPath, filter);
-    const m4 = await runRuntimeMatrix(binPath, "matrix4/c86-runtime", buildCommit86Matrix(), filter);
-    const m5 = await runRuntimeMatrix(binPath, "matrix5/equality", buildEqualityMatrix(), filter);
-    const m6 = await runRuntimeMatrix(binPath, "matrix6/c87-runtime", buildCommit87Matrix(), filter);
-    const m7 = await runOpaqueBuilderMatrix(binPath, filter);
-
-    const elapsedMs = Number((performance.now() - started).toFixed(1));
-    const totalFailures = m1.failures.length + m2.failures.length + m3.failures.length + m4.failures.length + m5.failures.length + m6.failures.length + m7.failures.length;
-    const summary = {
-      status: totalFailures === 0 ? "PASS" : "FAIL",
-      runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
-      matrix1: { checks: m1.total, oracleRejected: m1.oracleRejected, failures: m1.failures.length },
-      matrix2: { checks: m2.total, oracleRejected: m2.oracleRejected, failures: m2.failures.length },
-      matrix3: { checks: m3.total, failures: m3.failures.length },
-      matrix4: { checks: m4.total, oracleRejected: m4.oracleRejected, failures: m4.failures.length },
-      matrix5: { checks: m5.total, oracleRejected: m5.oracleRejected, failures: m5.failures.length },
-      matrix6: { checks: m6.total, oracleRejected: m6.oracleRejected, failures: m6.failures.length },
-      matrix7: { checks: m7.total, failures: m7.failures.length },
-      totalChecks: m1.total + m2.total + m3.total + m4.total + m5.total + m6.total + m7.total,
-      totalFailures,
-      elapsedMs,
-    };
-    console.log(JSON.stringify(summary, null, 2));
-    if (totalFailures > 0) process.exit(1);
-  } finally {
-    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
-  }
+const args = process.argv.slice(2);
+let binPath: string | null = null;
+let filter: string | null = null;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i]!;
+  if ((a === "--tautc" || a === "--bin") && i + 1 < args.length) binPath = args[++i]!;
+  else if (a === "--filter" && i + 1 < args.length) filter = args[++i]!;
+  else if (!binPath) binPath = a;
+  else throw new Error(`Unexpected arg: ${a}`);
+}
+if (!binPath) {
+  console.error("Usage: bun run compiler/tests/diff_matrix.ts <path-to-tautc> [--filter <substr>]");
+  console.error("       node compiler/tests/diff_matrix.ts <path-to-tautc> [--filter <substr>]");
+  process.exit(2);
 }
 
-void main();
+const m1 = await runRuntimeMatrix(binPath, "matrix1/ctx-shape", buildContextShapeMatrix(), filter);
+const m2 = await runRuntimeMatrix(binPath, "matrix2/opaque", buildOpaqueMatrix(), filter);
+const m3 = await runBuilderAliasMatrix(binPath, filter);
+const m4 = await runRuntimeMatrix(binPath, "matrix4/c86-runtime", buildCommit86Matrix(), filter);
+const m5 = await runRuntimeMatrix(binPath, "matrix5/equality", buildEqualityMatrix(), filter);
+const m6 = await runRuntimeMatrix(binPath, "matrix6/c87-runtime", buildCommit87Matrix(), filter);
+const m7 = await runOpaqueBuilderMatrix(binPath, filter);
+
+const totalFailures = m1.failures.length + m2.failures.length + m3.failures.length + m4.failures.length + m5.failures.length + m6.failures.length + m7.failures.length;
+if (totalFailures > 0) process.exit(1);
+

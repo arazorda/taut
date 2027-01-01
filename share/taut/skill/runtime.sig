@@ -79,7 +79,6 @@
 [compiler] core (_runtime.mjs) :: function _arrConcat<T>(xs: readonly T[], ys: readonly T[]): T[]
 [compiler] core (_runtime.mjs) :: function _arrContains<T>(xs: readonly T[], target: T): boolean
 [compiler] core (_runtime.mjs) :: function _arrCountBy<A>(xs: readonly A[], pred: (x: A) => boolean): number
-[compiler] core (_runtime.mjs) :: function _arrFilter<A>(xs: readonly A[], pred: (x: A) => boolean): A[]
 [compiler] core (_runtime.mjs) :: function _arrFold<A, B>(xs: readonly A[], init: B, step: (acc: B, x: A) => B): B
 [compiler] core (_runtime.mjs) :: function _arrGet<T>(xs: readonly T[], i: number): T
 [compiler] core (_runtime.mjs) :: function _arrIsEmpty<T>(xs: readonly T[]): boolean
@@ -113,20 +112,14 @@
 [compiler] core (_runtime.mjs) :: function _cArrGet<T>(arr: readonly T[], i: bigint | number): T
 [compiler] core (_runtime.mjs) :: function _cArrSet<T>(arr: readonly T[], i: bigint | number, v: T): T[]
 [compiler] core (_runtime.mjs) :: function _cArrSlice<T>(arr: readonly T[], s: bigint | number, e: bigint | number): T[]
-[compiler] core (_runtime.mjs) :: function _cBigDiv(a: bigint, b: bigint): bigint
-[compiler] core (_runtime.mjs) :: function _cBigDivEuclid(a: bigint, b: bigint): bigint
-[compiler] core (_runtime.mjs) :: function _cBigRem(a: bigint, b: bigint): bigint
-[compiler] core (_runtime.mjs) :: function _cBigRemEuclid(a: bigint, b: bigint): bigint
-[compiler] core (_runtime.mjs) :: function _cDecDiv(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: string | number): bigint
-[compiler] core (_runtime.mjs) :: function _cDecMul(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: string | number): bigint
+[compiler] core (_runtime.mjs) :: function _cDecDiv(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: RoundingMode): bigint
+[compiler] core (_runtime.mjs) :: function _cDecMul(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: RoundingMode): bigint
 [compiler] core (_runtime.mjs) :: function _cDecMulInt(a: bigint | number, n: bigint | number): bigint
-[compiler] core (_runtime.mjs) :: function _cDecRescale(a: bigint, sA: number, sOut: number, mode: string | number): bigint
+[compiler] core (_runtime.mjs) :: function _cDecRescale(a: bigint, sA: number, sOut: number, mode: RoundingMode): bigint
 [compiler] core (_runtime.mjs) :: function _cDiv(a: bigint, b: bigint): bigint
 [compiler] core (_runtime.mjs) :: function _cEq(a: unknown, b: unknown): boolean
 [compiler] core (_runtime.mjs) :: function _cEqOp(a: unknown, b: unknown): boolean
-[compiler] core (_runtime.mjs) :: function _cIntDiv(a: bigint, b: bigint): bigint
 [compiler] core (_runtime.mjs) :: function _cIntDivEuclid(a: bigint, b: bigint): bigint
-[compiler] core (_runtime.mjs) :: function _cIntRem(a: bigint, b: bigint): bigint
 [compiler] core (_runtime.mjs) :: function _cIntRemEuclid(a: bigint, b: bigint): bigint
 [compiler] core (_runtime.mjs) :: function _cMul(a: bigint, b: bigint): bigint
 [compiler] core (_runtime.mjs) :: function _cNeg(a: bigint): bigint
@@ -137,38 +130,36 @@
 [compiler] core (_runtime.mjs) :: function _cW32Add(a: bigint | number, b: bigint | number): bigint
 [compiler] core (_runtime.mjs) :: function _cW32BigDiv(a: bigint, b: bigint): bigint
 [compiler] core (_runtime.mjs) :: function _cW32BigRem(a: bigint, b: bigint): bigint
-[compiler] core (_runtime.mjs) :: function _cW32Div(a: bigint | number, b: bigint | number): bigint
 [compiler] core (_runtime.mjs) :: function _cW32Mul(a: bigint | number, b: bigint | number): bigint
 [compiler] core (_runtime.mjs) :: function _cW32Neg(a: bigint | number): bigint
-[compiler] core (_runtime.mjs) :: function _cW32Rem(a: bigint | number, b: bigint | number): bigint
 [compiler] core (_runtime.mjs) :: function _cW32Sub(a: bigint | number, b: bigint | number): bigint
 [compiler] core (_runtime.mjs) :: function _d53Add(a: number, b: number): number
-[compiler] core (_runtime.mjs) :: function _d53Div(a: number, sA: number, b: number, sB: number, sOut: number, mode: string | number): number
-[compiler] core (_runtime.mjs) :: function _d53Fmt(a: number, scale: number): string
-[compiler] core (_runtime.mjs) :: function _d53FromBig(n: bigint, scale: number): number
+[compiler] core (_runtime.mjs) :: function _d53Div(a: number, sA: number, b: number, sB: number, sOut: number, mode: RoundingMode): number
+[compiler] core (_runtime.mjs) :: function _d53Fmt(v: number | bigint, scale: number): string
+[compiler] core (_runtime.mjs) :: function _d53FromBig(b: bigint): number
 [compiler] core (_runtime.mjs) :: function _d53FromInt(n: number, scale: number): number
-[compiler] core (_runtime.mjs) :: function _d53Mul(a: number, sA: number, b: number, sB: number, sOut: number, mode: string | number): number
-[compiler] core (_runtime.mjs) :: function _d53MulHalfEven(a: number, sA: number, b: number, sB: number, sOut: number): number
+[compiler] core (_runtime.mjs) :: function _d53Mul(a: number, sA: number, b: number, sB: number, sOut: number, mode: RoundingMode): number
+[compiler] core (_runtime.mjs) :: function _d53MulHalfEven(a: number, b: number, den: number, denBig: bigint): number
 [compiler] core (_runtime.mjs) :: function _d53MulInt(a: number, n: number): number
 [compiler] core (_runtime.mjs) :: function _d53Neg(a: number): number
-[compiler] core (_runtime.mjs) :: function _d53Rescale(a: number, sA: number, sOut: number, mode: string | number): number
+[compiler] core (_runtime.mjs) :: function _d53Rescale(a: number, sA: number, sOut: number, mode: RoundingMode): number
 [compiler] core (_runtime.mjs) :: function _d53Sub(a: number, b: number): number
 [compiler] core (_runtime.mjs) :: function _dBigAdd(a: bigint, b: bigint): bigint
-[compiler] core (_runtime.mjs) :: function _dBigDiv(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: string | number): bigint
-[compiler] core (_runtime.mjs) :: function _dBigFmt(a: bigint, scale: number): string
+[compiler] core (_runtime.mjs) :: function _dBigDiv(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: RoundingMode): bigint
+[compiler] core (_runtime.mjs) :: const _dBigFmt: typeof _d53Fmt
 [compiler] core (_runtime.mjs) :: function _dBigFromInt(n: bigint | number, scale: number): bigint
-[compiler] core (_runtime.mjs) :: function _dBigMul(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: string | number): bigint
+[compiler] core (_runtime.mjs) :: function _dBigMul(a: bigint, sA: number, b: bigint, sB: number, sOut: number, mode: RoundingMode): bigint
 [compiler] core (_runtime.mjs) :: function _dBigMulInt(a: bigint, n: bigint | number): bigint
 [compiler] core (_runtime.mjs) :: function _dBigNeg(a: bigint): bigint
-[compiler] core (_runtime.mjs) :: function _dBigRescale(a: bigint, sA: number, sOut: number, mode: string | number): bigint
+[compiler] core (_runtime.mjs) :: function _dBigRescale(a: bigint, sA: number, sOut: number, mode: RoundingMode): bigint
 [compiler] core (_runtime.mjs) :: function _dBigSub(a: bigint, b: bigint): bigint
 [compiler] core (_runtime.mjs) :: function _dbgAny(v: unknown): string
 [compiler] core (_runtime.mjs) :: function _dbgF64(x: number): string
 [compiler] core (_runtime.mjs) :: function _dbgStr(s: string): string
 [compiler] core (_runtime.mjs) :: function _finiteFloat(x: number, op?: string): number
 [compiler] core (_runtime.mjs) :: function _float64TotalCmp(a: number, b: number): -1 | 0 | 1
-[compiler] core (_runtime.mjs) :: function _fmtDec53(c: number, scale: number): string
-[compiler] core (_runtime.mjs) :: function _fmtDecBig(c: bigint, scale: number): string
+[compiler] core (_runtime.mjs) :: const _fmtDec53: typeof _d53Fmt
+[compiler] core (_runtime.mjs) :: const _fmtDecBig: typeof _d53Fmt
 [compiler] core (_runtime.mjs) :: function _i32Add(a: number, b: number): number
 [compiler] core (_runtime.mjs) :: function _i32Div(a: number, b: number): number
 [compiler] core (_runtime.mjs) :: function _i32DivEuclid(a: number, b: number): number
@@ -192,14 +183,14 @@
 [compiler] core (_runtime.mjs) :: function _inFloat(raw: unknown, finiteOnly?: boolean, secret?: boolean): number | _BndFail
 [compiler] core (_runtime.mjs) :: function _inInt(raw: unknown, min: number, max: number, label: string, secret?: boolean): number | _BndFail
 [compiler] core (_runtime.mjs) :: function _inInt32(raw: unknown, min: number, max: number, label: string, secret?: boolean): number | _BndFail
-[compiler] core (_runtime.mjs) :: function _inSchema(raw: unknown, expTag: string, expScale?: number, secret?: boolean): unknown
+[compiler] core (_runtime.mjs) :: function _inSchema(raw: unknown, expTag: string | null, expScale: number | null, secret?: boolean): unknown
 [compiler] core (_runtime.mjs) :: function _inText(raw: unknown, b?: _Budget | null, secret?: boolean): string | _BndFail
-[compiler] core (_runtime.mjs) :: function _jsonDecodeFail(kind: string, message: string, path: readonly string[]): _Fail<unknown>
+[compiler] core (_runtime.mjs) :: function _jsonDecodeFail(kind: string, message: string, path: string): _TautTrap
 [compiler] core (_runtime.mjs) :: function _jsonParseBounded(raw: string): unknown
-[compiler] core (_runtime.mjs) :: function _outSchema<T>(v: T): T
+[compiler] core (_runtime.mjs) :: function _outSchema(v: unknown): { readonly _tautSchema: string; readonly scale?: number }
 [compiler] core (_runtime.mjs) :: function _pow10Big(n: number): bigint
-[compiler] core (_runtime.mjs) :: function _roundBigDiv(num: bigint, den: bigint, mode: string | number): bigint
-[compiler] core (_runtime.mjs) :: function _roundSafeDiv(num: number, den: number, mode: string | number): number
+[compiler] core (_runtime.mjs) :: function _roundBigDiv(num: bigint, den: bigint, mode: RoundingMode): bigint
+[compiler] core (_runtime.mjs) :: function _roundSafeDiv(num: number, den: number, mode: RoundingMode): number
 [compiler] core (_runtime.mjs) :: function _tautEq(a: unknown, b: unknown): boolean
 [compiler] core (_runtime.mjs) :: function _textCompareScalar(a: string, b: string): -1 | 0 | 1
 [compiler] core (_runtime.mjs) :: function _textCompareUtf16(a: string, b: string): -1 | 0 | 1
@@ -285,12 +276,9 @@
 [host] http_server (_taut_http_server.mjs) :: function checkCsrf(req: Request, opts?: CsrfCheckOptions): CsrfCheckResult
 [host] http_server (_taut_http_server.mjs) :: function close_running_server_raw(handleId: number): Promise<void>
 [host] http_server (_taut_http_server.mjs) :: function createHttpHandler(opts: CreateHttpHandlerOptions): FetchHttpHandler
-[host] http_server (_taut_http_server.mjs) :: function createRequestScope(parentSignal?: AbortSignal | null): RequestScope
 [host] http_server (_taut_http_server.mjs) :: function createSseResponse<T = unknown>(source: SseSource<T>, opts?: SseResponseOptions): Response
 [host] http_server (_taut_http_server.mjs) :: function createTautHttpServer(opts?: CreateTautHttpServerOptions): TautHttpServerHandler
-[host] http_server (_taut_http_server.mjs) :: function matchRoute(compiledRoutes: readonly CompiledRoute[], pathname: string): RouteMatchResult
 [host] http_server (_taut_http_server.mjs) :: function parseMultipartStream(req: Request, limits?: MultipartLimits): AsyncGenerator<MultipartPart, void, void>
-[host] http_server (_taut_http_server.mjs) :: function readBoundedBody(req: Request, maxBytes?: number): Promise<BoundedBodyResult>
 [host] http_server (_taut_http_server.mjs) :: function serveHttp(handler: FetchHttpHandler, opts?: ServeHttpOptions): Promise<RunningHttpServer>
 [host] http_server (_taut_http_server.mjs) :: function serveModules(baseDir: string, routeModules?: readonly string[], opts?: ServeModulesOptions): Promise<RunningHttpServer>
 [host] http_server (_taut_http_server.mjs) :: function serve_modules_raw(baseDir: string, routeModules: readonly string[], opts: ServeModulesOptions): Promise<RawServeModulesResult>
@@ -336,162 +324,125 @@
 [host] server (_taut_server.mjs) :: function parseTraceparent(raw: string): ParsedTraceparent
 [host] server (_taut_server.mjs) :: function sanitizeTracestate(raw: string): string
 [compiler] services (_taut_services.mjs) :: const DEFAULT_HISTOGRAM_BOUNDS: readonly number[]
-[compiler] services (_taut_services.mjs) :: function advanceSimClock(deltaMs: number, ctxOrEnv?: unknown): number
-[compiler] services (_taut_services.mjs) :: function attachSimEnv<C extends object>(ctx: C, optsOrEnv?: SimEnvOptions | SimEnv): SimEnv
-[compiler] services (_taut_services.mjs) :: function base64urlDecodeBytes(str: string): Uint8Array
-[compiler] services (_taut_services.mjs) :: function base64urlEncodeBytes(u8: Uint8Array): string
-[compiler] services (_taut_services.mjs) :: function bindSimContext<T>(simCtx: T): T
+[compiler] services (_taut_services.mjs) :: function advanceSimClock(deltaMs: number, ctxOrEnv?: unknown): void
+[compiler] services (_taut_services.mjs) :: function attachSimEnv(ctx: object, optsOrEnv?: SimEnvOptions | SimEnv): SimEnv
+[compiler] services (_taut_services.mjs) :: function bindSimContext(simCtx: unknown): () => void
 [compiler] services (_taut_services.mjs) :: function clearJwksCache(ctxOrEnv?: unknown): void
-[compiler] services (_taut_services.mjs) :: function config_extract_ok<T = unknown>(schema: unknown, rawJson: string): T
-[compiler] services (_taut_services.mjs) :: function config_validate_raw(schema: unknown, rawJson: string): { readonly ok: boolean; readonly error?: unknown; readonly errors?: readonly unknown[] }
-[compiler] services (_taut_services.mjs) :: function configureLiveMetrics(opts?: Record<string, unknown>): void
+[compiler] services (_taut_services.mjs) :: function config_extract_ok<T = unknown>(): T
+[compiler] services (_taut_services.mjs) :: function config_validate_raw(schema: unknown, rawJson: string, envMode: boolean): { readonly err_code: number
 [compiler] services (_taut_services.mjs) :: function configureLogging(opts?: LoggingOptions): void
-[compiler] services (_taut_services.mjs) :: function configureMetrics(opts?: Record<string, unknown>, ctxOrEnv?: unknown): void
 [compiler] services (_taut_services.mjs) :: function configureTracing(opts?: TracingOptions): void
 [compiler] services (_taut_services.mjs) :: function createSimEnv(opts?: SimEnvOptions): SimEnv
-[compiler] services (_taut_services.mjs) :: function createTelSpanContext(ctx: unknown, spanCtx: TelSpanContext): unknown
-[compiler] services (_taut_services.mjs) :: function createXoshiro128StarStar(seed?: number): Xoshiro128StarStar
-[compiler] services (_taut_services.mjs) :: function crypto_base64url_decode(raw: string): { readonly ok: boolean; readonly bytes?: number[]; readonly error?: string }
-[compiler] services (_taut_services.mjs) :: function crypto_base64url_decode_raw(raw: string): { readonly ok: boolean; readonly bytes?: Uint8Array; readonly error?: string }
-[compiler] services (_taut_services.mjs) :: function crypto_base64url_encode(data: Uint8Array | readonly number[] | Record<string, unknown>): string
-[compiler] services (_taut_services.mjs) :: function crypto_equal_constant_time(a: unknown, b: unknown): boolean
-[compiler] services (_taut_services.mjs) :: function decodeConfigJs<T = unknown>(schema: unknown, rawObjOrJson: unknown): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly errors: readonly unknown[] }
-[compiler] services (_taut_services.mjs) :: function equalConstantTimeBytes(a: Uint8Array, b: Uint8Array): boolean
-[compiler] services (_taut_services.mjs) :: function flushLogsAsync(deadlineMs?: number): Promise<void>
-[compiler] services (_taut_services.mjs) :: function flushMetricsAsync(deadlineMs?: number, ctxOrEnv?: unknown): Promise<void>
-[compiler] services (_taut_services.mjs) :: function flushTelemetryAsync(deadlineMs?: number): Promise<void>
-[compiler] services (_taut_services.mjs) :: function flushTraceAsync(deadlineMs?: number): Promise<void>
-[compiler] services (_taut_services.mjs) :: function format_uuid_v4(rand16: Uint8Array | readonly number[]): string
-[compiler] services (_taut_services.mjs) :: function format_uuid_v4_raw(rand16: Uint8Array | readonly number[]): string
-[compiler] services (_taut_services.mjs) :: function format_uuid_v7(epochMs: number, rand10: Uint8Array | readonly number[]): string
-[compiler] services (_taut_services.mjs) :: function format_uuid_v7_raw(epochMs: number, rand10: Uint8Array | readonly number[]): string
+[compiler] services (_taut_services.mjs) :: function createTelSpanContext(ctx: unknown, spanCtx: TelSpanContext | null): unknown
+[compiler] services (_taut_services.mjs) :: function crypto_base64url_decode_raw(raw: string): RawBytes
+[compiler] services (_taut_services.mjs) :: function crypto_base64url_encode(data: BytesInput): string
+[compiler] services (_taut_services.mjs) :: function crypto_equal_constant_time(a: BytesInput, b: BytesInput): boolean
+[compiler] services (_taut_services.mjs) :: function flushLogsAsync(deadlineMs?: number): Promise<QueueFlushResult>
+[compiler] services (_taut_services.mjs) :: function flushTelemetryAsync(deadlineMs?: number): Promise<TelemetryFlushResult>
+[compiler] services (_taut_services.mjs) :: function format_uuid_v4_raw(rand16: BytesInput): RawValue<string>
+[compiler] services (_taut_services.mjs) :: function format_uuid_v7_raw(epochMs: number, rand10: BytesInput): RawValue<string>
 [compiler] services (_taut_services.mjs) :: function generateRsaKeyPair(kid?: string): Promise<RsaKeyPairResult>
 [compiler] services (_taut_services.mjs) :: function getJwksFetchCount(ctxOrEnv?: unknown): number
-[compiler] services (_taut_services.mjs) :: function getLiveMetrics(): unknown
-[compiler] services (_taut_services.mjs) :: function getLiveMetricsSnapshot(): unknown
-[compiler] services (_taut_services.mjs) :: function getLogStats(): TelemetryStats
-[compiler] services (_taut_services.mjs) :: function getMetricsStats(ctxOrEnv?: unknown): TelemetryStats
+[compiler] services (_taut_services.mjs) :: function getLiveMetrics(): MetricsByKey
+[compiler] services (_taut_services.mjs) :: function getLogStats(): QueueStats
 [compiler] services (_taut_services.mjs) :: function getSimEnv(ctxOrEnv?: unknown): SimEnv
-[compiler] services (_taut_services.mjs) :: function getSimLogs(ctxOrEnv?: unknown): readonly unknown[]
-[compiler] services (_taut_services.mjs) :: function getSimMetrics(ctxOrEnv?: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function getSimMetricsSnapshot(ctxOrEnv?: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function getSimSpans(ctxOrEnv?: unknown): readonly unknown[]
-[compiler] services (_taut_services.mjs) :: function getTraceDropCount(ctxOrEnv?: unknown): number
-[compiler] services (_taut_services.mjs) :: function getTraceStats(): TelemetryStats
+[compiler] services (_taut_services.mjs) :: function getSimLogs(ctxOrEnv?: unknown): readonly LogRecord[]
+[compiler] services (_taut_services.mjs) :: function getSimMetrics(ctxOrEnv?: unknown): MetricsByKey
+[compiler] services (_taut_services.mjs) :: function getSimSpans(ctxOrEnv?: unknown): readonly SpanRecord[]
+[compiler] services (_taut_services.mjs) :: function getTraceStats(): QueueStats
 [compiler] services (_taut_services.mjs) :: function isTracingSuppressed(ctx?: unknown): boolean
 [compiler] services (_taut_services.mjs) :: function live_clock_monotonic(): number
 [compiler] services (_taut_services.mjs) :: function live_clock_now(): number
 [compiler] services (_taut_services.mjs) :: function live_config_snapshot(): string
-[compiler] services (_taut_services.mjs) :: function live_crypto_hmac_sha256(key: unknown, data: unknown): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function live_crypto_jwt_sign_hs256_raw(secret: unknown, payload_json: string): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function live_crypto_jwt_verify_hs256_raw(token: string, secret: unknown, opts: unknown, now_epoch_ms: number): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function live_crypto_jwt_verify_jwks_raw(token: string, jwks_url: string, cache_ttl_ms: number, opts: unknown, now_epoch_ms: number): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function live_crypto_jwt_verify_rs256_jwk_raw(token: string, public_jwk_json: string, opts: unknown, now_epoch_ms: number): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function live_crypto_sha256(data: unknown): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function live_log_emit(level: number | string, message: string, fields?: unknown, ctx?: unknown): void
-[compiler] services (_taut_services.mjs) :: function live_log_enabled(level: number | string): boolean
-[compiler] services (_taut_services.mjs) :: function live_log_flush(): void
-[compiler] services (_taut_services.mjs) :: function live_log_flush_async(deadlineMs?: number): Promise<void>
-[compiler] services (_taut_services.mjs) :: function live_metrics_counter_inc(name: string, delta: number, labels?: unknown): void
+[compiler] services (_taut_services.mjs) :: function live_crypto_hmac_sha256(key: BytesInput, data: BytesInput): Promise<TautBytes>
+[compiler] services (_taut_services.mjs) :: function live_crypto_jwt_sign_hs256_raw(secret: BytesInput, payload_json: string): Promise<RawValue<string>>
+[compiler] services (_taut_services.mjs) :: const live_crypto_jwt_verify_hs256_raw: VerifyJwt<[secret: BytesInput]>
+[compiler] services (_taut_services.mjs) :: const live_crypto_jwt_verify_jwks_raw: VerifyJwt<[jwks_url: string | { readonly value: string }, cache_ttl_ms: number]>
+[compiler] services (_taut_services.mjs) :: const live_crypto_jwt_verify_rs256_jwk_raw: VerifyJwt<[public_jwk_json: string]>
+[compiler] services (_taut_services.mjs) :: function live_crypto_sha256(data: BytesInput): Promise<TautBytes>
+[compiler] services (_taut_services.mjs) :: function live_log_emit(level: LogLevel, message: string, fields?: readonly Field[], ctx?: unknown): void
+[compiler] services (_taut_services.mjs) :: function live_log_enabled(level: LogLevel): boolean
+[compiler] services (_taut_services.mjs) :: const live_metrics_counter_inc: RecordMetric
 [compiler] services (_taut_services.mjs) :: function live_metrics_flush(): void
-[compiler] services (_taut_services.mjs) :: function live_metrics_flush_async(deadlineMs?: number): Promise<void>
-[compiler] services (_taut_services.mjs) :: function live_metrics_gauge_set(name: string, value: number, labels?: unknown): void
-[compiler] services (_taut_services.mjs) :: function live_metrics_get_stats(): TelemetryStats
-[compiler] services (_taut_services.mjs) :: function live_metrics_histogram_observe(name: string, value: number, labels?: unknown): void
-[compiler] services (_taut_services.mjs) :: function live_random_bytes(n: number): number[]
-[compiler] services (_taut_services.mjs) :: function live_random_bytes_raw(n: number): Uint8Array
-[compiler] services (_taut_services.mjs) :: function live_random_int_range(lo: number, hi: number): number
-[compiler] services (_taut_services.mjs) :: function live_random_int_range_raw(lo: number, hi: number): number
+[compiler] services (_taut_services.mjs) :: const live_metrics_gauge_set: RecordMetric
+[compiler] services (_taut_services.mjs) :: function live_metrics_get_stats(): MetricsStats
+[compiler] services (_taut_services.mjs) :: const live_metrics_histogram_observe: RecordMetric
+[compiler] services (_taut_services.mjs) :: function live_random_bytes_raw(n: number): RawBytes
+[compiler] services (_taut_services.mjs) :: function live_random_int_range_raw(lo: number, hi: number): RawValue<number>
 [compiler] services (_taut_services.mjs) :: function live_trace_flush(): void
-[compiler] services (_taut_services.mjs) :: function live_trace_flush_async(deadlineMs?: number): Promise<void>
-[compiler] services (_taut_services.mjs) :: function log_cleanup_frame(frame: unknown): void
-[compiler] services (_taut_services.mjs) :: function log_eval_fields_thunk<T = unknown>(thunk: () => T): T
-[compiler] services (_taut_services.mjs) :: function log_pop_active_frame(token: unknown): void
-[compiler] services (_taut_services.mjs) :: function log_push_active_frame(frame: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function log_stage_frame(fields: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function log_take_staged_frame(): unknown
-[compiler] services (_taut_services.mjs) :: function metrics_get_stats(ctxOrEnv?: unknown): TelemetryStats
-[compiler] services (_taut_services.mjs) :: function metrics_make_dynamic_label(key: string, value: string): unknown
-[compiler] services (_taut_services.mjs) :: function metrics_take_last_snapshot(fallback_stats?: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function resetAllSimServices(opts?: SimEnvOptions, ctxOrEnv?: unknown): SimEnv
+[compiler] services (_taut_services.mjs) :: function live_trace_flush_async(deadlineMs?: number): Promise<QueueFlushResult>
+[compiler] services (_taut_services.mjs) :: function log_cleanup_frame(frame: LogFrame): void
+[compiler] services (_taut_services.mjs) :: function log_eval_fields_thunk(thunk: () => readonly Field[]): readonly Field[]
+[compiler] services (_taut_services.mjs) :: function log_pop_active_frame(token: number): void
+[compiler] services (_taut_services.mjs) :: function log_push_active_frame(frame: LogFrame): number
+[compiler] services (_taut_services.mjs) :: function log_stage_frame(fields: readonly Field[]): LogFrame
+[compiler] services (_taut_services.mjs) :: function log_take_staged_frame(): LogFrame | null
+[compiler] services (_taut_services.mjs) :: function metrics_make_dynamic_label(key: string, value: string): MetricLabel
+[compiler] services (_taut_services.mjs) :: function metrics_take_last_snapshot(providerStats: MetricsStats): MetricsSnapshot
+[compiler] services (_taut_services.mjs) :: function resetAllSimServices(opts?: SimEnvOptions, ctxOrEnv?: unknown): void
 [compiler] services (_taut_services.mjs) :: function resetLiveLogging(opts?: LoggingOptions): void
-[compiler] services (_taut_services.mjs) :: function resetLiveMetrics(opts?: Record<string, unknown>): void
+[compiler] services (_taut_services.mjs) :: function resetLiveMetrics(opts?: MetricsOptions): void
 [compiler] services (_taut_services.mjs) :: function resetLiveTracing(opts?: TracingOptions): void
-[compiler] services (_taut_services.mjs) :: function resetSimClock(startMs?: number, ctxOrEnv?: unknown): void
 [compiler] services (_taut_services.mjs) :: function resetSimLogs(ctxOrEnv?: unknown): void
-[compiler] services (_taut_services.mjs) :: function resetSimMetrics(opts?: Record<string, unknown>, ctxOrEnv?: unknown): void
+[compiler] services (_taut_services.mjs) :: function resetSimMetrics(opts?: MetricsOptions, ctxOrEnv?: unknown): void
 [compiler] services (_taut_services.mjs) :: function resetSimRandom(seed?: number, ctxOrEnv?: unknown): void
 [compiler] services (_taut_services.mjs) :: function resetSimTraces(seed?: number, ctxOrEnv?: unknown): void
 [compiler] services (_taut_services.mjs) :: function setLiveEnv(envObj: Readonly<Record<string, string | undefined>> | null): void
-[compiler] services (_taut_services.mjs) :: function setLiveLogLevel(level: number | string): void
-[compiler] services (_taut_services.mjs) :: function setLiveLogSink(sink: ((entry: unknown) => void) | null, opts?: LoggingOptions): void
-[compiler] services (_taut_services.mjs) :: function setLiveLogWriter(fn: ((line: string) => void) | null): void
-[compiler] services (_taut_services.mjs) :: function setLiveSpanSink(sink: ((span: unknown) => void) | null, opts?: TracingOptions): void
+[compiler] services (_taut_services.mjs) :: function setLiveLogLevel(level: LogLevel): void
 [compiler] services (_taut_services.mjs) :: function setSimClock(epochMs: number, monoMs?: number, ctxOrEnv?: unknown): void
 [compiler] services (_taut_services.mjs) :: function setSimConfig(record: Readonly<Record<string, string>>, ctxOrEnv?: unknown): void
 [compiler] services (_taut_services.mjs) :: function setSimJwks(url: string, jwksObj: unknown, ctxOrEnv?: unknown): void
-[compiler] services (_taut_services.mjs) :: function setSimLogLevel(level: number | string, ctxOrEnv?: unknown): void
-[compiler] services (_taut_services.mjs) :: function signJwtHs256(secret: string | Uint8Array, payload: Record<string, unknown>, extraHeader?: Record<string, unknown> | null): Promise<string>
-[compiler] services (_taut_services.mjs) :: function signJwtRs256(privateKey: CryptoKey, payload: Record<string, unknown>, kid?: string): Promise<string>
+[compiler] services (_taut_services.mjs) :: function signJwtHs256(secret: BytesInput, payload: string | Attrs, extraHeader?: Attrs | null): Promise<string>
+[compiler] services (_taut_services.mjs) :: function signJwtRs256(privateKey: CryptoKey, payload: string | Attrs, kid?: string): Promise<string>
 [compiler] services (_taut_services.mjs) :: function sim_clock_monotonic(ctx?: unknown): number
 [compiler] services (_taut_services.mjs) :: function sim_clock_now(ctx?: unknown): number
 [compiler] services (_taut_services.mjs) :: function sim_config_snapshot(ctx?: unknown): string
-[compiler] services (_taut_services.mjs) :: function sim_crypto_hmac_sha256(key: unknown, data: unknown): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function sim_crypto_jwt_sign_hs256_raw(secret: unknown, payload_json: string): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function sim_crypto_jwt_verify_hs256_raw(token: string, secret: unknown, opts: unknown, now_epoch_ms: number): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function sim_crypto_jwt_verify_jwks_raw(token: string, jwks_url: string, cache_ttl_ms: number, opts: unknown, now_epoch_ms: number): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function sim_crypto_jwt_verify_rs256_jwk_raw(token: string, public_jwk_json: string, opts: unknown, now_epoch_ms: number): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function sim_crypto_sha256(data: unknown): Promise<unknown>
-[compiler] services (_taut_services.mjs) :: function sim_log_emit(level: number | string, message: string, fields?: unknown, ctx?: unknown): void
-[compiler] services (_taut_services.mjs) :: function sim_log_enabled(level: number | string, ctx?: unknown): boolean
-[compiler] services (_taut_services.mjs) :: function sim_metrics_counter_inc(name: string, delta: number, labels?: unknown, ctx?: unknown): void
+[compiler] services (_taut_services.mjs) :: const sim_crypto_hmac_sha256: typeof live_crypto_hmac_sha256
+[compiler] services (_taut_services.mjs) :: const sim_crypto_jwt_sign_hs256_raw: typeof live_crypto_jwt_sign_hs256_raw
+[compiler] services (_taut_services.mjs) :: const sim_crypto_jwt_verify_hs256_raw: typeof live_crypto_jwt_verify_hs256_raw
+[compiler] services (_taut_services.mjs) :: const sim_crypto_jwt_verify_jwks_raw: typeof live_crypto_jwt_verify_jwks_raw
+[compiler] services (_taut_services.mjs) :: const sim_crypto_jwt_verify_rs256_jwk_raw: typeof live_crypto_jwt_verify_rs256_jwk_raw
+[compiler] services (_taut_services.mjs) :: const sim_crypto_sha256: typeof live_crypto_sha256
+[compiler] services (_taut_services.mjs) :: function sim_log_emit(level: LogLevel, message: string, fields?: readonly Field[], ctx?: unknown): void
+[compiler] services (_taut_services.mjs) :: function sim_log_enabled(level: LogLevel, ctx?: unknown): boolean
+[compiler] services (_taut_services.mjs) :: const sim_metrics_counter_inc: RecordMetric
 [compiler] services (_taut_services.mjs) :: function sim_metrics_flush(ctx?: unknown): void
-[compiler] services (_taut_services.mjs) :: function sim_metrics_flush_async(deadlineMs?: number, ctx?: unknown): Promise<void>
-[compiler] services (_taut_services.mjs) :: function sim_metrics_gauge_set(name: string, value: number, labels?: unknown, ctx?: unknown): void
-[compiler] services (_taut_services.mjs) :: function sim_metrics_get_stats(ctx?: unknown): TelemetryStats
-[compiler] services (_taut_services.mjs) :: function sim_metrics_histogram_observe(name: string, value: number, labels?: unknown, ctx?: unknown): void
-[compiler] services (_taut_services.mjs) :: function sim_random_bytes(n: number, ctx?: unknown): number[]
-[compiler] services (_taut_services.mjs) :: function sim_random_bytes_raw(n: number, ctx?: unknown): Uint8Array
-[compiler] services (_taut_services.mjs) :: function sim_random_int_range(lo: number, hi: number, ctx?: unknown): number
-[compiler] services (_taut_services.mjs) :: function sim_random_int_range_raw(lo: number, hi: number, ctx?: unknown): number
-[compiler] services (_taut_services.mjs) :: function spanTimesToUnixNanoStrings(span: Record<string, unknown>): { readonly startTimeUnixNano: string; readonly endTimeUnixNano: string }
-[compiler] services (_taut_services.mjs) :: function trace_begin_active_span(handle: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function trace_begin_active_span_opts(handle: unknown, kind: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function trace_bind_scope_span(scope: unknown, handle: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_bind_scope_suppressed(scope: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_claim_guard_close(guard: unknown): boolean
+[compiler] services (_taut_services.mjs) :: const sim_metrics_gauge_set: RecordMetric
+[compiler] services (_taut_services.mjs) :: function sim_metrics_get_stats(ctx?: unknown): MetricsStats
+[compiler] services (_taut_services.mjs) :: const sim_metrics_histogram_observe: RecordMetric
+[compiler] services (_taut_services.mjs) :: function sim_random_bytes_raw(n: number, ctx?: unknown): RawBytes
+[compiler] services (_taut_services.mjs) :: function sim_random_int_range_raw(lo: number, hi: number, ctx?: unknown): RawValue<number>
+[compiler] services (_taut_services.mjs) :: function spanTimesToUnixNanoStrings(span: Pick<SpanRecord, "startMs" | "durationMs">): { readonly startTimeUnixNano: string
+[compiler] services (_taut_services.mjs) :: function trace_begin_active_span_opts(handle: SpanHandle, kind: number): number
+[compiler] services (_taut_services.mjs) :: function trace_bind_scope_span(scope: object, handle: SpanHandle): void
+[compiler] services (_taut_services.mjs) :: function trace_bind_scope_suppressed(scope: object): void
+[compiler] services (_taut_services.mjs) :: function trace_claim_guard_close(guard: number): boolean
 [compiler] services (_taut_services.mjs) :: function trace_clear_staged_exit_cause(): void
-[compiler] services (_taut_services.mjs) :: function trace_create_live_tracer(): unknown
-[compiler] services (_taut_services.mjs) :: function trace_create_live_tracer_state(): unknown
-[compiler] services (_taut_services.mjs) :: function trace_create_sim_tracer(): unknown
-[compiler] services (_taut_services.mjs) :: function trace_create_sim_tracer_state(ctx?: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function trace_end_span(handle: unknown, status: unknown, ctx?: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_end_span_if_open(handle: unknown, ctx?: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_end_span_owned(tracer: unknown, handle: unknown, is_ok: boolean, err_msg: string): void
-[compiler] services (_taut_services.mjs) :: function trace_end_span_raw(handle: unknown, is_ok: boolean, err_msg: string, ctx?: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_format_traceparent(trace_id: string, span_id: string): string
+[compiler] services (_taut_services.mjs) :: function trace_create_live_tracer(): number
+[compiler] services (_taut_services.mjs) :: function trace_create_live_tracer_state(): Tracer
+[compiler] services (_taut_services.mjs) :: function trace_create_sim_tracer_state(ctx?: unknown): Tracer
+[compiler] services (_taut_services.mjs) :: function trace_end_span_owned(tracer: Tracer, handle: SpanHandle, is_ok: boolean, err_msg: string): void
+[compiler] services (_taut_services.mjs) :: function trace_end_span_raw(handle: SpanHandle, is_ok: boolean, err_msg: string): void
+[compiler] services (_taut_services.mjs) :: function trace_format_traceparent(trace_id: string, span_id: string): { readonly _tag: 0 } | { readonly _tag: 1; readonly _0: string }
 [compiler] services (_taut_services.mjs) :: function trace_format_traceparent_str(trace_id: string, span_id: string): string
 [compiler] services (_taut_services.mjs) :: function trace_format_traceparent_with_flags(trace_id: string, span_id: string, trace_flags: number): string
-[compiler] services (_taut_services.mjs) :: function trace_guard_handle(guard: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function trace_guard_kind(guard: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function trace_parse_traceparent_ctx(raw: string): TelSpanContext | null
-[compiler] services (_taut_services.mjs) :: function trace_pop_active_span_ctx(guard: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_pop_parent_hint(token: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_pop_span_opts(token: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_push_parent_hint(trace_id: string, span_id: string): unknown
-[compiler] services (_taut_services.mjs) :: function trace_push_span_opts(kind: unknown, links: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function trace_record_event(handle: unknown, name: string, attrs: unknown, ctx?: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_record_event_owned(tracer: unknown, handle: unknown, name: string, attrs: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_set_active_attr(trace_id: string, span_id: string, attr: unknown): void
-[compiler] services (_taut_services.mjs) :: function trace_stage_exit_cause(guard: unknown, kind: unknown, outcome_code: number, detail_tag: string): void
-[compiler] services (_taut_services.mjs) :: function trace_start_child(tracer_id: unknown, parent_trace_id: string, parent_span_id: string, name: string, attrs: unknown, ctx?: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function trace_start_root(tracer_id: unknown, name: string, attrs: unknown, ctx?: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function trace_start_span_owned(tracer: unknown, name: string, attrs: unknown, ctx?: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function trace_take_active_guard(): unknown
-[compiler] services (_taut_services.mjs) :: function trace_take_pending_handle(ctx?: unknown): unknown
-[compiler] services (_taut_services.mjs) :: function withSimEnv<T>(envOrOpts: SimEnvOptions | SimEnv, fn: (env: SimEnv) => T): T
+[compiler] services (_taut_services.mjs) :: function trace_guard_handle(guard: number): SpanHandle
+[compiler] services (_taut_services.mjs) :: function trace_guard_kind(guard: number): number
+[compiler] services (_taut_services.mjs) :: function trace_parse_traceparent_ctx(raw: string): Required<TelSpanContext> & { readonly valid: boolean }
+[compiler] services (_taut_services.mjs) :: function trace_pop_active_span_ctx(guard: number): void
+[compiler] services (_taut_services.mjs) :: function trace_pop_parent_hint(token: number): void
+[compiler] services (_taut_services.mjs) :: function trace_pop_span_opts(token: number): void
+[compiler] services (_taut_services.mjs) :: function trace_push_parent_hint(trace_id: string, span_id: string): number
+[compiler] services (_taut_services.mjs) :: function trace_push_span_opts(kind: number, links: readonly TelSpanContext[]): number
+[compiler] services (_taut_services.mjs) :: function trace_record_event_owned(tracer: Tracer, handle: SpanHandle, name: string, attrs: readonly Field[]): void
+[compiler] services (_taut_services.mjs) :: function trace_set_active_attr(trace_id: string, span_id: string, attr: Field): void
+[compiler] services (_taut_services.mjs) :: function trace_stage_exit_cause(guard: number, kind: number, outcomeCode: number, detail: string): void
+[compiler] services (_taut_services.mjs) :: function trace_start_root(tracer_id: number, name: string, attrs: readonly Field[]): SpanHandle
+[compiler] services (_taut_services.mjs) :: function trace_start_span_owned(tracer: Tracer, name: string, attrs: readonly Field[], ctx?: unknown): SpanHandle
+[compiler] services (_taut_services.mjs) :: function trace_take_active_guard(): number
+[compiler] services (_taut_services.mjs) :: function trace_take_pending_handle(): SpanHandle
 [compiler] services (_taut_services.mjs) :: function withSuppressedTracing<T>(ctx: unknown, fn: (ctx: unknown) => T): T
-[compiler] services (_taut_services.mjs) :: function withTelFields<T>(ctx: unknown, fields: Readonly<Record<string, unknown>>, fn: (ctx: unknown) => T): T
+[compiler] services (_taut_services.mjs) :: function withTelFields<T>(ctx: unknown, fields: readonly Field[], fn: (ctx: unknown) => T): T
 [sim] sim (_taut_sim.mjs) :: SimFiberContext
 [sim] sim (_taut_sim.mjs) :: TautDefect
 [sim] sim (_taut_sim.mjs) :: TautInterruptError
@@ -507,50 +458,43 @@
 [sim] sim_e2e (_taut_sim_e2e.mjs) :: const DEFAULT_SCENARIOS: readonly StandardScenario[]
 [sim] sim_e2e (_taut_sim_e2e.mjs) :: function runInterruptedSim<W = unknown>(opts: InterruptedSimOptions<W>): Promise<InterruptedSimResult<W>>
 [sim] sim_e2e (_taut_sim_e2e.mjs) :: function shrinkTrace<T>(trace: readonly T[], fails: (candidate: readonly T[]) => boolean | Promise<boolean>): Promise<T[]>
-[compiler] sql (_taut_sql.mjs) :: const SQL_ERR_CODE: Readonly<{ readonly Ok: 0
-[compiler] sql (_taut_sql.mjs) :: function _testExecUnderQueryOnlyPragma(conn_id: number, sql: string): SqlQueryResult
-[compiler] sql (_taut_sql.mjs) :: function _testOpenDriverConnection(driverKind: string, opts?: Record<string, unknown>): SqlOpenResult
+[compiler] sql (_taut_sql.mjs) :: const SQL_ERR_CODE: Readonly<{ Ok: 0
+[compiler] sql (_taut_sql.mjs) :: function _testExecUnderQueryOnlyPragma(connId: number, sql: string): SqlStatus
+[compiler] sql (_taut_sql.mjs) :: function _testOpenDriverConnection(kind: string): { readonly id: number }
 [compiler] sql (_taut_sql.mjs) :: function createDurableObjectSqlStorage(path?: string): DurableObjectSqlStorage
-[compiler] sql (_taut_sql.mjs) :: function detectSqliteEngine(): SqliteEngineKind
-[compiler] sql (_taut_sql.mjs) :: function getAfterCommitDefects(): readonly SqlAfterCommitDefect[]
-[compiler] sql (_taut_sql.mjs) :: function getSimSqlSteps(): readonly SqlSimStep[]
+[compiler] sql (_taut_sql.mjs) :: function getAfterCommitDefects(): unknown[]
+[compiler] sql (_taut_sql.mjs) :: function getSimSqlSteps(): SqlSimStep[]
 [compiler] sql (_taut_sql.mjs) :: function registerDurableObjectBinding(name: string, sqlStorage: DurableObjectSqlStorage): void
 [compiler] sql (_taut_sql.mjs) :: function resetAfterCommitDefects(): void
 [compiler] sql (_taut_sql.mjs) :: function resetSimSqlSteps(): void
-[compiler] sql (_taut_sql.mjs) :: function setAfterCommitDefectLogger(fn: ((defect: SqlAfterCommitDefect) => void) | null): void
-[compiler] sql (_taut_sql.mjs) :: function setPendingDurableObjectBinding(name: string): void
-[compiler] sql (_taut_sql.mjs) :: function setPendingFilePath(path: string): void
-[compiler] sql (_taut_sql.mjs) :: function setPendingSimDbKey(dbKey: string): void
-[compiler] sql (_taut_sql.mjs) :: function setSimSqlStepListener(fn: ((step: SqlSimStep) => void) | null): void
-[compiler] sql (_taut_sql.mjs) :: function setSqlFaultInjector(fn: ((op: string, info: unknown) => unknown) | null): void
+[compiler] sql (_taut_sql.mjs) :: function setAfterCommitDefectLogger(fn: ((defect: unknown) => void) | null): void
+[compiler] sql (_taut_sql.mjs) :: function setSqlFaultInjector(fn: ((statement: SqlStatement) => SqlFault | null) | null): void
 [compiler] sql (_taut_sql.mjs) :: function sha256Hex(input: string | Uint8Array): string
-[compiler] sql (_taut_sql.mjs) :: function sql_close_conn(conn_id: number): void
-[compiler] sql (_taut_sql.mjs) :: function sql_concat_fragments(parts: readonly unknown[]): unknown[]
-[compiler] sql (_taut_sql.mjs) :: function sql_concat_params(parts: readonly unknown[]): unknown[]
-[compiler] sql (_taut_sql.mjs) :: function sql_concat_sql_parts(parts: readonly string[]): string
-[compiler] sql (_taut_sql.mjs) :: function sql_configure_do_binding(binding_name: string): void
+[compiler] sql (_taut_sql.mjs) :: function sql_close_conn(connId: number): void
+[compiler] sql (_taut_sql.mjs) :: function sql_concat_fragments(parts: readonly SqlPart[]): string[]
+[compiler] sql (_taut_sql.mjs) :: function sql_concat_params(parts: readonly SqlPart[]): SqlParam[]
+[compiler] sql (_taut_sql.mjs) :: function sql_concat_sql_parts(parts: readonly SqlPart[]): string
+[compiler] sql (_taut_sql.mjs) :: function sql_configure_do_binding(bindingName: string): void
 [compiler] sql (_taut_sql.mjs) :: function sql_configure_file_path(path: string): void
-[compiler] sql (_taut_sql.mjs) :: function sql_configure_sim_key(db_key: string): void
-[compiler] sql (_taut_sql.mjs) :: function sql_make_db_cap(conn_id: number): SqlDbCap
+[compiler] sql (_taut_sql.mjs) :: function sql_configure_sim_key(dbKey: string): void
+[compiler] sql (_taut_sql.mjs) :: function sql_make_db_cap(connId: number): SqlDbCap
 [compiler] sql (_taut_sql.mjs) :: function sql_open_do_pending(): SqlOpenResult
 [compiler] sql (_taut_sql.mjs) :: function sql_open_file_pending(): SqlOpenResult
 [compiler] sql (_taut_sql.mjs) :: function sql_open_memory(): SqlOpenResult
 [compiler] sql (_taut_sql.mjs) :: function sql_open_sim_pending(): SqlOpenResult
-[compiler] sql (_taut_sql.mjs) :: function sql_push_pending_tx(conn_id: number, tx_id: number): void
-[compiler] sql (_taut_sql.mjs) :: function sql_query_read_all(conn_id: number, sql: string, fragments: readonly unknown[], params: readonly unknown[], row_schema: unknown): SqlQueryResult
-[compiler] sql (_taut_sql.mjs) :: function sql_query_read_maybe_one(conn_id: number, sql: string, fragments: readonly unknown[], params: readonly unknown[], row_schema: unknown): SqlQueryResult
-[compiler] sql (_taut_sql.mjs) :: function sql_query_read_one(conn_id: number, sql: string, fragments: readonly unknown[], params: readonly unknown[], row_schema: unknown): SqlQueryResult
-[compiler] sql (_taut_sql.mjs) :: function sql_query_write_all(conn_id: number, sql: string, params: readonly unknown[], row_schema: unknown): SqlQueryResult
-[compiler] sql (_taut_sql.mjs) :: function sql_register_after_commit(conn_id: number, tx_id: number, cb: () => void): SqlQueryResult
-[compiler] sql (_taut_sql.mjs) :: function sql_rollback_tx_if_open_direct(conn_id: number, tx_id: number): void
-[compiler] sql (_taut_sql.mjs) :: function sql_take_decoded_one<T = unknown>(): T | null
-[compiler] sql (_taut_sql.mjs) :: function sql_take_decoded_rows<T = unknown>(): T[]
-[compiler] sql (_taut_sql.mjs) :: function sql_take_pending_tx(): SqlPendingTx | null
+[compiler] sql (_taut_sql.mjs) :: function sql_push_pending_tx(connId: number, txId: number): void
+[compiler] sql (_taut_sql.mjs) :: function sql_query_read_all(...args: ReadArgs): SqlRowsResult
+[compiler] sql (_taut_sql.mjs) :: function sql_query_read_maybe_one(...args: ReadArgs): SqlOneResult
+[compiler] sql (_taut_sql.mjs) :: function sql_query_read_one(...args: ReadArgs): SqlOneResult
+[compiler] sql (_taut_sql.mjs) :: function sql_query_write_all(connId: number, sql: string, params: readonly SqlParam[], schema: SqlRowSchema): SqlRowsResult
+[compiler] sql (_taut_sql.mjs) :: function sql_register_after_commit(connId: number, txId: number, cb: (ctx: unknown) => void): void
+[compiler] sql (_taut_sql.mjs) :: function sql_rollback_tx_if_open_direct(connId: number, txId: number): void
+[compiler] sql (_taut_sql.mjs) :: function sql_take_decoded_one(): unknown
+[compiler] sql (_taut_sql.mjs) :: function sql_take_decoded_rows(): unknown[]
+[compiler] sql (_taut_sql.mjs) :: function sql_take_pending_tx(): { readonly conn_id: number; readonly tx_id: number }
 [compiler] sql (_taut_sql.mjs) :: function unregisterDurableObjectBinding(name: string): void
-[compiler] sql (_taut_sql.mjs) :: function validateSqlReadFragment(lit: string): SqlValidationResult
-[compiler] sql (_taut_sql.mjs) :: function validateSqlReadLiteral(lit: string, requireLeadingReadKw?: boolean): SqlValidationResult
-[compiler] sql (_taut_sql.mjs) :: function validateSqlReadQuery(lit: string): SqlValidationResult
-[compiler] sql (_taut_sql.mjs) :: function validateSqlWriteLiteral(lit: string): SqlValidationResult
+[compiler] sql (_taut_sql.mjs) :: function validateSqlReadFragment(sql: string): string | null
+[compiler] sql (_taut_sql.mjs) :: function validateSqlReadQuery(sql: string): string | null
 [host] sse_client (_taut_sse_client.mjs) :: function subscribeSse<T = unknown>(opts: SubscribeSseOptions<T>): SseSubscription
 [host] ssr (_taut_ssr.mjs) :: const TAUT_STREAM_OBSERVER_JS: string
 [host] ssr (_taut_ssr.mjs) :: const TAUT_STREAM_OBSERVER_SHA256: string
@@ -576,64 +520,52 @@
 [host] storage (_taut_storage.mjs) :: function indexedWrite(db: string, key: string, value: string, remove: boolean): Promise<boolean>
 [host] storage (_taut_storage.mjs) :: function localRead(key: string): StorageReadResult
 [host] storage (_taut_storage.mjs) :: function localWrite(key: string, value: string, remove: boolean): boolean
-[compiler] stream (_taut_stream.mjs) :: const CHAN_ERR_CLOSED: 3
 [compiler] stream (_taut_stream.mjs) :: const CHAN_ERR_FULL: 2
-[compiler] stream (_taut_stream.mjs) :: const CHAN_ERR_INVALID_CAPACITY: 1
 [compiler] stream (_taut_stream.mjs) :: const CHAN_OK: 0
-[compiler] stream (_taut_stream.mjs) :: const HUB_ERR_CLOSED: 2
-[compiler] stream (_taut_stream.mjs) :: const HUB_ERR_INVALID_CAPACITY: 1
-[compiler] stream (_taut_stream.mjs) :: const HUB_OK: 0
-[compiler] stream (_taut_stream.mjs) :: const POLICY_DROP_NEWEST: 2
 [compiler] stream (_taut_stream.mjs) :: const POLICY_DROP_OLDEST: 1
 [compiler] stream (_taut_stream.mjs) :: const POLICY_FAIL: 3
 [compiler] stream (_taut_stream.mjs) :: const POLICY_SUSPEND: 0
-[compiler] stream (_taut_stream.mjs) :: const STREAM_ERR_CLOSED: 2
-[compiler] stream (_taut_stream.mjs) :: const STREAM_ERR_INVALID_ARGUMENT: 1
-[compiler] stream (_taut_stream.mjs) :: const STREAM_OK: 0
-[compiler] stream (_taut_stream.mjs) :: function chan_bounded_raw(scope: unknown, capacity: number, policy: BackpressurePolicy): ChanCreateResult
+[compiler] stream (_taut_stream.mjs) :: function chan_bounded_raw(scope: StreamScope, capacity: number, policy: OverflowPolicyCode): StreamHandle & { readonly err_code: ChanCode }
 [compiler] stream (_taut_stream.mjs) :: function chan_capacity_raw(id: number): number
 [compiler] stream (_taut_stream.mjs) :: function chan_close_raw(id: number): void
-[compiler] stream (_taut_stream.mjs) :: function chan_dpor_key_raw(id: number): string
 [compiler] stream (_taut_stream.mjs) :: function chan_is_closed_raw(id: number): boolean
 [compiler] stream (_taut_stream.mjs) :: function chan_len_raw(id: number): number
-[compiler] stream (_taut_stream.mjs) :: function chan_recv_wait_raw<T = unknown>(signal: AbortSignal | null | undefined, id: number): Promise<ChanRecvResult<T>>
-[compiler] stream (_taut_stream.mjs) :: function chan_send_wait_raw<T>(signal: AbortSignal | null | undefined, id: number, item: T): Promise<ChanSendResult>
-[compiler] stream (_taut_stream.mjs) :: function chan_try_recv_raw<T = unknown>(id: number): ChanRecvResult<T>
-[compiler] stream (_taut_stream.mjs) :: function chan_try_send_raw<T>(id: number, item: T): ChanSendResult
+[compiler] stream (_taut_stream.mjs) :: function chan_recv_wait_raw<T = unknown>(signal: Signal, id: number): Promise<StreamItem<T>>
+[compiler] stream (_taut_stream.mjs) :: function chan_send_wait_raw(signal: Signal, id: number, item: unknown): Promise<ChanCode>
+[compiler] stream (_taut_stream.mjs) :: function chan_try_recv_raw<T = unknown>(id: number): StreamItem<T> & { readonly ready: boolean }
+[compiler] stream (_taut_stream.mjs) :: function chan_try_send_raw(id: number, item: unknown): ChanCode
 [compiler] stream (_taut_stream.mjs) :: function feed_active_key_count_raw(feedId: number): number
 [compiler] stream (_taut_stream.mjs) :: function feed_close_raw(feedId: number): void
-[compiler] stream (_taut_stream.mjs) :: function feed_create_raw(scope: unknown, capacity: number, policy: BackpressurePolicy, onStart?: ((key: string) => void) | null, onStop?: ((key: string) => void) | null): ChanCreateResult
-[compiler] stream (_taut_stream.mjs) :: function feed_end_raw(feedId: number, key: string): void
-[compiler] stream (_taut_stream.mjs) :: function feed_key_dpor_raw(feedId: number, key: string): string
-[compiler] stream (_taut_stream.mjs) :: function feed_producer_start_count_raw(feedId: number, key: string): number
-[compiler] stream (_taut_stream.mjs) :: function feed_producer_stop_count_raw(feedId: number, key: string): number
-[compiler] stream (_taut_stream.mjs) :: function feed_publish_raw<T>(signal: AbortSignal | null | undefined, feedId: number, key: string, item: T): Promise<ChanSendResult>
-[compiler] stream (_taut_stream.mjs) :: function feed_spawn_managed_producer_raw(feedId: number, key: string, runProducer: (signal: AbortSignal) => void | Promise<void>): void
-[compiler] stream (_taut_stream.mjs) :: function feed_subscribe_raw(feedId: number, subScope: unknown, key: string, capacityOverride?: number, policyOverride?: BackpressurePolicy): FeedSubResult
-[compiler] stream (_taut_stream.mjs) :: function feed_subscriber_count_raw(feedId: number, key: string): number
-[compiler] stream (_taut_stream.mjs) :: function feed_unsubscribe_raw(feedId: number, key: string, subId: number): void
-[compiler] stream (_taut_stream.mjs) :: function getStreamRuntimeStats(): StreamRuntimeStats
+[compiler] stream (_taut_stream.mjs) :: function feed_create_raw<K>(scope: StreamScope, capacity: number, policy: OverflowPolicyCode, onStart?: ((key: K) => void) | null, onStop?: ((key: K) => void) | null): { readonly err_code: HubCode; readonly id: number; readonly dpor_prefix: string }
+[compiler] stream (_taut_stream.mjs) :: function feed_end_raw(feedId: number, key: unknown): void
+[compiler] stream (_taut_stream.mjs) :: function feed_key_dpor_raw(feedId: number, key: unknown): string
+[compiler] stream (_taut_stream.mjs) :: function feed_producer_start_count_raw(feedId: number, key: unknown): number
+[compiler] stream (_taut_stream.mjs) :: function feed_producer_stop_count_raw(feedId: number, key: unknown): number
+[compiler] stream (_taut_stream.mjs) :: function feed_publish_raw(signal: Signal, feedId: number, key: unknown, item: unknown): Promise<number>
+[compiler] stream (_taut_stream.mjs) :: function feed_spawn_managed_producer_raw<K>(feedId: number, key: K, runProducer: (fiber: unknown, key: K) => unknown): void
+[compiler] stream (_taut_stream.mjs) :: function feed_subscribe_raw(feedId: number, subScope: StreamScope, key: unknown, capacityOverride: number, policyOverride: OverflowPolicyCode | -1): HubSubscription & { readonly started_producer: boolean }
+[compiler] stream (_taut_stream.mjs) :: function feed_subscriber_count_raw(feedId: number, key: unknown): number
+[compiler] stream (_taut_stream.mjs) :: function feed_unsubscribe_raw(feedId: number, key: unknown, subId: number): boolean
+[compiler] stream (_taut_stream.mjs) :: function getStreamRuntimeStats(): { readonly activeChannels: number
 [compiler] stream (_taut_stream.mjs) :: function pubsub_close_raw(pubsubId: number): void
-[compiler] stream (_taut_stream.mjs) :: function pubsub_create_raw(scope: unknown): ChanCreateResult
-[compiler] stream (_taut_stream.mjs) :: function pubsub_dpor_key_raw(pubsubId: number): string
-[compiler] stream (_taut_stream.mjs) :: function pubsub_publish_raw<T>(signal: AbortSignal | null | undefined, pubsubId: number, item: T): Promise<ChanSendResult>
-[compiler] stream (_taut_stream.mjs) :: function pubsub_subscribe_raw(pubsubId: number, subScope: unknown, capacity: number, policy: BackpressurePolicy): PubSubSubResult
+[compiler] stream (_taut_stream.mjs) :: function pubsub_create_raw(scope: StreamScope): StreamHandle
+[compiler] stream (_taut_stream.mjs) :: function pubsub_publish_raw(signal: Signal, pubsubId: number, item: unknown): Promise<number>
+[compiler] stream (_taut_stream.mjs) :: function pubsub_subscribe_raw(pubsubId: number, subScope: StreamScope, capacity: number, policy: OverflowPolicyCode): HubSubscription
 [compiler] stream (_taut_stream.mjs) :: function pubsub_subscriber_count_raw(pubsubId: number): number
 [compiler] stream (_taut_stream.mjs) :: function pubsub_unsubscribe_raw(pubsubId: number, subId: number): void
-[compiler] stream (_taut_stream.mjs) :: function stream_batch_window_raw(scope: unknown, upstreamId: number, ms: number, max: number): StreamCreateResult
+[compiler] stream (_taut_stream.mjs) :: function stream_batch_window_raw(scope: StreamScope, upstreamId: number, ms: number, max: number): StreamHandle & { readonly err_code: 0 | 1 }
 [compiler] stream (_taut_stream.mjs) :: function stream_close_raw(id: number): void
-[compiler] stream (_taut_stream.mjs) :: function stream_collect_raw<T = unknown>(signal: AbortSignal | null | undefined, id: number): Promise<T[]>
-[compiler] stream (_taut_stream.mjs) :: function stream_dpor_key_raw(id: number): string
-[compiler] stream (_taut_stream.mjs) :: function stream_empty_raw(scope: unknown): StreamCreateResult
-[compiler] stream (_taut_stream.mjs) :: function stream_filter_raw<A>(scope: unknown, upstreamId: number, pred: (item: A) => boolean): StreamCreateResult
-[compiler] stream (_taut_stream.mjs) :: function stream_from_array_raw<T>(scope: unknown, items: readonly T[]): StreamCreateResult
-[compiler] stream (_taut_stream.mjs) :: function stream_from_channel_raw(scope: unknown, chanId: number): StreamCreateResult
-[compiler] stream (_taut_stream.mjs) :: function stream_map_raw<A, B>(scope: unknown, upstreamId: number, f: (item: A) => B): StreamCreateResult
-[compiler] stream (_taut_stream.mjs) :: function stream_merge_attach_raw(scope: unknown, outChanId: number, taskLeft: unknown, taskRight: unknown): StreamCreateResult
-[compiler] stream (_taut_stream.mjs) :: function stream_next_raw<T = unknown>(signal: AbortSignal | null | undefined, id: number): Promise<StreamNextResult<T>>
-[compiler] stream (_taut_stream.mjs) :: function stream_prepend_one_raw<T>(scope: unknown, firstItem: T, restId: number): StreamCreateResult
-[compiler] stream (_taut_stream.mjs) :: function stream_take_raw(scope: unknown, upstreamId: number, n: number): StreamCreateResult
-[compiler] stream (_taut_stream.mjs) :: function stream_take_until_raw<A>(scope: unknown, upstreamId: number, pred: (item: A) => boolean): StreamCreateResult
+[compiler] stream (_taut_stream.mjs) :: function stream_collect_raw<T = unknown>(signal: Signal, id: number): Promise<T[]>
+[compiler] stream (_taut_stream.mjs) :: function stream_empty_raw(scope: StreamScope): StreamHandle
+[compiler] stream (_taut_stream.mjs) :: function stream_filter_raw<A>(scope: StreamScope, upstreamId: number, pred: (item: A) => boolean): StreamHandle
+[compiler] stream (_taut_stream.mjs) :: function stream_from_array_raw(scope: StreamScope, items: readonly unknown[]): StreamHandle
+[compiler] stream (_taut_stream.mjs) :: function stream_from_channel_raw(scope: StreamScope, chanId: number): StreamHandle
+[compiler] stream (_taut_stream.mjs) :: function stream_map_raw<A>(scope: StreamScope, upstreamId: number, f: (item: A) => unknown): StreamHandle
+[compiler] stream (_taut_stream.mjs) :: function stream_merge_attach_raw(scope: StreamScope, outChanId: number, taskLeft: StreamTask, taskRight: StreamTask): StreamHandle
+[compiler] stream (_taut_stream.mjs) :: function stream_next_raw<T = unknown>(signal: Signal, id: number): Promise<StreamItem<T>>
+[compiler] stream (_taut_stream.mjs) :: function stream_prepend_one_raw(scope: StreamScope, firstItem: unknown, restId: number): StreamHandle
+[compiler] stream (_taut_stream.mjs) :: function stream_take_raw(scope: StreamScope, upstreamId: number, n: number): StreamHandle
+[compiler] stream (_taut_stream.mjs) :: function stream_take_until_raw<A>(scope: StreamScope, upstreamId: number, pred: (item: A) => boolean): StreamHandle
 [host] ui (_taut_ui.mjs) :: TautDefect
 [host] ui (_taut_ui.mjs) :: function attrEscape(s: unknown): string
 [host] ui (_taut_ui.mjs) :: function canonicalKey(value: unknown): string

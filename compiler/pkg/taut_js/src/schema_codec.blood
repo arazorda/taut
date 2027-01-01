@@ -1,230 +1,12 @@
 namespace taut_js
 
-// Phase 6A — JS Wire Codec & Frozen Schema Descriptor Emitter (`SPEC_V3_4_DRAFT.md` §E.3).
-// Generates self-contained frozen schema descriptor objects:
-//   Object.freeze({
-//     _tautSchema: "...",
-//     _mode: "wire" | "config_decode",
-//     _decode(raw, budget, path) { ... },
-//     _encode(val, path) { ... },
-//   })
-//
-// Security & Wire Invariants (reusing `FacadeGen` conventions):
-// - Single-read `Object.hasOwn` ingress; prototype check `proto === Object.prototype || proto === null`;
-//   explicit `Object.hasOwn(raw, "__proto__")` rejection (`PrototypePollution`); unknown extra keys rejected.
-// - Concrete caps: depth 32, nodes 250_000, bytes 32 MiB (33_554_432), array len 1_000_000, str UTF-16 2^24.
-// - `Float64` rejects `NaN` and `±Infinity` on both decode and encode (finite JSON numbers only!).
-// - `Unit` decodes strictly JSON `null` and encodes `null`.
-// - `BigInt` decodes/encodes canonical base-10 decimal string `/^-?(0|[1-9][0-9]*)$/` without precision loss.
-// - `Option(T)` uses JSON `null` / bare `T` when `!option_inner_can_be_null(T)`, and canonical
-//   tagged `{ tag: "None" } | { tag: "Some", value: ... }` when `option_inner_can_be_null(T)`
-//   (`Unit`, nested `Option(...)`, or wrappers around them), preventing `Some(None)` / `None` collapse!
-// - Nominal `Domain`, `Opaque`, and `Struct` invariants are enforced at decode time (matching
-//   `FacadeGen` `_checkDom$` / `_checkOpaque$` / `_checkStruct$` conventions) and reported as
-//   structured `Taut.Boundary.InvariantViolation` `DecodeError` items.
-// - Top-level `_decode` traps hostile throwing/revoked `Proxy` errors and returns a structured
-//   `DecodeError` without inspecting the thrown value.
-// - `ConfigSchema(T)` (`_mode: "config_decode"`) exposes decode-only semantics (`_encode` throws
-//   `ConfigSchemaEncodeForbidden`) and redacts `Secret` fields in decode error paths and messages.
-// - Accumulates structured `Schema.DecodeError` items `{ kind, message, path }` without leaking `Secret` values.
-// - Strict V8/JSC hygiene: NEVER emits `Object.create(null)` or `new Array(`.
+// Wire codecs behind `Schema(T)`: a frozen descriptor `{ _tautSchema, _mode, _decode, _decodeJson, _encode }`.
+// - Decoding never throws. It collects `{ kind, message, path }` errors that neither show a `Secret` nor name its field.
+// - `null` stands for `None`, unless the inner type can itself be `null`; such an option is written `{ tag, value }`.
+// - A value is only accepted after its domain, opaque and struct invariants ran. A `ConfigSchema` only decodes.
+// - Generated code never contains `Object.create(null)` or `new Array(`: both are slow on V8 and JSC.
 
-pub const SCHEMA_CODEC_MAX_STR_UTF16: u32 = 16777216u32
-const SC_NO_MOD_IDX: u32 = 4294967295u32
-
-pub struct SchemaCodecGen {
-    pub mod_name: str,
-    pub mod_idx: u32,
-    pub helper_ns: str,
-    pub mode: taut_typecheck.SchemaMode,
-    pub pool: taut_typecheck.TypePool,
-    pub key_to_id: std.Map<str, u32>,
-    pub next_key_id: u32,
-    pub emitted_dec: std.Set<str>,
-    pub emitted_enc: std.Set<str>,
-    pub helper_fns: Vec<str>,
-    pub needs_runtime_prelude: bool,
-    pub emit_inline_checks: bool,
-    pub needed_dom_checks: Vec<u32>,
-    pub needed_op_checks: Vec<u32>,
-    pub needed_st_checks: Vec<u32>,
-    pub seen_inv_checks: std.Set<str>,
-    pub emitted_map_helpers: bool,
-}
-
-@inline(never)
-pub fn SchemaCodecGen.new(
-    env: taut_typecheck.TypeEnv,
-    mod_name: view str,
-    helper_ns: view str,
-    mode: taut_typecheck.SchemaMode,
-) -> SchemaCodecGen {
-    let midx: u32 = if mod_name.is_empty() {
-        SC_NO_MOD_IDX
-    } else {
-        match env.mod_name_to_idx.get_view_str(mod_name) {
-            Option.Some(v) => v,
-            Option.None => SC_NO_MOD_IDX,
-        }
-    }
-    SchemaCodecGen {
-        mod_name: mod_name.to_owned(),
-        mod_idx: midx,
-        helper_ns: helper_ns.to_owned(),
-        mode,
-        pool: env.pool.clone(),
-        key_to_id: std.Map.new(),
-        next_key_id: 0u32,
-        emitted_dec: std.Set.new(),
-        emitted_enc: std.Set.new(),
-        helper_fns: Vec.new(),
-        needs_runtime_prelude: true,
-        emit_inline_checks: false,
-        needed_dom_checks: Vec.new(),
-        needed_op_checks: Vec.new(),
-        needed_st_checks: Vec.new(),
-        seen_inv_checks: std.Set.new(),
-        emitted_map_helpers: false,
-    }
-}
-
-@inline(never)
-fn sc_inv_chk_sym(
-    gen: view SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    prefix: view str,
-    target_mod_idx: u32,
-    name: view str,
-) -> str {
-    let mn = mod_name_of_idx(env, target_mod_idx)
-    let mp = mangle_mod_prefix(mn)
-    if gen.emit_inline_checks || gen.mod_idx == SC_NO_MOD_IDX || target_mod_idx == gen.mod_idx {
-        "${prefix}$$${mp}$$${name}"
-    } else {
-        "_M$$${mp}.${prefix}$$${mp}$$${name}"
-    }
-}
-
-@inline(never)
-fn sc_mod_is_reachable(env: taut_typecheck.TypeEnv, cur_mod_idx: u32, target_mod_idx: u32) -> bool {
-    if cur_mod_idx == SC_NO_MOD_IDX || target_mod_idx.to_u64() >= env.modules.len() {
-        return false
-    }
-    if cur_mod_idx == target_mod_idx {
-        return true
-    }
-    let target_nm = env.modules[target_mod_idx.to_u64()].name
-    if taut_core.is_core_module(target_nm) && !env.mod_name_to_idx.contains(target_nm.clone()) {
-        return false
-    }
-    let trans = collect_transitive_imports(env, cur_mod_idx.to_u64())
-    let i: u64 = 0u64
-    while i < trans.len() {
-        if trans[i] == target_nm {
-            return true
-        }
-        i = i + 1u64
-    }
-    false
-}
-
-@inline(never)
-fn sc_mod_sym(env: taut_typecheck.TypeEnv, cur_mod_idx: u32, target_mod_idx: u32, sym: view str) -> str {
-    if target_mod_idx == cur_mod_idx {
-        sym.to_owned()
-    } else {
-        let mn = mod_name_of_idx(env, target_mod_idx)
-        let mp = mangle_mod_prefix(mn)
-        "_M$$${mp}.${sym}"
-    }
-}
-
-@inline(never)
-fn sc_option_variant_indices(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> (u64, u64) {
-    match pool.kind(ty) {
-        taut_typecheck.TypeKind.Adt { def, .. } => match fg_find_adt_idx(env, def) {
-            Option.Some(ai) => {
-                let a = env.adts[ai]
-                let none_vi: u64 = 0u64
-                let some_vi: u64 = 1u64
-                let vi: u64 = 0u64
-                while vi < a.variants.len() {
-                    if a.variants[vi].name == "None" { none_vi = vi }
-                    else if a.variants[vi].name == "Some" { some_vi = vi }
-                    vi = vi + 1u64
-                }
-                (none_vi, some_vi)
-            },
-            Option.None => (0u64, 1u64),
-        },
-        _ => (0u64, 1u64),
-    }
-}
-
-@inline(never)
-fn sc_record_dom_check(mut gen: SchemaCodecGen, di: u32) {
-    let k = "D:${di}"
-    if !gen.seen_inv_checks.contains(k) {
-        let _ = gen.seen_inv_checks.insert(k)
-        gen.needed_dom_checks.push(di)
-    }
-}
-
-@inline(never)
-fn sc_record_op_check(mut gen: SchemaCodecGen, oi: u32) {
-    let k = "O:${oi}"
-    if !gen.seen_inv_checks.contains(k) {
-        let _ = gen.seen_inv_checks.insert(k)
-        gen.needed_op_checks.push(oi)
-    }
-}
-
-@inline(never)
-fn sc_record_st_check(mut gen: SchemaCodecGen, si: u32) {
-    let k = "S:${si}"
-    if !gen.seen_inv_checks.contains(k) {
-        let _ = gen.seen_inv_checks.insert(k)
-        gen.needed_st_checks.push(si)
-    }
-}
-
-pub struct EmittedSchemaCodec {
-    pub eligible: bool,
-    pub error_code: str,
-    pub error_message: str,
-    pub schema_tag: str,
-    pub mode_str: str,
-    pub helpers_js: str,
-    pub descriptor_expr_js: str,
-    pub full_module_js: str,
-}
-
-@inline(never)
-fn sc_key_id(mut gen: SchemaCodecGen, key: view str) -> u32 {
-    match gen.key_to_id.get_view_str(key) {
-        Option.Some(id) => id,
-        Option.None => {
-            let id: u32 = gen.next_key_id
-            gen.next_key_id = id + 1u32
-            gen.key_to_id.insert(key.to_owned(), id)
-            id
-        },
-    }
-}
-
-@inline(never)
-fn sc_ty_key(gen: SchemaCodecGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> str {
-    let visiting: std.Set<u32> = std.Set.new()
-    ty_key_pool_rec(env, gen.pool, ty, mut visiting)
-}
-
-@inline(never)
-fn sc_schema_tag(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> str {
-    taut_typecheck.format_type(pool, env.interner, ty)
-}
-
-/// Shared self-contained JS prelude for schema descriptors (structured `{ kind, message, path }`
-/// error accumulation, secret redaction, budget/cap enforcement, canonical BigInt/Decimal/Float64 codecs).
+/// Shared runtime of every codec: error collection, redaction, caps, and exact number formats.
 @inline(never)
 pub fn emit_schema_codec_prelude_js() -> str {
     r#"function _scMkBudget(b) {
@@ -743,1942 +525,851 @@ function _scParseJsonBounded(raw, path, redacted, errs) {
 "#
 }
 
+/// JS expressions that a decoder call receives.
+struct DecodeArgs {
+    raw: str,
+    depth: str,
+    budget: str,
+    path: str,
+    redacted: str,
+    errs: str,
+}
+
+/// Arguments for a component one level below the running decoder.
+fn DecodeArgs.nested(raw: view str, path: view str, redacted: view str) -> DecodeArgs {
+    DecodeArgs { raw: raw.to_owned(), depth: "depth + 1", budget: "budget", path: path.to_owned(), redacted: redacted.to_owned(), errs: "errs" }
+}
+
+/// JS flag that redacts a component of type `ty` in errors.
+fn redacted_js(pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> str {
+    if pool.kind(ty) is taut_typecheck.TypeKind.Secret { .. } { "true" } else { "redacted" }
+}
+
+/// JS name of the codec that converts `ty`, and whether the caller still has to emit it.
+fn claim_codec(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, side: Side, tag: view str, ty: taut_typecheck.TypeId) -> (str, bool) {
+    let (name, fresh) = fg.claim_suffix(env, side, tag, ty)
+    (if side == .In { "_scDec${name}" } else { "_scEnc${name}" }, fresh)
+}
+
+/// JS expression that decodes `at.raw` as `ty`. A value that does not fit is reported in `at.errs`.
 @inline(never)
-fn sc_emit_decode_call(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    ty: taut_typecheck.TypeId,
-    raw_js: view str,
-    depth_js: view str,
-    budget_js: view str,
-    path_js: view str,
-    redacted_js: view str,
-    errs_js: view str,
-) -> str {
-    if ty.raw == taut_typecheck.NO_TYPE {
-        return "undefined"
-    }
-    match wire_map_type_args(gen.pool, ty) {
-        Option.Some((k_ty, v_ty)) => {
-            let fn_nm = sc_ensure_map_dec(mut gen, env, k_ty, v_ty, ty)
-            return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-        },
-        Option.None => {},
-    }
-    match wire_set_type_arg(gen.pool, ty) {
-        Option.Some(k_ty) => {
-            let fn_nm = sc_ensure_set_dec(mut gen, env, k_ty, ty)
-            return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-        },
-        Option.None => {},
-    }
-    match gen.pool.kind(ty) {
-        taut_typecheck.TypeKind.Int => "_scDecInt(${raw_js}, -9007199254740991, 9007199254740991, \"Int\", ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.Int32 => "_scDecInt32(${raw_js}, -2147483648, 2147483647, \"Int32\", ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.WrapInt32 => "_scDecInt32(${raw_js}, -2147483648, 2147483647, \"WrapInt32\", ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.BigInt => "_scDecBigInt(${raw_js}, null, null, \"BigInt\", ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.Float64 => "_scDecFloat64(${raw_js}, ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.FiniteFloat => "_scDecFloat64(${raw_js}, ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.Bool => "_scDecBool(${raw_js}, ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.Text => "_scDecText(${raw_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.Unit => "_scDecUnit(${raw_js}, ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.Decimal53 { scale } => "_scDecDec53(${raw_js}, ${scale}, -9007199254740991, 9007199254740991, \"Decimal53(${scale})\", ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})",
-        taut_typecheck.TypeKind.DecimalBig { scale } => "_scDecDecBig(${raw_js}, ${scale}, null, null, \"DecimalBig(${scale})\", ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})",
+fn sc_decode_js(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, at: DecodeArgs) -> str {
+    let raw = at.raw
+    let budget = at.budget
+    let end = "${at.path}, ${at.redacted}, ${at.errs}"
+    let args = "${raw}, ${at.depth}, ${budget}, ${end}"
+    if wire_map_type_args(fg.pool, ty) is .Some((k_ty, v_ty)) { return "${ensure_map_decoder(mut fg, env, k_ty, v_ty, ty)}(${args})" }
+    if wire_set_type_arg(fg.pool, ty) is .Some(k_ty) { return "${ensure_set_decoder(mut fg, env, k_ty, ty)}(${args})" }
+    match fg.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int => "_scDecInt(${raw}, -9007199254740991, 9007199254740991, \"Int\", ${end})",
+        taut_typecheck.TypeKind.Int32 => "_scDecInt32(${raw}, -2147483648, 2147483647, \"Int32\", ${end})",
+        taut_typecheck.TypeKind.WrapInt32 => "_scDecInt32(${raw}, -2147483648, 2147483647, \"WrapInt32\", ${end})",
+        taut_typecheck.TypeKind.BigInt => "_scDecBigInt(${raw}, null, null, \"BigInt\", ${budget}, ${end})",
+        taut_typecheck.TypeKind.Float64 | taut_typecheck.TypeKind.FiniteFloat => "_scDecFloat64(${raw}, ${end})",
+        taut_typecheck.TypeKind.Bool => "_scDecBool(${raw}, ${end})",
+        taut_typecheck.TypeKind.Text => "_scDecText(${raw}, ${budget}, ${end})",
+        taut_typecheck.TypeKind.Unit => "_scDecUnit(${raw}, ${end})",
+        taut_typecheck.TypeKind.Decimal53 { scale } => {
+            "_scDecDec53(${raw}, ${scale}, -9007199254740991, 9007199254740991, \"Decimal53(${scale})\", ${budget}, ${end})"
+        }
+        taut_typecheck.TypeKind.DecimalBig { scale } => "_scDecDecBig(${raw}, ${scale}, null, null, \"DecimalBig(${scale})\", ${budget}, ${end})",
         taut_typecheck.TypeKind.RoundingMode => {
-            "((_rm) => (_rm === \"HalfEven\" ? 0 : _rm === \"Floor\" ? 1 : _rm === \"Ceil\" ? 2 : _rm === \"Trunc\" ? 3 : (_scPushErr(${errs_js}, \"Taut.Boundary.TypeMismatch\", \"Expected RoundingMode\", ${path_js}, ${redacted_js}), undefined)))(${raw_js})"
-        },
+            let failed = "(_scPushErr(${at.errs}, \"Taut.Boundary.TypeMismatch\", \"Expected RoundingMode\", ${at.path}, ${at.redacted}), undefined)"
+            "((_rm) => (_rm === \"HalfEven\" ? 0 : _rm === \"Floor\" ? 1 : _rm === \"Ceil\" ? 2 : _rm === \"Trunc\" ? 3 : ${failed}))(${raw})"
+        }
         taut_typecheck.TypeKind.Secret { inner } => {
-            // Reachable only under `ConfigDecodeOnly`: force `redacted = true` for all errors!
-            sc_emit_decode_call(mut gen, env, inner, raw_js, depth_js, budget_js, path_js, "true", errs_js)
-        },
+            let hidden = at.clone()
+            hidden.redacted = "true"
+            sc_decode_js(mut fg, env, inner, hidden)
+        }
         taut_typecheck.TypeKind.Domain { def, .. } => {
-            match env.domain_by_def.get_view(def.raw) {
-                Option.Some(di) => {
-                    let d = env.domains[di.to_u64()]
-                    if d.invariants_desc.len() > 0u64 {
-                        let fn_nm = sc_ensure_domain_dec(mut gen, env, di, d, ty)
-                        return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-                    }
-                    sc_emit_domain_base_decode(d, raw_js, budget_js, path_js, redacted_js, errs_js)
-                },
-                Option.None => match env.pool.get_domain_meta(def) {
-                    Option.Some(dm) => sc_emit_decode_call(mut gen, env, dm.base_ty, raw_js, depth_js, budget_js, path_js, redacted_js, errs_js),
-                    Option.None => "undefined",
-                },
+            let .Some(di) = env.domain_by_def.get_view(def.raw) else { return "undefined" }
+            let d = env.domains[di.to_u64()]
+            if d.invariants_desc.is_empty() { return domain_in_call(env, d, "_scDec", raw, budget, end) }
+            let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "Dom", ty)
+            if fresh {
+                let call = domain_in_call(env, d, "_scDec", "raw", "budget", "path, redacted, errs")
+                fg.ingress_fns.push(checked_decoder_js(fn_nm, call, "Domain", d.name, def_sym(env, fg.mod_idx, d.mod_idx, "_checkDom", d.name)))
             }
-        },
+            "${fn_nm}(${args})"
+        }
         taut_typecheck.TypeKind.Opaque { def, .. } => {
-            match env.opaque_by_def.get_view(def.raw) {
-                Option.Some(oi) => {
-                    let op = env.opaques[oi.to_u64()]
-                    if op.invariants_desc.len() > 0u64 {
-                        let fn_nm = sc_ensure_opaque_dec(mut gen, env, oi, op, ty)
-                        return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-                    }
-                    let arg_tys = fg_collect_args(gen.pool, ty)
-                    let inner_ty = if arg_tys.len() > 0u64 && op.type_params.len() > 0u64 {
-                        fg_subst_ty_rec(mut gen.pool, op.base_ty, op.type_params.view_of(), arg_tys.view_of(), 0u32)
-                    } else {
-                        op.base_ty
-                    }
-                    sc_emit_decode_call(mut gen, env, inner_ty, raw_js, depth_js, budget_js, path_js, redacted_js, errs_js)
-                },
-                Option.None => match env.payloads.opaque_bases.get_view(def.raw) {
-                    Option.Some(base) => sc_emit_decode_call(mut gen, env, base.to_owned(), raw_js, depth_js, budget_js, path_js, redacted_js, errs_js),
-                    Option.None => "undefined",
-                },
+            let .Some(oi) = env.opaque_by_def.get_view(def.raw) else { return "undefined" }
+            let op = env.opaques[oi.to_u64()]
+            let base = opaque_base(mut fg.pool, op, ty)
+            if op.invariants_desc.is_empty() { return sc_decode_js(mut fg, env, base, at) }
+            let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "Op", ty)
+            if fresh {
+                let whole = DecodeArgs.nested("raw", "path", "redacted")
+                whole.depth = "depth"
+                let call = sc_decode_js(mut fg, env, base, whole)
+                fg.ingress_fns.push(checked_decoder_js(fn_nm, call, "Opaque", op.name, def_sym(env, fg.mod_idx, op.mod_idx, "_checkOpaque", op.name)))
             }
-        },
-        taut_typecheck.TypeKind.Array { elem } => {
-            let fn_nm = sc_ensure_array_dec(mut gen, env, elem, ty)
-            "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-        },
-        taut_typecheck.TypeKind.Tuple { elems } => {
-            let fn_nm = sc_ensure_tuple_dec(mut gen, env, elems, ty)
-            "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-        },
+            "${fn_nm}(${args})"
+        }
+        taut_typecheck.TypeKind.Array { elem } => "${ensure_array_decoder(mut fg, env, elem, ty)}(${args})",
+        taut_typecheck.TypeKind.Tuple { elems } => "${ensure_tuple_decoder(mut fg, env, elems, ty)}(${args})",
         taut_typecheck.TypeKind.Record { fields } => {
-            let fn_nm = sc_ensure_record_dec(mut gen, env, fields, ty)
-            "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-        },
+            let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "Rec", ty)
+            if fresh {
+                let parts = record_parts(env, fg.pool, fields)
+                let b = product_decoder_js(mut fg, env, fn_nm, "Record", parts)
+                b.push("  return Object.freeze(${internal_object(parts, "_f")});\n}\n")
+                fg.ingress_fns.push(b)
+            }
+            "${fn_nm}(${args})"
+        }
         taut_typecheck.TypeKind.Struct { def, .. } => {
-            match env.struct_by_def.get_view(def.raw) {
-                Option.Some(si) => {
-                    let s = env.structs[si.to_u64()]
-                    let fn_nm = sc_ensure_struct_dec(mut gen, env, si, s, ty)
-                    "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-                },
-                Option.None => "undefined",
+            let .Some(si) = env.struct_by_def.get_view(def.raw) else { return "undefined" }
+            "${ensure_struct_decoder(mut fg, env, env.structs[si.to_u64()], ty)}(${args})"
+        }
+        taut_typecheck.TypeKind.Adt { def, args: targs, .. } => {
+            let .Some(ai) = fg_find_adt_idx(env, def) else { return "undefined" }
+            let fn_nm = if taut_typecheck.is_option_adt(env, def, targs) {
+                ensure_option_decoder(mut fg, env, env.adts[ai], fg.pool.id_at(targs, 0u32), ty)
+            } else {
+                ensure_adt_decoder(mut fg, env, env.adts[ai], ty)
             }
-        },
-        taut_typecheck.TypeKind.Adt { def, args, .. } => {
-            if taut_typecheck.is_option_adt(env, def, args) {
-                let inner_ty = gen.pool.id_at(args, 0u32)
-                let fn_nm = sc_ensure_option_dec(mut gen, env, inner_ty, ty)
-                return "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-            }
-            match fg_find_adt_idx(env, def) {
-                Option.Some(ai) => {
-                    let a = env.adts[ai]
-                    let fn_nm = sc_ensure_adt_dec(mut gen, env, a, ty)
-                    "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-                },
-                Option.None => "undefined",
-            }
-        },
+            "${fn_nm}(${args})"
+        }
         _ => "undefined",
     }
 }
 
+/// JS statement that records an error; `msg` is a JS expression.
+fn err_js(kind: view str, msg: view str, path: view str, redacted: view str) -> str {
+    "_scPushErr(errs, \"Taut.Boundary.${kind}\", ${msg}, ${path}, ${redacted});"
+}
+
+/// Records `err` and gives up on the running decoder when `cond` holds.
+fn reject_js(indent: view str, cond: view str, err: view str) -> str {
+    "${indent}if (${cond}) {\n${indent}  ${err}\n${indent}  return undefined;\n${indent}}\n"
+}
+
+/// Records `err` and goes on with the next element when `cond` holds.
+fn skip_js(cond: view str, err: view str) -> str {
+    "    if (${cond}) {\n      ${err}\n      continue;\n    }\n"
+}
+
+fn node_limit_js(indent: view str, nodes: view str, path: view str, redacted: view str) -> str {
+    reject_js(indent, "${nodes} > ${MAX_BOUNDARY_NODES}", err_js("NodeLimitExceeded", "\"Maximum node count (250000) exceeded\"", path, redacted))
+}
+
+fn decoder_open(fn_nm: view str) -> str {
+    "function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n"
+}
+
+/// First line of a decoder and the two caps every container checks.
 @inline(never)
-fn sc_emit_domain_base_decode(
-    d: view taut_typecheck.DomainInfo,
-    raw_js: view str,
-    budget_js: view str,
-    path_js: view str,
-    redacted_js: view str,
-    errs_js: view str,
-) -> str {
-    let lbl = fg_json_str(d.name)
-    if d.has_scale {
-        if d.base_str.starts_with("DecimalBig") {
-            let min_b = if d.min_str.is_empty() { "null" } else { "${d.min_str}n" }
-            let max_b = if d.max_str.is_empty() { "null" } else { "${d.max_str}n" }
-            "_scDecDecBig(${raw_js}, ${d.scale}, ${min_b}, ${max_b}, ${lbl}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-        } else {
-            let min_s = if d.min_str.is_empty() { "-9007199254740991" } else { d.min_str }
-            let max_s = if d.max_str.is_empty() { "9007199254740991" } else { d.max_str }
-            "_scDecDec53(${raw_js}, ${d.scale}, ${min_s}, ${max_s}, ${lbl}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
+fn capped_decoder_open(fn_nm: view str) -> str {
+    let too_deep = err_js("DepthLimitExceeded", "\"Maximum nesting depth (32) exceeded\"", "path", "redacted")
+    let depth_cap = reject_js("  ", "depth >= ${MAX_BOUNDARY_DEPTH}", too_deep)
+    "${decoder_open(fn_nm)}${depth_cap}${node_limit_js("  ", "++budget.nodes", "path", "redacted")}"
+}
+
+/// First lines of a decoder that takes a JSON object. A declared `constructor` or `prototype` field is not an attack.
+@inline(never)
+fn object_decoder_open(fn_nm: view str, label: view str, declared: Vec<str>) -> str {
+    let allows_ctor = declared.contains("constructor")
+    let allows_proto = declared.contains("prototype")
+    let allowed = if allows_ctor || allows_proto { ", ${allows_ctor}, ${allows_proto}" } else { "" }
+    "${decoder_open(fn_nm)}  if (!_scCheckPlainObj(raw, ${fg_json_str(label)}, depth, budget, path, redacted, errs${allowed})) return undefined;\n"
+}
+
+fn read_tag_js() -> str {
+    let missing = err_js("MissingField", "\"Missing required field 'tag'\"", "path.concat([\"tag\"])", "redacted")
+    "${reject_js("  ", "!Object.hasOwn(raw, \"tag\")", missing)}  const _tag = raw.tag;\n"
+}
+
+/// Decoder of a domain or opaque type: `call` decodes the base value, `check` throws when an invariant fails.
+@inline(never)
+fn checked_decoder_js(fn_nm: view str, call: view str, what: view str, name: view str, check: view str) -> str {
+    """
+        ${decoder_open(fn_nm)}  const _n0 = errs.length;
+          const _v = ${call};
+          if (errs.length > _n0) return undefined;
+          try {
+            ${check}(_v);
+          } catch {
+            ${err_js("InvariantViolation", "\"${what} invariant violated: \" + ${fg_json_str(name)}", "path", "redacted")}
+            return undefined;
+          }
+          return _v;
         }
-    } else if d.base_str == "Int32" {
-        let min_s = if d.min_str.is_empty() { "-2147483648" } else { d.min_str }
-        let max_s = if d.max_str.is_empty() { "2147483647" } else { d.max_str }
-        "_scDecInt32(${raw_js}, ${min_s}, ${max_s}, ${lbl}, ${path_js}, ${redacted_js}, ${errs_js})"
-    } else if d.base_str == "BigInt" {
-        let min_b = if d.min_str.is_empty() { "null" } else { "${d.min_str}n" }
-        let max_b = if d.max_str.is_empty() { "null" } else { "${d.max_str}n" }
-        "_scDecBigInt(${raw_js}, ${min_b}, ${max_b}, ${lbl}, ${budget_js}, ${path_js}, ${redacted_js}, ${errs_js})"
-    } else {
-        let min_s = if d.min_str.is_empty() { "-9007199254740991" } else { d.min_str }
-        let max_s = if d.max_str.is_empty() { "9007199254740991" } else { d.max_str }
-        "_scDecInt(${raw_js}, ${min_s}, ${max_s}, ${lbl}, ${path_js}, ${redacted_js}, ${errs_js})"
-    }
+
+        """
 }
 
 @inline(never)
-fn sc_ensure_domain_dec(
-    mut gen: SchemaCodecGen,
+fn ensure_option_decoder(
+    mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
-    di: u32,
-    d: taut_typecheck.DomainInfo,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Dom:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$Dom$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    sc_record_dom_check(mut gen, di)
-    let base_call = sc_emit_domain_base_decode(d, "raw", "budget", "path", "redacted", "errs")
-    let chk_sym = sc_inv_chk_sym(gen, env, "_checkDom", d.mod_idx, d.name)
-    let lbl = fg_json_str(d.name)
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    jw(mut b, "  const _n0 = errs.length;\n")
-    jw3(mut b, "  const _v = ", base_call, ";\n")
-    jw(mut b, "  if (errs.length > _n0) return undefined;\n  try {\n")
-    jw3(mut b, "    ", chk_sym, "(_v);\n")
-    jw(mut b, "  } catch {\n")
-    jw3(mut b, "    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Domain invariant violated: \" + ", lbl, ", path, redacted);\n")
-    jw(mut b, "    return undefined;\n  }\n  return _v;\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_opaque_dec(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    oi: u32,
-    op: taut_typecheck.OpaqueInfo,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Op:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$Op$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    sc_record_op_check(mut gen, oi)
-    let arg_tys = fg_collect_args(gen.pool, ty)
-    let inner_ty = if arg_tys.len() > 0u64 && op.type_params.len() > 0u64 {
-        fg_subst_ty_rec(mut gen.pool, op.base_ty, op.type_params.view_of(), arg_tys.view_of(), 0u32)
-    } else {
-        op.base_ty
-    }
-    let inner_call = sc_emit_decode_call(mut gen, env, inner_ty, "raw", "depth", "budget", "path", "redacted", "errs")
-    let chk_sym = sc_inv_chk_sym(gen, env, "_checkOpaque", op.mod_idx, op.name)
-    let lbl = fg_json_str(op.name)
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    jw(mut b, "  const _n0 = errs.length;\n")
-    jw3(mut b, "  const _v = ", inner_call, ";\n")
-    jw(mut b, "  if (errs.length > _n0) return undefined;\n  try {\n")
-    jw3(mut b, "    ", chk_sym, "(_v);\n")
-    jw(mut b, "  } catch {\n")
-    jw3(mut b, "    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Opaque invariant violated: \" + ", lbl, ", path, redacted);\n")
-    jw(mut b, "    return undefined;\n  }\n  return _v;\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_option_dec(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
+    a: taut_typecheck.AdtInfo,
     inner_ty: taut_typecheck.TypeId,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Opt:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$Opt$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    let is_sec: bool = gen.pool.kind(inner_ty) is taut_typecheck.TypeKind.Secret { .. }
-    let sub_red: view str = if is_sec { "true" } else { "redacted" }
-    let can_null: bool = taut_typecheck.option_inner_can_be_null(env, inner_ty)
-    let (none_expr, some_expr): (str, str) = match gen.pool.kind(ty) {
-        taut_typecheck.TypeKind.Adt { def, .. } => match fg_find_adt_idx(env, def) {
-            Option.Some(ai) => {
-                let a = env.adts[ai]
-                if !gen.emit_inline_checks && sc_mod_is_reachable(env, gen.mod_idx, a.mod_idx) {
-                    let mn = mod_name_of_idx(env, a.mod_idx)
-                    let mp = mangle_mod_prefix(mn)
-                    let none_s = sc_mod_sym(env, gen.mod_idx, a.mod_idx, "_V$$${mp}$$${a.name}$$None")
-                    let some_c = sc_mod_sym(env, gen.mod_idx, a.mod_idx, "_A$$${mp}$$${a.name}$$Some")
-                    ("_scOptNone(${none_s})", "_scOptSome(new ${some_c}(_dv))")
-                } else {
-                    ("Object.freeze({ _tag: 0, tag: \"None\" })", "Object.freeze({ _tag: 1, _0: _dv, tag: \"Some\", value: _dv })")
-                }
-            },
-            Option.None => ("Object.freeze({ _tag: 0, tag: \"None\" })", "Object.freeze({ _tag: 1, _0: _dv, tag: \"Some\", value: _dv })"),
-        },
-        _ => ("Object.freeze({ _tag: 0, tag: \"None\" })", "Object.freeze({ _tag: 1, _0: _dv, tag: \"Some\", value: _dv })"),
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "Opt", ty)
+    if !fresh { return fn_nm }
+    let redacted = redacted_js(fg.pool, inner_ty)
+    let none = "Object.freeze({ _tag: 0, tag: \"None\" })"
+    let some = "Object.freeze({ _tag: 1, _0: _dv, tag: \"Some\", value: _dv })"
+    if sc_mod_is_reachable(env, fg.mod_idx, a.mod_idx) {
+        none = "_scOptNone(${def_sym(env, fg.mod_idx, a.mod_idx, "_V", "${a.name}$$None")})"
+        some = "_scOptSome(new ${def_sym(env, fg.mod_idx, a.mod_idx, "_A", "${a.name}$$Some")}(_dv))"
     }
-    let b = std.bytes.Bytes.new()
-    if !can_null {
-        // SPEC_V3_4_DRAFT.md §E.3: Non-nullable inner uses JSON `null` for `None` and bare `T` for `Some(v)`.
-        let dec_inner = sc_emit_decode_call(mut gen, env, inner_ty, "raw", "depth + 1", "budget", "path", sub_red, "errs")
-        jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-        jw(mut b, "  if (depth >= ")
-        jwu(mut b, (MAX_BOUNDARY_DEPTH).to_u64())
-        jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (++budget.nodes > ")
-        jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-        jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (raw === null) {\n")
-        jw3(mut b, "    return ", none_expr, ";\n")
-        jw(mut b, "  }\n  const _n0 = errs.length;\n")
-        jw3(mut b, "  const _dv = ", dec_inner, ";\n")
-        jw(mut b, "  if (errs.length > _n0) return undefined;\n")
-        jw3(mut b, "  return ", some_expr, ";\n")
-        jw(mut b, "}\n")
-        gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    if !taut_typecheck.option_inner_can_be_null(env, inner_ty) {
+        let call = sc_decode_js(mut fg, env, inner_ty, DecodeArgs.nested("raw", "path", redacted))
+        fg.ingress_fns.push("""
+            ${capped_decoder_open(fn_nm)}  if (raw === null) {
+                return ${none};
+              }
+              const _n0 = errs.length;
+              const _dv = ${call};
+              if (errs.length > _n0) return undefined;
+              return ${some};
+            }
+
+            """)
         return fn_nm
     }
-    let dec_inner = sc_emit_decode_call(mut gen, env, inner_ty, "_rv", "depth + 1", "budget", "path.concat([\"value\"])", sub_red, "errs")
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    jw(mut b, "  if (!_scCheckPlainObj(raw, \"Option\", depth, budget, path, redacted, errs)) return undefined;\n  if (!Object.hasOwn(raw, \"tag\")) {\n    _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field 'tag'\", path.concat([\"tag\"]), redacted);\n    return undefined;\n  }\n  const _tag = raw.tag;\n  const _ks = Object.keys(raw);\n  if (_tag === \"None\") {\n    if (_ks.length !== 1) {\n      _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.None\", path, redacted);\n      return undefined;\n    }\n")
-    jw3(mut b, "    return ", none_expr, ";\n")
-    jw(mut b, "  }\n  if (_tag === \"Some\") {\n    if (!Object.hasOwn(raw, \"value\")) {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field 'value'\", path.concat([\"value\"]), ", sub_red, ");\n")
-    jw(mut b, "      return undefined;\n    }\n    if (_ks.length !== 2) {\n      _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.Some\", path, redacted);\n      return undefined;\n    }\n    const _rv = raw.value;\n    const _n0 = errs.length;\n")
-    jw3(mut b, "    const _dv = ", dec_inner, ";\n")
-    jw(mut b, "    if (errs.length > _n0) return undefined;\n")
-    jw3(mut b, "    return ", some_expr, ";\n")
-    jw(mut b, "  }\n  _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected Option tag 'None' or 'Some'\", path.concat([\"tag\"]), redacted);\n  return undefined;\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    let call = sc_decode_js(mut fg, env, inner_ty, DecodeArgs.nested("_rv", "path.concat([\"value\"])", redacted))
+    let none_extra = err_js("UnknownField", "\"Unexpected fields on Option.None\"", "path", "redacted")
+    let some_extra = err_js("UnknownField", "\"Unexpected fields on Option.Some\"", "path", "redacted")
+    let missing = err_js("MissingField", "\"Missing required field 'value'\"", "path.concat([\"value\"])", redacted)
+    fg.ingress_fns.push("""
+        ${object_decoder_open(fn_nm, "Option", [])}${read_tag_js()}  const _ks = Object.keys(raw);
+          if (_tag === "None") {
+        ${reject_js("    ", "_ks.length !== 1", none_extra)}    return ${none};
+          }
+          if (_tag === "Some") {
+        ${reject_js("    ", "!Object.hasOwn(raw, \"value\")", missing)}${reject_js("    ", "_ks.length !== 2", some_extra)}    const _rv = raw.value;
+            const _n0 = errs.length;
+            const _dv = ${call};
+            if (errs.length > _n0) return undefined;
+            return ${some};
+          }
+          ${err_js("TypeMismatch", "\"Expected Option tag 'None' or 'Some'\"", "path.concat([\"tag\"])", "redacted")}
+          return undefined;
+        }
+
+        """)
     fn_nm
 }
 
 @inline(never)
-fn sc_ensure_array_dec(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    elem_ty: taut_typecheck.TypeId,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Arr:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$Arr$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    let is_sec: bool = gen.pool.kind(elem_ty) is taut_typecheck.TypeKind.Secret { .. }
-    let sub_red: view str = if is_sec { "true" } else { "redacted" }
-    let elem_call = sc_emit_decode_call(mut gen, env, elem_ty, "_el", "depth + 1", "budget", "path.concat([String(_i)])", sub_red, "errs")
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    jw(mut b, "  if (depth >= ")
-    jwu(mut b, (MAX_BOUNDARY_DEPTH).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (++budget.nodes > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (!Array.isArray(raw)) {\n    _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected Array\", path, redacted);\n    return undefined;\n  }\n  const _len = raw.length;\n  if (typeof _len !== \"number\" || !Number.isSafeInteger(_len) || _len < 0 || _len > ")
-    jwu(mut b, (MAX_BOUNDARY_ARRAY_LEN).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.ArrayLimitExceeded\", \"Array length exceeds 1000000 limit\", path, redacted);\n    return undefined;\n  }\n  const _out = [];\n  const _n0 = errs.length;\n  for (let _i = 0; _i < _len; _i++) {\n    if (++budget.nodes > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path.concat([String(_i)]), ", sub_red, ");\n")
-    jw(mut b, "      return undefined;\n    }\n    if (!Object.hasOwn(raw, _i)) {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index \" + _i, path.concat([String(_i)]), ", sub_red, ");\n")
-    jw(mut b, "      continue;\n    }\n    const _el = raw[_i];\n")
-    jw3(mut b, "    _out.push(", elem_call, ");\n")
-    jw(mut b, "  }\n  return errs.length > _n0 ? undefined : Object.freeze(_out);\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+fn ensure_array_decoder(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, elem_ty: taut_typecheck.TypeId, ty: taut_typecheck.TypeId) -> str {
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "Arr", ty)
+    if !fresh { return fn_nm }
+    let redacted = redacted_js(fg.pool, elem_ty)
+    let path = "path.concat([String(_i)])"
+    let call = sc_decode_js(mut fg, env, elem_ty, DecodeArgs.nested("_el", path, redacted))
+    let bad_len = "typeof _len !== \"number\" || !Number.isSafeInteger(_len) || _len < 0 || _len > ${MAX_BOUNDARY_ARRAY_LEN}"
+    let b = capped_decoder_open(fn_nm)
+    b.push(reject_js("  ", "!Array.isArray(raw)", err_js("TypeMismatch", "\"Expected Array\"", "path", "redacted")))
+    b.push("  const _len = raw.length;\n")
+    b.push(reject_js("  ", bad_len, err_js("ArrayLimitExceeded", "\"Array length exceeds 1000000 limit\"", "path", "redacted")))
+    b.push("  const _out = [];\n  const _n0 = errs.length;\n  for (let _i = 0; _i < _len; _i++) {\n")
+    b.push(node_limit_js("    ", "++budget.nodes", path, redacted))
+    b.push(skip_js("!Object.hasOwn(raw, _i)", err_js("SparseArray", "\"Sparse array hole at index \" + _i", path, redacted)))
+    b.push("    const _el = raw[_i];\n    _out.push(${call});\n  }\n  return errs.length > _n0 ? undefined : Object.freeze(_out);\n}\n")
+    fg.ingress_fns.push(b)
+    fn_nm
+}
+
+/// What a run of decoded components belongs to. JSON holds the four differently, and errors may say different things.
+@derive(Copy, Eq)
+enum PartsOf { Object, Tuple, VariantObject, VariantTuple }
+
+/// Decodes each part into its own local and records an error for a missing one.
+@inline(never)
+fn decode_parts_js(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, owner: PartsOf, parts: [Part]) -> str {
+    let (indent, from, raw, out) = match owner {
+        .Object => ("  ", "raw", "_r", "_f"),
+        .Tuple => ("  ", "raw", "_r", "_e"),
+        .VariantObject => ("    ", "raw", "_rv", "_dv"),
+        .VariantTuple => ("    ", "_rvs", "_rv", "_dv"),
+    }
+    let is_named = owner == .Object || owner == .VariantObject
+    let absence = if is_named { "MissingField" } else { "SparseArray" }
+    let b: str = ""
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let redacted = redacted_js(fg.pool, part.ty)
+        let is_secret = redacted == "true"
+        let key = if is_named { fg_json_str(part.name) } else { "${i}" }
+        let src = if is_named { fg_prop_access(from, part.name) } else { "${from}[${i}]" }
+        let path = match owner {
+            .Tuple => "path.concat([\"${i}\"])",
+            _ if is_secret => "path.concat([\"<redacted>\"])",
+            .VariantTuple => "path.concat([\"values\", \"${i}\"])",
+            _ => "path.concat([${key}])",
+        }
+        let absent = match owner {
+            .Object if is_secret => "\"Missing required secret field (redacted)\"",
+            .Tuple => "\"Sparse tuple slot ${i}\"",
+            .VariantTuple => "\"Sparse array hole at index ${i}\"",
+            _ => "\"Missing required field '\" + ${key} + \"'\"",
+        }
+        let call = sc_decode_js(mut fg, env, part.ty, DecodeArgs.nested("${raw}${i}", path, redacted))
+        b.push("${indent}let ${out}${i} = undefined;\n${indent}if (!Object.hasOwn(${from}, ${key})) {\n")
+        b.push("${indent}  ${err_js(absence, absent, path, redacted)}\n${indent}} else {\n")
+        if owner == .Object && !fg_is_container_ty(env, fg.pool, part.ty) { b.push(node_limit_js("    ", "++budget.nodes", path, redacted)) }
+        b.push("${indent}  const ${raw}${i} = ${src};\n${indent}  ${out}${i} = ${call};\n${indent}}\n")
+    }
+    b
+}
+
+/// Records every key of `raw` that is not in `declared`.
+@inline(never)
+fn unknown_keys_js(indent: view str, keys_var: view str, declared: [str]) -> str {
+    let lines: Vec<str> = [
+        "const ${keys_var} = Object.keys(raw);",
+        "for (let _ki = 0; _ki < ${keys_var}.length; _ki++) {",
+        "  const _ek = ${keys_var}[_ki];",
+        "  if (${undeclared_key_test(declared)}) {",
+        "    ${err_js("UnknownField", "\"Unknown field '\" + _ek + \"'\"", "path.concat([_ek])", "redacted")}",
+        "  }",
+        "}\n",
+    ]
+    "${indent}${std.text.join(lines, "\n${indent}")}"
+}
+
+@inline(never)
+fn ensure_tuple_decoder(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, elems: taut_typecheck.TyRange, ty: taut_typecheck.TypeId) -> str {
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "Tup", ty)
+    if !fresh { return fn_nm }
+    let parts = [Part { name: "", ty: t } for t in range_ids(fg.pool, elems)]
+    let mismatch = err_js("TypeMismatch", "\"Expected Tuple of length ${elems.len}\"", "path", "redacted")
+    let b = capped_decoder_open(fn_nm)
+    b.push(reject_js("  ", "!Array.isArray(raw) || raw.length !== ${elems.len}", mismatch))
+    b.push("  const _n0 = errs.length;\n")
+    b.push(decode_parts_js(mut fg, env, .Tuple, parts))
+    b.push("  if (errs.length > _n0) return undefined;\n  return Object.freeze([${numbered("_e", parts.len())}]);\n}\n")
+    fg.ingress_fns.push(b)
+    fn_nm
+}
+
+/// Decoder of a struct or record up to the point where `_f0, _f1, ...` hold its fields.
+@inline(never)
+fn product_decoder_js(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, fn_nm: view str, label: view str, parts: [Part]) -> str {
+    let names = part_names(parts)
+    let b = object_decoder_open(fn_nm, label, names)
+    b.push("  const _n0 = errs.length;\n")
+    b.push(decode_parts_js(mut fg, env, .Object, parts))
+    b.push(unknown_keys_js("  ", "_ks", names))
+    b.push("  if (errs.length > _n0) return undefined;\n")
+    b
+}
+
+@inline(never)
+fn ensure_struct_decoder(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, s: taut_typecheck.StructInfo, ty: taut_typecheck.TypeId) -> str {
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "S", ty)
+    if !fresh { return fn_nm }
+    let args = fg_collect_args(fg.pool, ty)
+    let parts = subst_parts(mut fg.pool, s.field_names, s.field_types, s.type_params, args)
+    let b = product_decoder_js(mut fg, env, fn_nm, s.name, parts)
+    b.push(if sc_mod_is_reachable(env, fg.mod_idx, s.mod_idx) {
+        "  const _st = Object.freeze(new ${def_sym(env, fg.mod_idx, s.mod_idx, "_S", s.name)}(${numbered("_f", parts.len())}));\n"
+    } else {
+        "  const _st = Object.freeze(${object_js(s.field_names, "_f")});\n"
+    })
+    if !s.invariants_desc.is_empty() {
+        let violated = err_js("InvariantViolation", "\"Struct invariant violated: \" + ${fg_json_str(s.name)}", "path", "redacted")
+        b.push("  try { ${def_sym(env, fg.mod_idx, s.mod_idx, "_checkStruct", s.name)}(_st); } catch {\n    ${violated}\n    return undefined;\n  }\n")
+    }
+    b.push("  return _st;\n}\n")
+    fg.ingress_fns.push(b)
     fn_nm
 }
 
 @inline(never)
-fn sc_ensure_tuple_dec(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    elems: taut_typecheck.TyRange,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Tup:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$Tup$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    jw(mut b, "  if (depth >= ")
-    jwu(mut b, (MAX_BOUNDARY_DEPTH).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (++budget.nodes > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (!Array.isArray(raw) || raw.length !== ")
-    jwu(mut b, (elems.len).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected Tuple of length ")
-    jwu(mut b, (elems.len).to_u64())
-    jw(mut b, "\", path, redacted);\n    return undefined;\n  }\n  const _n0 = errs.length;\n")
-    let i: u32 = 0u32
-    while i < elems.len {
-        let ety = gen.pool.id_at(elems, i)
-        let is_sec: bool = gen.pool.kind(ety) is taut_typecheck.TypeKind.Secret { .. }
-        let sub_red: view str = if is_sec { "true" } else { "redacted" }
-        let dec_e = sc_emit_decode_call(mut gen, env, ety, "_r${i}", "depth + 1", "budget", "path.concat([\"${i}\"])", sub_red, "errs")
-        jw(mut b, "  let _e")
-        jwu(mut b, (i).to_u64())
-        jw(mut b, " = undefined;\n  if (!Object.hasOwn(raw, ")
-        jwu(mut b, (i).to_u64())
-        jw(mut b, ")) {\n    _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse tuple slot ")
-        jwu(mut b, (i).to_u64())
-        jw(mut b, "\", path.concat([\"")
-        jwu(mut b, (i).to_u64())
-        jw3(mut b, "\"]), ", sub_red, ");\n")
-        jw(mut b, "  } else {\n    const _r")
-        jwu(mut b, (i).to_u64())
-        jw(mut b, " = raw[")
-        jwu(mut b, (i).to_u64())
-        jw(mut b, "];\n    _e")
-        jwu(mut b, (i).to_u64())
-        jw3(mut b, " = ", dec_e, ";\n")
-        jw(mut b, "  }\n")
-        i = i + 1u32
-    }
-    jw(mut b, "  if (errs.length > _n0) return undefined;\n  return Object.freeze([")
-    i = 0u32
-    while i < elems.len {
-        if i > 0u32 { jw(mut b, ", ") }
-        jw(mut b, "_e")
-        jwu(mut b, (i).to_u64())
-        i = i + 1u32
-    }
-    jw(mut b, "]);\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_struct_dec(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    si: u32,
-    s: taut_typecheck.StructInfo,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "S:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$S$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    let arg_tys = fg_collect_args(gen.pool, ty)
-    let has_inv: bool = s.invariants_desc.len() > 0u64
-    if has_inv {
-        sc_record_st_check(mut gen, si)
-    }
-    let has_ctor_field: bool = false
-    let has_proto_field: bool = false
-    let cfi: u64 = 0u64
-    while cfi < s.field_names.len() {
-        if s.field_names[cfi] == "constructor" { has_ctor_field = true }
-        if s.field_names[cfi] == "prototype" { has_proto_field = true }
-        cfi = cfi + 1u64
-    }
-    let use_real_ctor: bool = !gen.emit_inline_checks && sc_mod_is_reachable(env, gen.mod_idx, s.mod_idx)
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    if has_ctor_field || has_proto_field {
-        let ac = if has_ctor_field { "true" } else { "false" }
-        let ap = if has_proto_field { "true" } else { "false" }
-        jw5(mut b, "  if (!_scCheckPlainObj(raw, ", fg_json_str(s.name), ", depth, budget, path, redacted, errs, ", ac, ", ")
-        jw2(mut b, ap, ")) return undefined;\n")
-    } else {
-        jw3(mut b, "  if (!_scCheckPlainObj(raw, ", fg_json_str(s.name), ", depth, budget, path, redacted, errs)) return undefined;\n")
-    }
-    jw(mut b, "  const _n0 = errs.length;\n")
-    let fi: u64 = 0u64
-    let any_mangled: bool = false
-    while fi < s.field_names.len() {
-        let fnm = s.field_names[fi]
-        if mangle_js_field(fnm) != fnm { any_mangled = true }
-        let fty = fg_subst_ty_rec(mut gen.pool, s.field_types[fi], s.type_params.view_of(), arg_tys.view_of(), 0u32)
-        let is_sec: bool = gen.pool.kind(fty) is taut_typecheck.TypeKind.Secret { .. }
-        let sub_red: view str = if is_sec { "true" } else { "redacted" }
-        let fpath_expr: str = if is_sec { "path.concat([\"<redacted>\"])" } else { "path.concat([${fg_json_str(fnm)}])" }
-        let dec_f = sc_emit_decode_call(mut gen, env, fty, "_r${fi}", "depth + 1", "budget", fpath_expr, sub_red, "errs")
-        jw(mut b, "  let _f")
-        jwu(mut b, fi)
-        jw(mut b, " = undefined;\n")
-        jw3(mut b, "  if (!Object.hasOwn(raw, ", fg_json_str(fnm), ")) {\n")
-        if is_sec {
-            jw3(mut b, "    _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required secret field (redacted)\", ", fpath_expr, ", true);\n")
-        } else {
-            jw5(mut b, "    _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field '\" + ", fg_json_str(fnm), " + \"'\", ", fpath_expr, ", redacted);\n")
-        }
-        jw(mut b, "  } else {\n")
-        if !fg_is_container_ty(env, gen.pool, fty) {
-            jw(mut b, "    if (++budget.nodes > ")
-            jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-            jw(mut b, ") {\n")
-            jw5(mut b, "      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", ", fpath_expr, ", ", sub_red, ");\n")
-            jw(mut b, "      return undefined;\n    }\n")
-        }
-        jw(mut b, "    const _r")
-        jwu(mut b, fi)
-        jw3(mut b, " = ", fg_prop_access("raw", fnm), ";\n")
-        jw(mut b, "    _f")
-        jwu(mut b, fi)
-        jw3(mut b, " = ", dec_f, ";\n")
-        jw(mut b, "  }\n")
-        fi = fi + 1u64
-    }
-    jw(mut b, "  const _ks = Object.keys(raw);\n  for (let _ki = 0; _ki < _ks.length; _ki++) {\n    const _ek = _ks[_ki];\n    if (")
-    if s.field_names.len() == 0u64 {
-        jw(mut b, "true")
-    } else {
-        let kfi: u64 = 0u64
-        while kfi < s.field_names.len() {
-            if kfi > 0u64 { jw(mut b, " && ") }
-            jw2(mut b, "_ek !== ", fg_json_str(s.field_names[kfi]))
-            kfi = kfi + 1u64
-        }
-    }
-    jw(mut b, ") {\n      _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unknown field '\" + _ek + \"'\", path.concat([_ek]), redacted);\n    }\n  }\n  if (errs.length > _n0) return undefined;\n")
-    if use_real_ctor {
-        let mn = mod_name_of_idx(env, s.mod_idx)
-        let mp = mangle_mod_prefix(mn)
-        let ctor_sym = sc_mod_sym(env, gen.mod_idx, s.mod_idx, "_S$$${mp}$$${s.name}")
-        jw3(mut b, "  const _st = Object.freeze(new ", ctor_sym, "(")
-        fi = 0u64
-        while fi < s.field_names.len() {
-            if fi > 0u64 { jw(mut b, ", ") }
-            jw(mut b, "_f")
-            jwu(mut b, fi)
-            fi = fi + 1u64
-        }
-        jw(mut b, "));\n")
-        if has_inv {
-            let chk_sym = sc_inv_chk_sym(gen, env, "_checkStruct", s.mod_idx, s.name)
-            let lbl = fg_json_str(s.name)
-            jw3(mut b, "  try { ", chk_sym, "(_st); } catch {\n")
-            jw3(mut b, "    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Struct invariant violated: \" + ", lbl, ", path, redacted);\n")
-            jw(mut b, "    return undefined;\n  }\n")
-        }
-    } else {
-        jw(mut b, "  const _st = Object.freeze({ ")
-        fi = 0u64
-        while fi < s.field_names.len() {
-            if fi > 0u64 { jw(mut b, ", ") }
-            let fnm = s.field_names[fi]
-            if is_simple_js_prop(fnm) {
-                jw2(mut b, fnm, ": _f")
-                jwu(mut b, fi)
-            } else {
-                jw2(mut b, fg_json_str(fnm), ": _f")
-                jwu(mut b, fi)
-            }
-            fi = fi + 1u64
-        }
-        jw(mut b, " });\n")
-        if has_inv {
-            let chk_sym = sc_inv_chk_sym(gen, env, "_checkStruct", s.mod_idx, s.name)
-            let lbl = fg_json_str(s.name)
-            if any_mangled {
-                jw(mut b, "  const _chkSt = { ")
-                fi = 0u64
-                while fi < s.field_names.len() {
-                    if fi > 0u64 { jw(mut b, ", ") }
-                    let mf = mangle_js_field(s.field_names[fi])
-                    if is_simple_js_prop(mf) {
-                        jw2(mut b, mf, ": _f")
-                        jwu(mut b, fi)
-                    } else {
-                        jw2(mut b, fg_json_str(mf), ": _f")
-                        jwu(mut b, fi)
-                    }
-                    fi = fi + 1u64
-                }
-                jw(mut b, " };\n")
-                jw3(mut b, "  try { ", chk_sym, "(_chkSt); } catch {\n")
-            } else {
-                jw3(mut b, "  try { ", chk_sym, "(_st); } catch {\n")
-            }
-            jw3(mut b, "    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Struct invariant violated: \" + ", lbl, ", path, redacted);\n")
-            jw(mut b, "    return undefined;\n  }\n")
-        }
-    }
-    jw(mut b, "  return _st;\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_record_dec(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    fields: taut_typecheck.TyRange,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Rec:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$Rec$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    let has_ctor_field: bool = false
-    let has_proto_field: bool = false
-    let cfi: u32 = 0u32
-    while cfi < fields.len {
-        let fnm_c = env.interner.resolve(gen.pool.field_at(fields, cfi).name)
-        if fnm_c == "constructor" { has_ctor_field = true }
-        if fnm_c == "prototype" { has_proto_field = true }
-        cfi = cfi + 1u32
-    }
-    let use_internal_mangle: bool = !gen.emit_inline_checks && gen.mod_idx != SC_NO_MOD_IDX
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    if has_ctor_field || has_proto_field {
-        let ac = if has_ctor_field { "true" } else { "false" }
-        let ap = if has_proto_field { "true" } else { "false" }
-        jw5(mut b, "  if (!_scCheckPlainObj(raw, \"Record\", depth, budget, path, redacted, errs, ", ac, ", ", ap, ")) return undefined;\n")
-    } else {
-        jw(mut b, "  if (!_scCheckPlainObj(raw, \"Record\", depth, budget, path, redacted, errs)) return undefined;\n")
-    }
-    jw(mut b, "  const _n0 = errs.length;\n")
-    let fi: u32 = 0u32
-    while fi < fields.len {
-        let f = gen.pool.field_at(fields, fi)
-        let fnm = env.interner.resolve(f.name)
-        let is_sec: bool = gen.pool.kind(f.ty) is taut_typecheck.TypeKind.Secret { .. }
-        let sub_red: view str = if is_sec { "true" } else { "redacted" }
-        let fpath_expr: str = if is_sec { "path.concat([\"<redacted>\"])" } else { "path.concat([${fg_json_str(fnm)}])" }
-        let dec_f = sc_emit_decode_call(mut gen, env, f.ty, "_r${fi}", "depth + 1", "budget", fpath_expr, sub_red, "errs")
-        jw(mut b, "  let _f")
-        jwu(mut b, (fi).to_u64())
-        jw(mut b, " = undefined;\n")
-        jw3(mut b, "  if (!Object.hasOwn(raw, ", fg_json_str(fnm), ")) {\n")
-        if is_sec {
-            jw3(mut b, "    _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required secret field (redacted)\", ", fpath_expr, ", true);\n")
-        } else {
-            jw5(mut b, "    _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field '\" + ", fg_json_str(fnm), " + \"'\", ", fpath_expr, ", redacted);\n")
-        }
-        jw(mut b, "  } else {\n")
-        if !fg_is_container_ty(env, gen.pool, f.ty) {
-            jw(mut b, "    if (++budget.nodes > ")
-            jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-            jw(mut b, ") {\n")
-            jw5(mut b, "      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", ", fpath_expr, ", ", sub_red, ");\n")
-            jw(mut b, "      return undefined;\n    }\n")
-        }
-        jw(mut b, "    const _r")
-        jwu(mut b, (fi).to_u64())
-        jw3(mut b, " = ", fg_prop_access("raw", fnm), ";\n")
-        jw(mut b, "    _f")
-        jwu(mut b, (fi).to_u64())
-        jw3(mut b, " = ", dec_f, ";\n")
-        jw(mut b, "  }\n")
-        fi = fi + 1u32
-    }
-    jw(mut b, "  const _ks = Object.keys(raw);\n  for (let _ki = 0; _ki < _ks.length; _ki++) {\n    const _ek = _ks[_ki];\n    if (")
-    if fields.len == 0u32 {
-        jw(mut b, "true")
-    } else {
-        let kfi: u32 = 0u32
-        while kfi < fields.len {
-            if kfi > 0u32 { jw(mut b, " && ") }
-            let fnm_k = env.interner.resolve(gen.pool.field_at(fields, kfi).name)
-            jw2(mut b, "_ek !== ", fg_json_str(fnm_k))
-            kfi = kfi + 1u32
-        }
-    }
-    jw(mut b, ") {\n      _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unknown field '\" + _ek + \"'\", path.concat([_ek]), redacted);\n    }\n  }\n  if (errs.length > _n0) return undefined;\n  return Object.freeze({ ")
-    fi = 0u32
-    while fi < fields.len {
-        if fi > 0u32 { jw(mut b, ", ") }
-        let f = gen.pool.field_at(fields, fi)
-        let fnm = env.interner.resolve(f.name)
-        let out_fnm = if use_internal_mangle { mangle_js_field(fnm) } else { fnm.to_owned() }
-        if is_simple_js_prop(out_fnm) {
-            jw2(mut b, out_fnm, ": _f")
-            jwu(mut b, (fi).to_u64())
-        } else {
-            jw2(mut b, fg_json_str(out_fnm), ": _f")
-            jwu(mut b, (fi).to_u64())
-        }
-        fi = fi + 1u32
-    }
-    jw(mut b, " });\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_adt_dec(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    a: taut_typecheck.AdtInfo,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "A:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$A$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    let arg_tys = fg_collect_args(gen.pool, ty)
-    let all_nullary: bool = true
-    let any_ctor_field: bool = false
-    let any_proto_field: bool = false
-    let vi: u64 = 0u64
-    while vi < a.variants.len() {
-        if a.variants[vi].is_tuple || a.variants[vi].is_record {
-            all_nullary = false
-        }
-        if a.variants[vi].is_record {
-            let rfi: u64 = 0u64
-            while rfi < a.variants[vi].field_names.len() {
-                if a.variants[vi].field_names[rfi] == "constructor" { any_ctor_field = true }
-                if a.variants[vi].field_names[rfi] == "prototype" { any_proto_field = true }
-                rfi = rfi + 1u64
-            }
-        }
-        vi = vi + 1u64
-    }
-    let use_real_ctors: bool = !gen.emit_inline_checks && sc_mod_is_reachable(env, gen.mod_idx, a.mod_idx)
-    let mn = mod_name_of_idx(env, a.mod_idx)
-    let mp = mangle_mod_prefix(mn)
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    if all_nullary {
-        jw(mut b, "  if (depth >= ")
-        jwu(mut b, (MAX_BOUNDARY_DEPTH).to_u64())
-        jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (++budget.nodes > ")
-        jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-        jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (typeof raw !== \"string\") {\n")
-        jw3(mut b, "    _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected variant tag string for ", a.name, "\", path, redacted);\n")
-        jw(mut b, "    return undefined;\n  }\n")
-        vi = 0u64
-        while vi < a.variants.len() {
-            jw3(mut b, "  if (raw === ", fg_json_str(a.variants[vi].name), ") return ")
-            jwu(mut b, vi)
-            jw(mut b, ";\n")
-            vi = vi + 1u64
-        }
-        jw3(mut b, "  _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Unknown variant for ", a.name, "\", path, redacted);\n")
-        jw(mut b, "  return undefined;\n}\n")
-        gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+fn ensure_adt_decoder(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, a: taut_typecheck.AdtInfo, ty: taut_typecheck.TypeId) -> str {
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "A", ty)
+    if !fresh { return fn_nm }
+    if has_only_unit_variants(a) {
+        let b = capped_decoder_open(fn_nm)
+        let mismatch = err_js("TypeMismatch", "\"Expected variant tag string for ${a.name}\"", "path", "redacted")
+        b.push(reject_js("  ", "typeof raw !== \"string\"", mismatch))
+        for vi in 0..a.variants.len() { b.push("  if (raw === ${fg_json_str(a.variants[vi].name)}) return ${vi};\n") }
+        b.push("  ${err_js("TypeMismatch", "\"Unknown variant for ${a.name}\"", "path", "redacted")}\n  return undefined;\n}\n")
+        fg.ingress_fns.push(b)
         return fn_nm
     }
-    if any_ctor_field || any_proto_field {
-        let ac = if any_ctor_field { "true" } else { "false" }
-        let ap = if any_proto_field { "true" } else { "false" }
-        jw5(mut b, "  if (!_scCheckPlainObj(raw, ", fg_json_str(a.name), ", depth, budget, path, redacted, errs, ", ac, ", ")
-        jw2(mut b, ap, ")) return undefined;\n")
-    } else {
-        jw3(mut b, "  if (!_scCheckPlainObj(raw, ", fg_json_str(a.name), ", depth, budget, path, redacted, errs)) return undefined;\n")
-    }
-    jw(mut b, "  if (!Object.hasOwn(raw, \"tag\")) {\n    _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field 'tag'\", path.concat([\"tag\"]), redacted);\n    return undefined;\n  }\n  const _tag = raw.tag;\n  const _n0 = errs.length;\n")
-    vi = 0u64
-    while vi < a.variants.len() {
+    let args = fg_collect_args(fg.pool, ty)
+    let declared: Vec<str> = Vec.new()
+    for v in a.variants { declared.append_cloned(v.field_names) }
+    let b = object_decoder_open(fn_nm, a.name, declared)
+    b.push("${read_tag_js()}  const _n0 = errs.length;\n")
+    for vi in 0..a.variants.len() {
         let v = a.variants[vi]
-        let vcls = sc_mod_sym(env, gen.mod_idx, a.mod_idx, "_A$$${mp}$$${a.name}$$${v.name}")
-        let vsing = sc_mod_sym(env, gen.mod_idx, a.mod_idx, "_V$$${mp}$$${a.name}$$${v.name}")
-        jw3(mut b, "  if (_tag === ", fg_json_str(v.name), ") {\n")
-        if !v.is_tuple && !v.is_record {
-            jw(mut b, "    if (Object.keys(raw).length !== 1) {\n")
-            jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on variant ", v.name, "\", path, redacted);\n")
-            jw(mut b, "      return undefined;\n    }\n")
-            if use_real_ctors {
-                jw3(mut b, "    return ", vsing, ";\n")
-            } else {
-                jw(mut b, "    return Object.freeze({ _tag: ")
-                jwu(mut b, vi)
-                jw(mut b, " });\n")
-            }
-        } else if v.is_tuple {
-            if v.tuple_types.len() == 1u64 {
-                let vt = fg_subst_ty_rec(mut gen.pool, v.tuple_types[0u64], a.type_params.view_of(), arg_tys.view_of(), 0u32)
-                let is_sec: bool = gen.pool.kind(vt) is taut_typecheck.TypeKind.Secret { .. }
-                let sub_red: view str = if is_sec { "true" } else { "redacted" }
-                let vpath: view str = if is_sec { "path.concat([\"<redacted>\"])" } else { "path.concat([\"value\"])" }
-                let cs = sc_emit_decode_call(mut gen, env, vt, "_rv", "depth + 1", "budget", vpath, sub_red, "errs")
-                jw(mut b, "    if (!Object.hasOwn(raw, \"value\")) {\n")
-                jw5(mut b, "      _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field 'value'\", ", vpath, ", ", sub_red, ");\n")
-                jw(mut b, "      return undefined;\n    }\n    if (Object.keys(raw).length !== 2) {\n")
-                jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on variant ", v.name, "\", path, redacted);\n")
-                jw(mut b, "      return undefined;\n    }\n    const _rv = raw.value;\n")
-                jw3(mut b, "    const _dv = ", cs, ";\n")
-                if use_real_ctors {
-                    jw3(mut b, "    return errs.length > _n0 ? undefined : Object.freeze(new ", vcls, "(_dv));\n")
-                } else {
-                    jw(mut b, "    return errs.length > _n0 ? undefined : Object.freeze({ _tag: ")
-                    jwu(mut b, vi)
-                    jw(mut b, ", _0: _dv });\n")
-                }
-            } else {
-                jw(mut b, "    if (!Object.hasOwn(raw, \"values\")) {\n      _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field 'values'\", path.concat([\"values\"]), redacted);\n      return undefined;\n    }\n    const _rvs = raw.values;\n    if (!Array.isArray(_rvs) || _rvs.length !== ")
-                jwu(mut b, v.tuple_types.len())
-                jw(mut b, ") {\n")
-                jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected tuple values array for ", v.name, "\", path.concat([\"values\"]), redacted);\n")
-                jw(mut b, "      return undefined;\n    }\n    if (Object.keys(raw).length !== 2) {\n")
-                jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on variant ", v.name, "\", path, redacted);\n")
-                jw(mut b, "      return undefined;\n    }\n")
-                let ti: u64 = 0u64
-                while ti < v.tuple_types.len() {
-                    let vt = fg_subst_ty_rec(mut gen.pool, v.tuple_types[ti], a.type_params.view_of(), arg_tys.view_of(), 0u32)
-                    let is_sec: bool = gen.pool.kind(vt) is taut_typecheck.TypeKind.Secret { .. }
-                    let sub_red: view str = if is_sec { "true" } else { "redacted" }
-                    let vpath: str = if is_sec { "path.concat([\"<redacted>\"])" } else { "path.concat([\"values\", \"${ti}\"])" }
-                    let cs = sc_emit_decode_call(mut gen, env, vt, "_rv${ti}", "depth + 1", "budget", vpath, sub_red, "errs")
-                    jw(mut b, "    let _dv")
-                    jwu(mut b, ti)
-                    jw(mut b, " = undefined;\n    if (!Object.hasOwn(_rvs, ")
-                    jwu(mut b, ti)
-                    jw(mut b, ")) {\n      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index ")
-                    jwu(mut b, ti)
-                    jw5(mut b, "\", ", vpath, ", ", sub_red, ");\n")
-                    jw(mut b, "    } else {\n      const _rv")
-                    jwu(mut b, ti)
-                    jw(mut b, " = _rvs[")
-                    jwu(mut b, ti)
-                    jw(mut b, "];\n      _dv")
-                    jwu(mut b, ti)
-                    jw3(mut b, " = ", cs, ";\n")
-                    jw(mut b, "    }\n")
-                    ti = ti + 1u64
-                }
-                if use_real_ctors {
-                    jw3(mut b, "    return errs.length > _n0 ? undefined : Object.freeze(new ", vcls, "(")
-                    ti = 0u64
-                    while ti < v.tuple_types.len() {
-                        if ti > 0u64 { jw(mut b, ", ") }
-                        jw(mut b, "_dv")
-                        jwu(mut b, ti)
-                        ti = ti + 1u64
-                    }
-                    jw(mut b, "));\n")
-                } else {
-                    jw(mut b, "    return errs.length > _n0 ? undefined : Object.freeze({ _tag: ")
-                    jwu(mut b, vi)
-                    ti = 0u64
-                    while ti < v.tuple_types.len() {
-                        jw(mut b, ", _")
-                        jwu(mut b, ti)
-                        jw(mut b, ": _dv")
-                        jwu(mut b, ti)
-                        ti = ti + 1u64
-                    }
-                    jw(mut b, " });\n")
-                }
-            }
-        } else {
-            let fi: u64 = 0u64
-            while fi < v.field_names.len() {
-                let fnm = v.field_names[fi]
-                let wk = if fnm == "tag" { "$$tag" } else if fnm == "__proto__" { "$$__proto__" } else { fnm }
-                let fty = fg_subst_ty_rec(mut gen.pool, v.field_types[fi], a.type_params.view_of(), arg_tys.view_of(), 0u32)
-                let is_sec: bool = gen.pool.kind(fty) is taut_typecheck.TypeKind.Secret { .. }
-                let sub_red: view str = if is_sec { "true" } else { "redacted" }
-                let fpath: str = if is_sec { "path.concat([\"<redacted>\"])" } else { "path.concat([${fg_json_str(wk)}])" }
-                let cs = sc_emit_decode_call(mut gen, env, fty, "_rv${fi}", "depth + 1", "budget", fpath, sub_red, "errs")
-                jw(mut b, "    let _dv")
-                jwu(mut b, fi)
-                jw(mut b, " = undefined;\n")
-                jw3(mut b, "    if (!Object.hasOwn(raw, ", fg_json_str(wk), ")) {\n")
-                jw5(mut b, "      _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field '\" + ", fg_json_str(wk), " + \"'\", ", fpath, ", ")
-                jw2(mut b, sub_red, ");\n")
-                jw(mut b, "    } else {\n      const _rv")
-                jwu(mut b, fi)
-                jw3(mut b, " = ", fg_prop_access("raw", wk), ";\n")
-                jw(mut b, "      _dv")
-                jwu(mut b, fi)
-                jw3(mut b, " = ", cs, ";\n")
-                jw(mut b, "    }\n")
-                fi = fi + 1u64
-            }
-            jw(mut b, "    const _vks = Object.keys(raw);\n    for (let _ki = 0; _ki < _vks.length; _ki++) {\n      const _ek = _vks[_ki];\n      if (_ek !== \"tag\"")
-            let kfi: u64 = 0u64
-            while kfi < v.field_names.len() {
-                let fnm_k = v.field_names[kfi]
-                let wk_k = if fnm_k == "tag" { "$$tag" } else if fnm_k == "__proto__" { "$$__proto__" } else { fnm_k }
-                jw2(mut b, " && _ek !== ", fg_json_str(wk_k))
-                kfi = kfi + 1u64
-            }
-            jw(mut b, ") {\n        _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unknown field '\" + _ek + \"'\", path.concat([_ek]), redacted);\n      }\n    }\n")
-            if use_real_ctors {
-                jw3(mut b, "    return errs.length > _n0 ? undefined : Object.freeze(new ", vcls, "(")
-                fi = 0u64
-                while fi < v.field_names.len() {
-                    if fi > 0u64 { jw(mut b, ", ") }
-                    jw(mut b, "_dv")
-                    jwu(mut b, fi)
-                    fi = fi + 1u64
-                }
-                jw(mut b, "));\n")
-            } else {
-                jw(mut b, "    return errs.length > _n0 ? undefined : Object.freeze({ _tag: ")
-                jwu(mut b, vi)
-                fi = 0u64
-                while fi < v.field_names.len() {
-                    let mf = mangle_js_field(v.field_names[fi])
-                    if is_simple_js_prop(mf) {
-                        jw3(mut b, ", ", mf, ": _dv")
-                        jwu(mut b, fi)
-                    } else {
-                        jw3(mut b, ", ", fg_json_str(mf), ": _dv")
-                        jwu(mut b, fi)
-                    }
-                    fi = fi + 1u64
-                }
-                jw(mut b, " });\n")
-            }
-        }
-        jw(mut b, "  }\n")
-        vi = vi + 1u64
+        let parts = variant_parts(mut fg.pool, v, a.type_params, args)
+        b.push("  if (_tag === ${fg_json_str(v.name)}) {\n${variant_payload_decoder_js(mut fg, env, v, parts)}")
+        let made = decoded_variant_js(fg, env, a, vi)
+        b.push(if v.is_tuple || v.is_record { "    return errs.length > _n0 ? undefined : ${made};\n  }\n" } else { "    return ${made};\n  }\n" })
     }
-    jw3(mut b, "  _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Unknown variant tag for ", a.name, "\", path.concat([\"tag\"]), redacted);\n")
-    jw(mut b, "  return undefined;\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    b.push("  ${err_js("TypeMismatch", "\"Unknown variant tag for ${a.name}\"", "path.concat([\"tag\"])", "redacted")}\n  return undefined;\n}\n")
+    fg.ingress_fns.push(b)
     fn_nm
 }
 
-// ============================================================================
-// Pay-As-You-Go `Map(k, v)` & `Set(k)` Wire Codecs (0 B when unused!)
-// ============================================================================
-
+/// Decodes what stands next to `tag` into `_dv`, or `_dv0, _dv1, ...` when a variant can hold several values.
 @inline(never)
-fn sc_ensure_map_helpers(mut gen: SchemaCodecGen) -> str {
-    let sym = "_scMb$$${gen.helper_ns}"
-    if gen.emitted_map_helpers { return sym }
-    gen.emitted_map_helpers = true
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "const ", sym, " = (() => {\n")
-    jw(mut b, "  const _MapProto = Map.prototype;\n  const _SetProto = Set.prototype;\n  const _MapProtoSize = Object.getOwnPropertyDescriptor(Map.prototype, \"size\").get;\n  const _MapProtoEntries = Map.prototype.entries;\n  const _MapIterNext = Object.getPrototypeOf(new Map().entries()).next;\n  const _SetProtoSize = Object.getOwnPropertyDescriptor(Set.prototype, \"size\").get;\n  const _SetProtoValues = Set.prototype.values;\n  const _SetIterNext = Object.getPrototypeOf(new Set().values()).next;\n  const _getProto = Object.getPrototypeOf;\n  const _hasOwn = Object.hasOwn;\n  const _freeze = Object.freeze;\n  const _keys = Object.keys;\n  const _isArr = Array.isArray;\n  const _sort = Array.prototype.sort;\n  const _push = Array.prototype.push;\n  const _pop = Array.prototype.pop;\n  const _isSafeInt = Number.isSafeInteger;\n  const _charCodeAt = String.prototype.charCodeAt;\n  class _ScMapEmpty { constructor() { this._tag = 0; this.size = 0; } }\n  Object.defineProperty(_ScMapEmpty.prototype, \"then\", { value: undefined, enumerable: false, writable: false, configurable: false });\n  Object.defineProperty(_ScMapEmpty.prototype, \"constructor\", { value: undefined, enumerable: false, writable: false, configurable: false });\n  _freeze(_ScMapEmpty.prototype);\n  const _EMPTY = _freeze(new _ScMapEmpty());\n  class _ScMapNode { constructor(size, key, value, left, right) { this._tag = 1; this.size = size; this.key = key; this.value = value; this.left = left; this.right = right; } }\n  Object.defineProperty(_ScMapNode.prototype, \"then\", { value: undefined, enumerable: false, writable: false, configurable: false });\n  Object.defineProperty(_ScMapNode.prototype, \"constructor\", { value: undefined, enumerable: false, writable: false, configurable: false });\n  _freeze(_ScMapNode.prototype);\n  function textCmp(a, b) {\n    let i = 0, j = 0; const na = a.length, nb = b.length;\n    while (i < na && j < nb) {\n      let ca = _charCodeAt.call(a, i);\n      if (ca >= 0xD800 && ca <= 0xDBFF && i + 1 < na) { const lo = _charCodeAt.call(a, i + 1); if (lo >= 0xDC00 && lo <= 0xDFFF) { ca = ((ca - 0xD800) << 10) + (lo - 0xDC00) + 0x10000; i += 2; } else i += 1; } else i += 1;\n      let cb = _charCodeAt.call(b, j);\n      if (cb >= 0xD800 && cb <= 0xDBFF && j + 1 < nb) { const lo = _charCodeAt.call(b, j + 1); if (lo >= 0xDC00 && lo <= 0xDFFF) { cb = ((cb - 0xD800) << 10) + (lo - 0xDC00) + 0x10000; j += 2; } else j += 1; } else j += 1;\n      if (ca !== cb) return ca < cb ? -1 : 1;\n    }\n    return i < na ? 1 : j < nb ? -1 : 0;\n  }\n  function walkMap(root) {\n    const out = []; const stk = []; let cur = root;\n    while ((cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) || stk.length > 0) {\n      while (cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) {\n        _push.call(stk, cur); cur = _hasOwn(cur, \"left\") ? cur.left : cur._3;\n      }\n      const node = _pop.call(stk);\n      _push.call(out, [_hasOwn(node, \"key\") ? node.key : node._1, _hasOwn(node, \"value\") ? node.value : node._2]);\n      cur = _hasOwn(node, \"right\") ? node.right : node._4;\n    }\n    return out;\n  }\n  function walkSet(root) {\n    const out = []; const stk = []; let cur = root;\n    while ((cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) || stk.length > 0) {\n      while (cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) {\n        _push.call(stk, cur); cur = _hasOwn(cur, \"left\") ? cur.left : (_hasOwn(cur, \"_4\") ? cur._3 : cur._2);\n      }\n      const node = _pop.call(stk);\n      _push.call(out, _hasOwn(node, \"key\") ? node.key : node._1);\n      cur = _hasOwn(node, \"right\") ? node.right : (_hasOwn(node, \"_4\") ? node._4 : node._3);\n    }\n    return out;\n  }\n  function mapEntries(val) {\n    if (val === null || val === undefined || typeof val !== \"object\") return { ok: false };\n    if (_hasOwn(val, \"_tag\") && (val._tag === 0 || val._tag === 1)) return { ok: true, isNative: false, entries: walkMap(val) };\n    try {\n      if (_getProto(val) !== _MapProto) return { ok: false };\n      const sz = _MapProtoSize.call(val);\n      const it = _MapProtoEntries.call(val); const out = [];\n      while (true) { const st = _MapIterNext.call(it); if (st.done) break; _push.call(out, [st.value[0], st.value[1]]); if (out.length > sz) return { ok: false }; }\n      return out.length === sz ? { ok: true, isNative: true, entries: out } : { ok: false };\n    } catch { return { ok: false }; }\n  }\n  function setKeys(val) {\n    if (val === null || val === undefined || typeof val !== \"object\") return { ok: false };\n    if (_hasOwn(val, \"inner\") && val.inner !== null && typeof val.inner === \"object\" && _hasOwn(val.inner, \"_tag\") && (val.inner._tag === 0 || val.inner._tag === 1)) return { ok: true, isNative: false, keys: walkSet(val.inner) };\n    if (_hasOwn(val, \"_tag\") && (val._tag === 0 || val._tag === 1)) return { ok: true, isNative: false, keys: walkSet(val) };\n    try {\n      if (_getProto(val) !== _SetProto) return { ok: false };\n      const sz = _SetProtoSize.call(val);\n      const it = _SetProtoValues.call(val); const out = [];\n      while (true) { const st = _SetIterNext.call(it); if (st.done) break; _push.call(out, st.value); if (out.length > sz) return { ok: false }; }\n      return out.length === sz ? { ok: true, isNative: true, keys: out } : { ok: false };\n    } catch { return { ok: false }; }\n  }\n  function ordCmp(a, b) {\n    const stk = [a, b];\n    while (stk.length > 0) {\n      const y = _pop.call(stk), x = _pop.call(stk);\n      if (x === y) continue;\n      const rk = (v) => v === undefined ? 0 : v === null ? 1 : typeof v === \"boolean\" ? 2 : typeof v === \"number\" ? 3 : typeof v === \"bigint\" ? 4 : typeof v === \"string\" ? 5 : _isArr(v) ? 6 : 7;\n      const rx = rk(x), ry = rk(y);\n      if (rx !== ry) return rx < ry ? -1 : 1;\n      if (rx === 2) return x ? 1 : -1;\n      if (rx === 3 || rx === 4) return x < y ? -1 : x > y ? 1 : 0;\n      if (rx === 5) { const sc = textCmp(x, y); if (sc !== 0) return sc; continue; }\n      if (rx === 6) { const mn = x.length < y.length ? x.length : y.length; if (x.length !== y.length) _push.call(stk, x.length, y.length); for (let i = mn - 1; i >= 0; i--) _push.call(stk, x[i], y[i]); continue; }\n      if (_hasOwn(x, \"_tag\") && _hasOwn(y, \"_tag\") && typeof x._tag === \"number\" && typeof y._tag === \"number\" && x._tag !== y._tag) return x._tag < y._tag ? -1 : 1;\n      if (_hasOwn(x, \"tag\") && _hasOwn(y, \"tag\") && typeof x.tag === \"string\" && typeof y.tag === \"string\") { const tc = textCmp(x.tag, y.tag); if (tc !== 0) return tc; }\n      const kx = _keys(x), ky = _keys(y);\n      _sort.call(kx, textCmp); _sort.call(ky, textCmp);\n      const mn = kx.length < ky.length ? kx.length : ky.length;\n      if (kx.length !== ky.length) _push.call(stk, kx.length, ky.length);\n      for (let i = mn - 1; i >= 0; i--) { _push.call(stk, x[kx[i]], y[ky[i]]); _push.call(stk, kx[i], ky[i]); }\n    }\n    return 0;\n  }\n  function mkMapEmpty() { return _EMPTY; }\n  function mkMapNode(sz, k, v, l, r) { return _freeze(new _ScMapNode(sz, k, v, l, r)); }\n  function buildMap(entries, lo, hi, mkE, mkN) {\n    if (lo >= hi) return mkE();\n    const mid = lo + ((hi - lo) >> 1);\n    const pair = entries[mid];\n    return mkN(hi - lo, pair[0], pair[1], buildMap(entries, lo, mid, mkE, mkN), buildMap(entries, mid + 1, hi, mkE, mkN));\n  }\n  function buildSet(keys, lo, hi, mkE, mkN) {\n    if (lo >= hi) return mkE();\n    const mid = lo + ((hi - lo) >> 1);\n    return mkN(hi - lo, keys[mid], buildSet(keys, lo, mid, mkE, mkN), buildSet(keys, mid + 1, hi, mkE, mkN));\n  }\n  return _freeze({ isArr: _isArr, hasOwn: _hasOwn, freeze: _freeze, isSafeInt: _isSafeInt, sort: _sort, push: _push, textCmp, ordCmp, walkMap, walkSet, mapEntries, setKeys, mkMapEmpty, mkMapNode, buildMap, buildSet });\n})();\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+fn variant_payload_decoder_js(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, v: taut_typecheck.VariantInfo, parts: [Part]) -> str {
+    if v.is_record {
+        let wire = [Part { name: variant_key(p.name), ty: p.ty } for p in parts]
+        let keys: Vec<str> = ["tag"]
+        keys.append_cloned(part_names(wire))
+        return "${decode_parts_js(mut fg, env, .VariantObject, wire)}${unknown_keys_js("    ", "_vks", keys)}"
+    }
+    let key_count = if v.is_tuple { 2u32 } else { 1u32 }
+    let extra = err_js("UnknownField", "\"Unexpected fields on variant ${v.name}\"", "path", "redacted")
+    let no_extra_keys = reject_js("    ", "Object.keys(raw).length !== ${key_count}", extra)
+    if !v.is_tuple { return no_extra_keys }
+    if parts.len() == 1u64 {
+        let redacted = redacted_js(fg.pool, parts[0].ty)
+        let path = if redacted == "true" { "path.concat([\"<redacted>\"])" } else { "path.concat([\"value\"])" }
+        let call = sc_decode_js(mut fg, env, parts[0].ty, DecodeArgs.nested("_rv", path, redacted))
+        let missing = err_js("MissingField", "\"Missing required field 'value'\"", path, redacted)
+        return "${reject_js("    ", "!Object.hasOwn(raw, \"value\")", missing)}${no_extra_keys}    const _rv = raw.value;\n    const _dv = ${call};\n"
+    }
+    let missing = err_js("MissingField", "\"Missing required field 'values'\"", "path.concat([\"values\"])", "redacted")
+    let mismatch = err_js("TypeMismatch", "\"Expected tuple values array for ${v.name}\"", "path.concat([\"values\"])", "redacted")
+    let b = reject_js("    ", "!Object.hasOwn(raw, \"values\")", missing)
+    b.push("    const _rvs = raw.values;\n")
+    b.push(reject_js("    ", "!Array.isArray(_rvs) || _rvs.length !== ${parts.len()}", mismatch))
+    b.push(no_extra_keys)
+    b.push(decode_parts_js(mut fg, env, .VariantTuple, parts))
+    b
+}
+
+/// JS value of the variant whose payload `variant_payload_decoder_js` decoded.
+@inline(never)
+fn decoded_variant_js(fg: FacadeGen, env: taut_typecheck.TypeEnv, a: taut_typecheck.AdtInfo, vi: u64) -> str {
+    let v = a.variants[vi]
+    let count = if v.is_tuple { v.tuple_types.len() } else { v.field_names.len() }
+    let values = if v.is_tuple && count == 1u64 { "_dv" } else { numbered("_dv", count) }
+    if sc_mod_is_reachable(env, fg.mod_idx, a.mod_idx) {
+        if !v.is_tuple && !v.is_record { return def_sym(env, fg.mod_idx, a.mod_idx, "_V", "${a.name}$$${v.name}") }
+        return "Object.freeze(new ${def_sym(env, fg.mod_idx, a.mod_idx, "_A", "${a.name}$$${v.name}")}(${values}))"
+    }
+    let fields: Vec<str> = ["_tag: ${vi}"]
+    if v.is_tuple && count == 1u64 {
+        fields.push("_0: _dv")
+    } else {
+        for i in 0..count { fields.push("${if v.is_tuple { "_${i}" } else { js_key(mangle_js_field(v.field_names[i])) }}: _dv${i}") }
+    }
+    "Object.freeze({ ${std.text.join(fields, ", ")} })"
+}
+
+/// Emits the tree helpers that `Map` and `Set` codecs call; a schema without them pays nothing.
+@inline(never)
+fn ensure_tree_helpers(mut fg: FacadeGen) -> str {
+    let sym = "_scMb$$${fg.helper_ns}"
+    if fg.generated_ingress.insert("__trees") { fg.ingress_fns.push("const ${sym} = (() => {\n${TREE_HELPERS_JS}") }
     sym
 }
 
-@inline(never)
-fn sc_emit_ord_cmp_rec(
-    env: taut_typecheck.TypeEnv,
-    pool: taut_typecheck.TypePool,
-    ty: taut_typecheck.TypeId,
-    mb_sym: view str,
-    depth: u32,
-) -> str {
-    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE {
-        return "${mb_sym}.ordCmp"
-    }
-    match wire_map_type_args(pool, ty) {
-        Option.Some((k_ty, v_ty)) => {
-            let kc = sc_emit_ord_cmp_rec(env, pool, k_ty, mb_sym, depth + 1u32)
-            let vc = sc_emit_ord_cmp_rec(env, pool, v_ty, mb_sym, depth + 1u32)
-            return "((a, b) => { const _ea = ${mb_sym}.walkMap(a), _eb = ${mb_sym}.walkMap(b); const _n = _ea.length < _eb.length ? _ea.length : _eb.length; for (let _i = 0; _i < _n; _i++) { let _c = (${kc})(_ea[_i][0], _eb[_i][0]); if (_c !== 0) return _c; _c = (${vc})(_ea[_i][1], _eb[_i][1]); if (_c !== 0) return _c; } return _ea.length < _eb.length ? -1 : _ea.length > _eb.length ? 1 : 0; })"
-        },
-        Option.None => {},
-    }
-    match wire_set_type_arg(pool, ty) {
-        Option.Some(k_ty) => {
-            let kc = sc_emit_ord_cmp_rec(env, pool, k_ty, mb_sym, depth + 1u32)
-            return "((a, b) => { const _ra = (a !== null && typeof a === \"object\" && ${mb_sym}.hasOwn(a, \"inner\")) ? a.inner : a; const _rb = (b !== null && typeof b === \"object\" && ${mb_sym}.hasOwn(b, \"inner\")) ? b.inner : b; const _ka = ${mb_sym}.walkSet(_ra), _kb = ${mb_sym}.walkSet(_rb); const _n = _ka.length < _kb.length ? _ka.length : _kb.length; for (let _i = 0; _i < _n; _i++) { const _c = (${kc})(_ka[_i], _kb[_i]); if (_c !== 0) return _c; } return _ka.length < _kb.length ? -1 : _ka.length > _kb.length ? 1 : 0; })"
-        },
-        Option.None => {},
-    }
-    match pool.kind(ty) {
-        taut_typecheck.TypeKind.Int
-        | taut_typecheck.TypeKind.Int32
-        | taut_typecheck.TypeKind.WrapInt32
-        | taut_typecheck.TypeKind.BigInt
-        | taut_typecheck.TypeKind.Decimal53 { .. }
-        | taut_typecheck.TypeKind.DecimalBig { .. }
-        | taut_typecheck.TypeKind.FiniteFloat => "((a, b) => (a < b ? -1 : a > b ? 1 : 0))",
-        taut_typecheck.TypeKind.Bool => "((a, b) => (a === b ? 0 : a ? 1 : -1))",
-        taut_typecheck.TypeKind.Text | taut_typecheck.TypeKind.StaticText => "${mb_sym}.textCmp",
-        taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
-            Option.Some(di) => sc_emit_ord_cmp_rec(env, pool, env.domains[di.to_u64()].base_ty, mb_sym, depth + 1u32),
-            Option.None => "${mb_sym}.ordCmp",
-        },
-        taut_typecheck.TypeKind.Opaque { def, args } => match env.opaque_by_def.get_view(def.raw) {
-            Option.Some(oi) => {
-                let op = env.opaques[oi.to_u64()]
-                if op.is_foreign || op.base_ty.raw == taut_typecheck.NO_TYPE || args.len > 0u32 {
-                    "${mb_sym}.ordCmp"
-                } else {
-                    sc_emit_ord_cmp_rec(env, pool, op.base_ty, mb_sym, depth + 1u32)
-                }
-            },
-            Option.None => "${mb_sym}.ordCmp",
-        },
-        taut_typecheck.TypeKind.Tuple { elems } => {
-            if elems.len == 0u32 { return "((_a, _b) => 0)" }
-            let b = std.bytes.Bytes.new()
-            jw(mut b, "((a, b) => { let _c = 0;")
-            let i: u32 = 0u32
-            while i < elems.len {
-                let ec = sc_emit_ord_cmp_rec(env, pool, pool.id_at(elems, i), mb_sym, depth + 1u32)
-                jw3(mut b, " _c = (", ec, ")(a[")
-                jwu(mut b, (i).to_u64())
-                jw(mut b, "], b[")
-                jwu(mut b, (i).to_u64())
-                jw(mut b, "]); if (_c !== 0) return _c;")
-                i = i + 1u32
-            }
-            jw(mut b, " return 0; })")
-            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "${mb_sym}.ordCmp" }
-        },
-        taut_typecheck.TypeKind.Struct { def, args } => {
-            if args.len > 0u32 || fg_is_recursive_ty(env, ty) { return "${mb_sym}.ordCmp" }
-            match env.struct_by_def.get_view(def.raw) {
-                Option.Some(si) => {
-                    let s = env.structs[si.to_u64()]
-                    if s.field_names.len() == 0u64 { return "((_a, _b) => 0)" }
-                    let b = std.bytes.Bytes.new()
-                    jw(mut b, "((a, b) => { let _c = 0;")
-                    let fi: u64 = 0u64
-                    while fi < s.field_names.len() {
-                        let fnm = s.field_names[fi]
-                        let mf = mangle_js_field(fnm)
-                        let fc = sc_emit_ord_cmp_rec(env, pool, s.field_types[fi], mb_sym, depth + 1u32)
-                        let ap: str = if mf != fnm {
-                            "(${mb_sym}.hasOwn(a, ${fg_json_str(mf)}) ? ${fg_prop_access("a", mf)} : ${fg_prop_access("a", fnm)})"
-                        } else {
-                            fg_prop_access("a", fnm)
-                        }
-                        let bp: str = if mf != fnm {
-                            "(${mb_sym}.hasOwn(b, ${fg_json_str(mf)}) ? ${fg_prop_access("b", mf)} : ${fg_prop_access("b", fnm)})"
-                        } else {
-                            fg_prop_access("b", fnm)
-                        }
-                        jw5(mut b, " _c = (", fc, ")(", ap, ", ")
-                        jw2(mut b, bp, "); if (_c !== 0) return _c;")
-                        fi = fi + 1u64
-                    }
-                    jw(mut b, " return 0; })")
-                    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "${mb_sym}.ordCmp" }
-                },
-                Option.None => "${mb_sym}.ordCmp",
-            }
-        },
-        _ => "${mb_sym}.ordCmp",
+fn schema_ord_fns(mb: view str) -> OrdFns {
+    OrdFns {
+        any: "${mb}.ordCmp",
+        text: "${mb}.textCmp",
+        entries: "${mb}.walkMap",
+        keys: "${mb}.walkSet",
+        has_own: "${mb}.hasOwn",
+        takes_public_names: true,
     }
 }
 
+/// Decoder of a `Map` or `Set` up to the start of the loop over its entries. `nodes` counts what the entries add.
 @inline(never)
-fn sc_ensure_map_dec(
-    mut gen: SchemaCodecGen,
+fn tree_decoder_open(fn_nm: view str, mb: view str, label: view str, expected: view str, nodes: view str) -> str {
+    let bad_len = "typeof _len !== \"number\" || !${mb}.isSafeInt(_len) || _len < 0 || _len > ${MAX_BOUNDARY_ARRAY_LEN}"
+    let b = capped_decoder_open(fn_nm)
+    b.push(reject_js("  ", "!${mb}.isArr(raw)", err_js("TypeMismatch", "\"Expected JSON array ${expected}\"", "path", "redacted")))
+    b.push("  const _len = raw.length;\n")
+    b.push(reject_js("  ", bad_len, err_js("ArrayLimitExceeded", "\"${label} wire array length exceeds 1000000 limit\"", "path", "redacted")))
+    b.push(node_limit_js("  ", "budget.nodes + ${nodes}", "path", "redacted"))
+    b.push("""
+          const _n0 = errs.length;
+          const _dec = [];
+          for (let _i = 0; _i < _len; _i++) {
+            const _ep = path.concat([String(_i)]);
+
+        """)
+    b
+}
+
+/// Decodes `_r<v>` into `_d<v>`. A scalar does not count itself as a node, so the loop does.
+@inline(never)
+fn tree_item_decoder_js(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, v: view str, path: view str) -> str {
+    let redacted = redacted_js(fg.pool, ty)
+    let call = sc_decode_js(mut fg, env, ty, DecodeArgs.nested("_r${v}", path, redacted))
+    let limit = node_limit_js("    ", "budget.nodes === _${v}Pre && ++budget.nodes", "_ep", redacted)
+    "    const _${v}Pre = budget.nodes;\n    const _d${v} = ${call};\n${limit}"
+}
+
+/// Ends the loop over the entries and sorts `_dec` by key. Slot `index_at` of an entry holds its position in the input.
+fn tree_decoder_sort_js(mb: view str, cmp: view str, index_at: u32) -> str {
+    """
+          }
+          if (errs.length > _n0) return undefined;
+          const _cmp = ${cmp};
+          ${mb}.sort.call(_dec, (x, y) => { const _c = _cmp(x[0], y[0]); return _c !== 0 ? _c : (x[${index_at}] - y[${index_at}]); });
+
+        """
+}
+
+@inline(never)
+fn ensure_map_decoder(
+    mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
     k_ty: taut_typecheck.TypeId,
     v_ty: taut_typecheck.TypeId,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Map:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$Map$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    let mb = sc_ensure_map_helpers(mut gen)
-    let k_is_sec: bool = gen.pool.kind(k_ty) is taut_typecheck.TypeKind.Secret { .. }
-    let v_is_sec: bool = gen.pool.kind(v_ty) is taut_typecheck.TypeKind.Secret { .. }
-    let k_sub_red: view str = if k_is_sec { "true" } else { "redacted" }
-    let v_sub_red: view str = if v_is_sec { "true" } else { "redacted" }
-    let k_call = sc_emit_decode_call(mut gen, env, k_ty, "_rk", "depth + 1", "budget", "_ep.concat([\"0\"])", k_sub_red, "errs")
-    let v_call = sc_emit_decode_call(mut gen, env, v_ty, "_rv", "depth + 1", "budget", "_ep.concat([\"1\"])", v_sub_red, "errs")
-    let k_cmp = sc_emit_ord_cmp_rec(env, gen.pool, k_ty, mb, 0u32)
-    let (mk_empty, mk_node) = wire_map_ctors(env, gen.pool, ty, gen.mod_idx, "${mb}.mkMapEmpty", "${mb}.mkMapNode")
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "Map", ty)
+    if !fresh { return fn_nm }
+    let mb = ensure_tree_helpers(mut fg)
+    let key = tree_item_decoder_js(mut fg, env, k_ty, "k", "_ep.concat([\"0\"])")
+    let value = tree_item_decoder_js(mut fg, env, v_ty, "v", "_ep.concat([\"1\"])")
+    let cmp = fg_emit_ord_cmp_rec(env, fg.pool, k_ty, schema_ord_fns(mb))
+    let mk = wire_map_ctors(env, fg.pool, ty, fg.mod_idx, TreeCtors { empty: "${mb}.mkMapEmpty", node: "${mb}.mkMapNode" })
+    let k_redacted = redacted_js(fg.pool, k_ty)
+    let v_redacted = redacted_js(fg.pool, v_ty)
+    let b = tree_decoder_open(fn_nm, mb, "Map", "of [key, value] pairs for Map", "_len * 2")
+    b.push(skip_js("!${mb}.hasOwn(raw, _i)", err_js("SparseArray", "\"Sparse array hole at index \" + _i", "_ep", "redacted")))
+    b.push("    const _entry = raw[_i];\n")
+    let mismatch = err_js("TypeMismatch", "\"Expected 2-element [key, value] tuple at index \" + _i", "_ep", "redacted")
+    b.push(skip_js("!${mb}.isArr(_entry) || _entry.length !== 2", mismatch))
+    let no_key = err_js("SparseArray", "\"Sparse array hole at key position of entry \" + _i", "_ep", k_redacted)
+    b.push(skip_js("!${mb}.hasOwn(_entry, 0)", no_key))
+    let no_value = err_js("SparseArray", "\"Sparse array hole at value position of entry \" + _i", "_ep", v_redacted)
+    b.push(skip_js("!${mb}.hasOwn(_entry, 1)", no_value))
+    b.push("    const _rk = _entry[0];\n    const _rv = _entry[1];\n    const _ek0 = errs.length;\n${key}${value}")
+    b.push("    if (errs.length === _ek0) ${mb}.push.call(_dec, [_dk, _dv, _i]);\n${tree_decoder_sort_js(mb, cmp, 2u32)}")
+    let duplicate = err_js("DuplicateKey", "\"Structurally duplicate key in Map wire payload\"", "path.concat([String(_dec[_i][2])])", k_redacted)
+    b.push("""
+          for (let _i = 1; _i < _dec.length; _i++) {
+            if (_cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) {
+              ${duplicate}
+            }
+          }
+          if (errs.length > _n0) return undefined;
+          return ${mb}.buildMap(_dec, 0, _dec.length, ${mk.empty}, ${mk.node});
+        }
 
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    jw(mut b, "  if (depth >= ")
-    jwu(mut b, (MAX_BOUNDARY_DEPTH).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (++budget.nodes > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n    return undefined;\n  }\n")
-    jw3(mut b, "  if (!", mb, ".isArr(raw)) {\n")
-    jw(mut b, "    _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected JSON array of [key, value] pairs for Map\", path, redacted);\n    return undefined;\n  }\n  const _len = raw.length;\n")
-    jw3(mut b, "  if (typeof _len !== \"number\" || !", mb, ".isSafeInt(_len) || _len < 0 || _len > ")
-    jwu(mut b, (MAX_BOUNDARY_ARRAY_LEN).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.ArrayLimitExceeded\", \"Map wire array length exceeds 1000000 limit\", path, redacted);\n    return undefined;\n  }\n  if (budget.nodes + _len * 2 > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n    return undefined;\n  }\n  const _n0 = errs.length;\n  const _dec = [];\n  for (let _i = 0; _i < _len; _i++) {\n    const _ep = path.concat([String(_i)]);\n")
-    jw3(mut b, "    if (!", mb, ".hasOwn(raw, _i)) {\n")
-    jw(mut b, "      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index \" + _i, _ep, redacted);\n      continue;\n    }\n    const _entry = raw[_i];\n")
-    jw3(mut b, "    if (!", mb, ".isArr(_entry) || _entry.length !== 2) {\n")
-    jw(mut b, "      _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected 2-element [key, value] tuple at index \" + _i, _ep, redacted);\n      continue;\n    }\n")
-    jw3(mut b, "    if (!", mb, ".hasOwn(_entry, 0)) {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at key position of entry \" + _i, _ep, ", k_sub_red, ");\n")
-    jw(mut b, "      continue;\n    }\n")
-    jw3(mut b, "    if (!", mb, ".hasOwn(_entry, 1)) {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at value position of entry \" + _i, _ep, ", v_sub_red, ");\n")
-    jw(mut b, "      continue;\n    }\n    const _rk = _entry[0];\n    const _rv = _entry[1];\n    const _ek0 = errs.length;\n    const _kPre = budget.nodes;\n")
-    jw3(mut b, "    const _dk = ", k_call, ";\n")
-    jw(mut b, "    if (budget.nodes === _kPre && ++budget.nodes > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _ep, ", k_sub_red, ");\n")
-    jw(mut b, "      return undefined;\n    }\n    const _vPre = budget.nodes;\n")
-    jw3(mut b, "    const _dv = ", v_call, ";\n")
-    jw(mut b, "    if (budget.nodes === _vPre && ++budget.nodes > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _ep, ", v_sub_red, ");\n")
-    jw(mut b, "      return undefined;\n    }\n")
-    jw3(mut b, "    if (errs.length === _ek0) ", mb, ".push.call(_dec, [_dk, _dv, _i]);\n")
-    jw(mut b, "  }\n  if (errs.length > _n0) return undefined;\n")
-    jw3(mut b, "  const _cmp = ", k_cmp, ";\n")
-    jw3(mut b, "  ", mb, ".sort.call(_dec, (x, y) => { const _c = _cmp(x[0], y[0]); return _c !== 0 ? _c : (x[2] - y[2]); });\n")
-    jw(mut b, "  for (let _i = 1; _i < _dec.length; _i++) {\n    if (_cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Map wire payload\", path.concat([String(_dec[_i][2])]), ", k_sub_red, ");\n")
-    jw(mut b, "    }\n  }\n  if (errs.length > _n0) return undefined;\n")
-    jw5(mut b, "  return ", mb, ".buildMap(_dec, 0, _dec.length, ", mk_empty, ", ")
-    jw2(mut b, mk_node, ");\n")
-    jw(mut b, "}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+        """)
+    fg.ingress_fns.push(b)
     fn_nm
 }
 
 @inline(never)
-fn sc_ensure_set_dec(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    k_ty: taut_typecheck.TypeId,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Set:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scDec$$${gen.helper_ns}$$Set$$${id}"
-    if gen.emitted_dec.contains(key) { return fn_nm }
-    gen.emitted_dec.insert(key)
-    let mb = sc_ensure_map_helpers(mut gen)
-    let k_is_sec: bool = gen.pool.kind(k_ty) is taut_typecheck.TypeKind.Secret { .. }
-    let k_sub_red: view str = if k_is_sec { "true" } else { "redacted" }
-    let k_call = sc_emit_decode_call(mut gen, env, k_ty, "_rk", "depth + 1", "budget", "_ep", k_sub_red, "errs")
-    let k_cmp = sc_emit_ord_cmp_rec(env, gen.pool, k_ty, mb, 0u32)
-    let (is_wrap, mk_empty, mk_node, wrap_expr) = wire_set_rep(
-        env, gen.pool, ty, gen.mod_idx,
-        "${mb}.mkMapEmpty", "((_sz, _k, _l, _r) => ${mb}.mkMapNode(_sz, _k, true, _l, _r))",
-        "${mb}.mkMapEmpty", "${mb}.mkMapNode",
+fn ensure_set_decoder(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, k_ty: taut_typecheck.TypeId, ty: taut_typecheck.TypeId) -> str {
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .In, "Set", ty)
+    if !fresh { return fn_nm }
+    let mb = ensure_tree_helpers(mut fg)
+    let key = tree_item_decoder_js(mut fg, env, k_ty, "k", "_ep")
+    let cmp = fg_emit_ord_cmp_rec(env, fg.pool, k_ty, schema_ord_fns(mb))
+    let (mk, wrap) = wire_set_rep(
+        env, fg.pool, ty, fg.mod_idx,
+        TreeCtors { empty: "${mb}.mkMapEmpty", node: "((_sz, _k, _l, _r) => ${mb}.mkMapNode(_sz, _k, true, _l, _r))" },
+        TreeCtors { empty: "${mb}.mkMapEmpty", node: "${mb}.mkMapNode" },
     )
+    let redacted = redacted_js(fg.pool, k_ty)
+    let b = tree_decoder_open(fn_nm, mb, "Set", "for Set", "_len")
+    b.push(skip_js("!${mb}.hasOwn(raw, _i)", err_js("SparseArray", "\"Sparse array hole at index \" + _i", "_ep", redacted)))
+    b.push("    const _rk = raw[_i];\n    const _ek0 = errs.length;\n${key}")
+    b.push("    if (errs.length === _ek0) ${mb}.push.call(_dec, [_dk, _i]);\n${tree_decoder_sort_js(mb, cmp, 1u32)}")
+    let duplicate = err_js("DuplicateKey", "\"Structurally duplicate key in Set wire payload\"", "path.concat([String(_dec[_i][1])])", redacted)
+    b.push("""
+          const _keys = [];
+          for (let _i = 0; _i < _dec.length; _i++) {
+        ${skip_js("_i > 0 && _cmp(_dec[_i - 1][0], _dec[_i][0]) === 0", duplicate)}    ${mb}.push.call(_keys, _dec[_i][0]);
+          }
+          if (errs.length > _n0) return undefined;
+          const _tr = ${mb}.buildSet(_keys, 0, _keys.length, ${mk.empty}, ${mk.node});
+          return ${if wrap is .Some(w) { "(${w})(_tr)" } else { "_tr" }};
+        }
 
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(raw, depth, budget, path, redacted, errs) {\n")
-    jw(mut b, "  if (depth >= ")
-    jwu(mut b, (MAX_BOUNDARY_DEPTH).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n    return undefined;\n  }\n  if (++budget.nodes > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n    return undefined;\n  }\n")
-    jw3(mut b, "  if (!", mb, ".isArr(raw)) {\n")
-    jw(mut b, "    _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected JSON array for Set\", path, redacted);\n    return undefined;\n  }\n  const _len = raw.length;\n")
-    jw3(mut b, "  if (typeof _len !== \"number\" || !", mb, ".isSafeInt(_len) || _len < 0 || _len > ")
-    jwu(mut b, (MAX_BOUNDARY_ARRAY_LEN).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.ArrayLimitExceeded\", \"Set wire array length exceeds 1000000 limit\", path, redacted);\n    return undefined;\n  }\n  if (budget.nodes + _len > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n    return undefined;\n  }\n  const _n0 = errs.length;\n  const _dec = [];\n  for (let _i = 0; _i < _len; _i++) {\n    const _ep = path.concat([String(_i)]);\n")
-    jw3(mut b, "    if (!", mb, ".hasOwn(raw, _i)) {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index \" + _i, _ep, ", k_sub_red, ");\n")
-    jw(mut b, "      continue;\n    }\n    const _rk = raw[_i];\n    const _ek0 = errs.length;\n    const _kPre = budget.nodes;\n")
-    jw3(mut b, "    const _dk = ", k_call, ";\n")
-    jw(mut b, "    if (budget.nodes === _kPre && ++budget.nodes > ")
-    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
-    jw(mut b, ") {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _ep, ", k_sub_red, ");\n")
-    jw(mut b, "      return undefined;\n    }\n")
-    jw3(mut b, "    if (errs.length === _ek0) ", mb, ".push.call(_dec, [_dk, _i]);\n")
-    jw(mut b, "  }\n  if (errs.length > _n0) return undefined;\n")
-    jw3(mut b, "  const _cmp = ", k_cmp, ";\n")
-    jw3(mut b, "  ", mb, ".sort.call(_dec, (x, y) => { const _c = _cmp(x[0], y[0]); return _c !== 0 ? _c : (x[1] - y[1]); });\n")
-    jw(mut b, "  const _keys = [];\n  for (let _i = 0; _i < _dec.length; _i++) {\n    if (_i > 0 && _cmp(_dec[_i - 1][0], _dec[_i][0]) === 0) {\n")
-    jw3(mut b, "      _scPushErr(errs, \"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Set wire payload\", path.concat([String(_dec[_i][1])]), ", k_sub_red, ");\n")
-    jw(mut b, "      continue;\n    }\n")
-    jw3(mut b, "    ", mb, ".push.call(_keys, _dec[_i][0]);\n")
-    jw(mut b, "  }\n  if (errs.length > _n0) return undefined;\n")
-    jw5(mut b, "  const _tr = ", mb, ".buildSet(_keys, 0, _keys.length, ", mk_empty, ", ")
-    jw2(mut b, mk_node, ");\n")
-    if is_wrap {
-        jw3(mut b, "  return (", wrap_expr, ")(_tr);\n")
-    } else {
-        jw(mut b, "  return _tr;\n")
-    }
-    jw(mut b, "}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+        """)
+    fg.ingress_fns.push(b)
     fn_nm
 }
 
+/// JS expression that writes `val` as the JSON value of `ty`. Encoders throw when `val` is not a `ty`.
 @inline(never)
-fn sc_ensure_map_enc(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    k_ty: taut_typecheck.TypeId,
-    v_ty: taut_typecheck.TypeId,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Map:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scEnc$$${gen.helper_ns}$$Map$$${id}"
-    if gen.emitted_enc.contains(key) { return fn_nm }
-    gen.emitted_enc.insert(key)
-    let mb = sc_ensure_map_helpers(mut gen)
-    let k_enc = sc_emit_encode_call(mut gen, env, k_ty, "_pair[0]", "_ep.concat([\"0\"])")
-    let v_enc = sc_emit_encode_call(mut gen, env, v_ty, "_pair[1]", "_ep.concat([\"1\"])")
-    let k_cmp = sc_emit_ord_cmp_rec(env, gen.pool, k_ty, mb, 0u32)
-
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(val, path) {\n")
-    jw3(mut b, "  const _mr = ", mb, ".mapEntries(val);\n")
-    jw(mut b, "  if (!_mr.ok) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Map for wire encoding\", path);\n  const _entries = _mr.entries;\n  if (_mr.isNative) {\n")
-    jw3(mut b, "    const _cmp = ", k_cmp, ";\n")
-    jw3(mut b, "    ", mb, ".sort.call(_entries, (x, y) => _cmp(x[0], y[0]));\n")
-    jw(mut b, "    for (let _i = 1; _i < _entries.length; _i++) {\n      if (_cmp(_entries[_i - 1][0], _entries[_i][0]) === 0) throw _scEncFail(\"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Map encoding\", path.concat([String(_i)]));\n    }\n  }\n  const _out = [];\n  for (let _i = 0, _n = _entries.length; _i < _n; _i++) {\n    const _ep = path.concat([String(_i)]);\n    const _pair = _entries[_i];\n")
-    jw5(mut b, "    ", mb, ".push.call(_out, ", mb, ".freeze([")
-    jw4(mut b, k_enc, ", ", v_enc, "]));\n")
-    jw(mut b, "  }\n")
-    jw3(mut b, "  return ", mb, ".freeze(_out);\n")
-    jw(mut b, "}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_set_enc(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    k_ty: taut_typecheck.TypeId,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Set:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scEnc$$${gen.helper_ns}$$Set$$${id}"
-    if gen.emitted_enc.contains(key) { return fn_nm }
-    gen.emitted_enc.insert(key)
-    let mb = sc_ensure_map_helpers(mut gen)
-    let k_enc = sc_emit_encode_call(mut gen, env, k_ty, "_keys[_i]", "path.concat([String(_i)])")
-    let k_cmp = sc_emit_ord_cmp_rec(env, gen.pool, k_ty, mb, 0u32)
-
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(val, path) {\n")
-    jw3(mut b, "  const _sr = ", mb, ".setKeys(val);\n")
-    jw(mut b, "  if (!_sr.ok) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Set for wire encoding\", path);\n  const _keys = _sr.keys;\n  if (_sr.isNative) {\n")
-    jw3(mut b, "    const _cmp = ", k_cmp, ";\n")
-    jw3(mut b, "    ", mb, ".sort.call(_keys, _cmp);\n")
-    jw(mut b, "    for (let _i = 1; _i < _keys.length; _i++) {\n      if (_cmp(_keys[_i - 1], _keys[_i]) === 0) throw _scEncFail(\"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in Set encoding\", path.concat([String(_i)]));\n    }\n  }\n  const _out = [];\n  for (let _i = 0, _n = _keys.length; _i < _n; _i++) {\n")
-    jw5(mut b, "    ", mb, ".push.call(_out, ", k_enc, ");\n")
-    jw(mut b, "  }\n")
-    jw3(mut b, "  return ", mb, ".freeze(_out);\n")
-    jw(mut b, "}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-// ============================================================================
-// Wire Encoder Emission (`StandardWire` only — `ConfigDecodeOnly` forbids encode!)
-// ============================================================================
-
-@inline(never)
-fn sc_emit_encode_call(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    ty: taut_typecheck.TypeId,
-    val_js: view str,
-    path_js: view str,
-) -> str {
-    if ty.raw == taut_typecheck.NO_TYPE {
-        return "null"
-    }
-    match wire_map_type_args(gen.pool, ty) {
-        Option.Some((k_ty, v_ty)) => {
-            let fn_nm = sc_ensure_map_enc(mut gen, env, k_ty, v_ty, ty)
-            return "${fn_nm}(${val_js}, ${path_js})"
-        },
-        Option.None => {},
-    }
-    match wire_set_type_arg(gen.pool, ty) {
-        Option.Some(k_ty) => {
-            let fn_nm = sc_ensure_set_enc(mut gen, env, k_ty, ty)
-            return "${fn_nm}(${val_js}, ${path_js})"
-        },
-        Option.None => {},
-    }
-    match gen.pool.kind(ty) {
-        taut_typecheck.TypeKind.Int => "_scEncInt(${val_js}, ${path_js})",
-        taut_typecheck.TypeKind.Int32 => "_scEncInt32(${val_js}, ${path_js})",
-        taut_typecheck.TypeKind.WrapInt32 => "_scEncInt32(${val_js}, ${path_js})",
-        taut_typecheck.TypeKind.BigInt => "_scEncBigInt(${val_js}, ${path_js})",
-        taut_typecheck.TypeKind.Float64 => "_scEncFloat64(${val_js}, ${path_js})",
-        taut_typecheck.TypeKind.FiniteFloat => "_scEncFloat64(${val_js}, ${path_js})",
-        taut_typecheck.TypeKind.Bool => "_scEncBool(${val_js}, ${path_js})",
-        taut_typecheck.TypeKind.Text => "_scEncText(${val_js}, ${path_js})",
-        taut_typecheck.TypeKind.Unit => "_scEncUnit(${val_js}, ${path_js})",
-        taut_typecheck.TypeKind.Decimal53 { scale } => "_scEncDec53(${val_js}, ${scale}, ${path_js})",
-        taut_typecheck.TypeKind.DecimalBig { scale } => "_scEncDecBig(${val_js}, ${scale}, ${path_js})",
-        taut_typecheck.TypeKind.RoundingMode => "(${val_js} === 0 ? \"HalfEven\" : ${val_js} === 1 ? \"Floor\" : ${val_js} === 2 ? \"Ceil\" : \"Trunc\")",
+fn sc_encode_js(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, val: view str, path: view str) -> str {
+    if ty.raw == taut_typecheck.NO_TYPE { return "null" }
+    let args = "${val}, ${path}"
+    if wire_map_type_args(fg.pool, ty) is .Some((k_ty, v_ty)) { return "${ensure_map_encoder(mut fg, env, k_ty, v_ty, ty)}(${args})" }
+    if wire_set_type_arg(fg.pool, ty) is .Some(k_ty) { return "${ensure_set_encoder(mut fg, env, k_ty, ty)}(${args})" }
+    match fg.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int => "_scEncInt(${args})",
+        taut_typecheck.TypeKind.Int32 | taut_typecheck.TypeKind.WrapInt32 => "_scEncInt32(${args})",
+        taut_typecheck.TypeKind.BigInt => "_scEncBigInt(${args})",
+        taut_typecheck.TypeKind.Float64 | taut_typecheck.TypeKind.FiniteFloat => "_scEncFloat64(${args})",
+        taut_typecheck.TypeKind.Bool => "_scEncBool(${args})",
+        taut_typecheck.TypeKind.Text => "_scEncText(${args})",
+        taut_typecheck.TypeKind.Unit => "_scEncUnit(${args})",
+        taut_typecheck.TypeKind.Decimal53 { scale } => "_scEncDec53(${val}, ${scale}, ${path})",
+        taut_typecheck.TypeKind.DecimalBig { scale } => "_scEncDecBig(${val}, ${scale}, ${path})",
+        taut_typecheck.TypeKind.RoundingMode => "(${val} === 0 ? \"HalfEven\" : ${val} === 1 ? \"Floor\" : ${val} === 2 ? \"Ceil\" : \"Trunc\")",
         taut_typecheck.TypeKind.Domain { def, .. } => {
-            match env.domain_by_def.get_view(def.raw) {
-                Option.Some(di) => {
-                    let d = env.domains[di.to_u64()]
-                    if d.has_scale {
-                        if d.base_str.starts_with("DecimalBig") {
-                            "_scEncDecBig(${val_js}, ${d.scale}, ${path_js})"
-                        } else {
-                            "_scEncDec53(${val_js}, ${d.scale}, ${path_js})"
-                        }
-                    } else if d.base_str == "Int32" {
-                        "_scEncInt32(${val_js}, ${path_js})"
-                    } else if d.base_str == "BigInt" {
-                        "_scEncBigInt(${val_js}, ${path_js})"
-                    } else {
-                        "_scEncInt(${val_js}, ${path_js})"
-                    }
-                },
-                Option.None => match env.pool.get_domain_meta(def) {
-                    Option.Some(dm) => sc_emit_encode_call(mut gen, env, dm.base_ty, val_js, path_js),
-                    Option.None => val_js.to_owned(),
-                },
-            }
-        },
+            let .Some(di) = env.domain_by_def.get_view(def.raw) else { return val.to_owned() }
+            sc_encode_js(mut fg, env, env.domains[di.to_u64()].base_ty, val, path)
+        }
         taut_typecheck.TypeKind.Opaque { def, .. } => {
-            match env.opaque_by_def.get_view(def.raw) {
-                Option.Some(oi) => {
-                    let op = env.opaques[oi.to_u64()]
-                    let arg_tys = fg_collect_args(gen.pool, ty)
-                    let inner_ty = if arg_tys.len() > 0u64 && op.type_params.len() > 0u64 {
-                        fg_subst_ty_rec(mut gen.pool, op.base_ty, op.type_params.view_of(), arg_tys.view_of(), 0u32)
-                    } else {
-                        op.base_ty
-                    }
-                    sc_emit_encode_call(mut gen, env, inner_ty, val_js, path_js)
-                },
-                Option.None => match env.payloads.opaque_bases.get_view(def.raw) {
-                    Option.Some(base) => sc_emit_encode_call(mut gen, env, base.to_owned(), val_js, path_js),
-                    Option.None => val_js.to_owned(),
-                },
-            }
-        },
+            let .Some(oi) = env.opaque_by_def.get_view(def.raw) else { return val.to_owned() }
+            let base = opaque_base(mut fg.pool, env.opaques[oi.to_u64()], ty)
+            sc_encode_js(mut fg, env, base, val, path)
+        }
         taut_typecheck.TypeKind.Array { elem } => {
-            let fn_nm = sc_ensure_array_enc(mut gen, env, elem, ty)
-            "${fn_nm}(${val_js}, ${path_js})"
-        },
+            let (fn_nm, fresh) = claim_codec(mut fg, env, .Out, "Arr", ty)
+            if fresh {
+                let item = sc_encode_js(mut fg, env, elem, "val[_i]", "path.concat([String(_i)])")
+                fg.egress_fns.push("""
+                    function ${fn_nm}(val, path) {
+                      if (!Array.isArray(val)) ${mismatch_js("Expected Array")}
+                      const _out = [];
+                      for (let _i = 0; _i < val.length; _i++) _out.push(${item});
+                      return Object.freeze(_out);
+                    }
+
+                    """)
+            }
+            "${fn_nm}(${args})"
+        }
         taut_typecheck.TypeKind.Tuple { elems } => {
-            let fn_nm = sc_ensure_tuple_enc(mut gen, env, elems, ty)
-            "${fn_nm}(${val_js}, ${path_js})"
-        },
+            let (fn_nm, fresh) = claim_codec(mut fg, env, .Out, "Tup", ty)
+            if fresh {
+                let items: Vec<str> = Vec.new()
+                for i in 0..elems.len { items.push(sc_encode_js(mut fg, env, fg.pool.id_at(elems, i), "val[${i}]", "path.concat([\"${i}\"])")) }
+                fg.egress_fns.push("""
+                    function ${fn_nm}(val, path) {
+                      if (!Array.isArray(val) || val.length !== ${elems.len}) ${mismatch_js("Expected Tuple")}
+                      return Object.freeze([${std.text.join(items, ", ")}]);
+                    }
+
+                    """)
+            }
+            "${fn_nm}(${args})"
+        }
         taut_typecheck.TypeKind.Record { fields } => {
-            let fn_nm = sc_ensure_record_enc(mut gen, env, fields, ty)
-            "${fn_nm}(${val_js}, ${path_js})"
-        },
+            let (fn_nm, fresh) = claim_codec(mut fg, env, .Out, "Rec", ty)
+            if fresh { push_product_encoder(mut fg, env, fn_nm, "Record", record_parts(env, fg.pool, fields)) }
+            "${fn_nm}(${args})"
+        }
         taut_typecheck.TypeKind.Struct { def, .. } => {
-            match env.struct_by_def.get_view(def.raw) {
-                Option.Some(si) => {
-                    let s = env.structs[si.to_u64()]
-                    let fn_nm = sc_ensure_struct_enc(mut gen, env, s, ty)
-                    "${fn_nm}(${val_js}, ${path_js})"
-                },
-                Option.None => val_js.to_owned(),
+            let .Some(si) = env.struct_by_def.get_view(def.raw) else { return val.to_owned() }
+            let s = env.structs[si.to_u64()]
+            let (fn_nm, fresh) = claim_codec(mut fg, env, .Out, "S", ty)
+            if fresh {
+                let targs = fg_collect_args(fg.pool, ty)
+                push_product_encoder(mut fg, env, fn_nm, s.name, subst_parts(mut fg.pool, s.field_names, s.field_types, s.type_params, targs))
             }
-        },
-        taut_typecheck.TypeKind.Adt { def, args, .. } => {
-            if taut_typecheck.is_option_adt(env, def, args) {
-                let inner_ty = gen.pool.id_at(args, 0u32)
-                let fn_nm = sc_ensure_option_enc(mut gen, env, inner_ty, ty)
-                return "${fn_nm}(${val_js}, ${path_js})"
+            "${fn_nm}(${args})"
+        }
+        taut_typecheck.TypeKind.Adt { def, args: targs, .. } => {
+            let .Some(ai) = fg_find_adt_idx(env, def) else { return val.to_owned() }
+            let fn_nm = if taut_typecheck.is_option_adt(env, def, targs) {
+                ensure_option_encoder(mut fg, env, env.adts[ai], fg.pool.id_at(targs, 0u32), ty)
+            } else {
+                ensure_adt_encoder(mut fg, env, env.adts[ai], ty)
             }
-            match fg_find_adt_idx(env, def) {
-                Option.Some(ai) => {
-                    let a = env.adts[ai]
-                    let fn_nm = sc_ensure_adt_enc(mut gen, env, a, ty)
-                    "${fn_nm}(${val_js}, ${path_js})"
-                },
-                Option.None => val_js.to_owned(),
-            }
-        },
-        _ => val_js.to_owned(),
+            "${fn_nm}(${args})"
+        }
+        _ => val.to_owned(),
     }
 }
 
+fn mismatch_js(msg: view str) -> str {
+    "throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"${msg}\", path);"
+}
+
+fn duplicate_key_js(label: view str) -> str {
+    "throw _scEncFail(\"Taut.Boundary.DuplicateKey\", \"Structurally duplicate key in ${label} encoding\", path.concat([String(_i)]));"
+}
+
+/// Encoder of a struct or record. Its value carries internal field names, or public ones when the owner passed raw JSON along.
 @inline(never)
-fn sc_ensure_option_enc(
-    mut gen: SchemaCodecGen,
+fn push_product_encoder(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, fn_nm: view str, label: view str, parts: [Part]) {
+    let fields: Vec<str> = Vec.new()
+    for p in parts {
+        let item = sc_encode_js(mut fg, env, p.ty, either_name_js("Object.hasOwn", "val", p.name), "path.concat([${fg_json_str(p.name)}])")
+        fields.push("${js_key(p.name)}: ${item}")
+    }
+    fg.egress_fns.push("""
+        function ${fn_nm}(val, path) {
+          if (val === null || typeof val !== "object") ${mismatch_js("Expected ${label}")}
+          return Object.freeze({ ${std.text.join(fields, ", ")} });
+        }
+
+        """)
+}
+
+@inline(never)
+fn ensure_option_encoder(
+    mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
+    a: taut_typecheck.AdtInfo,
     inner_ty: taut_typecheck.TypeId,
     ty: taut_typecheck.TypeId,
 ) -> str {
-    let key = "Opt:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scEnc$$${gen.helper_ns}$$Opt$$${id}"
-    if gen.emitted_enc.contains(key) { return fn_nm }
-    gen.emitted_enc.insert(key)
-    let can_null: bool = taut_typecheck.option_inner_can_be_null(env, inner_ty)
-    let (none_vi, some_vi) = sc_option_variant_indices(env, gen.pool, ty)
-    let b = std.bytes.Bytes.new()
-    if !can_null {
-        let enc_inner = sc_emit_encode_call(mut gen, env, inner_ty, "_iv", "path")
-        jw3(mut b, "function ", fn_nm, "(val, path) {\n")
-        jw(mut b, "  if (val !== null && typeof val === \"object\") {\n    if (Object.hasOwn(val, \"_tag\")) {\n      if (val._tag === ")
-        jwu(mut b, none_vi)
-        jw(mut b, ") return null;\n      if (val._tag === ")
-        jwu(mut b, some_vi)
-        jw(mut b, " && Object.hasOwn(val, \"_0\")) {\n        const _iv = val._0;\n")
-        jw3(mut b, "        return ", enc_inner, ";\n")
-        jw(mut b, "      }\n    } else if (Object.hasOwn(val, \"tag\")) {\n      if (val.tag === \"None\") return null;\n      if (val.tag === \"Some\" && Object.hasOwn(val, \"value\")) {\n        const _iv = val.value;\n")
-        jw3(mut b, "        return ", enc_inner, ";\n")
-        jw(mut b, "      }\n    }\n  }\n  throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", path);\n}\n")
-        gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .Out, "Opt", ty)
+    if !fresh { return fn_nm }
+    let is_tagged = taut_typecheck.option_inner_can_be_null(env, inner_ty)
+    let item = sc_encode_js(mut fg, env, inner_ty, "_iv", if is_tagged { "path.concat([\"value\"])" } else { "path" })
+    let none = if is_tagged { "Object.freeze({ tag: \"None\" })" } else { "null" }
+    let some = if is_tagged { "Object.freeze({ tag: \"Some\", value: ${item} })" } else { item }
+    // A user-defined `Option` may declare `Some` first.
+    let some_at = if a.variants[0].name == "Some" { 0u32 } else { 1u32 }
+    fg.egress_fns.push("""
+        function ${fn_nm}(val, path) {
+          if (val !== null && typeof val === "object") {
+            if (Object.hasOwn(val, "_tag")) {
+              if (val._tag === ${1u32 - some_at}) return ${none};
+              if (val._tag === ${some_at} && Object.hasOwn(val, "_0")) {
+                const _iv = val._0;
+                return ${some};
+              }
+            } else if (Object.hasOwn(val, "tag")) {
+              if (val.tag === "None") return ${none};
+              if (val.tag === "Some" && Object.hasOwn(val, "value")) {
+                const _iv = val.value;
+                return ${some};
+              }
+            }
+          }
+          ${mismatch_js("Expected Option value")}
+        }
+
+        """)
+    fn_nm
+}
+
+@inline(never)
+fn ensure_adt_encoder(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, a: taut_typecheck.AdtInfo, ty: taut_typecheck.TypeId) -> str {
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .Out, "A", ty)
+    if !fresh { return fn_nm }
+    let args = fg_collect_args(fg.pool, ty)
+    let b = "function ${fn_nm}(val, path) {\n"
+    if has_only_unit_variants(a) {
+        for vi in 0..a.variants.len() {
+            let tag = fg_json_str(a.variants[vi].name)
+            b.push("  if (val === ${vi} || val === ${tag}) return ${tag};\n")
+        }
+        b.push("  ${mismatch_js("Invalid variant for ${a.name}")}\n}\n")
+        fg.egress_fns.push(b)
         return fn_nm
     }
-    let enc_inner = sc_emit_encode_call(mut gen, env, inner_ty, "_iv", "path.concat([\"value\"])")
-    jw3(mut b, "function ", fn_nm, "(val, path) {\n")
-    jw(mut b, "  if (val !== null && typeof val === \"object\") {\n    if (Object.hasOwn(val, \"_tag\")) {\n      if (val._tag === ")
-    jwu(mut b, none_vi)
-    jw(mut b, ") return Object.freeze({ tag: \"None\" });\n      if (val._tag === ")
-    jwu(mut b, some_vi)
-    jw(mut b, " && Object.hasOwn(val, \"_0\")) {\n        const _iv = val._0;\n")
-    jw3(mut b, "        return Object.freeze({ tag: \"Some\", value: ", enc_inner, " });\n")
-    jw(mut b, "      }\n    } else if (Object.hasOwn(val, \"tag\")) {\n      if (val.tag === \"None\") return Object.freeze({ tag: \"None\" });\n      if (val.tag === \"Some\" && Object.hasOwn(val, \"value\")) {\n        const _iv = val.value;\n")
-    jw3(mut b, "        return Object.freeze({ tag: \"Some\", value: ", enc_inner, " });\n")
-    jw(mut b, "      }\n    }\n  }\n  throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", path);\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
+    b.push("""
+          if (val === null || typeof val !== "object") ${mismatch_js("Expected ${a.name}")}
+          const _hasITag = Object.hasOwn(val, "_tag");
+          const _hasWTag = !_hasITag && Object.hasOwn(val, "tag");
 
-@inline(never)
-fn sc_ensure_array_enc(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    elem_ty: taut_typecheck.TypeId,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Arr:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scEnc$$${gen.helper_ns}$$Arr$$${id}"
-    if gen.emitted_enc.contains(key) { return fn_nm }
-    gen.emitted_enc.insert(key)
-    let enc_el = sc_emit_encode_call(mut gen, env, elem_ty, "val[_i]", "path.concat([String(_i)])")
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(val, path) {\n")
-    jw(mut b, "  if (!Array.isArray(val)) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Array\", path);\n  const _out = [];\n")
-    jw3(mut b, "  for (let _i = 0; _i < val.length; _i++) _out.push(", enc_el, ");\n")
-    jw(mut b, "  return Object.freeze(_out);\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_tuple_enc(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    elems: taut_typecheck.TyRange,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Tup:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scEnc$$${gen.helper_ns}$$Tup$$${id}"
-    if gen.emitted_enc.contains(key) { return fn_nm }
-    gen.emitted_enc.insert(key)
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(val, path) {\n")
-    jw(mut b, "  if (!Array.isArray(val) || val.length !== ")
-    jwu(mut b, (elems.len).to_u64())
-    jw(mut b, ") throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Tuple\", path);\n  return Object.freeze([")
-    let i: u32 = 0u32
-    while i < elems.len {
-        if i > 0u32 { jw(mut b, ", ") }
-        jw(mut b, sc_emit_encode_call(mut gen, env, gen.pool.id_at(elems, i), "val[${i}]", "path.concat([\"${i}\"])"))
-        i = i + 1u32
-    }
-    jw(mut b, "]);\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_struct_enc(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    s: taut_typecheck.StructInfo,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "S:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scEnc$$${gen.helper_ns}$$S$$${id}"
-    if gen.emitted_enc.contains(key) { return fn_nm }
-    gen.emitted_enc.insert(key)
-    let arg_tys = fg_collect_args(gen.pool, ty)
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(val, path) {\n")
-    jw3(mut b, "  if (val === null || typeof val !== \"object\") throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected ", s.name, "\", path);\n")
-    jw(mut b, "  return Object.freeze({ ")
-    let fi: u64 = 0u64
-    while fi < s.field_names.len() {
-        if fi > 0u64 { jw(mut b, ", ") }
-        let fnm = s.field_names[fi]
-        let mf = mangle_js_field(fnm)
-        let fty = fg_subst_ty_rec(mut gen.pool, s.field_types[fi], s.type_params.view_of(), arg_tys.view_of(), 0u32)
-        let fval: str = if mf != fnm {
-            "(Object.hasOwn(val, ${fg_json_str(mf)}) ? ${fg_prop_access("val", mf)} : ${fg_prop_access("val", fnm)})"
-        } else {
-            fg_prop_access("val", fnm)
-        }
-        let enc_f = sc_emit_encode_call(mut gen, env, fty, fval, "path.concat([${fg_json_str(fnm)}])")
-        if is_simple_js_prop(fnm) {
-            jw3(mut b, fnm, ": ", enc_f)
-        } else {
-            jw3(mut b, fg_json_str(fnm), ": ", enc_f)
-        }
-        fi = fi + 1u64
-    }
-    jw(mut b, " });\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_record_enc(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    fields: taut_typecheck.TyRange,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "Rec:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scEnc$$${gen.helper_ns}$$Rec$$${id}"
-    if gen.emitted_enc.contains(key) { return fn_nm }
-    gen.emitted_enc.insert(key)
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(val, path) {\n")
-    jw(mut b, "  if (val === null || typeof val !== \"object\") throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Record\", path);\n  return Object.freeze({ ")
-    let fi: u32 = 0u32
-    while fi < fields.len {
-        if fi > 0u32 { jw(mut b, ", ") }
-        let f = gen.pool.field_at(fields, fi)
-        let fnm = env.interner.resolve(f.name)
-        let mf = mangle_js_field(fnm)
-        let fval: str = if mf != fnm {
-            "(Object.hasOwn(val, ${fg_json_str(mf)}) ? ${fg_prop_access("val", mf)} : ${fg_prop_access("val", fnm)})"
-        } else {
-            fg_prop_access("val", fnm)
-        }
-        let enc_f = sc_emit_encode_call(mut gen, env, f.ty, fval, "path.concat([${fg_json_str(fnm)}])")
-        if is_simple_js_prop(fnm) {
-            jw3(mut b, fnm, ": ", enc_f)
-        } else {
-            jw3(mut b, fg_json_str(fnm), ": ", enc_f)
-        }
-        fi = fi + 1u32
-    }
-    jw(mut b, " });\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-    fn_nm
-}
-
-@inline(never)
-fn sc_ensure_adt_enc(
-    mut gen: SchemaCodecGen,
-    env: taut_typecheck.TypeEnv,
-    a: taut_typecheck.AdtInfo,
-    ty: taut_typecheck.TypeId,
-) -> str {
-    let key = "A:${sc_ty_key(gen, env, ty)}"
-    let id = sc_key_id(mut gen, key)
-    let fn_nm = "_scEnc$$${gen.helper_ns}$$A$$${id}"
-    if gen.emitted_enc.contains(key) { return fn_nm }
-    gen.emitted_enc.insert(key)
-    let arg_tys = fg_collect_args(gen.pool, ty)
-    let all_nullary: bool = true
-    let vi: u64 = 0u64
-    while vi < a.variants.len() {
-        if a.variants[vi].is_tuple || a.variants[vi].is_record {
-            all_nullary = false
-            break
-        }
-        vi = vi + 1u64
-    }
-    let b = std.bytes.Bytes.new()
-    jw3(mut b, "function ", fn_nm, "(val, path) {\n")
-    if all_nullary {
-        vi = 0u64
-        while vi < a.variants.len() {
-            let vn = fg_json_str(a.variants[vi].name)
-            jw(mut b, "  if (val === ")
-            jwu(mut b, vi)
-            jw5(mut b, " || val === ", vn, ") return ", vn, ";\n")
-            vi = vi + 1u64
-        }
-        jw3(mut b, "  throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Invalid variant for ", a.name, "\", path);\n}\n")
-        gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-        return fn_nm
-    }
-    jw3(mut b, "  if (val === null || typeof val !== \"object\") throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected ", a.name, "\", path);\n")
-    jw(mut b, "  const _hasITag = Object.hasOwn(val, \"_tag\");\n  const _hasWTag = !_hasITag && Object.hasOwn(val, \"tag\");\n")
-    vi = 0u64
-    while vi < a.variants.len() {
+        """)
+    for vi in 0..a.variants.len() {
         let v = a.variants[vi]
-        let vn = fg_json_str(v.name)
-        jw(mut b, "  if ((_hasITag && val._tag === ")
-        jwu(mut b, vi)
-        jw3(mut b, ") || (_hasWTag && val.tag === ", vn, ")) {\n")
-        if !v.is_tuple && !v.is_record {
-            jw3(mut b, "    return Object.freeze({ tag: ", vn, " });\n")
+        let tag = fg_json_str(v.name)
+        let parts = variant_parts(mut fg.pool, v, a.type_params, args)
+        let items: Vec<str> = Vec.new()
+        let payload: str = ""
+        b.push("  if ((_hasITag && val._tag === ${vi}) || (_hasWTag && val.tag === ${tag})) {\n")
+        if v.is_tuple && parts.len() == 1u64 {
+            payload = ", value: ${sc_encode_js(mut fg, env, parts[0].ty, "_iv", "path.concat([\"value\"])")}"
+            b.push("    if (_hasITag ? !Object.hasOwn(val, \"_0\") : !Object.hasOwn(val, \"value\")) ${mismatch_js("Missing payload on ${v.name}")}\n")
+            b.push("    const _iv = _hasITag ? val._0 : val.value;\n")
         } else if v.is_tuple {
-            if v.tuple_types.len() == 1u64 {
-                let vt = fg_subst_ty_rec(mut gen.pool, v.tuple_types[0u64], a.type_params.view_of(), arg_tys.view_of(), 0u32)
-                let enc_v = sc_emit_encode_call(mut gen, env, vt, "_iv", "path.concat([\"value\"])")
-                jw3(mut b, "    if (_hasITag ? !Object.hasOwn(val, \"_0\") : !Object.hasOwn(val, \"value\")) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Missing payload on ", v.name, "\", path);\n")
-                jw(mut b, "    const _iv = _hasITag ? val._0 : val.value;\n")
-                jw5(mut b, "    return Object.freeze({ tag: ", vn, ", value: ", enc_v, " });\n")
-            } else {
-                jw(mut b, "    if (!_hasITag && (!Array.isArray(val.values) || val.values.length !== ")
-                jwu(mut b, v.tuple_types.len())
-                jw3(mut b, ")) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Missing tuple values on ", v.name, "\", path);\n")
-                jw3(mut b, "    return Object.freeze({ tag: ", vn, ", values: Object.freeze([")
-                let ti: u64 = 0u64
-                while ti < v.tuple_types.len() {
-                    if ti > 0u64 { jw(mut b, ", ") }
-                    let vt = fg_subst_ty_rec(mut gen.pool, v.tuple_types[ti], a.type_params.view_of(), arg_tys.view_of(), 0u32)
-                    jw(mut b, sc_emit_encode_call(mut gen, env, vt, "(_hasITag ? val._${ti} : val.values[${ti}])", "path.concat([\"values\", \"${ti}\"])"))
-                    ti = ti + 1u64
-                }
-                jw(mut b, "]) });\n")
+            for i in 0..parts.len() {
+                items.push(sc_encode_js(mut fg, env, parts[i].ty, "(_hasITag ? val._${i} : val.values[${i}])", "path.concat([\"values\", \"${i}\"])"))
             }
+            payload = ", values: Object.freeze([${std.text.join(items, ", ")}])"
+            let missing = mismatch_js("Missing tuple values on ${v.name}")
+            b.push("    if (!_hasITag && (!Array.isArray(val.values) || val.values.length !== ${parts.len()})) ${missing}\n")
         } else {
-            jw2(mut b, "    return Object.freeze({ tag: ", vn)
-            let fi: u64 = 0u64
-            while fi < v.field_names.len() {
-                let fnm = v.field_names[fi]
-                let mf = mangle_js_field(fnm)
-                let wk = if fnm == "tag" { "$$tag" } else if fnm == "__proto__" { "$$__proto__" } else { fnm }
-                let fty = fg_subst_ty_rec(mut gen.pool, v.field_types[fi], a.type_params.view_of(), arg_tys.view_of(), 0u32)
-                let fval: str = if mf != wk {
-                    "(_hasITag ? ${fg_prop_access("val", mf)} : ${fg_prop_access("val", wk)})"
-                } else {
-                    fg_prop_access("val", mf)
-                }
-                let enc_f = sc_emit_encode_call(mut gen, env, fty, fval, "path.concat([${fg_json_str(wk)}])")
-                if is_simple_js_prop(wk) {
-                    jw4(mut b, ", ", wk, ": ", enc_f)
-                } else {
-                    jw4(mut b, ", ", fg_json_str(wk), ": ", enc_f)
-                }
-                fi = fi + 1u64
+            for p in parts {
+                let internal = mangle_js_field(p.name)
+                let key = variant_key(p.name)
+                let own = fg_prop_access("val", internal)
+                let src = if internal == key { own } else { "(_hasITag ? ${own} : ${fg_prop_access("val", key)})" }
+                payload.push(", ${js_key(key)}: ${sc_encode_js(mut fg, env, p.ty, src, "path.concat([${fg_json_str(key)}])")}")
             }
-            jw(mut b, " });\n")
         }
-        jw(mut b, "  }\n")
-        vi = vi + 1u64
+        b.push("    return Object.freeze({ tag: ${tag}${payload} });\n  }\n")
     }
-    jw3(mut b, "  throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Unknown variant for ", a.name, "\", path);\n}\n")
-    gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    b.push("  ${mismatch_js("Unknown variant for ${a.name}")}\n}\n")
+    fg.egress_fns.push(b)
     fn_nm
 }
 
-// ============================================================================
-// Standalone Invariant Checker Emission (reusing `emit_contracts.blood`)
-// ============================================================================
-
 @inline(never)
-fn sc_strip_export_lines(src: view str) -> str {
-    let out = std.bytes.Bytes.with_capacity(src.len())
-    let n: u64 = src.len()
-    let i: u64 = 0u64
-    let at_line_start: bool = true
-    while i < n {
-        if at_line_start
-            && i + 7u64 <= n
-            && src.byte(i) == 101u8 // 'e'
-            && src.byte(i + 1u64) == 120u8 // 'x'
-            && src.byte(i + 2u64) == 112u8 // 'p'
-            && src.byte(i + 3u64) == 111u8 // 'o'
-            && src.byte(i + 4u64) == 114u8 // 'r'
-            && src.byte(i + 5u64) == 116u8 // 't'
-            && src.byte(i + 6u64) == 32u8 // ' '
-        {
-            i = i + 7u64
-            at_line_start = false
-            continue
-        }
-        let ch: u8 = src.byte(i)
-        dom_pc(mut out, ch)
-        at_line_start = (ch == 10u8)
-        i = i + 1u64
-    }
-    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
-}
-
-@inline(never)
-fn sc_find_ast_for_mod(env: taut_typecheck.TypeEnv, asts: [taut_syntax.Ast], mod_idx: u32) -> Option<u64> {
-    if mod_idx.to_u64() >= env.modules.len() { return Option.None }
-    let want: view str = env.modules[mod_idx.to_u64()].name
-    let ai: u64 = 0u64
-    while ai < asts.len() {
-        if taut_syntax.Ast.path_str(asts[ai], asts[ai].header.name) == want {
-            return Option.Some(ai)
-        }
-        ai = ai + 1u64
-    }
-    if asts.len() == env.modules.len() {
-        return Option.Some(mod_idx.to_u64())
-    }
-    Option.None
-}
-
-@inline(never)
-fn sc_emit_inline_domain_check(
+fn ensure_map_encoder(
+    mut fg: FacadeGen,
     env: taut_typecheck.TypeEnv,
-    ast: taut_syntax.Ast,
-    d: view taut_typecheck.DomainInfo,
-) -> str {
-    let mn = mod_name_of_idx(env, d.mod_idx)
-    let mp = mangle_mod_prefix(mn)
-    let di: u64 = 0u64
-    while di < ast.decls.len() {
-        match ast.decls[di] {
-            taut_syntax.TopDecl.Domain(dd) => {
-                if ast.idents[dd.name.to_u64()].name == d.name {
-                    let ctx = JsEmitCtx.new(mn, env, ast, d.mod_idx, false)
-                    let fn_sym: str = "_checkDom$$${mp}$$${d.name}"
-                    ctx.emit_str("function ${fn_sym}(v) {\n")
-                    ctx.indent = ctx.indent + 1u32
-                    let is_big: bool = d.base_str == "BigInt" || d.base_str.starts_with("DecimalBig")
-                    if !d.min_str.is_empty() && !d.max_str.is_empty() {
-                        let min_lit: str = if is_big { "${d.min_str}n" } else { d.min_str.clone() }
-                        let max_lit: str = if is_big { "${d.max_str}n" } else { d.max_str.clone() }
-                        ctx.emit_indent()
-                        ctx.emit_str("if (v < ${min_lit} || v > ${max_lit}) _trapBound(\"Domain ${d.name} bound violated\");\n")
-                    }
-                    if dd.invariants.len > 0u32 {
-                        ctx.in_contract = true
-                        ctx.contract_mode = true
-                        ctx.self_param_name = "_v$$self"
-                        ctx.self_ty = d.base_ty
-                        ctx.emit_indent()
-                        if is_big {
-                            ctx.emit_str("const _v$$self = v;\n")
-                        } else {
-                            ctx.emit_str("const _v$$self = BigInt(v);\n")
-                        }
-                        let ii: u32 = 0u32
-                        while ii < dd.invariants.len {
-                            let inv_id: u32 = ctx.ast.id_pool[(dd.invariants.start + ii).to_u64()]
-                            emit_contract_guard_line(mut ctx, inv_id, "_trapInvariant", "Domain invariant violated: ${d.name}")
-                            ii = ii + 1u32
-                        }
-                    }
-                    ctx.emit_indent()
-                    ctx.emit_str("return v;\n}\n")
-                    return bytes_to_str_lossy(ctx.out)
-                }
-            },
-            _ => {},
-        }
-        di = di + 1u64
-    }
-    ""
-}
-
-@inline(never)
-fn sc_emit_inline_opaque_check(
-    env: taut_typecheck.TypeEnv,
-    ast: taut_syntax.Ast,
-    op: view taut_typecheck.OpaqueInfo,
-) -> str {
-    let mn = mod_name_of_idx(env, op.mod_idx)
-    let mp = mangle_mod_prefix(mn)
-    let di: u64 = 0u64
-    while di < ast.decls.len() {
-        match ast.decls[di] {
-            taut_syntax.TopDecl.Opaque(od) => {
-                if ast.idents[od.name.to_u64()].name == op.name {
-                    let ctx = JsEmitCtx.new(mn, env, ast, op.mod_idx, false)
-                    emit_opaque_check_fn(mut ctx, op, od, mp)
-                    return sc_strip_export_lines(bytes_to_str_lossy(ctx.out))
-                }
-            },
-            _ => {},
-        }
-        di = di + 1u64
-    }
-    ""
-}
-
-@inline(never)
-fn sc_emit_inline_struct_check(
-    env: taut_typecheck.TypeEnv,
-    ast: taut_syntax.Ast,
-    s: view taut_typecheck.StructInfo,
-) -> str {
-    let mn = mod_name_of_idx(env, s.mod_idx)
-    let mp = mangle_mod_prefix(mn)
-    let di: u64 = 0u64
-    while di < ast.decls.len() {
-        match ast.decls[di] {
-            taut_syntax.TopDecl.Struct(sd) => {
-                if ast.idents[sd.name.to_u64()].name == s.name {
-                    let ctx = JsEmitCtx.new(mn, env, ast, s.mod_idx, false)
-                    emit_struct_check_fn(mut ctx, s, sd, mp)
-                    return sc_strip_export_lines(bytes_to_str_lossy(ctx.out))
-                }
-            },
-            _ => {},
-        }
-        di = di + 1u64
-    }
-    ""
-}
-
-// ============================================================================
-// Public Descriptor Emitters
-// ============================================================================
-
-@inline(never)
-fn emit_schema_descriptor_impl(
-    env: taut_typecheck.TypeEnv,
-    asts: [taut_syntax.Ast],
-    has_asts: bool,
+    k_ty: taut_typecheck.TypeId,
+    v_ty: taut_typecheck.TypeId,
     ty: taut_typecheck.TypeId,
-    mode: taut_typecheck.SchemaMode,
-    helper_ns: view str,
-) -> EmittedSchemaCodec {
-    let elig = if has_asts {
-        taut_typecheck.check_schema_eligibility_with_asts(env, asts, ty, mode)
-    } else {
-        taut_typecheck.check_schema_eligibility(env, ty, mode)
-    }
-    match elig {
-        taut_typecheck.SchemaEligibility.Eligible => {},
-        taut_typecheck.SchemaEligibility.ForbiddenTrustedType(nm) => {
-            return EmittedSchemaCodec {
-                eligible: false,
-                error_code: "SchemaForbiddenType",
-                error_message: "Trusted sink or principal type '${nm}' is forbidden in schemas",
-                schema_tag: "",
-                mode_str: "",
-                helpers_js: "",
-                descriptor_expr_js: "",
-                full_module_js: "",
+) -> str {
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .Out, "Map", ty)
+    if !fresh { return fn_nm }
+    let mb = ensure_tree_helpers(mut fg)
+    let key = sc_encode_js(mut fg, env, k_ty, "_pair[0]", "_ep.concat([\"0\"])")
+    let value = sc_encode_js(mut fg, env, v_ty, "_pair[1]", "_ep.concat([\"1\"])")
+    fg.egress_fns.push("""
+        function ${fn_nm}(val, path) {
+          const _mr = ${mb}.mapEntries(val);
+          if (!_mr.ok) ${mismatch_js("Expected Map for wire encoding")}
+          const _entries = _mr.entries;
+          if (_mr.isNative) {
+            const _cmp = ${fg_emit_ord_cmp_rec(env, fg.pool, k_ty, schema_ord_fns(mb))};
+            ${mb}.sort.call(_entries, (x, y) => _cmp(x[0], y[0]));
+            for (let _i = 1; _i < _entries.length; _i++) {
+              if (_cmp(_entries[_i - 1][0], _entries[_i][0]) === 0) ${duplicate_key_js("Map")}
             }
-        },
-        taut_typecheck.SchemaEligibility.ForbiddenSecret(nm) => {
-            return EmittedSchemaCodec {
-                eligible: false,
-                error_code: "SecretInSchema",
-                error_message: "Secret type '${nm}' is forbidden in bidirectional wire schemas",
-                schema_tag: "",
-                mode_str: "",
-                helpers_js: "",
-                descriptor_expr_js: "",
-                full_module_js: "",
-            }
-        },
-        taut_typecheck.SchemaEligibility.ForbiddenNonWire(nm) => {
-            return EmittedSchemaCodec {
-                eligible: false,
-                error_code: "SchemaForbiddenType",
-                error_message: "Non-wire type '${nm}' is forbidden in schemas",
-                schema_tag: "",
-                mode_str: "",
-                helpers_js: "",
-                descriptor_expr_js: "",
-                full_module_js: "",
-            }
-        },
-        taut_typecheck.SchemaEligibility.OpaqueMissingDeriveSchema(nm) => {
-            return EmittedSchemaCodec {
-                eligible: false,
-                error_code: "SchemaForbiddenType",
-                error_message: "Opaque type '${nm}' requires @derive(Schema) to expose .schema",
-                schema_tag: "",
-                mode_str: "",
-                helpers_js: "",
-                descriptor_expr_js: "",
-                full_module_js: "",
-            }
-        },
-        taut_typecheck.SchemaEligibility.MissingGenericArg(nm) => {
-            return EmittedSchemaCodec {
-                eligible: false,
-                error_code: "InvalidSchema",
-                error_message: "Missing generic type argument '${nm}' for schema synthesis",
-                schema_tag: "",
-                mode_str: "",
-                helpers_js: "",
-                descriptor_expr_js: "",
-                full_module_js: "",
-            }
-        },
-    }
-
-    let mode_s: str = if mode == taut_typecheck.SchemaMode.ConfigDecodeOnly { "config_decode" } else { "wire" }
-    let tag: str = sc_schema_tag(env, env.pool, ty)
-    let gen: SchemaCodecGen = SchemaCodecGen.new(env, "", helper_ns, mode)
-    gen.emit_inline_checks = has_asts
-
-    let root_is_sec: bool = gen.pool.kind(ty) is taut_typecheck.TypeKind.Secret { .. }
-    let root_red: view str = if root_is_sec { "true" } else { "false" }
-    let root_nullable: bool = taut_typecheck.option_inner_can_be_null(env, ty)
-    let dec_call = sc_emit_decode_call(mut gen, env, ty, "raw", "_p.length", "_b", "_p", root_red, "_errs")
-
-    let desc = std.bytes.Bytes.new()
-    jw(mut desc, "Object.freeze({\n")
-    jw3(mut desc, "  _tautSchema: ", fg_json_str(tag), ",\n")
-    jw3(mut desc, "  _mode: ", fg_json_str(mode_s), ",\n")
-    if root_nullable {
-        jw(mut desc, "  _nullable: true,\n")
-    }
-    jw(mut desc, "  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    let _v = undefined;\n    try {\n")
-    jw3(mut desc, "      _v = ", dec_call, ";\n")
-    jw(mut desc, "    } catch {\n")
-    jw3(mut desc, "      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, ", root_red, ");\n")
-    jw(mut desc, "      return _scFail(_errs);\n    }\n    return _errs.length > 0 ? _scFail(_errs) : _scOk(_v);\n  },\n  _decodeJson(rawJson, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n")
-    jw3(mut desc, "    const _pr = _scParseJsonBounded(rawJson, _p, ", root_red, ", _errs);\n")
-    jw(mut desc, "    if (!_pr.ok) return _scFail(_errs);\n    return this._decode(_pr.value, _b, _p);\n  },\n")
-    if mode == taut_typecheck.SchemaMode.StandardWire {
-        let enc_call = sc_emit_encode_call(mut gen, env, ty, "val", "_p")
-        jw(mut desc, "  _encode(val, path) {\n    const _p = _scMkPath(path);\n")
-        jw3(mut desc, "    return ", enc_call, ";\n")
-        jw(mut desc, "  },\n")
-    } else {
-        jw(mut desc, "  _encode(_val, path) {\n    throw _scEncFail(\"ConfigSchemaEncodeForbidden\", \"ConfigSchema is decode-only; encoding is forbidden\", path);\n  },\n")
-    }
-    jw(mut desc, "})")
-    let desc_js = try { std.bytes.Bytes.into_str(move desc)? } catch { _ => "" }
-
-    let hb = std.bytes.Bytes.new()
-    let has_any_inv_checks: bool = gen.needed_dom_checks.len() > 0u64
-        || gen.needed_op_checks.len() > 0u64
-        || gen.needed_st_checks.len() > 0u64
-    if has_asts && has_any_inv_checks {
-        let rt_bytes = emit_runtime_js(false)
-        let rt_str = bytes_to_str_lossy(rt_bytes)
-        jw(mut hb, sc_strip_export_lines(rt_str))
-        jw(mut hb, "\n")
-        let di: u64 = 0u64
-        while di < gen.needed_dom_checks.len() {
-            let d = env.domains[gen.needed_dom_checks[di].to_u64()]
-            match sc_find_ast_for_mod(env, asts, d.mod_idx) {
-                Option.Some(ai) => jw(mut hb, sc_emit_inline_domain_check(env, asts[ai], d)),
-                Option.None => {},
-            }
-            di = di + 1u64
+          }
+          const _out = [];
+          for (let _i = 0, _n = _entries.length; _i < _n; _i++) {
+            const _ep = path.concat([String(_i)]);
+            const _pair = _entries[_i];
+            ${mb}.push.call(_out, ${mb}.freeze([${key}, ${value}]));
+          }
+          return ${mb}.freeze(_out);
         }
-        let oi: u64 = 0u64
-        while oi < gen.needed_op_checks.len() {
-            let op = env.opaques[gen.needed_op_checks[oi].to_u64()]
-            match sc_find_ast_for_mod(env, asts, op.mod_idx) {
-                Option.Some(ai) => jw(mut hb, sc_emit_inline_opaque_check(env, asts[ai], op)),
-                Option.None => {},
-            }
-            oi = oi + 1u64
-        }
-        let si: u64 = 0u64
-        while si < gen.needed_st_checks.len() {
-            let s = env.structs[gen.needed_st_checks[si].to_u64()]
-            match sc_find_ast_for_mod(env, asts, s.mod_idx) {
-                Option.Some(ai) => jw(mut hb, sc_emit_inline_struct_check(env, asts[ai], s)),
-                Option.None => {},
-            }
-            si = si + 1u64
-        }
-    }
-    jw(mut hb, emit_schema_codec_prelude_js())
-    let hi: u64 = 0u64
-    while hi < gen.helper_fns.len() {
-        jw(mut hb, gen.helper_fns[hi])
-        hi = hi + 1u64
-    }
-    let helpers_js = try { std.bytes.Bytes.into_str(move hb)? } catch { _ => "" }
 
-    let full = std.bytes.Bytes.new()
-    jw(mut full, helpers_js)
-    jw3(mut full, "export const schema = ", desc_js, ";\n")
-    let full_js = try { std.bytes.Bytes.into_str(move full)? } catch { _ => "" }
-
-    EmittedSchemaCodec {
-        eligible: true,
-        error_code: "",
-        error_message: "",
-        schema_tag: tag,
-        mode_str: mode_s,
-        helpers_js,
-        descriptor_expr_js: desc_js,
-        full_module_js: full_js,
-    }
+        """)
+    fn_nm
 }
 
-/// Emits module-embedded helper functions (without repeating the shared schema prelude)
-/// and the frozen descriptor expression for `ty` in `mode`, referencing module-scoped
-/// `_checkDom$$...` / `_checkOpaque$$...` / `_checkStruct$$...` validators directly.
+@inline(never)
+fn ensure_set_encoder(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, k_ty: taut_typecheck.TypeId, ty: taut_typecheck.TypeId) -> str {
+    let (fn_nm, fresh) = claim_codec(mut fg, env, .Out, "Set", ty)
+    if !fresh { return fn_nm }
+    let mb = ensure_tree_helpers(mut fg)
+    let key = sc_encode_js(mut fg, env, k_ty, "_keys[_i]", "path.concat([String(_i)])")
+    fg.egress_fns.push("""
+        function ${fn_nm}(val, path) {
+          const _sr = ${mb}.setKeys(val);
+          if (!_sr.ok) ${mismatch_js("Expected Set for wire encoding")}
+          const _keys = _sr.keys;
+          if (_sr.isNative) {
+            const _cmp = ${fg_emit_ord_cmp_rec(env, fg.pool, k_ty, schema_ord_fns(mb))};
+            ${mb}.sort.call(_keys, _cmp);
+            for (let _i = 1; _i < _keys.length; _i++) {
+              if (_cmp(_keys[_i - 1], _keys[_i]) === 0) ${duplicate_key_js("Set")}
+            }
+          }
+          const _out = [];
+          for (let _i = 0, _n = _keys.length; _i < _n; _i++) {
+            ${mb}.push.call(_out, ${key});
+          }
+          return ${mb}.freeze(_out);
+        }
+
+        """)
+    fn_nm
+}
+
+/// JS of the codec functions for `ty`, and the frozen descriptor expression that calls them.
 @inline(never)
 pub fn emit_schema_descriptor_inline_helpers(
     env: taut_typecheck.TypeEnv,
@@ -2687,157 +1378,61 @@ pub fn emit_schema_descriptor_inline_helpers(
     mode: taut_typecheck.SchemaMode,
     helper_ns: view str,
 ) -> (str, str) {
-    let mode_s: str = if mode == taut_typecheck.SchemaMode.ConfigDecodeOnly { "config_decode" } else { "wire" }
-    let tag: str = sc_schema_tag(env, env.pool, ty)
-    let gen: SchemaCodecGen = SchemaCodecGen.new(env, mod_name, helper_ns, mode)
-    gen.emit_inline_checks = false
-
-    let root_is_sec: bool = gen.pool.kind(ty) is taut_typecheck.TypeKind.Secret { .. }
-    let root_red: view str = if root_is_sec { "true" } else { "false" }
-    let root_nullable: bool = taut_typecheck.option_inner_can_be_null(env, ty)
-    let dec_call = sc_emit_decode_call(mut gen, env, ty, "raw", "_p.length", "_b", "_p", root_red, "_errs")
-
-    let desc = std.bytes.Bytes.new()
-    jw(mut desc, "Object.freeze({\n")
-    jw3(mut desc, "  _tautSchema: ", fg_json_str(tag), ",\n")
-    jw3(mut desc, "  _mode: ", fg_json_str(mode_s), ",\n")
-    if root_nullable {
-        jw(mut desc, "  _nullable: true,\n")
-    }
-    jw(mut desc, "  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    let _v = undefined;\n    try {\n")
-    jw3(mut desc, "      _v = ", dec_call, ";\n")
-    jw(mut desc, "    } catch {\n")
-    jw3(mut desc, "      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, ", root_red, ");\n")
-    jw(mut desc, "      return _scFail(_errs);\n    }\n    return _errs.length > 0 ? _scFail(_errs) : _scOk(_v);\n  },\n  _decodeJson(rawJson, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n")
-    jw3(mut desc, "    const _pr = _scParseJsonBounded(rawJson, _p, ", root_red, ", _errs);\n")
-    jw(mut desc, "    if (!_pr.ok) return _scFail(_errs);\n    return this._decode(_pr.value, _b, _p);\n  },\n")
-    if mode == taut_typecheck.SchemaMode.StandardWire {
-        let enc_call = sc_emit_encode_call(mut gen, env, ty, "val", "_p")
-        jw(mut desc, "  _encode(val, path) {\n    const _p = _scMkPath(path);\n")
-        jw3(mut desc, "    return ", enc_call, ";\n")
-        jw(mut desc, "  },\n")
+    // The module being emitted is always registered.
+    let fg = FacadeGen.in_module(env, helper_ns, env.mod_name_to_idx.get_view_str(mod_name) ?? 0u32)
+    let is_config = mode == taut_typecheck.SchemaMode.ConfigDecodeOnly
+    let redacted = if env.pool.kind(ty) is taut_typecheck.TypeKind.Secret { .. } { "true" } else { "false" }
+    let nullable = if taut_typecheck.option_inner_can_be_null(env, ty) { "  _nullable: true,\n" } else { "" }
+    let root = DecodeArgs { raw: "raw", depth: "_p.length", budget: "_b", path: "_p", redacted: redacted.clone(), errs: "_errs" }
+    let decoded = sc_decode_js(mut fg, env, ty, root)
+    let encode = if is_config {
+        """
+              _encode(_val, path) {
+                throw _scEncFail("ConfigSchemaEncodeForbidden", "ConfigSchema is decode-only; encoding is forbidden", path);
+              },
+            """
     } else {
-        jw(mut desc, "  _encode(_val, path) {\n    throw _scEncFail(\"ConfigSchemaEncodeForbidden\", \"ConfigSchema is decode-only; encoding is forbidden\", path);\n  },\n")
+        """
+              _encode(val, path) {
+                const _p = _scMkPath(path);
+                return ${sc_encode_js(mut fg, env, ty, "val", "_p")};
+              },
+            """
     }
-    jw(mut desc, "})")
-    let desc_js = try { std.bytes.Bytes.into_str(move desc)? } catch { _ => "" }
-
-    let hb = std.bytes.Bytes.new()
-    let hi: u64 = 0u64
-    while hi < gen.helper_fns.len() {
-        jw(mut hb, gen.helper_fns[hi])
-        hi = hi + 1u64
-    }
-    let helpers_js = try { std.bytes.Bytes.into_str(move hb)? } catch { _ => "" }
-    (helpers_js, desc_js)
+    let descriptor = """
+        Object.freeze({
+          _tautSchema: ${fg_json_str(taut_typecheck.format_type(env.pool, env.interner, ty))},
+          _mode: "${if is_config { "config_decode" } else { "wire" }}",
+        ${nullable}  _decode(raw, budget, path) {
+            const _b = _scMkBudget(budget);
+            const _p = _scMkPath(path);
+            const _errs = [];
+            let _v = undefined;
+            try {
+              _v = ${decoded};
+            } catch {
+              _scPushErr(_errs, "Taut.Boundary.TypeMismatch", "Hostile or unreadable input value", _p, ${redacted});
+              return _scFail(_errs);
+            }
+            return _errs.length > 0 ? _scFail(_errs) : _scOk(_v);
+          },
+          _decodeJson(rawJson, budget, path) {
+            const _b = _scMkBudget(budget);
+            const _p = _scMkPath(path);
+            const _errs = [];
+            const _pr = _scParseJsonBounded(rawJson, _p, ${redacted}, _errs);
+            if (!_pr.ok) return _scFail(_errs);
+            return this._decode(_pr.value, _b, _p);
+          },
+        ${encode}
+        })
+        """
+    fg.ingress_fns.append_cloned(fg.egress_fns)
+    (std.text.join(fg.ingress_fns, ""), descriptor)
 }
 
-/// Emits a self-contained frozen JS schema descriptor for `ty` in `mode` (`StandardWire` or `ConfigDecodeOnly`).
-/// Fails closed if `taut_typecheck.check_schema_eligibility(env, ty, mode)` rejects `ty`.
-@inline(never)
-pub fn emit_schema_descriptor(
-    env: taut_typecheck.TypeEnv,
-    ty: taut_typecheck.TypeId,
-    mode: taut_typecheck.SchemaMode,
-    helper_ns: view str,
-) -> EmittedSchemaCodec {
-    let empty_asts: Vec<taut_syntax.Ast> = Vec.new()
-    emit_schema_descriptor_impl(env, empty_asts.view_of(), false, ty, mode, helper_ns)
-}
-
-/// Emits a self-contained frozen JS schema descriptor with parsed `asts`, enforcing `@derive(Schema)`
-/// on `opaque type` and emitting concrete inline `_checkDom$` / `_checkOpaque$` / `_checkStruct$`
-/// invariant validators so `full_module_js` executes standalone on V8 & JSC.
-@inline(never)
-pub fn emit_schema_descriptor_with_asts(
-    env: taut_typecheck.TypeEnv,
-    asts: [taut_syntax.Ast],
-    ty: taut_typecheck.TypeId,
-    mode: taut_typecheck.SchemaMode,
-    helper_ns: view str,
-) -> EmittedSchemaCodec {
-    emit_schema_descriptor_impl(env, asts, true, ty, mode, helper_ns)
-}
-
-/// Shorthand for `emit_schema_descriptor(..., StandardWire, ...)`.
-@inline(never)
-pub fn emit_wire_schema_descriptor(
-    env: taut_typecheck.TypeEnv,
-    ty: taut_typecheck.TypeId,
-    helper_ns: view str,
-) -> EmittedSchemaCodec {
-    emit_schema_descriptor(env, ty, taut_typecheck.SchemaMode.StandardWire, helper_ns)
-}
-
-/// Shorthand for `emit_schema_descriptor_with_asts(..., StandardWire, ...)`.
-@inline(never)
-pub fn emit_wire_schema_descriptor_with_asts(
-    env: taut_typecheck.TypeEnv,
-    asts: [taut_syntax.Ast],
-    ty: taut_typecheck.TypeId,
-    helper_ns: view str,
-) -> EmittedSchemaCodec {
-    emit_schema_descriptor_with_asts(env, asts, ty, taut_typecheck.SchemaMode.StandardWire, helper_ns)
-}
-
-/// Shorthand for `emit_schema_descriptor(..., ConfigDecodeOnly, ...)`.
-@inline(never)
-pub fn emit_config_schema_descriptor(
-    env: taut_typecheck.TypeEnv,
-    ty: taut_typecheck.TypeId,
-    helper_ns: view str,
-) -> EmittedSchemaCodec {
-    emit_schema_descriptor(env, ty, taut_typecheck.SchemaMode.ConfigDecodeOnly, helper_ns)
-}
-
-/// Shorthand for `emit_schema_descriptor_with_asts(..., ConfigDecodeOnly, ...)`.
-@inline(never)
-pub fn emit_config_schema_descriptor_with_asts(
-    env: taut_typecheck.TypeEnv,
-    asts: [taut_syntax.Ast],
-    ty: taut_typecheck.TypeId,
-    helper_ns: view str,
-) -> EmittedSchemaCodec {
-    emit_schema_descriptor_with_asts(env, asts, ty, taut_typecheck.SchemaMode.ConfigDecodeOnly, helper_ns)
-}
-
-/// Emits a frozen JS descriptor expression for primitive schemas (`Int.schema`, `Int32.schema`,
-/// `BigInt.schema`, `Bool.schema`, `Text.schema`, `Unit.schema`, `Float64.schema`).
-@inline(never)
-pub fn emit_primitive_schema_js(prim_name: view str) -> Option<str> {
-    let env: taut_typecheck.TypeEnv = taut_typecheck.TypeEnv.new()
-    let ty: taut_typecheck.TypeId = if prim_name == "Int" {
-        taut_typecheck.TY_INT
-    } else if prim_name == "Int32" {
-        taut_typecheck.TY_INT32
-    } else if prim_name == "BigInt" {
-        taut_typecheck.TY_BIGINT
-    } else if prim_name == "Bool" {
-        taut_typecheck.TY_BOOL
-    } else if prim_name == "Text" {
-        taut_typecheck.TY_TEXT
-    } else if prim_name == "Unit" {
-        taut_typecheck.TY_UNIT
-    } else if prim_name == "Float64" {
-        taut_typecheck.TY_FLOAT64
-    } else {
-        return Option.None
-    }
-    let em = emit_wire_schema_descriptor(env, ty, "prim")
-    if em.eligible { Option.Some(em.descriptor_expr_js) } else { Option.None }
-}
-
-/// Emits a frozen JS descriptor expression for `Decimal53(scale).schema` / `Decimal.decimal_string_schema(scale)`.
-@inline(never)
-pub fn emit_decimal_schema_js(scale: u8) -> Option<str> {
-    if scale < 1u8 || scale > 6u8 {
-        return Option.None
-    }
-    let env: taut_typecheck.TypeEnv = taut_typecheck.TypeEnv.new()
-    let dec_ty = env.pool.mk_decimal53(scale)
-    let em = emit_wire_schema_descriptor(env, dec_ty, "dec")
-    if em.eligible { Option.Some(em.descriptor_expr_js) } else { Option.None }
-}
+/// Body of `_scMb$<ns>`: ordered trees read from and built for `Map` and `Set`, with the natives captured at load.
+const TREE_HELPERS_JS: str = "  const _MapProto = Map.prototype;\n  const _SetProto = Set.prototype;\n  const _MapProtoSize = Object.getOwnPropertyDescriptor(Map.prototype, \"size\").get;\n  const _MapProtoEntries = Map.prototype.entries;\n  const _MapIterNext = Object.getPrototypeOf(new Map().entries()).next;\n  const _SetProtoSize = Object.getOwnPropertyDescriptor(Set.prototype, \"size\").get;\n  const _SetProtoValues = Set.prototype.values;\n  const _SetIterNext = Object.getPrototypeOf(new Set().values()).next;\n  const _getProto = Object.getPrototypeOf;\n  const _hasOwn = Object.hasOwn;\n  const _freeze = Object.freeze;\n  const _keys = Object.keys;\n  const _isArr = Array.isArray;\n  const _sort = Array.prototype.sort;\n  const _push = Array.prototype.push;\n  const _pop = Array.prototype.pop;\n  const _isSafeInt = Number.isSafeInteger;\n  const _charCodeAt = String.prototype.charCodeAt;\n  class _ScMapEmpty { constructor() { this._tag = 0; this.size = 0; } }\n  Object.defineProperty(_ScMapEmpty.prototype, \"then\", { value: undefined, enumerable: false, writable: false, configurable: false });\n  Object.defineProperty(_ScMapEmpty.prototype, \"constructor\", { value: undefined, enumerable: false, writable: false, configurable: false });\n  _freeze(_ScMapEmpty.prototype);\n  const _EMPTY = _freeze(new _ScMapEmpty());\n  class _ScMapNode { constructor(size, key, value, left, right) { this._tag = 1; this.size = size; this.key = key; this.value = value; this.left = left; this.right = right; } }\n  Object.defineProperty(_ScMapNode.prototype, \"then\", { value: undefined, enumerable: false, writable: false, configurable: false });\n  Object.defineProperty(_ScMapNode.prototype, \"constructor\", { value: undefined, enumerable: false, writable: false, configurable: false });\n  _freeze(_ScMapNode.prototype);\n  function textCmp(a, b) {\n    let i = 0, j = 0; const na = a.length, nb = b.length;\n    while (i < na && j < nb) {\n      let ca = _charCodeAt.call(a, i);\n      if (ca >= 0xD800 && ca <= 0xDBFF && i + 1 < na) { const lo = _charCodeAt.call(a, i + 1); if (lo >= 0xDC00 && lo <= 0xDFFF) { ca = ((ca - 0xD800) << 10) + (lo - 0xDC00) + 0x10000; i += 2; } else i += 1; } else i += 1;\n      let cb = _charCodeAt.call(b, j);\n      if (cb >= 0xD800 && cb <= 0xDBFF && j + 1 < nb) { const lo = _charCodeAt.call(b, j + 1); if (lo >= 0xDC00 && lo <= 0xDFFF) { cb = ((cb - 0xD800) << 10) + (lo - 0xDC00) + 0x10000; j += 2; } else j += 1; } else j += 1;\n      if (ca !== cb) return ca < cb ? -1 : 1;\n    }\n    return i < na ? 1 : j < nb ? -1 : 0;\n  }\n  function walkMap(root) {\n    const out = []; const stk = []; let cur = root;\n    while ((cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) || stk.length > 0) {\n      while (cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) {\n        _push.call(stk, cur); cur = _hasOwn(cur, \"left\") ? cur.left : cur._3;\n      }\n      const node = _pop.call(stk);\n      _push.call(out, [_hasOwn(node, \"key\") ? node.key : node._1, _hasOwn(node, \"value\") ? node.value : node._2]);\n      cur = _hasOwn(node, \"right\") ? node.right : node._4;\n    }\n    return out;\n  }\n  function walkSet(root) {\n    const out = []; const stk = []; let cur = root;\n    while ((cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) || stk.length > 0) {\n      while (cur !== null && cur !== undefined && typeof cur === \"object\" && _hasOwn(cur, \"_tag\") && cur._tag === 1) {\n        _push.call(stk, cur); cur = _hasOwn(cur, \"left\") ? cur.left : (_hasOwn(cur, \"_4\") ? cur._3 : cur._2);\n      }\n      const node = _pop.call(stk);\n      _push.call(out, _hasOwn(node, \"key\") ? node.key : node._1);\n      cur = _hasOwn(node, \"right\") ? node.right : (_hasOwn(node, \"_4\") ? node._4 : node._3);\n    }\n    return out;\n  }\n  function mapEntries(val) {\n    if (val === null || val === undefined || typeof val !== \"object\") return { ok: false };\n    if (_hasOwn(val, \"_tag\") && (val._tag === 0 || val._tag === 1)) return { ok: true, isNative: false, entries: walkMap(val) };\n    try {\n      if (_getProto(val) !== _MapProto) return { ok: false };\n      const sz = _MapProtoSize.call(val);\n      const it = _MapProtoEntries.call(val); const out = [];\n      while (true) { const st = _MapIterNext.call(it); if (st.done) break; _push.call(out, [st.value[0], st.value[1]]); if (out.length > sz) return { ok: false }; }\n      return out.length === sz ? { ok: true, isNative: true, entries: out } : { ok: false };\n    } catch { return { ok: false }; }\n  }\n  function setKeys(val) {\n    if (val === null || val === undefined || typeof val !== \"object\") return { ok: false };\n    if (_hasOwn(val, \"inner\") && val.inner !== null && typeof val.inner === \"object\" && _hasOwn(val.inner, \"_tag\") && (val.inner._tag === 0 || val.inner._tag === 1)) return { ok: true, isNative: false, keys: walkSet(val.inner) };\n    if (_hasOwn(val, \"_tag\") && (val._tag === 0 || val._tag === 1)) return { ok: true, isNative: false, keys: walkSet(val) };\n    try {\n      if (_getProto(val) !== _SetProto) return { ok: false };\n      const sz = _SetProtoSize.call(val);\n      const it = _SetProtoValues.call(val); const out = [];\n      while (true) { const st = _SetIterNext.call(it); if (st.done) break; _push.call(out, st.value); if (out.length > sz) return { ok: false }; }\n      return out.length === sz ? { ok: true, isNative: true, keys: out } : { ok: false };\n    } catch { return { ok: false }; }\n  }\n  function ordCmp(a, b) {\n    const stk = [a, b];\n    while (stk.length > 0) {\n      const y = _pop.call(stk), x = _pop.call(stk);\n      if (x === y) continue;\n      const rk = (v) => v === undefined ? 0 : v === null ? 1 : typeof v === \"boolean\" ? 2 : typeof v === \"number\" ? 3 : typeof v === \"bigint\" ? 4 : typeof v === \"string\" ? 5 : _isArr(v) ? 6 : 7;\n      const rx = rk(x), ry = rk(y);\n      if (rx !== ry) return rx < ry ? -1 : 1;\n      if (rx === 2) return x ? 1 : -1;\n      if (rx === 3 || rx === 4) return x < y ? -1 : x > y ? 1 : 0;\n      if (rx === 5) { const sc = textCmp(x, y); if (sc !== 0) return sc; continue; }\n      if (rx === 6) { const mn = x.length < y.length ? x.length : y.length; if (x.length !== y.length) _push.call(stk, x.length, y.length); for (let i = mn - 1; i >= 0; i--) _push.call(stk, x[i], y[i]); continue; }\n      if (_hasOwn(x, \"_tag\") && _hasOwn(y, \"_tag\") && typeof x._tag === \"number\" && typeof y._tag === \"number\" && x._tag !== y._tag) return x._tag < y._tag ? -1 : 1;\n      if (_hasOwn(x, \"tag\") && _hasOwn(y, \"tag\") && typeof x.tag === \"string\" && typeof y.tag === \"string\") { const tc = textCmp(x.tag, y.tag); if (tc !== 0) return tc; }\n      const kx = _keys(x), ky = _keys(y);\n      _sort.call(kx, textCmp); _sort.call(ky, textCmp);\n      const mn = kx.length < ky.length ? kx.length : ky.length;\n      if (kx.length !== ky.length) _push.call(stk, kx.length, ky.length);\n      for (let i = mn - 1; i >= 0; i--) { _push.call(stk, x[kx[i]], y[ky[i]]); _push.call(stk, kx[i], ky[i]); }\n    }\n    return 0;\n  }\n  function mkMapEmpty() { return _EMPTY; }\n  function mkMapNode(sz, k, v, l, r) { return _freeze(new _ScMapNode(sz, k, v, l, r)); }\n  function buildMap(entries, lo, hi, mkE, mkN) {\n    if (lo >= hi) return mkE();\n    const mid = lo + ((hi - lo) >> 1);\n    const pair = entries[mid];\n    return mkN(hi - lo, pair[0], pair[1], buildMap(entries, lo, mid, mkE, mkN), buildMap(entries, mid + 1, hi, mkE, mkN));\n  }\n  function buildSet(keys, lo, hi, mkE, mkN) {\n    if (lo >= hi) return mkE();\n    const mid = lo + ((hi - lo) >> 1);\n    return mkN(hi - lo, keys[mid], buildSet(keys, lo, mid, mkE, mkN), buildSet(keys, mid + 1, hi, mkE, mkN));\n  }\n  return _freeze({ isArr: _isArr, hasOwn: _hasOwn, freeze: _freeze, isSafeInt: _isSafeInt, sort: _sort, push: _push, textCmp, ordCmp, walkMap, walkSet, mapEntries, setKeys, mkMapEmpty, mkMapNode, buildMap, buildSet });\n})();\n"
 
 /// Emits a composable JS descriptor expression for `Array.schema(elem_schema_expr)`.
 @inline(never)
@@ -2851,296 +1446,4 @@ pub fn emit_array_schema_combinator_js(elem_schema_expr: view str) -> str {
 @inline(never)
 pub fn emit_option_schema_combinator_js(elem_schema_expr: view str) -> str {
     "((_es) => { const _tagged = _es._nullable === true || _es._tautSchema === \"Unit\" || _es._tautSchema.startsWith(\"Option(\"); return Object.freeze({\n  _tautSchema: \"Option(\" + _es._tautSchema + \")\",\n  _mode: \"wire\",\n  _nullable: true,\n  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    try {\n      if (!_tagged) {\n        if (_p.length >= 32) { _scPushErr(_errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", _p, false); return _scFail(_errs); }\n        if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p, false); return _scFail(_errs); }\n        if (raw === null) return _scOk(Object.freeze({ _tag: 0, tag: \"None\" }));\n        const _r = _es._decode(raw, _b, _p);\n        return _r.ok ? _scOk(Object.freeze({ _tag: 1, _0: _r.value, tag: \"Some\", value: _r.value })) : _r;\n      }\n      if (!_scCheckPlainObj(raw, \"Option\", _p.length, _b, _p, false, _errs)) return _scFail(_errs);\n      if (!Object.hasOwn(raw, \"tag\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'tag'\", _p.concat([\"tag\"]), false); return _scFail(_errs); }\n      const _tag = raw.tag;\n      const _ks = Object.keys(raw);\n      if (_tag === \"None\") {\n        if (_ks.length !== 1) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.None\", _p, false); return _scFail(_errs); }\n        return _scOk(Object.freeze({ _tag: 0, tag: \"None\" }));\n      }\n      if (_tag === \"Some\") {\n        if (!Object.hasOwn(raw, \"value\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'value'\", _p.concat([\"value\"]), false); return _scFail(_errs); }\n        if (_ks.length !== 2) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.Some\", _p, false); return _scFail(_errs); }\n        const _rv = raw.value;\n        const _r = _es._decode(_rv, _b, _p.concat([\"value\"]));\n        return _r.ok ? _scOk(Object.freeze({ _tag: 1, _0: _r.value, tag: \"Some\", value: _r.value })) : _r;\n      }\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Expected Option tag 'None' or 'Some'\", _p.concat([\"tag\"]), false);\n      return _scFail(_errs);\n    } catch {\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, false);\n      return _scFail(_errs);\n    }\n  },\n  _decodeJson(rawJson, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    const _pr = _scParseJsonBounded(rawJson, _p, false, _errs);\n    if (!_pr.ok) return _scFail(_errs);\n    return this._decode(_pr.value, _b, _p);\n  },\n  _encode(val, path) {\n    const _p = _scMkPath(path);\n    if (val !== null && typeof val === \"object\") {\n      if (Object.hasOwn(val, \"_tag\")) {\n        if (val._tag === 0) return _tagged ? Object.freeze({ tag: \"None\" }) : null;\n        if (val._tag === 1 && Object.hasOwn(val, \"_0\")) return _tagged ? Object.freeze({ tag: \"Some\", value: _es._encode(val._0, _p.concat([\"value\"])) }) : _es._encode(val._0, _p);\n      } else if (Object.hasOwn(val, \"tag\")) {\n        if (val.tag === \"None\") return _tagged ? Object.freeze({ tag: \"None\" }) : null;\n        if (val.tag === \"Some\" && Object.hasOwn(val, \"value\")) return _tagged ? Object.freeze({ tag: \"Some\", value: _es._encode(val.value, _p.concat([\"value\"])) }) : _es._encode(val.value, _p);\n      }\n    }\n    throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", _p);\n  },\n}); })(${elem_schema_expr})"
-}
-
-// ============================================================================
-// Unit Tests for JS Schema Codec Emission (`taut_js`)
-// ============================================================================
-
-test "schema_codec_primitives_float64_unit_bigint_and_combinators" {
-    let f64_js = match emit_primitive_schema_js("Float64") { Option.Some(s) => s, Option.None => "" }
-    assert f64_js.contains("Object.freeze({")
-    assert f64_js.contains("_tautSchema: \"Float64\"")
-    assert f64_js.contains("_mode: \"wire\"")
-    assert f64_js.contains("_scDecFloat64(")
-    assert f64_js.contains("_scEncFloat64(")
-
-    let prelude = emit_schema_codec_prelude_js()
-    assert prelude.contains("Number.isFinite(")
-    assert prelude.contains("NaN/Infinity forbidden")
-    assert !prelude.contains("Object.create(null)")
-    assert !prelude.contains("new Array(")
-
-    let unit_js = match emit_primitive_schema_js("Unit") { Option.Some(s) => s, Option.None => "" }
-    assert unit_js.contains("_scDecUnit(")
-    assert unit_js.contains("_scEncUnit(")
-    assert prelude.contains("if (raw !== null)")
-    assert prelude.contains("return null;")
-
-    let big_js = match emit_primitive_schema_js("BigInt") { Option.Some(s) => s, Option.None => "" }
-    assert big_js.contains("_scDecBigInt(")
-    assert big_js.contains("_scEncBigInt(")
-    assert prelude.contains("v.toString(10)")
-
-    let dec2_js = match emit_decimal_schema_js(2u8) { Option.Some(s) => s, Option.None => "" }
-    assert dec2_js.contains("_scDecDec53(")
-    assert dec2_js.contains("_scEncDec53(")
-    assert emit_decimal_schema_js(0u8) is Option.None
-    assert emit_decimal_schema_js(7u8) is Option.None
-
-    let arr_js = emit_array_schema_combinator_js(dec2_js)
-    assert arr_js.contains("_tautSchema: \"Array(\" + _es._tautSchema + \")\"")
-    assert arr_js.contains("if (_p.length >= 32)")
-    assert arr_js.contains("const _len = raw.length;")
-    assert arr_js.contains("_es._decode(")
-    assert arr_js.contains("_es._encode(")
-
-    let opt_js = emit_option_schema_combinator_js(emit_option_schema_combinator_js(big_js))
-    assert opt_js.contains("_scCheckPlainObj(raw, \"Option\", _p.length,")
-    assert opt_js.contains("const _tag = raw.tag;")
-    assert !opt_js.contains("if (raw.tag ===")
-    assert opt_js.contains("tag: \"None\"")
-    assert opt_js.contains("tag: \"Some\"")
-}
-
-test "schema_codec_nested_option_and_config_decode_only_redaction" {
-    let env = taut_typecheck.TypeEnv.new()
-    let opt_def = env.pool.register_def("Core.Option")
-    let opt_int = env.pool.mk_adt(opt_def, [taut_typecheck.TY_INT], false)
-    let opt_opt_int = env.pool.mk_adt(opt_def, [opt_int], false)
-
-    let em_opt = emit_wire_schema_descriptor(env, opt_opt_int, "t1")
-    assert em_opt.eligible
-    assert em_opt.mode_str == "wire"
-    assert em_opt.helpers_js.contains("tag: \"None\"")
-    assert em_opt.helpers_js.contains("tag: \"Some\"")
-    assert em_opt.descriptor_expr_js.contains("_decode(raw, budget, path)")
-    assert em_opt.descriptor_expr_js.contains("_encode(val, path)")
-    assert !em_opt.full_module_js.contains("Object.create(null)")
-    assert !em_opt.full_module_js.contains("new Array(")
-
-    // ConfigSchema struct with a Secret(Text) field: forbidden in StandardWire, allowed in ConfigDecodeOnly!
-    let cfg_def = env.pool.register_def("App.DbConfig")
-    let sec_text = env.pool.mk_secret(taut_typecheck.TY_TEXT)
-    let fnames: Vec<str> = Vec.new()
-    fnames.push("host")
-    fnames.push("api_key")
-    let ftypes: Vec<taut_typecheck.TypeId> = Vec.new()
-    ftypes.push(taut_typecheck.TY_TEXT)
-    ftypes.push(sec_text)
-    env.structs.push(taut_typecheck.StructInfo {
-        def: cfg_def,
-        mod_idx: 0u32,
-        name: "DbConfig",
-        is_pub: true,
-        type_params: Vec.new(),
-        field_names: fnames,
-        field_types: ftypes,
-        invariants_desc: Vec.new(),
-    })
-    env.struct_by_def.insert(cfg_def.raw, 0u32)
-    let cfg_ty = env.pool.mk_struct(cfg_def, [])
-
-    let wire_res = emit_wire_schema_descriptor(env, cfg_ty, "t2")
-    assert !wire_res.eligible
-    assert wire_res.error_code == "SecretInSchema"
-
-    let cfg_res = emit_config_schema_descriptor(env, cfg_ty, "t3")
-    assert cfg_res.eligible
-    assert cfg_res.mode_str == "config_decode"
-    assert cfg_res.descriptor_expr_js.contains("_mode: \"config_decode\"")
-    assert cfg_res.descriptor_expr_js.contains("ConfigSchemaEncodeForbidden")
-    assert cfg_res.helpers_js.contains("<redacted>")
-    assert cfg_res.helpers_js.contains("Missing required secret field (redacted)")
-
-    // Trusted sink StaticText is forbidden even in ConfigDecodeOnly!
-    let bad_cfg = emit_config_schema_descriptor(env, taut_typecheck.TY_STATIC_TEXT, "t4")
-    assert !bad_cfg.eligible
-    assert bad_cfg.error_code == "SchemaForbiddenType"
-
-    // Recursive ADT emits cleanly with cycle-safe self-recursive helper
-    let tree_def = env.pool.register_def("App.Tree")
-    let tree_ty = env.pool.mk_adt(tree_def, [], false)
-    let tvs: Vec<taut_typecheck.VariantInfo> = Vec.new()
-    let lt: Vec<taut_typecheck.TypeId> = Vec.new()
-    lt.push(taut_typecheck.TY_INT)
-    tvs.push(taut_typecheck.VariantInfo {
-        name: "Leaf",
-        is_tuple: true,
-        is_record: false,
-        tuple_types: lt,
-        field_names: Vec.new(),
-        field_types: Vec.new(),
-    })
-    let nt: Vec<taut_typecheck.TypeId> = Vec.new()
-    nt.push(tree_ty)
-    nt.push(tree_ty)
-    tvs.push(taut_typecheck.VariantInfo {
-        name: "Node",
-        is_tuple: true,
-        is_record: false,
-        tuple_types: nt,
-        field_names: Vec.new(),
-        field_types: Vec.new(),
-    })
-    env.adts.push(taut_typecheck.AdtInfo {
-        def: tree_def,
-        mod_idx: 0u32,
-        name: "Tree",
-        is_pub: true,
-        is_open: false,
-        type_params: Vec.new(),
-        variants: tvs,
-    })
-    env.adt_by_def.insert(tree_def.raw, 0u32)
-    let em_tree = emit_wire_schema_descriptor(env, tree_ty, "t5")
-    assert em_tree.eligible
-    assert em_tree.helpers_js.contains("_scDec$$t5$$A$$0(")
-    assert em_tree.helpers_js.contains("_scEnc$$t5$$A$$0(")
-    // Verify single-read `const _rvs = raw.values;` and sparse-array check for multi-arg tuple variant `Node(Tree, Tree)`
-    assert em_tree.helpers_js.contains("const _rvs = raw.values;")
-    assert !em_tree.helpers_js.contains("Array.isArray(raw.values)")
-    assert em_tree.helpers_js.contains("if (!Object.hasOwn(_rvs, 0))")
-    assert em_tree.helpers_js.contains("if (!Object.hasOwn(_rvs, 1))")
-    assert em_tree.helpers_js.contains("Taut.Boundary.SparseArray")
-}
-
-test "schema_codec_h4_nominal_invariants_m2_opaque_and_lows" {
-    // 1. Low #1: _scDecFloat64 rejects plain `{ v: 7, raw: "zzz" }` (uses `instanceof _JNum`, never duck-typed `.v`/`.raw`)
-    let prelude = emit_schema_codec_prelude_js()
-    assert prelude.contains("raw instanceof _JNum")
-    assert !prelude.contains("typeof raw.v === \"number\"")
-
-    // 2. H4 + M2: Real parsed & typechecked Taut module with Struct, Opaque (@derive(Schema)),
-    //    un-derived Opaque, and Domain invariants!
-    let paths: Vec<str> = Vec.new()
-    let srcs: Vec<str> = Vec.new()
-    paths.push("src/App/InvMod.tt")
-    srcs.push("module App.InvMod\nrealm shared\nimport Core.Text\n\npub domain Even = Int in 0..=100\n  invariant self % 2 == 0\n@derive(Schema)\npub opaque type Pos = Int\n  invariant self >= 1\npub opaque type SecretTok = Text\n  invariant !Text.is_empty(self)\npub struct Range { lo: Int, hi: Int }\n  invariant self.lo <= self.hi\n")
-
-    let (res, asts, _map) = taut_typecheck.check_files_reuse_asts(paths, srcs)
-    assert res.env.diagnostics.len() == 0u64
-    let env = res.env
-
-    // Find defs
-    let mi = match env.mod_name_to_idx.get_view_str("App.InvMod") { Option.Some(v) => v, Option.None => 0u32 }
-    let m = env.modules[mi.to_u64()]
-    let even_idx = match m.name_to_idx.get_view_str("Even") { Option.Some(v) => v, Option.None => 0u32 }
-    let pos_idx = match m.name_to_idx.get_view_str("Pos") { Option.Some(v) => v, Option.None => 0u32 }
-    let tok_idx = match m.name_to_idx.get_view_str("SecretTok") { Option.Some(v) => v, Option.None => 0u32 }
-    let rng_idx = match m.name_to_idx.get_view_str("Range") { Option.Some(v) => v, Option.None => 0u32 }
-
-    let even_ty = env.pool.mk_domain(env.domains[even_idx.to_u64()].def, false)
-    let pos_ty = env.pool.mk_opaque(env.opaques[pos_idx.to_u64()].def, [])
-    let tok_ty = env.pool.mk_opaque(env.opaques[tok_idx.to_u64()].def, [])
-    let rng_ty = env.pool.mk_struct(env.structs[rng_idx.to_u64()].def, [])
-
-    // M2: Un-derived opaque `SecretTok` is rejected!
-    let em_tok = emit_wire_schema_descriptor_with_asts(env, asts.view_of(), tok_ty, "inv")
-    assert !em_tok.eligible
-    assert em_tok.error_code == "SchemaForbiddenType"
-
-    // H4: Domain `Even`, `@derive(Schema)` Opaque `Pos`, and Struct `Range` all emit concrete
-    // inline invariant checks and `Taut.Boundary.InvariantViolation`!
-    let em_even = emit_wire_schema_descriptor_with_asts(env, asts.view_of(), even_ty, "inv")
-    assert em_even.eligible
-    assert em_even.full_module_js.contains("_checkDom$$App_DInvMod$$Even(")
-    assert em_even.full_module_js.contains("function _checkDom$$App_DInvMod$$Even(")
-    assert em_even.full_module_js.contains("Taut.Boundary.InvariantViolation")
-
-    let em_pos = emit_wire_schema_descriptor_with_asts(env, asts.view_of(), pos_ty, "inv")
-    assert em_pos.eligible
-    assert em_pos.full_module_js.contains("_checkOpaque$$App_DInvMod$$Pos(")
-    assert em_pos.full_module_js.contains("function _checkOpaque$$App_DInvMod$$Pos(")
-    assert em_pos.full_module_js.contains("Taut.Boundary.InvariantViolation")
-
-    let em_rng = emit_wire_schema_descriptor_with_asts(env, asts.view_of(), rng_ty, "inv")
-    assert em_rng.eligible
-    assert em_rng.full_module_js.contains("_checkStruct$$App_DInvMod$$Range(")
-    assert em_rng.full_module_js.contains("function _checkStruct$$App_DInvMod$$Range(")
-    assert em_rng.full_module_js.contains("Taut.Boundary.InvariantViolation")
-
-    // Low #2: Top-level `_decode` wraps decode in `try { ... } catch` for throwing Proxy safety.
-    assert em_rng.descriptor_expr_js.contains("try {")
-    assert em_rng.descriptor_expr_js.contains("} catch {")
-
-    // Low #3: `Option(Int)` uses JSON `null` / bare `Int`; `Option(Option(Int))` uses tagged!
-    let opt_env = taut_typecheck.TypeEnv.new()
-    let opt_def = opt_env.pool.register_def("Core.Option")
-    let opt_int = opt_env.pool.mk_adt(opt_def, [taut_typecheck.TY_INT], false)
-    let opt_opt_int = opt_env.pool.mk_adt(opt_def, [opt_int], false)
-    let em_opt_int = emit_wire_schema_descriptor(opt_env, opt_int, "opt1")
-    assert em_opt_int.eligible
-    assert em_opt_int.helpers_js.contains("if (raw === null)")
-    assert em_opt_int.helpers_js.contains("return null;")
-    assert !em_opt_int.helpers_js.contains("Missing required field 'tag'")
-
-    let em_opt_opt = emit_wire_schema_descriptor(opt_env, opt_opt_int, "opt2")
-    assert em_opt_opt.eligible
-    assert em_opt_opt.helpers_js.contains("Missing required field 'tag'")
-    assert em_opt_opt.helpers_js.contains("if (raw === null)")
-
-    // Low #4: Unbounded `BigInt` domain passes `null, null` (NOT `±(2^53 - 1)`!).
-    let big_dom_def = opt_env.pool.register_def("App.UnboundedBig")
-    opt_env.domains.push(taut_typecheck.DomainInfo {
-        def: big_dom_def,
-        mod_idx: 0u32,
-        name: "UnboundedBig",
-        is_pub: true,
-        base_ty: taut_typecheck.TY_BIGINT,
-        base_str: "BigInt",
-        has_scale: false,
-        scale: 0u32,
-        min_str: "",
-        max_str: "",
-        has_zero: true,
-        min_big: taut_base.BigInt.zero(),
-        max_big: taut_base.BigInt.zero(),
-        invariants_desc: Vec.new(),
-    })
-    opt_env.domain_by_def.insert(big_dom_def.raw, 0u32)
-    let big_dom_ty = opt_env.pool.mk_domain(big_dom_def, false)
-    let em_big = emit_wire_schema_descriptor(opt_env, big_dom_ty, "big1")
-    assert em_big.eligible
-    assert em_big.descriptor_expr_js.contains("_scDecBigInt(raw, null, null, \"UnboundedBig\"")
-    assert !em_big.descriptor_expr_js.contains("9007199254740991n")
-}
-
-test "schema_codec_map_set_wire_and_zero_byte_overhead" {
-    let env = taut_typecheck.TypeEnv.new()
-    let map_def = env.pool.register_def("Core.Map.Map")
-    let set_def = env.pool.register_def("Core.Set.Set")
-    let map_ty = env.pool.mk_adt(map_def, [taut_typecheck.TY_TEXT, taut_typecheck.TY_INT], false)
-    let set_ty = env.pool.mk_struct(set_def, [taut_typecheck.TY_INT])
-
-    // 1. Eligible Map(Text, Int) & Set(Int) emit sorted wire codecs with zero Object.create(null) / new Array(
-    let em_map = emit_wire_schema_descriptor(env, map_ty, "mw1")
-    assert em_map.eligible
-    assert em_map.helpers_js.contains("_scMb$$mw1")
-    assert em_map.helpers_js.contains("_scDec$$mw1$$Map$$")
-    assert em_map.helpers_js.contains("_scEnc$$mw1$$Map$$")
-    assert em_map.helpers_js.contains("Taut.Boundary.DuplicateKey")
-    assert !em_map.full_module_js.contains("Object.create(null)")
-    assert !em_map.full_module_js.contains("new Array(")
-
-    let em_set = emit_wire_schema_descriptor(env, set_ty, "sw1")
-    assert em_set.eligible
-    assert em_set.helpers_js.contains("_scMb$$sw1")
-    assert em_set.helpers_js.contains("_scDec$$sw1$$Set$$")
-    assert em_set.helpers_js.contains("_scEnc$$sw1$$Set$$")
-    assert !em_set.full_module_js.contains("Object.create(null)")
-    assert !em_set.full_module_js.contains("new Array(")
-
-    // 2. Secret inside Map/Set is rejected in StandardWire
-    let sec_text = env.pool.mk_secret(taut_typecheck.TY_TEXT)
-    let map_sec = env.pool.mk_adt(map_def, [taut_typecheck.TY_TEXT, sec_text], false)
-    let em_sec = emit_wire_schema_descriptor(env, map_sec, "mw2")
-    assert !em_sec.eligible
-    assert em_sec.error_code == "SecretInSchema"
-
-    // 3. 0 B overhead: non-Map/Set schema emits ZERO _scMb helpers!
-    let em_int = emit_wire_schema_descriptor(env, taut_typecheck.TY_INT, "iw1")
-    assert em_int.eligible
-    assert !em_int.full_module_js.contains("_scMb")
-    assert !em_int.full_module_js.contains("_MapProto")
 }

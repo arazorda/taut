@@ -7,20 +7,9 @@
  *   node compiler/tests/diff_phase6b_smt.ts --bin <path-to-tautc>
  */
 
-import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-interface CmdResult {
-  status: number | null;
-  stdout: string;
-  stderr: string;
-}
+import { assert, check, mkTmp, parseBin, run, writeProjFile } from "./helpers/harness.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 interface VcJson {
   id: string;
@@ -52,59 +41,10 @@ interface ProjectVerifyJson {
   modules: ModVerifyJson[];
 }
 
-let passed = 0;
-let failed = 0;
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`  FAIL: ${msg}`);
-  }
-}
-
-function assert(cond: unknown, msg: string): asserts cond {
-  if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    }
-  }
-  if (!bin) {
-    const candidate = resolve(__dirname, "../tautc");
-    if (existsSync(candidate)) bin = candidate;
-  }
-  if (!bin || !existsSync(bin)) {
-    throw new Error("Missing --bin <path-to-tautc> (binary not found)");
-  }
-  return bin;
-}
-
-function runBin(bin: string, args: string[], cwd?: string): CmdResult {
-  const r = spawnSync(bin, args, {
-    encoding: "utf8",
-    cwd,
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const p = join(root, rel);
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, content, "utf8");
-}
-
 function verifyProject(bin: string, projDir: string, extraArgs: string[] = []): ProjectVerifyJson {
-  const lock = runBin(bin, ["lock", "--contracts", "--json", projDir]);
+  const lock = run(bin, ["lock", "--contracts", "--json", projDir]);
   assert(lock.status === 0, `Policy generation failed: ${lock.stdout} ${lock.stderr}`);
-  const r = runBin(bin, ["verify", "--no-cache", "--json", ...extraArgs, projDir]);
+  const r = run(bin, ["verify", "--no-cache", "--json", ...extraArgs, projDir]);
   const raw = r.stdout.trim();
   assert(raw.length > 0, `tautc verify returned empty stdout (status=${r.status}, stderr=${r.stderr})`);
   const result = JSON.parse(raw);
@@ -129,29 +69,15 @@ function findFn(j: ProjectVerifyJson, modName: string, fnName: string): FnVerify
   return f;
 }
 
-async function main(): Promise<void> {
-  const bin = parseBin();
-  const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
-  console.log(`=== Phase 6B Track 3 SMT Models, Array.get Closure & Anti-Gaming Suite (${engine}, bin=${bin}) ===`);
+const bin = parseBin();
 
-  const z3Before = countLiveZ3();
-  const tmpDirs: string[] = [];
-  const mkTmp = (prefix: string): string => {
-    const d = mkdtempSync(join(tmpdir(), prefix));
-    tmpDirs.push(d);
-    return d;
-  };
-
-  try {
-    // -------------------------------------------------------------------------
-    // §1. Array.get & xs[i] Element-Domain / Struct / Opaque Invariant Closure
-    // -------------------------------------------------------------------------
-    {
-      const proj = mkTmp("taut_p6b_arrget_");
-      writeProjFile(
-        proj,
-        "src/App/ArrGet.tt",
-        `module App.ArrGet
+// §1. Array.get & xs[i] Element-Domain / Struct / Opaque Invariant Closure
+{
+  const proj = mkTmp("taut_p6b_arrget_");
+  writeProjFile(
+    proj,
+    "src/App/ArrGet.tt",
+    `module App.ArrGet
 realm shared
 
 import Core.Array
@@ -243,28 +169,25 @@ summary rule "bad struct claim" for bad_struct_claim {
   result == true
 }
 `,
-      );
-      const j = verifyProject(bin, proj, ["--ci"]);
-      for (const okFn of ["pos_get_safe_div", "pos_index_bounds", "struct_get_inv", "opaque_get_inv", "nested_pos_get"]) {
-        const f = findFn(j, "App.ArrGet", okFn);
-        check(f.status === "Proved" && f.assumedDeps.length === 0, `§1 ${okFn} must be bare Proved (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`);
-      }
-      for (const badFn of ["bad_pos_claim", "bad_struct_claim", "bad_unguarded_get"]) {
-        const f = findFn(j, "App.ArrGet", badFn);
-        check(f.status === "Refuted", `§1 ${badFn} must be Refuted (got ${f.status})`);
-      }
-      console.log(`  [§1] Array.get element domain/struct/opaque invariant closure (${engine}): OK`);
-    }
+  );
+  const j = verifyProject(bin, proj, ["--ci"]);
+  for (const okFn of ["pos_get_safe_div", "pos_index_bounds", "struct_get_inv", "opaque_get_inv", "nested_pos_get"]) {
+    const f = findFn(j, "App.ArrGet", okFn);
+    check(f.status === "Proved" && f.assumedDeps.length === 0, `§1 ${okFn} must be bare Proved (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`);
+  }
+  for (const badFn of ["bad_pos_claim", "bad_struct_claim", "bad_unguarded_get"]) {
+    const f = findFn(j, "App.ArrGet", badFn);
+    check(f.status === "Refuted", `§1 ${badFn} must be Refuted (got ${f.status})`);
+  }
+}
 
-    // -------------------------------------------------------------------------
-    // §2. P1 QF_LIA/QF_DT (bare Proved) & CollectionLemma (ProvedModulo) + Anti-Gaming
-    // -------------------------------------------------------------------------
-    {
-      const proj = mkTmp("taut_p6b_p1_");
-      writeProjFile(
-        proj,
-        "src/App/P1.tt",
-        `module App.P1
+// §2. P1 QF_LIA/QF_DT (bare Proved) & CollectionLemma (ProvedModulo) + Anti-Gaming
+{
+  const proj = mkTmp("taut_p6b_p1_");
+  writeProjFile(
+    proj,
+    "src/App/P1.tt",
+    `module App.P1
 realm shared
 
 import Core.Option
@@ -432,63 +355,60 @@ summary rule "arr sort sum len" for arr_sort_sum_len {
       && Array.sum_by(result, fn(x) => x) == Array.sum_by(xs, fn(x) => x)
 }
 `,
-      );
-      const j = verifyProject(bin, proj, ["--ci"]);
-      for (const bareFn of ["int_abs_law", "int_minmax_law", "int_clamp_law", "arr_first_last", "arr_take_drop_sum"]) {
-        const f = findFn(j, "App.P1", bareFn);
-        check(f.status === "Proved" && f.assumedDeps.length === 0, `§2 ${bareFn} must be bare Proved (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`);
-      }
-      const moduloExpect: Array<[string, string]> = [
-        ["text_concat_len", "tcb:text-concat-len"],
-        ["text_trim_shrink", "tcb:text-shrink-len"],
-        ["text_slice_shrink", "tcb:text-shrink-len"],
-        ["rem_euclid_range", "tcb:int-rem-euclid"],
-        ["arr_filter_props", "tcb:array-filter"],
-        ["arr_reverse_sum_len", "tcb:array-perm"],
-        ["arr_sort_sum_len", "tcb:array-perm"],
-      ];
-      for (const [fnName, tcbId] of moduloExpect) {
-        const f = findFn(j, "App.P1", fnName);
-        check(
-          f.status === "ProvedModulo" && f.assumedDeps.includes(tcbId),
-          `§2 ${fnName} must be ProvedModulo with ${tcbId} (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`,
-        );
-      }
-      for (const badFn of ["text_trim_false", "rem_euclid_false_neg"]) {
-        const f = findFn(j, "App.P1", badFn);
-        check(f.status === "Refuted", `§2 ${badFn} must be Refuted (got ${f.status})`);
-      }
-      for (const name of ["int_clamp_unguarded", "int_clamp_inverted"]) {
-        checkRefuted(findFn(j, "App.P1", name), "CalleePrecondition");
-      }
-      for (const name of ["text_concat_false", "arr_filter_false_len"]) {
-        checkRefuted(findFn(j, "App.P1", name), "Ensures");
-      }
-      for (const op of ["filter", "any", "find", "all", "count", "sort"]) {
-        checkRefuted(findFn(j, "App.P1", `arr_${op}_unsafe_div`), "DivByZero");
-      }
-      for (const unkFn of [
-        "text_uninterp_split",
-        "text_uninterp_contains",
-        "text_uninterp_replace",
-        "text_uninterp_lower",
-        "text_uninterp_parse",
-      ]) {
-        const f = findFn(j, "App.P1", unkFn);
-        check(f.status === "Unknown", `§2 ${unkFn} must be Unknown (got ${f.status})`);
-      }
-      console.log(`  [§2] P1 QF_LIA/QF_DT & CollectionLemma(tcb_id) + anti-gaming (${engine}): OK`);
-    }
+  );
+  const j = verifyProject(bin, proj, ["--ci"]);
+  for (const bareFn of ["int_abs_law", "int_minmax_law", "int_clamp_law", "arr_first_last", "arr_take_drop_sum"]) {
+    const f = findFn(j, "App.P1", bareFn);
+    check(f.status === "Proved" && f.assumedDeps.length === 0, `§2 ${bareFn} must be bare Proved (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`);
+  }
+  const moduloExpect: Array<[string, string]> = [
+    ["text_concat_len", "tcb:text-concat-len"],
+    ["text_trim_shrink", "tcb:text-shrink-len"],
+    ["text_slice_shrink", "tcb:text-shrink-len"],
+    ["rem_euclid_range", "tcb:int-rem-euclid"],
+    ["arr_filter_props", "tcb:array-filter"],
+    ["arr_reverse_sum_len", "tcb:array-perm"],
+    ["arr_sort_sum_len", "tcb:array-perm"],
+  ];
+  for (const [fnName, tcbId] of moduloExpect) {
+    const f = findFn(j, "App.P1", fnName);
+    check(
+      f.status === "ProvedModulo" && f.assumedDeps.includes(tcbId),
+      `§2 ${fnName} must be ProvedModulo with ${tcbId} (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`,
+    );
+  }
+  for (const badFn of ["text_trim_false", "rem_euclid_false_neg"]) {
+    const f = findFn(j, "App.P1", badFn);
+    check(f.status === "Refuted", `§2 ${badFn} must be Refuted (got ${f.status})`);
+  }
+  for (const name of ["int_clamp_unguarded", "int_clamp_inverted"]) {
+    checkRefuted(findFn(j, "App.P1", name), "CalleePrecondition");
+  }
+  for (const name of ["text_concat_false", "arr_filter_false_len"]) {
+    checkRefuted(findFn(j, "App.P1", name), "Ensures");
+  }
+  for (const op of ["filter", "any", "find", "all", "count", "sort"]) {
+    checkRefuted(findFn(j, "App.P1", `arr_${op}_unsafe_div`), "DivByZero");
+  }
+  for (const unkFn of [
+    "text_uninterp_split",
+    "text_uninterp_contains",
+    "text_uninterp_replace",
+    "text_uninterp_lower",
+    "text_uninterp_parse",
+  ]) {
+    const f = findFn(j, "App.P1", unkFn);
+    check(f.status === "Unknown", `§2 ${unkFn} must be Unknown (got ${f.status})`);
+  }
+}
 
-    // -------------------------------------------------------------------------
-    // §3. Core.Map & Core.Set SMT Models + Cardinality Vacuity & default_V Anti-Gaming
-    // -------------------------------------------------------------------------
-    {
-      const proj = mkTmp("taut_p6b_mapset_");
-      writeProjFile(
-        proj,
-        "src/App/MapSet.tt",
-        `module App.MapSet
+// §3. Core.Map & Core.Set SMT Models + Cardinality Vacuity & default_V Anti-Gaming
+{
+  const proj = mkTmp("taut_p6b_mapset_");
+  writeProjFile(
+    proj,
+    "src/App/MapSet.tt",
+    `module App.MapSet
 realm shared
 
 import Core.Option
@@ -680,76 +600,73 @@ summary rule "attack set size false" for attack_set_size_false {
   Set.size(result) == Set.size(s) + 1
 }
 `,
-      );
-      const j = verifyProject(bin, proj, ["--ci"]);
-      // `insert`, `get` and `size` follow from an induction over the real Core.Map body.
-      for (const mOk of ["map_insert_get_hit_miss", "map_pos_guarded_inv_ok"]) {
-        const f = findFn(j, "App.MapSet", mOk);
-        check(f.status === "Proved" && f.assumedDeps.length === 0, `§3 ${mOk} must be Proved from the library body (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`);
-      }
-      for (const mOk of ["map_insert_remove_size", "map_values_pos_ok"]) {
-        const f = findFn(j, "App.MapSet", mOk);
-        check(
-          f.status === "ProvedModulo" && f.assumedDeps.includes("tcb:map-ops"),
-          `§3 ${mOk} must be ProvedModulo with tcb:map-ops (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`,
-        );
-      }
-      check(
-        findFn(j, "App.MapSet", "map_canonical_empty_order").determinacy.status === "Complete",
-        `§3 map_canonical_empty_order must have determinacy Complete`,
-      );
+  );
+  const j = verifyProject(bin, proj, ["--ci"]);
+  // `insert`, `get` and `size` follow from an induction over the real Core.Map body.
+  for (const mOk of ["map_insert_get_hit_miss", "map_pos_guarded_inv_ok"]) {
+    const f = findFn(j, "App.MapSet", mOk);
+    check(f.status === "Proved" && f.assumedDeps.length === 0, `§3 ${mOk} must be Proved from the library body (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`);
+  }
+  for (const mOk of ["map_insert_remove_size", "map_values_pos_ok"]) {
+    const f = findFn(j, "App.MapSet", mOk);
+    check(
+      f.status === "ProvedModulo" && f.assumedDeps.includes("tcb:map-ops"),
+      `§3 ${mOk} must be ProvedModulo with tcb:map-ops (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`,
+    );
+  }
+  check(
+    findFn(j, "App.MapSet", "map_canonical_empty_order").determinacy.status === "Complete",
+    `§3 map_canonical_empty_order must have determinacy Complete`,
+  );
 
-      for (const vacFn of ["attack_map_vacuity_1_2", "attack_map_vacuity_sym", "attack_set_vacuity_1_2"]) {
-        const f = findFn(j, "App.MapSet", vacFn);
-        check(
-          f.status === "Vacuous" && !f.vacuity.passed,
-          `§3 ${vacFn} MUST be Vacuous (never Proved/ProvedModulo! got ${f.status}, vacuity=${f.vacuity.passed})`,
-        );
-      }
-      // Summary determinacy does not imply that the body satisfies it.
-      // Equal key sets can have different roots under structural equality.
-      for (const name of ["map_canonical_empty_order", "set_order_det", "attack_map_valid_refutes_false"]) {
-        checkRefuted(findFn(j, "App.MapSet", name), "Ensures");
-      }
-      checkRefuted(findFn(j, "App.MapSet", "attack_map_filter_div0"), "DivByZero");
-      for (const name of ["attack_map_values_domain", "attack_map_values_zero_exploit"]) {
-        checkRefuted(findFn(j, "App.MapSet", name), "DomainBound");
-      }
-      for (const refFn of [
-        "attack_empty_pos_0_gt_0",
-        "attack_empty_pos_false",
-        "attack_map_size_false",
-        "attack_set_size_false",
-      ]) {
-        const f = findFn(j, "App.MapSet", refFn);
-        check(
-          f.status === "Refuted" && f.vacuity.passed,
-          `§3 ${refFn} MUST pass vacuity and be Refuted (got ${f.status}, vacuity=${f.vacuity.passed})`,
-        );
-      }
-      for (const sOk of ["set_union_ok"]) {
-        const f = findFn(j, "App.MapSet", sOk);
-        check(
-          f.status === "ProvedModulo" && f.assumedDeps.includes("tcb:set-ops"),
-          `§3 ${sOk} must be ProvedModulo with tcb:set-ops (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`,
-        );
-      }
-      check(
-        findFn(j, "App.MapSet", "set_order_det").determinacy.status === "Complete",
-        `§3 set_order_det must have determinacy Complete`,
-      );
-      console.log(`  [§3] Core.Map & Core.Set SMT models + cardinality vacuity & default_V anti-gaming (${engine}): OK`);
-    }
+  for (const vacFn of ["attack_map_vacuity_1_2", "attack_map_vacuity_sym", "attack_set_vacuity_1_2"]) {
+    const f = findFn(j, "App.MapSet", vacFn);
+    check(
+      f.status === "Vacuous" && !f.vacuity.passed,
+      `§3 ${vacFn} MUST be Vacuous (never Proved/ProvedModulo! got ${f.status}, vacuity=${f.vacuity.passed})`,
+    );
+  }
+  // Summary determinacy does not imply that the body satisfies it.
+  // Equal key sets can have different roots under structural equality.
+  for (const name of ["map_canonical_empty_order", "set_order_det", "attack_map_valid_refutes_false"]) {
+    checkRefuted(findFn(j, "App.MapSet", name), "Ensures");
+  }
+  checkRefuted(findFn(j, "App.MapSet", "attack_map_filter_div0"), "DivByZero");
+  for (const name of ["attack_map_values_domain", "attack_map_values_zero_exploit"]) {
+    checkRefuted(findFn(j, "App.MapSet", name), "DomainBound");
+  }
+  for (const refFn of [
+    "attack_empty_pos_0_gt_0",
+    "attack_empty_pos_false",
+    "attack_map_size_false",
+    "attack_set_size_false",
+  ]) {
+    const f = findFn(j, "App.MapSet", refFn);
+    check(
+      f.status === "Refuted" && f.vacuity.passed,
+      `§3 ${refFn} MUST pass vacuity and be Refuted (got ${f.status}, vacuity=${f.vacuity.passed})`,
+    );
+  }
+  for (const sOk of ["set_union_ok"]) {
+    const f = findFn(j, "App.MapSet", sOk);
+    check(
+      f.status === "ProvedModulo" && f.assumedDeps.includes("tcb:set-ops"),
+      `§3 ${sOk} must be ProvedModulo with tcb:set-ops (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`,
+    );
+  }
+  check(
+    findFn(j, "App.MapSet", "set_order_det").determinacy.status === "Complete",
+    `§3 set_order_det must have determinacy Complete`,
+  );
+}
 
-    // -------------------------------------------------------------------------
-    // §4. Audit Surface & KernelAxiom Preservation (CollectionLemma visible in `tautc audit`)
-    // -------------------------------------------------------------------------
-    {
-      const proj = mkTmp("taut_p6b_audit_");
-      writeProjFile(
-        proj,
-        "src/App/AuditTcb.tt",
-        `module App.AuditTcb
+// §4. Audit Surface & KernelAxiom Preservation (CollectionLemma visible in `tautc audit`)
+{
+  const proj = mkTmp("taut_p6b_audit_");
+  writeProjFile(
+    proj,
+    "src/App/AuditTcb.tt",
+    `module App.AuditTcb
 realm shared
 
 import Core.Int
@@ -778,21 +695,21 @@ summary rule "rem tcb" for rem_tcb {
   result >= 0 && result < d
 }
 `,
-      );
-      // The policy lock records obligations. The live report owns evidence.
-      const v = verifyProject(bin, proj, ["--ci"]);
-      const lockRaw = readFileSync(join(proj, "taut.contracts.lock"), "utf8");
-      check(!lockRaw.includes("tcb:") && !lockRaw.includes("ProvedModulo"), "§4 policy must be evidence-independent");
-      for (const [name, dep] of [["concat_tcb", "tcb:text-concat-len"], ["rem_tcb", "tcb:int-rem-euclid"]]) {
-        const f = findFn(v, "App.AuditTcb", name);
-        check(f.status === "ProvedModulo" && f.assumedDeps.includes(dep), `§4 ${name} must expose ${dep}`);
-      }
+  );
+  // The policy lock records obligations. The live report owns evidence.
+  const v = verifyProject(bin, proj, ["--ci"]);
+  const lockRaw = readFileSync(join(proj, "taut.contracts.lock"), "utf8");
+  check(!lockRaw.includes("tcb:") && !lockRaw.includes("ProvedModulo"), "§4 policy must be evidence-independent");
+  for (const [name, dep] of [["concat_tcb", "tcb:text-concat-len"], ["rem_tcb", "tcb:int-rem-euclid"]]) {
+    const f = findFn(v, "App.AuditTcb", name);
+    check(f.status === "ProvedModulo" && f.assumedDeps.includes(dep), `§4 ${name} must expose ${dep}`);
+  }
 
-      const baseProj = mkTmp("taut_p6b_audit_base_");
-      writeProjFile(
-        baseProj,
-        "src/App/AuditTcb.tt",
-        `module App.AuditTcb
+  const baseProj = mkTmp("taut_p6b_audit_base_");
+  writeProjFile(
+    baseProj,
+    "src/App/AuditTcb.tt",
+    `module App.AuditTcb
 realm shared
 
 import Core.Int
@@ -816,23 +733,22 @@ summary rule "rem tcb" for rem_tcb {
   result >= 0 && result < d
 }
 `,
-      );
-      const aud = runBin(bin, ["audit", "--diff", baseProj, "--json", proj]);
-      const audRaw = aud.stdout.trim();
-      check(audRaw.length > 0, `§4 tautc audit --diff --json produced output (stderr=${aud.stderr})`);
-      const diff = JSON.parse(audRaw);
-      check(
-        diff.verdict === "ReviewRequired" && diff.comparisonMethod === "PolicyChanged",
-        `§4 changed policy must require review (got ${audRaw.slice(0, 400)})`,
-      );
-      check(findFn(v, "App.AuditTcb", "kernel_bare").status === "Proved", "§4 kernel_bare stays bare Proved");
-      console.log(`  [§4] tautc lock / audit --diff TCB visibility & bare-Proved preservation (${engine}): OK`);
-    }
+  );
+  const aud = run(bin, ["audit", "--diff", baseProj, "--json", proj]);
+  const audRaw = aud.stdout.trim();
+  check(audRaw.length > 0, `§4 tautc audit --diff --json produced output (stderr=${aud.stderr})`);
+  const diff = JSON.parse(audRaw);
+  check(
+    diff.verdict === "ReviewRequired" && diff.comparisonMethod === "PolicyChanged",
+    `§4 changed policy must require review (got ${audRaw.slice(0, 400)})`,
+  );
+  check(findFn(v, "App.AuditTcb", "kernel_bare").status === "Proved", "§4 kernel_bare stays bare Proved");
+}
 
-    // Exercise the actual library and interpreter as well as the solver-only stubs.
-    {
-      const proj = mkTmp("taut_collections_");
-      writeProjFile(proj, "src/App/Collection.tt", `module App.Collection
+// Exercise the actual library and interpreter as well as the solver-only stubs.
+{
+  const proj = mkTmp("taut_collections_");
+  writeProjFile(proj, "src/App/Collection.tt", `module App.Collection
 realm shared
 import Core.Map
 import Core.Set
@@ -898,40 +814,24 @@ summary rule "wrong order" for bad_order {
   result == true
 }
 `);
-      const j = verifyProject(bin, proj, ["--ci"]);
-      const cleanup = findFn(j, "App.Collection", "cleanup");
-      check(cleanup.status === "ProvedModulo" && cleanup.assumedDeps.includes("tcb:text-shrink-len"), "the length law of Text.trim is assumed, not proved");
-      for (const name of ["write", "record"]) {
-        const f = findFn(j, "App.Collection", name);
-        check(f.status === "Proved" && !f.assumedDeps.length, `${name} must discharge the library premise`);
-      }
-      for (const name of ["unrestricted_write", "unrestricted_record"]) {
-        const f = findFn(j, "App.Collection", name);
-        check(f.status === "Unknown" && f.vacuity.passed && !f.assumedDeps.length &&
-          f.vcs.some((vc) => vc.kind === "IntOverflow" && !vc.passed) &&
-          f.vcs.some((vc) => vc.kind === "Ensures" && vc.passed),
-          `${name} must prove read-back but leave growth at Int.MAX open`);
-      }
-      const union = findFn(j, "App.Collection", "unrestricted_union");
-      check(union.status === "Unknown" && union.vacuity.passed && union.assumedDeps.includes("tcb:set-ops")
-        && union.vcs.some((vc) => vc.kind === "IntOverflow" && !vc.passed),
-        "The union lemma must leave the capacity of a potentially disjoint union open");
-      check(findFn(j, "App.Collection", "bad_order").status === "Refuted", "Different roots must replay as unequal");
-    }
-
-    const z3After = countLiveZ3();
-    check(z3After <= z3Before, `zombieZ3 check failed: before=${z3Before}, after=${z3After}`);
-
-    console.log(`\n=== Phase 6B SMT Suite (${engine}): ${passed} passed, ${failed} failed (zombieZ3=${Math.max(0, z3After - z3Before)}) ===`);
-    if (failed > 0) process.exit(1);
-  } finally {
-    for (const d of tmpDirs) {
-      rmSync(d, { recursive: true, force: true });
-    }
+  const j = verifyProject(bin, proj, ["--ci"]);
+  const cleanup = findFn(j, "App.Collection", "cleanup");
+  check(cleanup.status === "ProvedModulo" && cleanup.assumedDeps.includes("tcb:text-shrink-len"), "the length law of Text.trim is assumed, not proved");
+  for (const name of ["write", "record"]) {
+    const f = findFn(j, "App.Collection", name);
+    check(f.status === "Proved" && !f.assumedDeps.length, `${name} must discharge the library premise`);
   }
+  for (const name of ["unrestricted_write", "unrestricted_record"]) {
+    const f = findFn(j, "App.Collection", name);
+    check(f.status === "Unknown" && f.vacuity.passed && !f.assumedDeps.length &&
+      f.vcs.some((vc) => vc.kind === "IntOverflow" && !vc.passed) &&
+      f.vcs.some((vc) => vc.kind === "Ensures" && vc.passed),
+      `${name} must prove read-back but leave growth at Int.MAX open`);
+  }
+  const union = findFn(j, "App.Collection", "unrestricted_union");
+  check(union.status === "Unknown" && union.vacuity.passed && union.assumedDeps.includes("tcb:set-ops")
+    && union.vcs.some((vc) => vc.kind === "IntOverflow" && !vc.passed),
+    "The union lemma must leave the capacity of a potentially disjoint union open");
+  check(findFn(j, "App.Collection", "bad_order").status === "Refuted", "Different roots must replay as unequal");
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});

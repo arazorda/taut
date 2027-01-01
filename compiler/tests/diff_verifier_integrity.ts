@@ -280,4 +280,3 @@ const mutations = await runSuite(async function mutations({ packageDir, run }) {
   assert.equal(new Set(detected).size, faults.length);
   return detected;
 });
-console.log(JSON.stringify({ status: "PASS", runtime: process.versions.bun ? "bun" : "node", mutations }));

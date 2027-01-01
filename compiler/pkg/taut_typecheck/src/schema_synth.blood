@@ -1,13 +1,6 @@
 namespace taut_typecheck
 
-// Phase 6A — `<Type>.schema` (`Schema(a, rd, re)`) & Decode-Only `ConfigSchema(T)` Synthesis Core.
-// Implements `SPEC_V3_4_DRAFT.md` §E.3:
-// - Schema eligibility classification for `StandardWire` (`<Type>.schema`) and `ConfigDecodeOnly` (`ConfigSchema(T)`).
-// - Canonical `<Type>.schema` type synthesis aligned with `Schema(a, rd, re)` and `Decimal.decimal_string_schema(scale)`.
-// - Wire-format classification (`WireFormatKind`) specifying canonical JSON wire encodings for
-//   `Int`, `Int32`, `BigInt`, `Bool`, `Text`, `Unit`, finite `Float64`, `Decimal53`/`DecimalBig`,
-//   `Array`, tagged `Option` (preventing `Some(None)` collapse), `Struct`, `Adt`, `Record`, `Tuple`,
-//   and decode-only `ConfigSchema` `Secret` fields.
+// Which types have a schema, and the types of `<Type>.schema` and `ConfigSchema(T)` (SPEC §5.3).
 
 @derive(Eq, Show)
 pub enum SchemaEligibility {
@@ -19,437 +12,99 @@ pub enum SchemaEligibility {
     MissingGenericArg(str),
 }
 
+/// `ConfigDecodeOnly` is for `ConfigSchema(T)`, which only decodes and can hold secrets.
 @derive(Copy, Eq, Show)
 pub enum SchemaMode {
     StandardWire,
     ConfigDecodeOnly,
 }
 
-@derive(Copy, Eq, Show)
-pub enum WireFormatKind {
-    JsonInt53,
-    JsonInt32,
-    JsonBigIntStr,
-    JsonBool,
-    JsonText,
-    JsonNullUnit,
-    JsonFiniteFloat64,
-    JsonDec53Str(u8),
-    JsonDecBigStr(u8),
-    JsonArray,
-    JsonOptionNullable,
-    JsonOptionTagged,
-    JsonStructObj,
-    JsonAdtTagged,
-    JsonRecordObj,
-    JsonTupleArr,
-    JsonMapPairs,
-    JsonSetArr,
-    JsonConfigSecret,
-}
-
-/// Returns the canonical diagnostic code for an ineligible `SchemaEligibility` result,
-/// or `.None` when `Eligible`.
-pub fn schema_eligibility_diag_code(elig: view SchemaEligibility) -> Option<str> {
-    match elig {
-        SchemaEligibility.Eligible => Option.None,
-        SchemaEligibility.ForbiddenSecret(_) => Option.Some("SecretInSchema"),
-        SchemaEligibility.ForbiddenTrustedType(_) => Option.Some("SchemaForbiddenType"),
-        SchemaEligibility.ForbiddenNonWire(_) => Option.Some("SchemaForbiddenType"),
-        SchemaEligibility.OpaqueMissingDeriveSchema(_) => Option.Some("SchemaForbiddenType"),
-        SchemaEligibility.MissingGenericArg(_) => Option.Some("InvalidSchema"),
-    }
-}
-
-/// Returns `true` iff `mode` permits bidirectional encoding (`StandardWire` only).
-/// `ConfigDecodeOnly` (`ConfigSchema(T)`) strictly forbids encoding.
-pub fn wire_format_allows_encode(mode: SchemaMode) -> bool {
-    mode == SchemaMode.StandardWire
-}
-
-/// Checks whether a qualified or unqualified type name denotes a trusted sink or
-/// security-branded auth principal type forbidden in all schemas (`SPEC_V3_4_DRAFT.md` §E.3).
-fn trusted_sink_or_principal_label(dnm: view str) -> Option<str> {
-    if dnm == "Url" || dnm.ends_with(".Url") { return Option.Some("Url") }
-    if dnm == "ClassList" || dnm.ends_with(".ClassList") { return Option.Some("ClassList") }
-    if dnm == "Html" || dnm.ends_with(".Html") { return Option.Some("Html") }
-    if dnm == "ShellArg" || dnm.ends_with(".ShellArg") { return Option.Some("ShellArg") }
-    if dnm == "Sql" || dnm.ends_with(".Sql") || dnm == "SqlQuery" || dnm.ends_with(".SqlQuery") {
-        return Option.Some("Sql")
-    }
-    if dnm == "AuthPrincipal" || dnm.ends_with(".AuthPrincipal")
-        || dnm == "Principal" || dnm.ends_with(".Principal")
-    {
-        return Option.Some("AuthPrincipal")
-    }
-    Option.None
-}
-
-/// Checks whether a qualified or unqualified type name denotes a non-wire runtime handle or schema type.
-fn non_wire_named_label(dnm: view str) -> Option<str> {
-    if dnm == "ConfigSchema" || dnm.ends_with(".ConfigSchema") { return Option.Some("ConfigSchema") }
-    if dnm == "Schema" || dnm.ends_with(".Schema") { return Option.Some("Schema") }
-    if dnm == "Tx" || dnm.ends_with(".Tx") { return Option.Some("Tx") }
-    if dnm == "Stream" || dnm.ends_with(".Stream") { return Option.Some("Stream") }
-    if dnm == "Sub" || dnm.ends_with(".Sub") { return Option.Some("Sub") }
-    if dnm == "Channel" || dnm.ends_with(".Channel") { return Option.Some("Channel") }
-    if dnm == "PubSub" || dnm.ends_with(".PubSub") { return Option.Some("PubSub") }
-    if dnm == "KeyedFeed" || dnm.ends_with(".KeyedFeed") { return Option.Some("KeyedFeed") }
-    if dnm == "MapBuilder" || dnm.ends_with(".MapBuilder") { return Option.Some("MapBuilder") }
-    if dnm == "SpanHandle" || dnm.ends_with(".SpanHandle") { return Option.Some("SpanHandle") }
-    Option.None
-}
-
-fn find_adt_idx_in_env(env: view TypeEnv, def: DefId) -> Option<u64> {
-    match env.adt_by_def.get_view(def.raw) {
-        Option.Some(ai) => return Option.Some(ai.to_u64()),
-        Option.None => {},
-    }
-    let i: u64 = 0u64
-    while i < env.adts.len() {
-        if env.adts[i].def.raw == def.raw {
-            return Option.Some(i)
-        }
-        i = i + 1u64
-    }
-    Option.None
-}
-
-/// Returns `true` iff `dnm` names `Core.Map.Map` / `Core.Map` / `Std.Core.Map.Map` / `Map`.
 pub fn is_map_def_name(dnm: view str) -> bool {
-    dnm == "Core.Map.Map"
-        || dnm == "Core.Map"
-        || dnm == "Std.Core.Map.Map"
-        || dnm == "Std.Core.Map"
-        || dnm == "Map"
+    dnm is "Core.Map.Map" | "Core.Map" | "Std.Core.Map.Map" | "Std.Core.Map" | "Map"
 }
 
-/// Returns `true` iff `dnm` names `Core.Set.Set` / `Core.Set` / `Std.Core.Set.Set` / `Set`.
 pub fn is_set_def_name(dnm: view str) -> bool {
-    dnm == "Core.Set.Set"
-        || dnm == "Core.Set"
-        || dnm == "Std.Core.Set.Set"
-        || dnm == "Std.Core.Set"
-        || dnm == "Set"
+    dnm is "Core.Set.Set" | "Core.Set" | "Std.Core.Set.Set" | "Std.Core.Set" | "Set"
 }
 
-/// Returns `true` iff `(def, args)` denotes `Core.Map.Map(k, v)` (2 type arguments).
-pub fn is_core_map_def(env: view TypeEnv, def: DefId, args: TyRange) -> bool {
-    args.len == 2u32 && def.raw.to_u64() < env.pool.def_names.len() && is_map_def_name(env.pool.def_name(def))
-}
-
-/// Returns `true` iff `(def, args)` denotes `Core.Set.Set(k)` (1 type argument).
-pub fn is_core_set_def(env: view TypeEnv, def: DefId, args: TyRange) -> bool {
-    args.len == 1u32 && def.raw.to_u64() < env.pool.def_names.len() && is_set_def_name(env.pool.def_name(def))
-}
-
-/// Returns `true` iff `(def, args)` denotes `Option(a)` (`Core.Option` / `Option`).
+/// Returns whether `(def, args)` is `Option(a)`, or a declared type with the same name and variants.
 pub fn is_option_adt(env: view TypeEnv, def: DefId, args: TyRange) -> bool {
     if args.len != 1u32 { return false }
-    if def.raw.to_u64() >= env.pool.def_names.len() { return false }
-    let dnm: view str = env.pool.def_name(def)
-    if dnm == "Core.Option" || dnm == "Option" {
-        return true
-    }
-    if dnm.ends_with(".Option") {
-        match find_adt_idx_in_env(env, def) {
-            Option.Some(ai) => {
-                let a: view AdtInfo = env.adts[ai]
-                if a.variants.len() == 2u64 {
-                    let has_none: bool = false
-                    let has_some: bool = false
-                    let vi: u64 = 0u64
-                    while vi < a.variants.len() {
-                        if a.variants[vi].name == "None" && !a.variants[vi].is_tuple && !a.variants[vi].is_record {
-                            has_none = true
-                        }
-                        if a.variants[vi].name == "Some" && a.variants[vi].is_tuple && a.variants[vi].tuple_types.len() == 1u64 {
-                            has_some = true
-                        }
-                        vi = vi + 1u64
-                    }
-                    return has_none && has_some
-                }
-                false
-            },
-            Option.None => false,
-        }
-    } else {
-        false
-    }
+    let name: view str = env.pool.def_name(def)
+    if name is "Core.Option" | "Option" { return true }
+    if !name.ends_with(".Option") { return false }
+    let Option.Some(idx) = env.adt_by_def.get_view(def.raw) else { return false }
+    let variants: view Vec<VariantInfo> = env.adts[idx.to_u64()].variants
+    variants.len() == 2u64
+        && (variants.any({ v => v.name == "None" && !v.is_tuple && !v.is_record }))
+        && (variants.any({ v => v.name == "Some" && v.is_tuple && v.tuple_types.len() == 1u64 }))
 }
 
-/// Returns `true` iff `inner_ty` has a wire representation that can be JSON `null`
-/// (`Unit`, nested `Option(...)`, or a `Domain`/`Opaque` wrapping one of those).
-/// Used to highlight why `Option(Unit)` and `Option(Option(T))` require tagged wire representation
-/// `{ "tag": "None" } | { "tag": "Some", "value": ... }` to prevent `Some(None)` collapse.
+/// Returns whether JSON writes some value of type `inner_ty` as `null`. `Option(inner_ty)`
+/// then needs a tag, because `None` and `Some(null)` would look the same.
 pub fn option_inner_can_be_null(env: view TypeEnv, inner_ty: TypeId) -> bool {
     let cur: TypeId = inner_ty
-    let guard: u32 = 0u32
-    while guard < 16u32 && cur.raw != NO_TYPE {
-        match env.pool.kind(cur) {
+    // Opaque types that name each other would never end.
+    for _ in 0..16u32 {
+        let base: Option<view TypeId> = match env.pool.kind(cur) {
             TypeKind.Unit => return true,
-            TypeKind.Adt { def, args, .. } => {
-                if is_option_adt(env, def, args) {
-                    return true
-                }
-                return false
-            },
-            TypeKind.Domain { def, .. } => {
-                match env.domain_by_def.get_view(def.raw) {
-                    Option.Some(di) => cur = env.domains[di.to_u64()].base_ty,
-                    Option.None => {
-                        match env.pool.get_domain_meta(def) {
-                            Option.Some(dm) => cur = dm.base_ty,
-                            Option.None => return false,
-                        }
-                    },
-                }
-            },
-            TypeKind.Opaque { def, .. } => {
-                match env.opaque_by_def.get_view(def.raw) {
-                    Option.Some(oi) => {
-                        let op: view OpaqueInfo = env.opaques[oi.to_u64()]
-                        if op.is_foreign || op.base_ty.raw == NO_TYPE { return false }
-                        cur = op.base_ty
-                    },
-                    Option.None => {
-                        match env.payloads.opaque_bases.get_view(def.raw) {
-                            Option.Some(base) => cur = base.to_owned(),
-                            Option.None => return false,
-                        }
-                    },
-                }
-            },
+            TypeKind.Adt { def, args, .. } => return is_option_adt(env, def, args),
             TypeKind.Secret { inner } => {
                 cur = inner
+                continue
             },
+            TypeKind.Domain { def, .. } => {
+                let Option.Some(idx) = env.domain_by_def.get_view(def.raw) else { return false }
+                cur = env.domains[idx.to_u64()].base_ty
+                continue
+            },
+            TypeKind.Opaque { def, .. } => env.payloads.opaque_bases.get_view(def.raw),
             _ => return false,
         }
-        guard = guard + 1u32
+        let Option.Some(ty) = base else { return false }
+        cur = ty.to_owned()
     }
     false
-}
-
-/// Frame-based lazy substitution environment (matching `traits.blood` style so eligibility
-/// checks never mutate `TypeEnv.pool` and stay cycle-safe under generic/recursive types).
-@derive(Copy, Eq)
-struct SynthSubstEntry {
-    ty: TypeId,
-    eval_frame: u32,
-}
-
-struct SynthSubstFrame {
-    by_name: std.Map<str, SynthSubstEntry>,
-    by_id: std.Map<u32, SynthSubstEntry>,
-}
-
-struct SynthSubstEnv {
-    frames: Vec<SynthSubstFrame>,
-}
-
-fn SynthSubstEnv.new() -> SynthSubstEnv {
-    let frames: Vec<SynthSubstFrame> = Vec.new()
-    frames.push(SynthSubstFrame { by_name: std.Map.new(), by_id: std.Map.new() })
-    SynthSubstEnv { frames }
-}
-
-fn SynthSubstEnv.push_named(
-    mut senv: SynthSubstEnv,
-    env: view TypeEnv,
-    type_params: [str],
-    args: TyRange,
-    eval_frame: u32,
-) -> u32 {
-    if args.len == 0u32 || type_params.len() == 0u64 {
-        return 0u32
-    }
-    let by_name: std.Map<str, SynthSubstEntry> = std.Map.new()
-    let i: u32 = 0u32
-    while i < args.len && i.to_u64() < type_params.len() {
-        let arg_ty: TypeId = env.pool.id_at(args, i)
-        by_name.insert(type_params[i.to_u64()].clone(), SynthSubstEntry { ty: arg_ty, eval_frame })
-        i = i + 1u32
-    }
-    let fid: u32 = senv.frames.len().to_u32()
-    senv.frames.push(SynthSubstFrame { by_name, by_id: std.Map.new() })
-    fid
-}
-
-fn SynthSubstEnv.push_by_ids(
-    mut senv: SynthSubstEnv,
-    env: view TypeEnv,
-    param_ids: [u32],
-    args: TyRange,
-    eval_frame: u32,
-) -> u32 {
-    if args.len == 0u32 || param_ids.len() == 0u64 {
-        return 0u32
-    }
-    let by_id: std.Map<u32, SynthSubstEntry> = std.Map.new()
-    let i: u32 = 0u32
-    while i < args.len && i.to_u64() < param_ids.len() {
-        let arg_ty: TypeId = env.pool.id_at(args, i)
-        by_id.insert(param_ids[i.to_u64()], SynthSubstEntry { ty: arg_ty, eval_frame })
-        i = i + 1u32
-    }
-    let fid: u32 = senv.frames.len().to_u32()
-    senv.frames.push(SynthSubstFrame { by_name: std.Map.new(), by_id })
-    fid
-}
-
-fn SynthSubstEnv.lookup(
-    senv: view SynthSubstEnv,
-    frame_id: u32,
-    var_id: u32,
-    var_name: view str,
-) -> Option<SynthSubstEntry> {
-    if frame_id == 0u32 || frame_id.to_u64() >= senv.frames.len() {
-        return Option.None
-    }
-    let fr: view SynthSubstFrame = senv.frames[frame_id.to_u64()]
-    match fr.by_id.get_view(var_id) {
-        Option.Some(e) => return Option.Some(e.to_owned()),
-        Option.None => {},
-    }
-    match fr.by_name.get_view(var_name) {
-        Option.Some(e) => Option.Some(e.to_owned()),
-        Option.None => Option.None,
-    }
-}
-
-fn mode_bit(mode: SchemaMode) -> u64 {
-    if mode == SchemaMode.ConfigDecodeOnly { 1u64 } else { 0u64 }
-}
-
-fn is_eligible(e: view SchemaEligibility) -> bool {
-    e is SchemaEligibility.Eligible
 }
 
 fn attrs_has_derive_schema(ast: view taut_syntax.Ast, attrs: taut_syntax.SliceRange) -> bool {
-    let i: u32 = 0u32
-    while i < attrs.len {
-        let a: view taut_syntax.Attr = ast.attrs[(attrs.start + i).to_u64()]
-        if ast.idents[a.name.to_u64()].name == "derive" {
-            let j: u32 = 0u32
-            while j < a.args.len {
-                let arg_eid: u32 = ast.id_pool[(a.args.start + j).to_u64()]
-                if arg_eid != taut_syntax.NO_ID && arg_eid.to_u64() < ast.exprs.len() {
-                    match ast.exprs[arg_eid.to_u64()].kind {
-                        taut_syntax.ExprKind.Var { name } => {
-                            if ast.idents[name.to_u64()].name == "Schema" {
-                                return true
-                            }
-                        },
-                        taut_syntax.ExprKind.PathExpr { path } => {
-                            let p: view taut_syntax.Path = ast.paths[path.to_u64()]
-                            if p.segs.len > 0u32 {
-                                let last_nm: view str = ast.idents[(p.segs.start + p.segs.len - 1u32).to_u64()].name
-                                if last_nm == "Schema" {
-                                    return true
-                                }
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-                j = j + 1u32
+    for a in slice_of(ast.attrs, attrs) {
+        if ast.idents[a.name.to_u64()].name != "derive" { continue }
+        for arg in slice_of(ast.id_pool, a.args) {
+            let ident: u32 = match ast.exprs[arg.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => name,
+                taut_syntax.ExprKind.PathExpr { path } => {
+                    let segs: taut_syntax.SliceRange = ast.paths[path.to_u64()].segs
+                    segs.start + segs.len - 1u32
+                },
+                _ => continue,
             }
+            if ast.idents[ident.to_u64()].name == "Schema" { return true }
         }
-        i = i + 1u32
     }
     false
 }
 
-/// Collects `DefId.raw` values of all non-foreign `opaque type` declarations carrying `@derive(Schema)`
-/// (`SPEC_V3_4_DRAFT.md` §E.3: `opaque type` exposes `<Type>.schema` ONLY when explicitly opted in).
-pub fn collect_derived_schema_opaques(
-    env: view TypeEnv,
-    asts: [taut_syntax.Ast],
-) -> std.Set<u32> {
-    let out: std.Set<u32> = std.Set.new()
-    let n_mods: u64 = env.modules.len()
-    let ai: u64 = 0u64
-    while ai < asts.len() {
-        let ast: view taut_syntax.Ast = asts[ai]
-        let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
-        let mi_opt: Option<u64> = match env.mod_name_to_idx.get_view(mname) {
-            Option.Some(v) => Option.Some(v.to_u64()),
-            Option.None => if asts.len() == n_mods { Option.Some(ai) } else { Option.None },
-        }
-        match mi_opt {
-            Option.Some(mi) => {
-                if mi < n_mods {
-                    let m: view ModuleEnv = env.modules[mi]
-                    let di: u64 = 0u64
-                    while di < ast.decls.len() {
-                        match ast.decls[di] {
-                            taut_syntax.TopDecl.Opaque(od) => {
-                                if !od.is_foreign && attrs_has_derive_schema(ast, od.attrs) {
-                                    let onm: view str = ast.idents[od.name.to_u64()].name
-                                    match m.name_to_idx.get_view(onm) {
-                                        Option.Some(oidx_v) => {
-                                            let oidx: u64 = oidx_v.to_u64()
-                                            if oidx < env.opaques.len() {
-                                                let _ = out.insert(env.opaques[oidx].def.raw)
-                                            }
-                                        },
-                                        Option.None => {},
-                                    }
-                                }
-                            },
-                            _ => {},
-                        }
-                        di = di + 1u64
-                    }
-                }
-            },
-            Option.None => {},
-        }
-        ai = ai + 1u64
-    }
-    out
-}
-
-/// Checks whether `ty` is eligible for `<Type>.schema` (`SchemaMode.StandardWire`)
-/// or `ConfigSchema(T)` (`SchemaMode.ConfigDecodeOnly`).
-/// Fails closed on `opaque type` in `StandardWire` unless `@derive(Schema)` is supplied via
-/// `check_schema_eligibility_with_asts` or `check_schema_eligibility_full`.
+/// Checks a type outside a program that has `auth` policies or `@derive(Schema)`.
 pub fn check_schema_eligibility(
     env: view TypeEnv,
     ty: TypeId,
     mode: SchemaMode,
 ) -> SchemaEligibility {
-    let empty_principals: std.Set<u32> = std.Set.new()
-    let empty_derived: std.Set<u32> = std.Set.new()
-    check_schema_eligibility_full(env, ty, mode, empty_principals, empty_derived)
+    check_schema_eligibility_full(env, ty, mode, std.Set.new(), std.Set.new())
 }
 
-/// Checks schema eligibility inspecting parsed `Ast` attributes for `@derive(Schema)` on `opaque type`.
 pub fn check_schema_eligibility_with_asts(
     env: view TypeEnv,
-    asts: [taut_syntax.Ast],
+    _asts: [taut_syntax.Ast],
     ty: TypeId,
     mode: SchemaMode,
 ) -> SchemaEligibility {
-    let empty_principals: std.Set<u32> = std.Set.new()
-    let derived: std.Set<u32> = collect_derived_schema_opaques(env, asts)
-    check_schema_eligibility_full(env, ty, mode, empty_principals, derived)
+    check_schema_eligibility_full(env, ty, mode, std.Set.new(), env.derived_schema_opaques)
 }
 
-/// Checks schema eligibility with an optional explicit set of `auth Policy` principal `DefId`s
-/// (for Phase 6E `auth` declarations alongside built-in trusted sink & principal detection).
-pub fn check_schema_eligibility_with_principals(
-    env: view TypeEnv,
-    ty: TypeId,
-    mode: SchemaMode,
-    auth_principal_defs: view std.Set<u32>,
-) -> SchemaEligibility {
-    let empty_derived: std.Set<u32> = std.Set.new()
-    check_schema_eligibility_full(env, ty, mode, auth_principal_defs, empty_derived)
-}
-
-/// Full schema eligibility check with explicit `auth` principal `DefId`s and `@derive(Schema)` opaque `DefId`s.
+/// Checks whether `ty` has a schema. `auth_principal_defs` and `derived_schema_opaques` hold the
+/// `DefId`s of `auth` principals, which never have one, and of opaque types with `@derive(Schema)`.
 pub fn check_schema_eligibility_full(
     env: view TypeEnv,
     ty: TypeId,
@@ -457,1260 +112,243 @@ pub fn check_schema_eligibility_full(
     auth_principal_defs: view std.Set<u32>,
     derived_schema_opaques: view std.Set<u32>,
 ) -> SchemaEligibility {
-    let seen_tys: std.Set<u64> = std.Set.new()
-    let seen_defs: std.Set<u64> = std.Set.new()
-    let senv: SynthSubstEnv = SynthSubstEnv.new()
-    check_elig_rec(
-        env, ty, mode, auth_principal_defs, derived_schema_opaques,
-        mut senv, 0u32, mut seen_tys, mut seen_defs, 0u32,
-    )
+    let rules = SchemaRules { env, auth_principal_defs, derived_schema_opaques }
+    let search = SchemaSearch {}
+    try {
+        rules.check(mut search, ty, mode, 0u32, 0u32)?
+        SchemaEligibility.Eligible
+    } catch {
+        Ineligible { reason } => reason,
+    }
 }
 
-@inline(never)
-fn check_elig_range(
+struct Ineligible { reason: SchemaEligibility }
+
+struct SchemaRules {
     env: view TypeEnv,
-    r: TyRange,
-    mode: SchemaMode,
     auth_principal_defs: view std.Set<u32>,
     derived_schema_opaques: view std.Set<u32>,
-    mut senv: SynthSubstEnv,
-    frame_id: u32,
-    mut seen_tys: std.Set<u64>,
-    mut seen_defs: std.Set<u64>,
-    depth: u32,
-) -> SchemaEligibility {
-    let i: u32 = 0u32
-    while i < r.len {
-        let el: SchemaEligibility = check_elig_rec(
-            env,
-            env.pool.id_at(r, i),
-            mode,
-            auth_principal_defs,
-            derived_schema_opaques,
-            mut senv,
-            frame_id,
-            mut seen_tys,
-            mut seen_defs,
-            depth + 1u32,
-        )
-        if !is_eligible(el) {
-            return el
-        }
-        i = i + 1u32
-    }
-    SchemaEligibility.Eligible
 }
 
-@inline(never)
-fn check_elig_struct(
-    env: view TypeEnv,
-    def: DefId,
-    args: TyRange,
-    mode: SchemaMode,
-    auth_principal_defs: view std.Set<u32>,
-    derived_schema_opaques: view std.Set<u32>,
-    mut senv: SynthSubstEnv,
-    frame_id: u32,
-    mut seen_tys: std.Set<u64>,
-    mut seen_defs: std.Set<u64>,
-    depth: u32,
-) -> SchemaEligibility {
-    if auth_principal_defs.contains(def.raw) {
-        let dnm: str = if def.raw.to_u64() < env.pool.def_names.len() {
-            env.pool.def_name(def).to_owned()
-        } else {
-            "AuthPrincipal"
-        }
-        return SchemaEligibility.ForbiddenTrustedType(dnm)
-    }
-    if def.raw.to_u64() < env.pool.def_names.len() {
-        let dnm: view str = env.pool.def_name(def)
-        match trusted_sink_or_principal_label(dnm) {
-            Option.Some(lbl) => return SchemaEligibility.ForbiddenTrustedType(lbl),
-            Option.None => {},
-        }
-        match non_wire_named_label(dnm) {
-            Option.Some(lbl) => return SchemaEligibility.ForbiddenNonWire(lbl),
-            Option.None => {},
-        }
-        if is_map_def_name(dnm) {
-            if args.len < 2u32 {
-                return SchemaEligibility.MissingGenericArg(if args.len == 0u32 { "k" } else { "v" })
-            }
-            let k_res: SchemaEligibility = check_elig_rec(
-                env, env.pool.id_at(args, 0u32), SchemaMode.StandardWire,
-                auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-            )
-            if !is_eligible(k_res) { return k_res }
-            return check_elig_rec(
-                env, env.pool.id_at(args, 1u32), mode,
-                auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-            )
-        }
-        if is_set_def_name(dnm) {
-            if args.len < 1u32 {
-                return SchemaEligibility.MissingGenericArg("k")
-            }
-            return check_elig_rec(
-                env, env.pool.id_at(args, 0u32), SchemaMode.StandardWire,
-                auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-            )
-        }
-    }
-    let arg_res: SchemaEligibility = check_elig_range(
-        env, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
-    )
-    if !is_eligible(arg_res) {
-        return arg_res
-    }
-    match env.struct_by_def.get_view(def.raw) {
-        Option.Some(si_v) => {
-            let s: view StructInfo = env.structs[si_v.to_u64()]
-            if args.len.to_u64() < s.type_params.len() {
-                return SchemaEligibility.MissingGenericArg(s.type_params[args.len.to_u64()].clone())
-            }
-            let dk: u64 = (mode_bit(mode) << 40u64) | (1u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) {
-                return SchemaEligibility.Eligible
-            }
-            seen_defs.insert(dk)
-            let child_frame: u32 = senv.push_named(env, s.type_params.view_of(), args, frame_id)
-            let fi: u64 = 0u64
-            while fi < s.field_types.len() {
-                let res: SchemaEligibility = check_elig_rec(
-                    env,
-                    s.field_types[fi],
-                    mode,
-                    auth_principal_defs,
-                    derived_schema_opaques,
-                    mut senv,
-                    child_frame,
-                    mut seen_tys,
-                    mut seen_defs,
-                    depth + 1u32,
-                )
-                if !is_eligible(res) {
-                    let _ = seen_defs.remove(dk)
-                    return res
-                }
-                fi = fi + 1u64
-            }
-            let _ = seen_defs.remove(dk)
-            return SchemaEligibility.Eligible
-        },
-        Option.None => {},
-    }
-    // Fallback to `NominalPayloadTable` when `StructInfo` is not registered.
-    let dk2: u64 = (mode_bit(mode) << 40u64) | (1u64 << 32u64) | def.raw.to_u64()
-    if seen_defs.contains(dk2) {
-        return SchemaEligibility.Eligible
-    }
-    seen_defs.insert(dk2)
-    let child_frame2: u32 = match env.payloads.struct_param_ids.get_view(def.raw) {
-        Option.Some(pids) => {
-            if args.len.to_u64() < pids.len() {
-                let _ = seen_defs.remove(dk2)
-                let missing_id: u32 = pids[args.len.to_u64()]
-                let vnm: str = if missing_id.to_u64() < env.pool.var_names.len() {
-                    env.pool.var_name(missing_id).to_owned()
-                } else {
-                    "T"
-                }
-                return SchemaEligibility.MissingGenericArg(vnm)
-            }
-            senv.push_by_ids(env, pids.view_of(), args, frame_id)
-        },
-        Option.None => 0u32,
-    }
-    match env.payloads.struct_fields.get_view(def.raw) {
-        Option.Some(fs) => {
-            let i: u64 = 0u64
-            while i < fs.len() {
-                let res: SchemaEligibility = check_elig_rec(
-                    env,
-                    fs[i],
-                    mode,
-                    auth_principal_defs,
-                    derived_schema_opaques,
-                    mut senv,
-                    child_frame2,
-                    mut seen_tys,
-                    mut seen_defs,
-                    depth + 1u32,
-                )
-                if !is_eligible(res) {
-                    let _ = seen_defs.remove(dk2)
-                    return res
-                }
-                i = i + 1u64
-            }
-        },
-        Option.None => {},
-    }
-    let _ = seen_defs.remove(dk2)
-    SchemaEligibility.Eligible
+/// The arguments that replace the type parameters `params` of a declaration. They can name the parameters
+/// of the declaration around it, which `outer` selects.
+struct TypeArgs { params: Vec<u32>, args: TyRange, outer: u32 }
+
+struct SchemaSearch {
+    // A type refers to its scope by position + 1. In scope 0 there are no parameters.
+    scopes: Vec<TypeArgs> = Vec.new(),
+    seen: std.Set<u64> = std.Set.new(),
+    // Declarations around the current type. A recursive type is as good as its other parts.
+    active: std.Set<u64> = std.Set.new(),
 }
 
-@inline(never)
-fn check_elig_adt(
-    env: view TypeEnv,
-    def: DefId,
-    args: TyRange,
-    mode: SchemaMode,
-    auth_principal_defs: view std.Set<u32>,
-    derived_schema_opaques: view std.Set<u32>,
-    mut senv: SynthSubstEnv,
-    frame_id: u32,
-    mut seen_tys: std.Set<u64>,
-    mut seen_defs: std.Set<u64>,
-    depth: u32,
-) -> SchemaEligibility {
-    if auth_principal_defs.contains(def.raw) {
-        let dnm: str = if def.raw.to_u64() < env.pool.def_names.len() {
-            env.pool.def_name(def).to_owned()
-        } else {
-            "AuthPrincipal"
-        }
-        return SchemaEligibility.ForbiddenTrustedType(dnm)
-    }
-    if def.raw.to_u64() < env.pool.def_names.len() {
-        let dnm: view str = env.pool.def_name(def)
-        match trusted_sink_or_principal_label(dnm) {
-            Option.Some(lbl) => return SchemaEligibility.ForbiddenTrustedType(lbl),
-            Option.None => {},
-        }
-        match non_wire_named_label(dnm) {
-            Option.Some(lbl) => return SchemaEligibility.ForbiddenNonWire(lbl),
-            Option.None => {},
-        }
-        if is_map_def_name(dnm) {
-            if args.len < 2u32 {
-                return SchemaEligibility.MissingGenericArg(if args.len == 0u32 { "k" } else { "v" })
-            }
-            let k_res: SchemaEligibility = check_elig_rec(
-                env, env.pool.id_at(args, 0u32), SchemaMode.StandardWire,
-                auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-            )
-            if !is_eligible(k_res) { return k_res }
-            return check_elig_rec(
-                env, env.pool.id_at(args, 1u32), mode,
-                auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-            )
-        }
-        if is_set_def_name(dnm) {
-            if args.len < 1u32 {
-                return SchemaEligibility.MissingGenericArg("k")
-            }
-            return check_elig_rec(
-                env, env.pool.id_at(args, 0u32), SchemaMode.StandardWire,
-                auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-            )
-        }
-    }
-    let arg_res: SchemaEligibility = check_elig_range(
-        env, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
-    )
-    if !is_eligible(arg_res) {
-        return arg_res
-    }
-    match find_adt_idx_in_env(env, def) {
-        Option.Some(ai) => {
-            let a: view AdtInfo = env.adts[ai]
-            if args.len.to_u64() < a.type_params.len() {
-                return SchemaEligibility.MissingGenericArg(a.type_params[args.len.to_u64()].clone())
-            }
-            let dk: u64 = (mode_bit(mode) << 40u64) | (2u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) {
-                return SchemaEligibility.Eligible
-            }
-            seen_defs.insert(dk)
-            let child_frame: u32 = senv.push_named(env, a.type_params.view_of(), args, frame_id)
-            let vi: u64 = 0u64
-            while vi < a.variants.len() {
-                let v: view VariantInfo = a.variants[vi]
-                let ti: u64 = 0u64
-                while ti < v.tuple_types.len() {
-                    let res: SchemaEligibility = check_elig_rec(
-                        env,
-                        v.tuple_types[ti],
-                        mode,
-                        auth_principal_defs,
-                        derived_schema_opaques,
-                        mut senv,
-                        child_frame,
-                        mut seen_tys,
-                        mut seen_defs,
-                        depth + 1u32,
-                    )
-                    if !is_eligible(res) {
-                        let _ = seen_defs.remove(dk)
-                        return res
-                    }
-                    ti = ti + 1u64
-                }
-                let fi: u64 = 0u64
-                while fi < v.field_types.len() {
-                    let res: SchemaEligibility = check_elig_rec(
-                        env,
-                        v.field_types[fi],
-                        mode,
-                        auth_principal_defs,
-                        derived_schema_opaques,
-                        mut senv,
-                        child_frame,
-                        mut seen_tys,
-                        mut seen_defs,
-                        depth + 1u32,
-                    )
-                    if !is_eligible(res) {
-                        let _ = seen_defs.remove(dk)
-                        return res
-                    }
-                    fi = fi + 1u64
-                }
-                vi = vi + 1u64
-            }
-            let _ = seen_defs.remove(dk)
-            return SchemaEligibility.Eligible
-        },
-        Option.None => {},
-    }
-    // Fallback to `NominalPayloadTable`.
-    let dk2: u64 = (mode_bit(mode) << 40u64) | (2u64 << 32u64) | def.raw.to_u64()
-    if seen_defs.contains(dk2) {
-        return SchemaEligibility.Eligible
-    }
-    seen_defs.insert(dk2)
-    let child_frame2: u32 = match env.payloads.adt_param_ids.get_view(def.raw) {
-        Option.Some(pids) => {
-            if args.len.to_u64() < pids.len() {
-                let _ = seen_defs.remove(dk2)
-                let missing_id: u32 = pids[args.len.to_u64()]
-                let vnm: str = if missing_id.to_u64() < env.pool.var_names.len() {
-                    env.pool.var_name(missing_id).to_owned()
-                } else {
-                    "T"
-                }
-                return SchemaEligibility.MissingGenericArg(vnm)
-            }
-            senv.push_by_ids(env, pids.view_of(), args, frame_id)
-        },
-        Option.None => 0u32,
-    }
-    match env.payloads.adt_payloads.get_view(def.raw) {
-        Option.Some(ps) => {
-            let i: u64 = 0u64
-            while i < ps.len() {
-                let res: SchemaEligibility = check_elig_rec(
-                    env,
-                    ps[i],
-                    mode,
-                    auth_principal_defs,
-                    derived_schema_opaques,
-                    mut senv,
-                    child_frame2,
-                    mut seen_tys,
-                    mut seen_defs,
-                    depth + 1u32,
-                )
-                if !is_eligible(res) {
-                    let _ = seen_defs.remove(dk2)
-                    return res
-                }
-                i = i + 1u64
-            }
-        },
-        Option.None => {},
-    }
-    let _ = seen_defs.remove(dk2)
-    SchemaEligibility.Eligible
+fn schema_search_key(mode: SchemaMode, id: u32) -> u64 {
+    (id.to_u64() << 1u64) | (if mode == SchemaMode.ConfigDecodeOnly { 1u64 } else { 0u64 })
 }
 
-@inline(never)
-fn check_elig_opaque(
-    env: view TypeEnv,
-    def: DefId,
-    args: TyRange,
-    mode: SchemaMode,
-    auth_principal_defs: view std.Set<u32>,
-    derived_schema_opaques: view std.Set<u32>,
-    mut senv: SynthSubstEnv,
-    frame_id: u32,
-    mut seen_tys: std.Set<u64>,
-    mut seen_defs: std.Set<u64>,
-    depth: u32,
-) -> SchemaEligibility {
-    if def.raw == env.url_def.raw { return SchemaEligibility.ForbiddenTrustedType("Url") }
-    if def.raw == env.class_list_def.raw { return SchemaEligibility.ForbiddenTrustedType("ClassList") }
-    if auth_principal_defs.contains(def.raw) {
-        let dnm: str = if def.raw.to_u64() < env.pool.def_names.len() {
-            env.pool.def_name(def).to_owned()
-        } else {
-            "AuthPrincipal"
-        }
-        return SchemaEligibility.ForbiddenTrustedType(dnm)
-    }
-    if def.raw.to_u64() < env.pool.def_names.len() {
-        let dnm: view str = env.pool.def_name(def)
-        match trusted_sink_or_principal_label(dnm) {
-            Option.Some(lbl) => return SchemaEligibility.ForbiddenTrustedType(lbl),
-            Option.None => {},
-        }
-        match non_wire_named_label(dnm) {
-            Option.Some(lbl) => return SchemaEligibility.ForbiddenNonWire(lbl),
-            Option.None => {},
-        }
-        if is_map_def_name(dnm) {
-            if args.len < 2u32 {
-                return SchemaEligibility.MissingGenericArg(if args.len == 0u32 { "k" } else { "v" })
-            }
-            let k_res: SchemaEligibility = check_elig_rec(
-                env, env.pool.id_at(args, 0u32), SchemaMode.StandardWire,
-                auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-            )
-            if !is_eligible(k_res) { return k_res }
-            return check_elig_rec(
-                env, env.pool.id_at(args, 1u32), mode,
-                auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-            )
-        }
-        if is_set_def_name(dnm) {
-            if args.len < 1u32 {
-                return SchemaEligibility.MissingGenericArg("k")
-            }
-            return check_elig_rec(
-                env, env.pool.id_at(args, 0u32), SchemaMode.StandardWire,
-                auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-            )
-        }
-    }
-    let arg_res: SchemaEligibility = check_elig_range(
-        env, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
-    )
-    if !is_eligible(arg_res) {
-        return arg_res
-    }
-    let dk: u64 = (mode_bit(mode) << 40u64) | (4u64 << 32u64) | def.raw.to_u64()
-    if seen_defs.contains(dk) {
-        return SchemaEligibility.Eligible
-    }
-    seen_defs.insert(dk)
-    match env.opaque_by_def.get_view(def.raw) {
-        Option.Some(oi_v) => {
-            let op: view OpaqueInfo = env.opaques[oi_v.to_u64()]
-            if op.is_foreign {
-                let _ = seen_defs.remove(dk)
-                return SchemaEligibility.ForbiddenNonWire(op.name.clone())
-            }
-            // M2 (`SPEC_V3_4_DRAFT.md` §E.3): `opaque type` exposes `<Type>.schema` ONLY when
-            // explicitly opted in via `@derive(Schema)`, preserving encapsulation.
-            if mode == SchemaMode.StandardWire && !derived_schema_opaques.contains(def.raw) {
-                let _ = seen_defs.remove(dk)
-                return SchemaEligibility.OpaqueMissingDeriveSchema(op.name.clone())
-            }
-            if args.len.to_u64() < op.type_params.len() {
-                let _ = seen_defs.remove(dk)
-                return SchemaEligibility.MissingGenericArg(op.type_params[args.len.to_u64()].clone())
-            }
-            let child_frame: u32 = senv.push_named(env, op.type_params.view_of(), args, frame_id)
-            let res: SchemaEligibility = check_elig_rec(
-                env,
-                op.base_ty,
-                mode,
-                auth_principal_defs,
-                derived_schema_opaques,
-                mut senv,
-                child_frame,
-                mut seen_tys,
-                mut seen_defs,
-                depth + 1u32,
-            )
-            let _ = seen_defs.remove(dk)
-            return res
+/// Finds the first type inside `ty` that has no schema.
+fn SchemaRules.check(
+    r: SchemaRules, mut s: SchemaSearch, ty: TypeId, mode: SchemaMode, scope: u32, depth: u32,
+) fails { Ineligible } {
+    let pool: view TypePool = r.env.pool
+    if ty.raw == NO_TYPE || depth > 64u32 { fail Ineligible { reason: SchemaEligibility.ForbiddenNonWire("InvalidType") } }
+    if scope == 0u32 && !s.seen.insert(schema_search_key(mode, ty.raw)) { return }
+    let kind: TypeKind = pool.kind(ty)
+    match kind {
+        TypeKind.Array { .. } | TypeKind.Tuple { .. } | TypeKind.Record { .. } => {
+            for part in pool.parts(ty) { r.check(mut s, part, mode, scope, depth + 1u32)? }
         },
-        Option.None => {},
-    }
-    if mode == SchemaMode.StandardWire && !derived_schema_opaques.contains(def.raw) {
-        let _ = seen_defs.remove(dk)
-        let onm: str = if def.raw.to_u64() < env.pool.def_names.len() {
-            env.pool.def_name(def).to_owned()
-        } else {
-            "Opaque"
-        }
-        return SchemaEligibility.OpaqueMissingDeriveSchema(onm)
-    }
-    let child_frame2: u32 = match env.payloads.opaque_param_ids.get_view(def.raw) {
-        Option.Some(pids) => {
-            if args.len.to_u64() < pids.len() {
-                let _ = seen_defs.remove(dk)
-                let missing_id: u32 = pids[args.len.to_u64()]
-                let vnm: str = if missing_id.to_u64() < env.pool.var_names.len() {
-                    env.pool.var_name(missing_id).to_owned()
-                } else {
-                    "T"
-                }
-                return SchemaEligibility.MissingGenericArg(vnm)
-            }
-            senv.push_by_ids(env, pids.view_of(), args, frame_id)
-        },
-        Option.None => 0u32,
-    }
-    let res2: SchemaEligibility = match env.payloads.opaque_bases.get_view(def.raw) {
-        Option.Some(base) => check_elig_rec(
-            env,
-            base.to_owned(),
-            mode,
-            auth_principal_defs,
-            derived_schema_opaques,
-            mut senv,
-            child_frame2,
-            mut seen_tys,
-            mut seen_defs,
-            depth + 1u32,
-        ),
-        Option.None => SchemaEligibility.Eligible,
-    }
-    let _ = seen_defs.remove(dk)
-    res2
-}
-
-@inline(never)
-fn check_elig_domain(
-    env: view TypeEnv,
-    def: DefId,
-    mode: SchemaMode,
-    auth_principal_defs: view std.Set<u32>,
-    derived_schema_opaques: view std.Set<u32>,
-    mut senv: SynthSubstEnv,
-    mut seen_tys: std.Set<u64>,
-    mut seen_defs: std.Set<u64>,
-    depth: u32,
-) -> SchemaEligibility {
-    if auth_principal_defs.contains(def.raw) {
-        let dnm: str = if def.raw.to_u64() < env.pool.def_names.len() {
-            env.pool.def_name(def).to_owned()
-        } else {
-            "AuthPrincipal"
-        }
-        return SchemaEligibility.ForbiddenTrustedType(dnm)
-    }
-    if def.raw.to_u64() < env.pool.def_names.len() {
-        let dnm: view str = env.pool.def_name(def)
-        match trusted_sink_or_principal_label(dnm) {
-            Option.Some(lbl) => return SchemaEligibility.ForbiddenTrustedType(lbl),
-            Option.None => {},
-        }
-        match non_wire_named_label(dnm) {
-            Option.Some(lbl) => return SchemaEligibility.ForbiddenNonWire(lbl),
-            Option.None => {},
-        }
-    }
-    let dk: u64 = (mode_bit(mode) << 40u64) | (5u64 << 32u64) | def.raw.to_u64()
-    if seen_defs.contains(dk) {
-        return SchemaEligibility.Eligible
-    }
-    seen_defs.insert(dk)
-    let res: SchemaEligibility = match env.domain_by_def.get_view(def.raw) {
-        Option.Some(di_v) => check_elig_rec(
-            env,
-            env.domains[di_v.to_u64()].base_ty,
-            mode,
-            auth_principal_defs,
-            derived_schema_opaques,
-            mut senv,
-            0u32,
-            mut seen_tys,
-            mut seen_defs,
-            depth + 1u32,
-        ),
-        Option.None => match env.pool.get_domain_meta(def) {
-            Option.Some(dm) => check_elig_rec(
-                env,
-                dm.base_ty,
-                mode,
-                auth_principal_defs,
-                derived_schema_opaques,
-                mut senv,
-                0u32,
-                mut seen_tys,
-                mut seen_defs,
-                depth + 1u32,
-            ),
-            Option.None => SchemaEligibility.Eligible,
-        },
-    }
-    let _ = seen_defs.remove(dk)
-    res
-}
-
-@inline(never)
-fn check_elig_compound(
-    env: view TypeEnv,
-    ty: TypeId,
-    mode: SchemaMode,
-    auth_principal_defs: view std.Set<u32>,
-    derived_schema_opaques: view std.Set<u32>,
-    mut senv: SynthSubstEnv,
-    frame_id: u32,
-    mut seen_tys: std.Set<u64>,
-    mut seen_defs: std.Set<u64>,
-    depth: u32,
-) -> SchemaEligibility {
-    match env.pool.kind(ty) {
-        TypeKind.Array { elem } => check_elig_rec(
-            env, elem, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth + 1u32,
-        ),
-        TypeKind.Tuple { elems } => check_elig_range(
-            env, elems, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
-        ),
-        TypeKind.Record { fields } => {
-            let i: u32 = 0u32
-            while i < fields.len {
-                let res: SchemaEligibility = check_elig_rec(
-                    env,
-                    env.pool.field_at(fields, i).ty,
-                    mode,
-                    auth_principal_defs,
-                    derived_schema_opaques,
-                    mut senv,
-                    frame_id,
-                    mut seen_tys,
-                    mut seen_defs,
-                    depth + 1u32,
-                )
-                if !is_eligible(res) {
-                    return res
-                }
-                i = i + 1u32
-            }
-            SchemaEligibility.Eligible
-        },
-        TypeKind.Domain { def, .. } => check_elig_domain(
-            env, def, mode, auth_principal_defs, derived_schema_opaques, mut senv, mut seen_tys, mut seen_defs, depth,
-        ),
-        TypeKind.Struct { def, args } => check_elig_struct(
-            env, def, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
-        ),
-        TypeKind.Adt { def, args, .. } => check_elig_adt(
-            env, def, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
-        ),
-        TypeKind.Opaque { def, args } => check_elig_opaque(
-            env, def, args, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
-        ),
-        TypeKind.Error { def } => {
-            let dk: u64 = (mode_bit(mode) << 40u64) | (3u64 << 32u64) | def.raw.to_u64()
-            if seen_defs.contains(dk) { return SchemaEligibility.Eligible }
-            seen_defs.insert(dk)
-            let res: SchemaEligibility = match env.error_by_def.get_view(def.raw) {
-                Option.Some(ei_v) => {
-                    let e: view ErrorInfo = env.errors[ei_v.to_u64()]
-                    let vi: u64 = 0u64
-                    let out: SchemaEligibility = SchemaEligibility.Eligible
-                    while vi < e.variants.len() {
-                        let v: view VariantInfo = e.variants[vi]
-                        let ti: u64 = 0u64
-                        while ti < v.tuple_types.len() {
-                            let r = check_elig_rec(
-                                env, v.tuple_types[ti], mode, auth_principal_defs, derived_schema_opaques, mut senv, 0u32, mut seen_tys, mut seen_defs, depth + 1u32,
-                            )
-                            if !is_eligible(r) { out = r; break }
-                            ti = ti + 1u64
-                        }
-                        if !is_eligible(out) { break }
-                        let fi: u64 = 0u64
-                        while fi < v.field_types.len() {
-                            let r = check_elig_rec(
-                                env, v.field_types[fi], mode, auth_principal_defs, derived_schema_opaques, mut senv, 0u32, mut seen_tys, mut seen_defs, depth + 1u32,
-                            )
-                            if !is_eligible(r) { out = r; break }
-                            fi = fi + 1u64
-                        }
-                        if !is_eligible(out) { break }
-                        vi = vi + 1u64
-                    }
-                    out
-                },
-                Option.None => match env.payloads.error_payloads.get_view(def.raw) {
-                    Option.Some(ps) => {
-                        let i: u64 = 0u64
-                        let out: SchemaEligibility = SchemaEligibility.Eligible
-                        while i < ps.len() {
-                            let r = check_elig_rec(
-                                env, ps[i], mode, auth_principal_defs, derived_schema_opaques, mut senv, 0u32, mut seen_tys, mut seen_defs, depth + 1u32,
-                            )
-                            if !is_eligible(r) { out = r; break }
-                            i = i + 1u64
-                        }
-                        out
-                    },
-                    Option.None => SchemaEligibility.Eligible,
-                },
-            }
-            let _ = seen_defs.remove(dk)
-            res
+        TypeKind.Struct { .. } | TypeKind.Adt { .. } | TypeKind.Opaque { .. } | TypeKind.Domain { .. } | TypeKind.Error { .. } => {
+            r.check_declared(mut s, kind, mode, scope, depth)?
         },
         TypeKind.Secret { inner } => {
-            if mode == SchemaMode.StandardWire {
-                SchemaEligibility.ForbiddenSecret("Secret")
-            } else {
-                // In `ConfigDecodeOnly`, `Secret(inner)` is allowed iff `inner` is wire-eligible
-                // (so `Secret(Text)` is allowed while `Secret(Fn)`, `Secret(StaticText)`, and nested
-                // `Secret(Secret(Text))` are rejected).
-                check_elig_rec(
-                    env,
-                    inner,
-                    SchemaMode.StandardWire,
-                    auth_principal_defs,
-                    derived_schema_opaques,
-                    mut senv,
-                    frame_id,
-                    mut seen_tys,
-                    mut seen_defs,
-                    depth + 1u32,
-                )
-            }
+            if mode == SchemaMode.StandardWire { fail Ineligible { reason: SchemaEligibility.ForbiddenSecret("Secret") } }
+            r.check(mut s, inner, SchemaMode.StandardWire, scope, depth + 1u32)?
         },
         TypeKind.TypeVar { id, .. } => {
-            let vnm: view str = if id.to_u64() < env.pool.var_names.len() {
-                env.pool.var_name(id)
-            } else {
-                "T"
+            if scope > 0u32 {
+                let bound: view TypeArgs = s.scopes[(scope - 1u32).to_u64()]
+                let found: Option<u64> = try { Option.Some(bound.params.index_of(id)?) } catch { _ => Option.None }
+                if found is Option.Some(i) {
+                    let (arg, outer) = (pool.id_at(bound.args, i.to_u32()), bound.outer)
+                    return r.check(mut s, arg, mode, outer, depth + 1u32)?
+                }
             }
-            match senv.lookup(frame_id, id, vnm) {
-                Option.Some(entry) => check_elig_rec(
-                    env,
-                    entry.ty,
-                    mode,
-                    auth_principal_defs,
-                    derived_schema_opaques,
-                    mut senv,
-                    entry.eval_frame,
-                    mut seen_tys,
-                    mut seen_defs,
-                    depth + 1u32,
-                ),
-                Option.None => SchemaEligibility.MissingGenericArg(vnm.to_owned()),
+            fail Ineligible { reason: SchemaEligibility.MissingGenericArg(pool.var_name(id).to_owned()) }
+        },
+        TypeKind.StaticText => fail Ineligible { reason: SchemaEligibility.ForbiddenTrustedType("StaticText") },
+        TypeKind.Never => fail Ineligible { reason: SchemaEligibility.ForbiddenNonWire("Never") },
+        TypeKind.ErrorSet { .. } => fail Ineligible { reason: SchemaEligibility.ForbiddenNonWire("ErrorSet") },
+        TypeKind.ErrorTy => fail Ineligible { reason: SchemaEligibility.ForbiddenNonWire("<error>") },
+        _ => {
+            if forbidden_schema_name(r.env, kind) is Option.Some(name) {
+                fail Ineligible { reason: SchemaEligibility.ForbiddenNonWire(name) }
             }
         },
-        _ => SchemaEligibility.ForbiddenNonWire("Unsupported"),
     }
 }
 
-fn check_elig_rec(
-    env: view TypeEnv,
-    ty: TypeId,
-    mode: SchemaMode,
-    auth_principal_defs: view std.Set<u32>,
-    derived_schema_opaques: view std.Set<u32>,
-    mut senv: SynthSubstEnv,
-    frame_id: u32,
-    mut seen_tys: std.Set<u64>,
-    mut seen_defs: std.Set<u64>,
-    depth: u32,
-) -> SchemaEligibility {
-    if depth > 64u32 || ty.raw == NO_TYPE {
-        return SchemaEligibility.ForbiddenNonWire("InvalidType")
+/// Checks a declared type: its name, its type arguments and the types that it stores.
+fn SchemaRules.check_declared(
+    r: SchemaRules, mut s: SchemaSearch, kind: TypeKind, mode: SchemaMode, scope: u32, depth: u32,
+) fails { Ineligible } {
+    let env: view TypeEnv = r.env
+    let (def, args) = match kind {
+        TypeKind.Struct { def, args } | TypeKind.Adt { def, args, .. } | TypeKind.Opaque { def, args } => (def, args),
+        TypeKind.Domain { def, .. } | TypeKind.Error { def } => (def, TyRange { start: 0u32, len: 0u32 }),
+        _ => return,
     }
-    // Only memoize concrete (frame_id == 0) visits so generic type-var substitution stays exact.
-    if frame_id == 0u32 {
-        let tk: u64 = (mode_bit(mode) << 32u64) | ty.raw.to_u64()
-        if seen_tys.contains(tk) {
-            return SchemaEligibility.Eligible
+    let name: view str = env.pool.def_name(def)
+    if !(kind is TypeKind.Error { .. }) && r.declared_error(def, kind, mode) is Option.Some(reason) { fail Ineligible { reason } }
+    if is_map_def_name(name) || is_set_def_name(name) {
+        let names: [str] = if is_map_def_name(name) { ["k", "v"] } else { ["k"] }
+        if args.len.to_u64() < names.len() {
+            fail Ineligible { reason: SchemaEligibility.MissingGenericArg(names[args.len.to_u64()].clone()) }
         }
-        seen_tys.insert(tk)
+        // A key is always written, also when the values are secrets.
+        r.check(mut s, env.pool.id_at(args, 0u32), SchemaMode.StandardWire, scope, depth + 1u32)?
+        if names.len() == 2u64 { r.check(mut s, env.pool.id_at(args, 1u32), mode, scope, depth + 1u32)? }
+        return
     }
-    match env.pool.kind(ty) {
-        TypeKind.Int
-        | TypeKind.Int32
-        | TypeKind.WrapInt32
-        | TypeKind.BigInt
-        | TypeKind.Decimal53 { .. }
-        | TypeKind.DecimalBig { .. }
-        | TypeKind.Float64
-        | TypeKind.FiniteFloat
-        | TypeKind.Bool
-        | TypeKind.Text
-        | TypeKind.Unit
-        | TypeKind.RoundingMode => SchemaEligibility.Eligible,
-        TypeKind.StaticText => SchemaEligibility.ForbiddenTrustedType("StaticText"),
-        TypeKind.Fn { .. } => SchemaEligibility.ForbiddenNonWire("Fn"),
-        TypeKind.Ref { .. } => SchemaEligibility.ForbiddenNonWire("Ref"),
-        TypeKind.Scope { .. } => SchemaEligibility.ForbiddenNonWire("Scope"),
-        TypeKind.Task { .. } => SchemaEligibility.ForbiddenNonWire("Task"),
-        TypeKind.View { .. } => SchemaEligibility.ForbiddenNonWire("View"),
-        TypeKind.ArrayBuilder { .. } => SchemaEligibility.ForbiddenNonWire("ArrayBuilder"),
-        TypeKind.Schema { .. } => SchemaEligibility.ForbiddenNonWire("Schema"),
-        TypeKind.Never => SchemaEligibility.ForbiddenNonWire("Never"),
-        TypeKind.ErrorSet { .. } => SchemaEligibility.ForbiddenNonWire("ErrorSet"),
-        TypeKind.ErrorTy => SchemaEligibility.ForbiddenNonWire("<error>"),
-        _ => check_elig_compound(
-            env, ty, mode, auth_principal_defs, derived_schema_opaques, mut senv, frame_id, mut seen_tys, mut seen_defs, depth,
-        ),
+    for i in 0..args.len { r.check(mut s, env.pool.id_at(args, i), mode, scope, depth + 1u32)? }
+    let params: Vec<u32> = env.payloads.param_ids(kind)
+    if args.len.to_u64() < params.len() {
+        let missing: str = env.pool.var_name(params[args.len.to_u64()]).to_owned()
+        fail Ineligible { reason: SchemaEligibility.MissingGenericArg(missing) }
     }
+    let key: u64 = schema_search_key(mode, def.raw)
+    if !s.active.insert(key) { return }
+    let inner_scope: u32 = 0u32
+    if args.len > 0u32 {
+        s.scopes.push(TypeArgs { params, args, outer: scope })
+        inner_scope = s.scopes.len().to_u32()
+    }
+    let stored: Vec<TypeId> = env.payloads.stored_types(kind)
+    if kind is TypeKind.Domain { .. } && env.domain_by_def.get_view(def.raw) is Option.Some(idx) {
+        stored.push(env.domains[idx.to_u64()].base_ty)
+    }
+    for t in stored { r.check(mut s, t, mode, inner_scope, depth + 1u32)? }
+    let _ = s.active.remove(key)
 }
 
-// ============================================================================
-// Canonical `<Type>.schema` & `ConfigSchema(T)` Type Synthesis (`SPEC_V3_4_DRAFT.md` §E.3)
-// ============================================================================
+/// Returns why the declared type `def` has no schema itself.
+fn SchemaRules.declared_error(r: SchemaRules, def: DefId, kind: TypeKind, mode: SchemaMode) -> Option<SchemaEligibility> {
+    let env: view TypeEnv = r.env
+    let name: view str = env.pool.def_name(def)
+    if r.auth_principal_defs.contains(def.raw) { return Option.Some(SchemaEligibility.ForbiddenTrustedType(name.to_owned())) }
+    let leaf: view str = taut_core.module_leaf_name(name)
+    match leaf {
+        "Url" | "ClassList" | "Html" | "ShellArg" => return Option.Some(SchemaEligibility.ForbiddenTrustedType(leaf.to_owned())),
+        "Sql" | "SqlQuery" => return Option.Some(SchemaEligibility.ForbiddenTrustedType("Sql")),
+        "AuthPrincipal" | "Principal" => return Option.Some(SchemaEligibility.ForbiddenTrustedType("AuthPrincipal")),
+        "ConfigSchema" | "Schema" | "Tx" | "Stream" | "Sub" | "Channel" | "PubSub" | "KeyedFeed" | "MapBuilder" | "SpanHandle" => {
+            return Option.Some(SchemaEligibility.ForbiddenNonWire(leaf.to_owned()))
+        },
+        _ => {},
+    }
+    if !(kind is TypeKind.Opaque { .. }) || is_map_def_name(name) || is_set_def_name(name) { return Option.None }
+    let info: Option<view u32> = env.opaque_by_def.get_view(def.raw)
+    let shown: str = if info is Option.Some(idx) { env.opaques[idx.to_u64()].name.clone() } else { name.to_owned() }
+    if info is Option.Some(idx) && env.opaques[idx.to_u64()].is_foreign { return Option.Some(SchemaEligibility.ForbiddenNonWire(shown)) }
+    if mode == SchemaMode.StandardWire && !r.derived_schema_opaques.contains(def.raw) {
+        return Option.Some(SchemaEligibility.OpaqueMissingDeriveSchema(shown))
+    }
+    Option.None
+}
+
+// --- Types of schemas ---
 
 fn get_or_register_def_by_name(mut pool: TypePool, qname: view str) -> DefId {
-    let i: u64 = 0u64
-    while i < pool.def_names.len() {
-        if pool.def_names[i] == qname {
-            return DefId { raw: i.to_u32() }
-        }
-        i = i + 1u64
-    }
+    if pool.def_names.find_index({ n => n == qname }) is Option.Some(i) { return DefId { raw: i.to_u32() } }
     pool.register_def(qname)
 }
 
-/// Returns the canonical `Schema.DecodeError` nominal `TypeId` (stable across calls).
 pub fn schema_decode_error_ty(mut env: TypeEnv) -> TypeId {
     let def: DefId = get_or_register_def_by_name(mut env.pool, "Schema.DecodeError")
     env.pool.mk_error(def)
 }
 
-/// Returns the canonical `Schema.EncodeError` nominal `TypeId` (stable across calls).
 pub fn schema_encode_error_ty(mut env: TypeEnv) -> TypeId {
     let def: DefId = get_or_register_def_by_name(mut env.pool, "Schema.EncodeError")
     env.pool.mk_error(def)
 }
 
-/// Synthesizes canonical `Schema(target_ty, Schema.DecodeError, Schema.EncodeError)` for `<Type>.schema`.
+/// Returns the type of `<Type>.schema`: `Schema(target_ty, Schema.DecodeError, Schema.EncodeError)`.
 pub fn synth_schema_type(mut env: TypeEnv, target_ty: TypeId) -> TypeId {
     let rd: TypeId = schema_decode_error_ty(mut env)
     let re: TypeId = schema_encode_error_ty(mut env)
     env.pool.mk_schema(target_ty, rd, re)
 }
 
-/// Synthesizes distinct decode-only `ConfigSchema(target_ty)` for `Std.Config`.
-/// Represented as an opaque type (`Std.Config.ConfigSchema(T)`) rather than `Schema(a, rd, re)`
-/// so `ConfigSchema(T)` can never be passed to bidirectional `Json.encode` or `remote fn` codecs.
+/// Returns `ConfigSchema(target_ty)`. It is not a `Schema`, so nothing that encodes accepts it.
 pub fn synth_config_schema_type(mut env: TypeEnv, target_ty: TypeId) -> TypeId {
     let def: DefId = get_or_register_def_by_name(mut env.pool, "Std.Config.ConfigSchema")
     env.pool.mk_opaque(def, [target_ty])
 }
 
-/// True iff `ty` is a decode-only `ConfigSchema(T)` type.
 pub fn is_config_schema_ty(env: view TypeEnv, ty: TypeId) -> bool {
-    match env.pool.kind(ty) {
-        TypeKind.Opaque { def, args } => {
-            if args.len != 1u32 || def.raw.to_u64() >= env.pool.def_names.len() {
-                return false
-            }
-            let dnm: view str = env.pool.def_name(def)
-            dnm == "Std.Config.ConfigSchema" || dnm == "ConfigSchema"
-        },
-        _ => false,
-    }
+    config_schema_inner_ty(env, ty) is Option.Some(_)
 }
 
-/// Extracts `T` from `ConfigSchema(T)`, or `.None` if `ty` is not a `ConfigSchema`.
+/// Returns `T` when `ty` is `ConfigSchema(T)`.
 pub fn config_schema_inner_ty(env: view TypeEnv, ty: TypeId) -> Option<TypeId> {
-    if !is_config_schema_ty(env, ty) {
-        return Option.None
+    if env.pool.kind(ty) is TypeKind.Opaque { def, args } && args.len == 1u32 && env.pool.def_name(def) is "Std.Config.ConfigSchema" | "ConfigSchema" {
+        return Option.Some(env.pool.id_at(args, 0u32))
     }
-    match env.pool.kind(ty) {
-        TypeKind.Opaque { args, .. } => Option.Some(env.pool.id_at(args, 0u32)),
-        _ => Option.None,
-    }
+    Option.None
 }
 
-/// Synthesizes primitive `<Prim>.schema` (`Int.schema`, `Int32.schema`, `WrapInt32.schema`,
-/// `BigInt.schema`, `Bool.schema`, `Text.schema`, `Unit.schema`, `Float64.schema`, `FiniteFloat.schema`).
-pub fn synth_primitive_schema_type(mut env: TypeEnv, prim_name: view str) -> Option<TypeId> {
-    let target: TypeId = if prim_name == "Int" {
-        TY_INT
-    } else if prim_name == "Int32" {
-        TY_INT32
-    } else if prim_name == "WrapInt32" {
-        TY_WRAP_INT32
-    } else if prim_name == "BigInt" {
-        TY_BIGINT
-    } else if prim_name == "Bool" {
-        TY_BOOL
-    } else if prim_name == "Text" {
-        TY_TEXT
-    } else if prim_name == "Unit" {
-        TY_UNIT
-    } else if prim_name == "Float64" {
-        TY_FLOAT64
-    } else if prim_name == "FiniteFloat" {
-        TY_FINITE_FLOAT
-    } else {
-        return Option.None
+/// Returns the types that `schemas` describe, or `None` when one of them is not a schema.
+fn schema_inner_types(pool: TypePool, schemas: [TypeId]) -> Option<Vec<TypeId>> {
+    let out: Vec<TypeId> = Vec.with_capacity(schemas.len())
+    for ty in schemas {
+        let TypeKind.Schema { inner, .. } = pool.kind(ty) else { return Option.None }
+        out.push(inner)
     }
-    Option.Some(synth_schema_type(mut env, target))
+    Option.Some(out)
 }
 
-/// Synthesizes canonical `Decimal53(scale).schema` (`Schema(Decimal53(scale), Schema.DecodeError, Schema.EncodeError)`),
-/// requiring `scale` in `1..=6` per `SPEC.md` §3.2.
-pub fn synth_decimal_schema_type(mut env: TypeEnv, scale: u8) -> Option<TypeId> {
-    if scale < 1u8 || scale > 6u8 {
-        return Option.None
-    }
-    let dec_ty: TypeId = env.pool.mk_decimal53(scale)
-    Option.Some(synth_schema_type(mut env, dec_ty))
-}
-
-/// Synthesizes v3.3-compatible `Decimal.decimal_string_schema(scale)` (`Schema(Decimal53(scale), Text, Text)`).
-pub fn synth_legacy_decimal_schema_type(mut env: TypeEnv, scale: u8) -> Option<TypeId> {
-    if scale < 1u8 || scale > 6u8 {
-        return Option.None
-    }
-    let dec_ty: TypeId = env.pool.mk_decimal53(scale)
-    Option.Some(env.pool.mk_schema(dec_ty, TY_TEXT, TY_TEXT))
-}
-
-/// Synthesizes `Array.schema(elem_s)`: polymorphic in inner `rd`/`re` so `Decimal.decimal_string_schema(scale)`
-/// and canonical `<Type>.schema` compose seamlessly (`SPEC_V3_4_DRAFT.md` §E.3).
+/// Returns the type of `Array.schema(elem)`.
 pub fn synth_array_schema_type(mut env: TypeEnv, elem_schema_ty: TypeId) -> Option<TypeId> {
-    match env.pool.kind(elem_schema_ty) {
-        TypeKind.Schema { inner, .. } => {
-            let arr_ty: TypeId = env.pool.mk_array(inner)
-            Option.Some(synth_schema_type(mut env, arr_ty))
-        },
-        _ => Option.None,
-    }
+    let Option.Some(inner) = schema_inner_types(env.pool, [elem_schema_ty]) else { return Option.None }
+    let array: TypeId = env.pool.mk_array(inner[0u64])
+    Option.Some(synth_schema_type(mut env, array))
 }
 
-/// Synthesizes `Map.schema(key_s, val_s)`: polymorphic in inner `rd`/`re`.
-pub fn synth_map_schema_type(
-    mut env: TypeEnv,
-    key_schema_ty: TypeId,
-    val_schema_ty: TypeId,
-) -> Option<TypeId> {
-    let k_inner: TypeId = match env.pool.kind(key_schema_ty) {
-        TypeKind.Schema { inner, .. } => inner,
-        _ => return Option.None,
-    }
-    let v_inner: TypeId = match env.pool.kind(val_schema_ty) {
-        TypeKind.Schema { inner, .. } => inner,
-        _ => return Option.None,
-    }
-    let map_def: DefId = get_or_register_def_by_name(mut env.pool, "Core.Map.Map")
-    let map_ty: TypeId = env.pool.mk_adt(map_def, [k_inner, v_inner], false)
-    Option.Some(synth_schema_type(mut env, map_ty))
-}
-
-/// Synthesizes `Set.schema(key_s)`: polymorphic in inner `rd`/`re`.
-pub fn synth_set_schema_type(mut env: TypeEnv, key_schema_ty: TypeId) -> Option<TypeId> {
-    match env.pool.kind(key_schema_ty) {
-        TypeKind.Schema { inner, .. } => {
-            let set_def: DefId = get_or_register_def_by_name(mut env.pool, "Core.Set.Set")
-            let set_ty: TypeId = env.pool.mk_struct(set_def, [inner])
-            Option.Some(synth_schema_type(mut env, set_ty))
-        },
-        _ => Option.None,
-    }
-}
-
-/// Synthesizes `Option.schema(elem_s)`: polymorphic in inner `rd`/`re`.
-pub fn synth_option_schema_type(mut env: TypeEnv, elem_schema_ty: TypeId) -> Option<TypeId> {
-    match env.pool.kind(elem_schema_ty) {
-        TypeKind.Schema { inner, .. } => {
-            let opt_def: DefId = get_or_register_def_by_name(mut env.pool, "Core.Option")
-            let opt_ty: TypeId = env.pool.mk_adt(opt_def, [inner], false)
-            Option.Some(synth_schema_type(mut env, opt_ty))
-        },
-        _ => Option.None,
-    }
-}
-
-/// Synthesizes `Outcome.schema(ok_s, err_s)`: polymorphic in inner `rd`/`re`.
+/// Returns the type of `Outcome.schema(ok, err)`.
 pub fn synth_outcome_schema_type(
     mut env: TypeEnv,
     ok_schema_ty: TypeId,
     err_schema_ty: TypeId,
 ) -> Option<TypeId> {
-    let ok_inner: TypeId = match env.pool.kind(ok_schema_ty) {
-        TypeKind.Schema { inner, .. } => inner,
-        _ => return Option.None,
-    }
-    let err_inner: TypeId = match env.pool.kind(err_schema_ty) {
-        TypeKind.Schema { inner, .. } => inner,
-        _ => return Option.None,
-    }
-    let out_ty: TypeId = env.pool.mk_adt(env.outcome_def, [ok_inner, err_inner], false)
-    Option.Some(synth_schema_type(mut env, out_ty))
+    let Option.Some(inner) = schema_inner_types(env.pool, [ok_schema_ty, err_schema_ty]) else { return Option.None }
+    let outcome: TypeId = env.pool.mk_adt(env.outcome_def, inner, false)
+    Option.Some(synth_schema_type(mut env, outcome))
 }
 
-/// Synthesizes parametric `<Type>.schema(arg_s_0, ...)` (e.g., `Box.schema(Int.schema)`)
-/// by extracting each schema argument's inner `TypeId` and instantiating `target_ty`.
+/// Returns the type of `Box.schema(a, ..)` for the generic type `target_ty`.
 pub fn synth_generic_schema_type(
     mut env: TypeEnv,
     target_ty: TypeId,
     arg_schema_tys: [TypeId],
 ) -> Option<TypeId> {
-    let inner_args: Vec<TypeId> = Vec.with_capacity(arg_schema_tys.len())
-    let i: u64 = 0u64
-    while i < arg_schema_tys.len() {
-        match env.pool.kind(arg_schema_tys[i]) {
-            TypeKind.Schema { inner, .. } => inner_args.push(inner),
-            _ => return Option.None,
-        }
-        i = i + 1u64
-    }
-    let inst_ty: TypeId = match env.pool.kind(target_ty) {
-        TypeKind.Struct { def, .. } => {
-            match env.struct_by_def.get_view(def.raw) {
-                Option.Some(si_v) => {
-                    if env.structs[si_v.to_u64()].type_params.len() != inner_args.len() {
-                        return Option.None
-                    }
-                },
-                Option.None => {},
-            }
-            env.pool.mk_struct(def, inner_args.view_of())
-        },
-        TypeKind.Adt { def, is_open, .. } => {
-            match find_adt_idx_in_env(env, def) {
-                Option.Some(ai) => {
-                    if env.adts[ai].type_params.len() != inner_args.len() {
-                        return Option.None
-                    }
-                },
-                Option.None => {},
-            }
-            env.pool.mk_adt(def, inner_args.view_of(), is_open)
-        },
-        TypeKind.Opaque { def, .. } => {
-            match env.opaque_by_def.get_view(def.raw) {
-                Option.Some(oi_v) => {
-                    if env.opaques[oi_v.to_u64()].type_params.len() != inner_args.len() {
-                        return Option.None
-                    }
-                },
-                Option.None => {},
-            }
-            env.pool.mk_opaque(def, inner_args.view_of())
-        },
+    let Option.Some(inner) = schema_inner_types(env.pool, arg_schema_tys) else { return Option.None }
+    let kind: TypeKind = env.pool.kind(target_ty)
+    if env.payloads.param_ids(kind).len() != inner.len() { return Option.None }
+    let instance: TypeId = match kind {
+        TypeKind.Struct { def, .. } => env.pool.mk_struct(def, inner),
+        TypeKind.Adt { def, is_open, .. } => env.pool.mk_adt(def, inner, is_open),
+        TypeKind.Opaque { def, .. } => env.pool.mk_opaque(def, inner),
         _ => return Option.None,
     }
-    Option.Some(synth_schema_type(mut env, inst_ty))
+    Option.Some(synth_schema_type(mut env, instance))
 }
 
+/// Returns whether `ty` is the error type of a derived schema, or `Text`, which older schemas use.
 fn is_standard_schema_err_ty(pool: TypePool, ty: TypeId) -> bool {
     match pool.kind(ty) {
         TypeKind.Text => true,
-        TypeKind.Error { def } => {
-            if def.raw.to_u64() >= pool.def_names.len() { return false }
-            let dnm: view str = pool.def_name(def)
-            dnm == "Schema.DecodeError" || dnm == "Schema.EncodeError"
-        },
+        TypeKind.Error { def } => pool.def_name(def) is "Schema.DecodeError" | "Schema.EncodeError",
         _ => false,
     }
-}
-
-/// Checks whether two `Schema(a, rd, re)` types are wire-compatible, allowing v3.4 canonical
-/// `Schema(T, Schema.DecodeError, Schema.EncodeError)` to interoperate with v3.3
-/// `Decimal.decimal_string_schema(s)` (`Schema(Decimal53(s), Text, Text)`).
-pub fn schemas_compatible(pool: TypePool, a: TypeId, b: TypeId) -> bool {
-    match pool.kind(a) {
-        TypeKind.Schema { inner: ia, rd: rda, re: rea } => {
-            match pool.kind(b) {
-                TypeKind.Schema { inner: ib, rd: rdb, re: reb } => {
-                    if !type_eq_strict(pool, ia, ib) {
-                        return false
-                    }
-                    if type_eq_strict(pool, rda, rdb) && type_eq_strict(pool, rea, reb) {
-                        return true
-                    }
-                    is_standard_schema_err_ty(pool, rda)
-                        && is_standard_schema_err_ty(pool, rea)
-                        && is_standard_schema_err_ty(pool, rdb)
-                        && is_standard_schema_err_ty(pool, reb)
-                },
-                _ => false,
-            }
-        },
-        _ => false,
-    }
-}
-
-// ============================================================================
-// Canonical Wire-Format Classification (`WireFormatKind`)
-// ============================================================================
-
-/// Classifies the canonical JSON wire format for `ty` in `mode`.
-/// Returns `.None` if `ty` is ineligible in `mode` (fail-closed).
-pub fn classify_wire_format(
-    env: view TypeEnv,
-    ty: TypeId,
-    mode: SchemaMode,
-) -> Option<WireFormatKind> {
-    let elig: SchemaEligibility = check_schema_eligibility(env, ty, mode)
-    if !is_eligible(elig) {
-        return Option.None
-    }
-    classify_wire_format_unwrap(env, ty, mode, 0u32)
-}
-
-/// Classifies the canonical JSON wire format for `ty` in `mode`, inspecting `asts` for `@derive(Schema)` opaques.
-pub fn classify_wire_format_with_asts(
-    env: view TypeEnv,
-    asts: [taut_syntax.Ast],
-    ty: TypeId,
-    mode: SchemaMode,
-) -> Option<WireFormatKind> {
-    let elig: SchemaEligibility = check_schema_eligibility_with_asts(env, asts, ty, mode)
-    if !is_eligible(elig) {
-        return Option.None
-    }
-    classify_wire_format_unwrap(env, ty, mode, 0u32)
-}
-
-fn classify_wire_format_unwrap(
-    env: view TypeEnv,
-    ty: TypeId,
-    mode: SchemaMode,
-    depth: u32,
-) -> Option<WireFormatKind> {
-    if depth > 16u32 || ty.raw == NO_TYPE {
-        return Option.None
-    }
-    match env.pool.kind(ty) {
-        TypeKind.Int => Option.Some(WireFormatKind.JsonInt53),
-        TypeKind.Int32 | TypeKind.WrapInt32 => Option.Some(WireFormatKind.JsonInt32),
-        TypeKind.BigInt => Option.Some(WireFormatKind.JsonBigIntStr),
-        TypeKind.Bool => Option.Some(WireFormatKind.JsonBool),
-        TypeKind.Text | TypeKind.RoundingMode => Option.Some(WireFormatKind.JsonText),
-        TypeKind.Unit => Option.Some(WireFormatKind.JsonNullUnit),
-        TypeKind.Float64 | TypeKind.FiniteFloat => Option.Some(WireFormatKind.JsonFiniteFloat64),
-        TypeKind.Decimal53 { scale } => Option.Some(WireFormatKind.JsonDec53Str(scale)),
-        TypeKind.DecimalBig { scale } => {
-            let s8: u8 = if scale > 255u32 { 255u8 } else { scale.to_u8() }
-            Option.Some(WireFormatKind.JsonDecBigStr(s8))
-        },
-        TypeKind.Array { .. } => Option.Some(WireFormatKind.JsonArray),
-        TypeKind.Tuple { .. } => Option.Some(WireFormatKind.JsonTupleArr),
-        TypeKind.Record { .. } => Option.Some(WireFormatKind.JsonRecordObj),
-        TypeKind.Struct { def, args } => {
-            if is_core_map_def(env, def, args) {
-                Option.Some(WireFormatKind.JsonMapPairs)
-            } else if is_core_set_def(env, def, args) {
-                Option.Some(WireFormatKind.JsonSetArr)
-            } else {
-                Option.Some(WireFormatKind.JsonStructObj)
-            }
-        },
-        TypeKind.Adt { def, args, .. } => {
-            if is_core_map_def(env, def, args) {
-                Option.Some(WireFormatKind.JsonMapPairs)
-            } else if is_core_set_def(env, def, args) {
-                Option.Some(WireFormatKind.JsonSetArr)
-            } else if is_option_adt(env, def, args) {
-                let inner_ty: TypeId = env.pool.id_at(args, 0u32)
-                if option_inner_can_be_null(env, inner_ty) {
-                    Option.Some(WireFormatKind.JsonOptionTagged)
-                } else {
-                    Option.Some(WireFormatKind.JsonOptionNullable)
-                }
-            } else {
-                Option.Some(WireFormatKind.JsonAdtTagged)
-            }
-        },
-        TypeKind.Domain { def, .. } => {
-            match env.domain_by_def.get_view(def.raw) {
-                Option.Some(di) => classify_wire_format_unwrap(env, env.domains[di.to_u64()].base_ty, mode, depth + 1u32),
-                Option.None => match env.pool.get_domain_meta(def) {
-                    Option.Some(dm) => classify_wire_format_unwrap(env, dm.base_ty, mode, depth + 1u32),
-                    Option.None => Option.None,
-                },
-            }
-        },
-        TypeKind.Opaque { def, args } => {
-            if is_core_map_def(env, def, args) {
-                return Option.Some(WireFormatKind.JsonMapPairs)
-            }
-            if is_core_set_def(env, def, args) {
-                return Option.Some(WireFormatKind.JsonSetArr)
-            }
-            match env.opaque_by_def.get_view(def.raw) {
-                Option.Some(oi) => {
-                    let op: view OpaqueInfo = env.opaques[oi.to_u64()]
-                    if op.is_foreign || op.base_ty.raw == NO_TYPE {
-                        return Option.None
-                    }
-                    classify_wire_format_unwrap(env, op.base_ty, mode, depth + 1u32)
-                },
-                Option.None => match env.payloads.opaque_bases.get_view(def.raw) {
-                    Option.Some(base) => classify_wire_format_unwrap(env, base.to_owned(), mode, depth + 1u32),
-                    Option.None => Option.None,
-                },
-            }
-        },
-        TypeKind.Secret { .. } => {
-            if mode == SchemaMode.ConfigDecodeOnly {
-                Option.Some(WireFormatKind.JsonConfigSecret)
-            } else {
-                Option.None
-            }
-        },
-        _ => Option.None,
-    }
-}
-
-test "schema_synth_map_and_set_eligibility_and_wire_format" {
-    let env: TypeEnv = TypeEnv.new()
-    let map_def: DefId = env.pool.register_def("Core.Map.Map")
-    let set_def: DefId = env.pool.register_def("Core.Set.Set")
-    let std_map_def: DefId = env.pool.register_def("Std.Core.Map.Map")
-    let std_set_def: DefId = env.pool.register_def("Std.Core.Set.Set")
-    let map_op_def: DefId = env.pool.register_def("Core.Map")
-    let set_op_def: DefId = env.pool.register_def("Core.Set")
-    let url_def: DefId = env.url_def
-    let url_ty: TypeId = env.pool.mk_opaque(url_def, [])
-    let sec_text: TypeId = env.pool.mk_secret(TY_TEXT)
-    let auth_def: DefId = env.pool.register_def("Auth.AuthPrincipal")
-    let auth_ty: TypeId = env.pool.mk_struct(auth_def, [])
-
-    // Eligible Map(Int, Text), Set(Int), Std.Core variants, and Opaque Core.Map/Core.Set
-    let m_it: TypeId = env.pool.mk_adt(map_def, [TY_INT, TY_TEXT], false)
-    let s_i: TypeId = env.pool.mk_struct(set_def, [TY_INT])
-    let sm_it: TypeId = env.pool.mk_adt(std_map_def, [TY_TEXT, TY_INT], false)
-    let ss_t: TypeId = env.pool.mk_struct(std_set_def, [TY_TEXT])
-    let op_m: TypeId = env.pool.mk_opaque(map_op_def, [TY_INT, TY_TEXT])
-    let op_s: TypeId = env.pool.mk_opaque(set_op_def, [TY_INT])
-
-    assert check_schema_eligibility(env, m_it, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, s_i, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, sm_it, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, ss_t, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, op_m, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, op_s, SchemaMode.StandardWire) == SchemaEligibility.Eligible
-
-    assert classify_wire_format(env, m_it, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonMapPairs)
-    assert classify_wire_format(env, s_i, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonSetArr)
-    assert classify_wire_format(env, op_m, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonMapPairs)
-    assert classify_wire_format(env, op_s, SchemaMode.StandardWire) == Option.Some(WireFormatKind.JsonSetArr)
-
-    // Secret inside Map/Set MUST be rejected in StandardWire!
-    let m_sec_val: TypeId = env.pool.mk_adt(map_def, [TY_TEXT, sec_text], false)
-    let m_sec_key: TypeId = env.pool.mk_adt(map_def, [sec_text, TY_INT], false)
-    let s_sec: TypeId = env.pool.mk_struct(set_def, [sec_text])
-    assert check_schema_eligibility(env, m_sec_val, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenSecret("Secret")
-    assert check_schema_eligibility(env, m_sec_key, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenSecret("Secret")
-    assert check_schema_eligibility(env, s_sec, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenSecret("Secret")
-
-    // In ConfigDecodeOnly: Map(Text, Secret(Text)) is allowed, but Secret keys are STILL rejected!
-    assert check_schema_eligibility(env, m_sec_val, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.Eligible
-    assert check_schema_eligibility(env, m_sec_key, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenSecret("Secret")
-    assert check_schema_eligibility(env, s_sec, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenSecret("Secret")
-
-    // Trusted sinks & auth principals inside Map/Set MUST be rejected in ALL modes!
-    let m_url: TypeId = env.pool.mk_adt(map_def, [TY_TEXT, url_ty], false)
-    let m_auth: TypeId = env.pool.mk_adt(map_def, [TY_INT, auth_ty], false)
-    let s_st: TypeId = env.pool.mk_struct(set_def, [TY_STATIC_TEXT])
-    assert check_schema_eligibility(env, m_url, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("Url")
-    assert check_schema_eligibility(env, m_url, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenTrustedType("Url")
-    assert check_schema_eligibility(env, m_auth, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("AuthPrincipal")
-    assert check_schema_eligibility(env, s_st, SchemaMode.StandardWire) == SchemaEligibility.ForbiddenTrustedType("StaticText")
-    assert check_schema_eligibility(env, s_st, SchemaMode.ConfigDecodeOnly) == SchemaEligibility.ForbiddenTrustedType("StaticText")
-
-    // Missing generic args rejected cleanly.
-    let m_missing: TypeId = env.pool.mk_adt(map_def, [TY_INT], false)
-    let s_missing: TypeId = env.pool.mk_struct(set_def, [])
-    assert check_schema_eligibility(env, m_missing, SchemaMode.StandardWire) == SchemaEligibility.MissingGenericArg("v")
-    assert check_schema_eligibility(env, s_missing, SchemaMode.StandardWire) == SchemaEligibility.MissingGenericArg("k")
 }

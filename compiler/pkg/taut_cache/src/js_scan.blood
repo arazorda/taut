@@ -1,0 +1,228 @@
+namespace taut_cache
+
+// A JavaScript tokenizer that knows just enough to find top-level imports and exports without being
+// fooled by comments, strings, templates or regular expressions.
+
+fn is_js_ident_start(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c == '_' || c == '$' || c >= 0x80
+}
+
+fn is_js_ident(c: u8) -> bool {
+    is_js_ident_start(c) || std.text.is_ascii_digit(c)
+}
+
+/// Words after which `/` starts a regular expression instead of a division.
+const REGEX_PREFIX_WORDS: [str; 13] = [
+    "return", "case", "throw", "typeof", "void", "delete", "in", "of", "yield", "await", "new", "else", "do",
+]
+
+/// Whether `word` can stand between `export` and the declared name.
+fn is_declaration_word(word: view str) -> bool {
+    match word { "async" | "function" | "const" | "let" | "var" | "class" => true, _ => false }
+}
+
+struct JsLexer {
+    pos: u64,
+    /// The next token may begin a statement.
+    stmt_start: bool = true,
+    regex_allowed: bool = true,
+    depth: u32 = 0,
+    /// Brace depth of every `${` that is still open.
+    templates: Vec<u32> = [],
+}
+
+/// Skips whitespace and comments, then reads one token; `""` marks the end of the source.
+fn JsLexer.next(mut lx: JsLexer, src: view str) -> view str {
+    lx.skip_trivia(src)
+    let start = lx.pos
+    if start < src.len() { lx.read_token(src) }
+    src[start..lx.pos]
+}
+
+fn JsLexer.skip_trivia(mut lx: JsLexer, b: [u8]) {
+    let n = b.len()
+    while lx.pos < n {
+        let c = b[lx.pos]
+        let c2: u8 = if lx.pos + 1 < n { b[lx.pos + 1] } else { 0 }
+        if c == '/' && c2 == '/' {
+            lx.pos = std.bytes.find_byte(b, lx.pos, n, '\n')
+        } else if c == '/' && c2 == '*' {
+            lx.pos = std.num.min(std.bytes.find(b, lx.pos + 2, n, "*/") + 2, n)
+        } else if c == '\n' || c == '\r' {
+            lx.pos = lx.pos + 1
+            lx.stmt_start = true
+        } else if c == ' ' || c == '\t' {
+            lx.pos = lx.pos + 1
+        } else {
+            return
+        }
+    }
+}
+
+@inline(never)
+fn JsLexer.read_token(mut lx: JsLexer, b: [u8]) {
+    let n = b.len()
+    let c = b[lx.pos]
+    lx.stmt_start = c == ';' || c == '}'
+    if is_js_ident_start(c) {
+        let start = lx.pos
+        while lx.pos < n && is_js_ident(b[lx.pos]) { lx.pos = lx.pos + 1 }
+        lx.regex_allowed = REGEX_PREFIX_WORDS.any { w => std.bytes.eq(w, b[start..lx.pos]) }
+        return
+    }
+    let regex = c == '/' && lx.regex_allowed
+    lx.pos = lx.pos + 1
+    lx.regex_allowed = false
+    if c == '"' || c == '\'' {
+        lx.skip_quoted(b, c)
+    } else if regex {
+        lx.skip_regex(b)
+    } else if c == '`' {
+        lx.skip_template(b)
+    } else if c == '{' {
+        lx.depth = lx.depth + 1
+        lx.regex_allowed = true
+    } else if c == '}' {
+        lx.depth = lx.depth - std.num.min(lx.depth, 1)
+        if lx.templates.len() > 0 && lx.templates[lx.templates.len() - 1] == lx.depth {
+            lx.templates.truncate(lx.templates.len() - 1)
+            lx.stmt_start = false
+            lx.skip_template(b)
+        } else {
+            lx.regex_allowed = true
+        }
+    } else if std.text.is_ascii_digit(c) {
+        while lx.pos < n && (is_js_ident(b[lx.pos]) || b[lx.pos] == '.') { lx.pos = lx.pos + 1 }
+    } else {
+        lx.regex_allowed = c != ')' && c != ']'
+    }
+}
+
+fn JsLexer.skip_quoted(mut lx: JsLexer, b: [u8], quote: u8) {
+    while lx.pos < b.len() {
+        let c = b[lx.pos]
+        lx.pos = std.num.min(lx.pos + if c == '\\' { 2u64 } else { 1u64 }, b.len())
+        if c == quote { return }
+    }
+}
+
+fn JsLexer.skip_regex(mut lx: JsLexer, b: [u8]) {
+    let in_class = false
+    while lx.pos < b.len() && b[lx.pos] != '\n' {
+        let c = b[lx.pos]
+        lx.pos = std.num.min(lx.pos + if c == '\\' { 2u64 } else { 1u64 }, b.len())
+        if c == '[' { in_class = true }
+        if c == ']' { in_class = false }
+        if c == '/' && !in_class { break }
+    }
+    while lx.pos < b.len() && is_js_ident_start(b[lx.pos]) { lx.pos = lx.pos + 1 }
+}
+
+/// Skips template text up to its closing backtick or the next `${`.
+fn JsLexer.skip_template(mut lx: JsLexer, b: [u8]) {
+    while lx.pos < b.len() {
+        let c = b[lx.pos]
+        if c == '$' && lx.pos + 1 < b.len() && b[lx.pos + 1] == '{' {
+            lx.pos = lx.pos + 2
+            lx.templates.push(lx.depth)
+            lx.depth = lx.depth + 1
+            lx.regex_allowed = true
+            return
+        }
+        lx.pos = std.num.min(lx.pos + if c == '\\' { 2u64 } else { 1u64 }, b.len())
+        if c == '`' { return }
+    }
+}
+
+/// `import <clause> from "<spec>";`, `import "<spec>";` or `export <clause> from "<spec>";`
+struct JsImport {
+    start: u64,
+    end: u64,
+    clause: view str,
+    spec: view str,
+}
+
+/// Parses the import or re-export whose keyword starts at `at`; `.None` when it names no module.
+@inline(never)
+fn parse_js_import(src: view str, at: u64) -> Option<JsImport> {
+    let lx = JsLexer { pos: at }
+    let _ = lx.next(src)
+    lx.skip_trivia(src)
+    let clause_start = lx.pos
+    let clause_end = clause_start
+    let last_end = clause_start
+    let spec_next = true
+    while true {
+        let token = lx.next(src)
+        if token == "" || (token == ";" && lx.depth == 0) { return .None }
+        if lx.pos == clause_start + 1 && (token == "(" || token == ".") { return .None }
+        if spec_next && (token.starts_with("\"") || token.starts_with("'")) {
+            let semicolon = lx.pos < src.len() && src.byte(lx.pos) == ';'
+            return .Some(JsImport {
+                start: at,
+                end: if semicolon { lx.pos + 1 } else { lx.pos },
+                clause: src[clause_start..clause_end],
+                spec: token[1..(token.len() - 1)],
+            })
+        }
+        spec_next = token == "from" && lx.depth == 0
+        clause_end = last_end
+        last_end = lx.pos
+    }
+    .None
+}
+
+/// Finds the next import of a module's header at or after `at`; `.None` ends the header.
+fn next_header_import(src: view str, at: u64) -> Option<JsImport> {
+    let lx = JsLexer { pos: at }
+    if lx.next(src) != "import" { return .None }
+    parse_js_import(src, lx.pos - "import".len())
+}
+
+/// Relative modules that a JavaScript file imports or re-exports at its top level.
+fn relative_js_imports(src: view str) -> Vec<str> {
+    let specs: Vec<str> = []
+    let lx = JsLexer { pos: 0 }
+    while lx.pos < src.len() {
+        lx.skip_trivia(src)
+        let statement = lx.stmt_start && lx.depth == 0
+        let start = lx.pos
+        let word = lx.next(src)
+        if !statement || (word != "import" && word != "export") { continue }
+        if parse_js_import(src, start) is .Some(found) {
+            let names_module = word == "import" || found.clause.starts_with("{") || found.clause.starts_with("*")
+            if !names_module { continue }
+            if is_relative_spec(found.spec) { specs.push(found.spec.to_owned()) }
+            lx = JsLexer { pos: found.end }
+        }
+    }
+    specs
+}
+
+fn is_relative_spec(spec: view str) -> bool {
+    spec.starts_with("./") || spec.starts_with("../")
+}
+
+/// Names that a generated module exports, in source order.
+fn js_export_names(src: view str) -> Vec<str> {
+    let names: Vec<str> = []
+    let lx = JsLexer { pos: 0 }
+    while lx.pos < src.len() {
+        lx.skip_trivia(src)
+        let statement = lx.stmt_start && lx.depth == 0
+        if lx.next(src) != "export" || !statement { continue }
+        let name = lx.next(src)
+        if name != "{" {
+            while is_declaration_word(name) { name = lx.next(src) }
+            names.push(name.to_owned())
+            continue
+        }
+        while name != "}" && name != "" {
+            // In `a, b as c` the exported name is the last word of each item.
+            let word = name
+            name = lx.next(src)
+            if name == "," || (name == "}" && word != "{" && word != ",") { names.push(word.to_owned()) }
+        }
+    }
+    names
+}

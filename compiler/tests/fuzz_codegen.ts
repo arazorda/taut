@@ -18,31 +18,18 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { TautTrap } from "../../phase0/0a-kernel/src/errors.ts";
-import {
-  type TautValue,
-  runModuleFn,
-  vBigInt,
-  vBool,
-  vDecimal53,
-  vDomain,
-  vInt,
-  vInt32,
-  vText,
-  vWrapInt32,
-} from "../../phase0/0a-kernel/src/interpreter.ts";
+import { type TautValue, runModuleFn, vBigInt, vDecimal53, vInt, vInt32, vWrapInt32 } from "../../phase0/0a-kernel/src/interpreter.ts";
 import { formatDecimal53 } from "../../phase0/0a-kernel/src/numerics.ts";
 import { oracleInput } from "./oracleInput.ts";
 import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
 import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
 
-// =============================================================================
 // Deterministic PRNG (xorshift32)
-// =============================================================================
 
 function makeRng(seed0: number) {
   let s = ((seed0 * 2654435761) >>> 0) || 1;
@@ -62,9 +49,7 @@ function makeRng(seed0: number) {
 
 type Rng = ReturnType<typeof makeRng>;
 
-// =============================================================================
 // Tagged Codec
-// =============================================================================
 
 type TaggedVal =
   | { k: "Int"; v: string }
@@ -213,9 +198,7 @@ function compareEvalRes(a: EvalRes, b: EvalRes): string | null {
   return null;
 }
 
-// =============================================================================
 // Program Generator (10 Diverse Syntactic/Semantic Families)
-// =============================================================================
 
 interface GenProg {
   family: string;
@@ -1072,192 +1055,188 @@ pub export fn main(n: Int) -> Int
   }
 }
 
-// =============================================================================
 // Runner
-// =============================================================================
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  let binPath: string | null = null;
-  let seed0 = 42;
-  let totalPrograms = 500;
-  let noSpecs = false;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    if (a === "--seed" && i + 1 < args.length) seed0 = Number.parseInt(args[++i]!, 10);
-    else if (a === "--programs" && i + 1 < args.length) totalPrograms = Number.parseInt(args[++i]!, 10);
-    else if (a === "--no-specs") noSpecs = true;
-    else if (!binPath) binPath = a;
-    else throw new Error(`Unexpected arg: ${a}`);
-  }
-  if (!binPath) {
-    console.error("Usage: bun run compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N] [--no-specs]");
-    console.error("       node compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N] [--no-specs]");
-    process.exit(2);
-  }
+const args = process.argv.slice(2);
+let binPath: string | null = null;
+let seed0 = 42;
+let totalPrograms = 500;
+let noSpecs = false;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i]!;
+  if (a === "--bin" && i + 1 < args.length) binPath = args[++i]!;
+  else if (a === "--seed" && i + 1 < args.length) seed0 = Number.parseInt(args[++i]!, 10);
+  else if (a === "--programs" && i + 1 < args.length) totalPrograms = Number.parseInt(args[++i]!, 10);
+  else if (a === "--no-specs") noSpecs = true;
+  else if (!binPath) binPath = a;
+  else throw new Error(`Unexpected arg: ${a}`);
+}
+if (!binPath) {
+  console.error("Usage: bun run compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N] [--no-specs]");
+  console.error("       node compiler/tests/fuzz_codegen.ts <path-to-tautc> [--seed N] [--programs N] [--no-specs]");
+  process.exit(2);
+}
 
-  const rng = makeRng(seed0);
-  const workDir = mkdtempSync(join(tmpdir(), "taut-fuzz-cg-"));
-  const started = performance.now();
-  let tested = 0;
-  let oracleSkipped = 0;
-  let discrepancies = 0;
-  const familyCounts: Record<string, number> = {};
-  const failures: string[] = [];
+const rng = makeRng(seed0);
+const workDir = mkdtempSync(join(tmpdir(), "taut-fuzz-cg-"));
+const started = performance.now();
+let tested = 0;
+let oracleSkipped = 0;
+let discrepancies = 0;
+const familyCounts: Record<string, number> = {};
+const failures: string[] = [];
 
-  try {
-    for (let i = 0; tested + oracleSkipped < totalPrograms && i < 4 * totalPrograms; i++) {
-      const prog = genProgram(i, rng);
+try {
+  for (let i = 0; tested + oracleSkipped < totalPrograms && i < 4 * totalPrograms; i++) {
+    const prog = genProgram(i, rng);
 
-      // Skip `pub export fn` contract-testing programs under `--no-specs` because the public JS facade
-      // still enforces `requires` at the untrusted boundary even without `--runtime-check-specs`.
-      if (noSpecs && /\b(requires|summary rule)\b/.test(prog.src)) {
-        continue;
+    // Skip `pub export fn` contract-testing programs under `--no-specs` because the public JS facade
+    // still enforces `requires` at the untrusted boundary even without `--runtime-check-specs`.
+    if (noSpecs && /\b(requires|summary rule)\b/.test(prog.src)) {
+      continue;
+    }
+
+    // 1. Frozen Phase 0A Oracle
+    let checked;
+    try {
+      checked = typecheckModule(parseModule(oracleInput(prog.src)));
+    } catch (err) {
+      oracleSkipped++;
+      if (failures.length < 15) {
+        failures.push(`ORACLE REJECT [${i}:${prog.family}]: ${err instanceof Error ? err.message : String(err)}\n${prog.src}`);
       }
+      continue;
+    }
+    let oracle: EvalRes;
+    try {
+      const out = runModuleFn(checked, "main", prog.args, { checkContracts: !noSpecs });
+      oracle = out.ok
+        ? { status: "ok", value: oracleToTagged(out.value) }
+        : { status: "fail", error: oracleToTagged(out.error) };
+    } catch (err) {
+      if (err instanceof TautTrap) oracle = { status: "trap", kind: err.kind, message: err.message };
+      else throw err;
+    }
+    tested++;
+    familyCounts[prog.family] = (familyCounts[prog.family] ?? 0) + 1;
 
-      // 1. Frozen Phase 0A Oracle
-      let checked;
-      try {
-        checked = typecheckModule(parseModule(oracleInput(prog.src)));
-      } catch (err) {
-        oracleSkipped++;
-        if (failures.length < 15) {
-          failures.push(`ORACLE REJECT [${i}:${prog.family}]: ${err instanceof Error ? err.message : String(err)}\n${prog.src}`);
-        }
-        continue;
+    // 2. Native Blood `taut_interp`
+    const argsJson = JSON.stringify(prog.args.map(oracleToTagged));
+    const evFlags = ["__diff-eval", "--stdin", "--fn", `${prog.modName}.main`, "--args", argsJson];
+    if (noSpecs) evFlags.push("--no-contracts");
+    const evProc = spawnSync(
+      binPath,
+      evFlags,
+      { input: prog.src, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 10_000 },
+    );
+    if (evProc.signal !== null || evProc.status !== 0) {
+      discrepancies++;
+      if (failures.length < 15) {
+        failures.push(`INTERP CRASH [${i}:${prog.family}]: ${(evProc.stderr || evProc.stdout).slice(0, 200)}`);
       }
-      let oracle: EvalRes;
-      try {
-        const out = runModuleFn(checked, "main", prog.args, { checkContracts: !noSpecs });
-        oracle = out.ok
-          ? { status: "ok", value: oracleToTagged(out.value) }
-          : { status: "fail", error: oracleToTagged(out.error) };
-      } catch (err) {
-        if (err instanceof TautTrap) oracle = { status: "trap", kind: err.kind, message: err.message };
-        else throw err;
+      continue;
+    }
+    const nativeEval = JSON.parse(evProc.stdout.trim()) as EvalRes;
+    const evalDiff = compareEvalRes(oracle, nativeEval);
+    if (evalDiff !== null) {
+      discrepancies++;
+      if (failures.length < 15) {
+        failures.push(`INTERP DIFF [${i}:${prog.family}]: ${evalDiff}\n${prog.src}`);
       }
-      tested++;
-      familyCounts[prog.family] = (familyCounts[prog.family] ?? 0) + 1;
+      continue;
+    }
 
-      // 2. Native Blood `taut_interp`
-      const argsJson = JSON.stringify(prog.args.map(oracleToTagged));
-      const evFlags = ["__diff-eval", "--stdin", "--fn", `${prog.modName}.main`, "--args", argsJson];
-      if (noSpecs) evFlags.push("--no-contracts");
-      const evProc = spawnSync(
-        binPath,
-        evFlags,
-        { input: prog.src, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 10_000 },
-      );
-      if (evProc.signal !== null || evProc.status !== 0) {
-        discrepancies++;
-        if (failures.length < 15) {
-          failures.push(`INTERP CRASH [${i}:${prog.family}]: ${(evProc.stderr || evProc.stdout).slice(0, 200)}`);
-        }
-        continue;
+    // 3. Native Blood `taut_js` (`--runtime-check-specs` unless `--no-specs`)
+    const outDir = join(workDir, `p${i}`);
+    mkdirSync(outDir, { recursive: true });
+    const jsFlags = noSpecs
+      ? ["build", "--js", "--stdin", "--out", outDir]
+      : ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir];
+    const jsProc = spawnSync(
+      binPath,
+      jsFlags,
+      { input: prog.src, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 10_000 },
+    );
+    if (jsProc.signal !== null || jsProc.status !== 0) {
+      discrepancies++;
+      if (failures.length < 15) {
+        failures.push(`JS BUILD FAIL [${i}:${prog.family}]: ${(jsProc.stderr || jsProc.stdout).slice(0, 200)}`);
       }
-      const nativeEval = JSON.parse(evProc.stdout.trim()) as EvalRes;
-      const evalDiff = compareEvalRes(oracle, nativeEval);
-      if (evalDiff !== null) {
-        discrepancies++;
-        if (failures.length < 15) {
-          failures.push(`INTERP DIFF [${i}:${prog.family}]: ${evalDiff}\n${prog.src}`);
-        }
-        continue;
-      }
-
-      // 3. Native Blood `taut_js` (`--runtime-check-specs` unless `--no-specs`)
-      const outDir = join(workDir, `p${i}`);
-      mkdirSync(outDir, { recursive: true });
-      const jsFlags = noSpecs
-        ? ["build", "--js", "--stdin", "--out", outDir]
-        : ["build", "--js", "--runtime-check-specs", "--stdin", "--out", outDir];
-      const jsProc = spawnSync(
-        binPath,
-        jsFlags,
-        { input: prog.src, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, timeout: 10_000 },
-      );
-      if (jsProc.signal !== null || jsProc.status !== 0) {
-        discrepancies++;
-        if (failures.length < 15) {
-          failures.push(`JS BUILD FAIL [${i}:${prog.family}]: ${(jsProc.stderr || jsProc.stdout).slice(0, 200)}`);
-        }
-        continue;
-      }
-      try {
-        const mod = (await import(`${pathToFileURL(join(outDir, `${prog.modName}.mjs`)).href}`)) as {
-          main: (...xs: unknown[]) => any;
-        };
-        const res = mod.main(...prog.args.map(toJsFacadeArg));
-        if (typeof res === "object" && res !== null && "ok" in res) {
-          if (res.ok) {
-            if (oracle.status !== "ok") {
-              discrepancies++;
-              if (failures.length < 15) failures.push(`JS OK vs oracle ${oracle.status} [${i}:${prog.family}]\n${prog.src}`);
-            } else {
-              const e = compareJsValue(res.value, oracle.value);
-              if (e) {
-                discrepancies++;
-                if (failures.length < 15) failures.push(`JS VAL DIFF [${i}:${prog.family}]: ${e}\n${prog.src}`);
-              }
-            }
+      continue;
+    }
+    try {
+      const mod = (await import(`${pathToFileURL(join(outDir, `${prog.modName}.mjs`)).href}`)) as {
+        main: (...xs: unknown[]) => any;
+      };
+      const res = mod.main(...prog.args.map(toJsFacadeArg));
+      if (typeof res === "object" && res !== null && "ok" in res) {
+        if (res.ok) {
+          if (oracle.status !== "ok") {
+            discrepancies++;
+            if (failures.length < 15) failures.push(`JS OK vs oracle ${oracle.status} [${i}:${prog.family}]\n${prog.src}`);
           } else {
-            const k = res.error?.kind ?? "";
-            if (oracle.status === "ok") {
+            const e = compareJsValue(res.value, oracle.value);
+            if (e) {
               discrepancies++;
-              if (failures.length < 15) failures.push(`JS ERR ${k} vs oracle ok [${i}:${prog.family}]\n${prog.src}`);
-            } else if (oracle.status === "trap") {
-              if (k !== oracle.kind && k !== `Taut.Boundary.${oracle.kind}`) {
-                discrepancies++;
-                if (failures.length < 15) failures.push(`JS TRAP ${k} vs oracle ${oracle.kind} [${i}:${prog.family}]\n${prog.src}`);
-              }
-            } else if (oracle.error.k === "Variant") {
-              const qual = `${oracle.error.owner}.${oracle.error.tag}`;
-              if (k !== qual && k !== oracle.error.tag) {
-                discrepancies++;
-                if (failures.length < 15) failures.push(`JS FAIL ${k} vs oracle ${qual} [${i}:${prog.family}]\n${prog.src}`);
-              }
+              if (failures.length < 15) failures.push(`JS VAL DIFF [${i}:${prog.family}]: ${e}\n${prog.src}`);
+            }
+          }
+        } else {
+          const k = res.error?.kind ?? "";
+          if (oracle.status === "ok") {
+            discrepancies++;
+            if (failures.length < 15) failures.push(`JS ERR ${k} vs oracle ok [${i}:${prog.family}]\n${prog.src}`);
+          } else if (oracle.status === "trap") {
+            if (k !== oracle.kind && k !== `Taut.Boundary.${oracle.kind}`) {
+              discrepancies++;
+              if (failures.length < 15) failures.push(`JS TRAP ${k} vs oracle ${oracle.kind} [${i}:${prog.family}]\n${prog.src}`);
+            }
+          } else if (oracle.error.k === "Variant") {
+            const qual = `${oracle.error.owner}.${oracle.error.tag}`;
+            if (k !== qual && k !== oracle.error.tag) {
+              discrepancies++;
+              if (failures.length < 15) failures.push(`JS FAIL ${k} vs oracle ${qual} [${i}:${prog.family}]\n${prog.src}`);
             }
           }
         }
-      } catch (err) {
-        const e = err as { kind?: string; name?: string; message?: string };
-        const kind = e.kind ?? e.name ?? "Unknown";
-        if (oracle.status !== "trap" || (kind !== oracle.kind && kind !== `Taut.Boundary.${oracle.kind}`)) {
-          discrepancies++;
-          if (failures.length < 15) {
-            failures.push(`JS THREW ${kind} (${e.message}) vs oracle ${JSON.stringify(oracle)} [${i}:${prog.family}]\n${prog.src}`);
-          }
+      }
+    } catch (err) {
+      const e = err as { kind?: string; name?: string; message?: string };
+      const kind = e.kind ?? e.name ?? "Unknown";
+      if (oracle.status !== "trap" || (kind !== oracle.kind && kind !== `Taut.Boundary.${oracle.kind}`)) {
+        discrepancies++;
+        if (failures.length < 15) {
+          failures.push(`JS THREW ${kind} (${e.message}) vs oracle ${JSON.stringify(oracle)} [${i}:${prog.family}]\n${prog.src}`);
         }
       }
     }
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
   }
-
-  const elapsedMs = performance.now() - started;
-  const ok = discrepancies === 0 && oracleSkipped === 0 && tested === totalPrograms && tested > 0;
-  console.log(
-    JSON.stringify(
-      {
-        status: ok ? "PASS" : "FAIL",
-        runtime: process.versions.bun ? `bun-${process.versions.bun}` : `node-${process.version}`,
-        specs: !noSpecs,
-        seed: seed0,
-        requested: totalPrograms,
-        tested,
-        oracleSkipped,
-        discrepancies,
-        families: familyCounts,
-        elapsedMs: Number(elapsedMs.toFixed(1)),
-      },
-      null,
-      2,
-    ),
-  );
-  if (!ok) {
-    console.error(failures.join("\n---\n"));
-    process.exit(1);
-  }
+} finally {
+  rmSync(workDir, { recursive: true, force: true });
 }
 
-void main();
+const elapsedMs = performance.now() - started;
+const ok = discrepancies === 0 && oracleSkipped === 0 && tested === totalPrograms && tested > 0;
+console.log(
+  JSON.stringify(
+    {
+      status: ok ? "PASS" : "FAIL",
+      runtime: process.versions.bun ? `bun-${process.versions.bun}` : `node-${process.version}`,
+      specs: !noSpecs,
+      seed: seed0,
+      requested: totalPrograms,
+      tested,
+      oracleSkipped,
+      discrepancies,
+      families: familyCounts,
+      elapsedMs: Number(elapsedMs.toFixed(1)),
+    },
+    null,
+    2,
+  ),
+);
+if (!ok) {
+  console.error(failures.join("\n---\n"));
+  process.exit(1);
+}
+

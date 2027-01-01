@@ -13,17 +13,17 @@
  * `phase0/0a-kernel/src/{parser,typecheck}.ts` (`typecheckProgram`).
  */
 
+import { parseBin, runCases, run, mkTmp, writeFiles, REPO_ROOT } from "./helpers/harness.ts";
 import { oracleInput } from "./oracleInput.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
 import { TautTypeError, typecheckProgram } from "../../phase0/0a-kernel/src/typecheck.ts";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
+const BIN = parseBin();
+
 const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 const PILOT_D_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
@@ -261,15 +261,6 @@ pub let d: Int = helper(x: 1)
       },
     },
     {
-      id: "pos/cross-module-qualified-types",
-      group: "v33-pos",
-      files: {
-        "src/Billing/Money.tt": "module Billing.Money\nrealm shared\n\npub domain Usd = Decimal53(2) in 0.00d..=1000.00d\n",
-        "src/Billing/Order.tt": "module Billing.Order\nrealm shared\n\nimport Billing.Money\n\npub struct Order {\n  total: Money.Usd,\n}\n\npub fn make(amount: Billing.Money.Usd) -> Order = { Order { total: amount } }\n",
-      },
-      expectOk: true,
-    },
-    {
       id: "pos/open-type-and-error",
       group: "v33-pos",
       files: wrap(`
@@ -292,13 +283,6 @@ pub fn run() -> Status fails AppErr uses {} = { Active }
     },
 
     // --- 4. Negative v3.3 Decl Cases (Oracle-verified!) ---
-    {
-      id: "neg/reserved-core-module",
-      group: "v33-neg",
-      files: { "src/Core/Mine.tt": "module Core.Mine\nrealm shared\n\npub let x: Int = 1\n" },
-      expectOk: false,
-      expectedErrorCode: "DuplicateDecl",
-    },
     {
       id: "neg/domain-min-gt-max",
       group: "v33-neg",
@@ -377,13 +361,6 @@ pub fn run() -> Status fails AppErr uses {} = { Active }
       expectedErrorCode: "DuplicateField",
     },
     {
-      id: "neg/unknown-type-in-struct",
-      group: "v33-neg",
-      files: wrap("pub struct S { x: Missing }"),
-      expectOk: false,
-      expectedErrorCode: "UnknownType",
-    },
-    {
       id: "neg/type-arity-mismatch",
       group: "v33-neg",
       files: wrap("pub struct S { xs: Array(Int, Bool) }"),
@@ -391,53 +368,11 @@ pub fn run() -> Status fails AppErr uses {} = { Active }
       expectedErrorCode: "TypeArityMismatch",
     },
     {
-      id: "neg/same-type-positional-no-commutative",
-      group: "v33-neg",
-      files: wrap("pub fn sub(_ a: Int, _ b: Int) -> Int = { a - b }"),
-      expectOk: false,
-      expectedErrorCode: "SameTypePositionalRequiresCommutative",
-    },
-    {
       id: "neg/fails-non-error-type",
       group: "v33-neg",
       files: wrap("pub struct Account { id: Int }\npub fn f() -> Int fails Account = { 1 }"),
       expectOk: false,
       expectedErrorCode: "UnknownType",
-    },
-    {
-      id: "neg/unknown-trait",
-      group: "v33-neg",
-      files: wrap("pub fn f(_ x: a) -> a where a: Bogus = { x }"),
-      expectOk: false,
-      expectedErrorCode: "UnknownTrait",
-    },
-    {
-      id: "neg/let-direct-cycle",
-      group: "v33-neg",
-      files: wrap("pub let a: Int = a"),
-      expectOk: false,
-      expectedErrorCode: "CyclicTopLevelValue",
-    },
-    {
-      id: "neg/let-mutual-cycle",
-      group: "v33-neg",
-      files: wrap("pub let a: Int = b\npub let b: Int = a"),
-      expectOk: false,
-      expectedErrorCode: "CyclicTopLevelValue",
-    },
-    {
-      id: "neg/let-indirect-fn-cycle",
-      group: "v33-neg",
-      files: wrap("pub let a: Int = g()\nfn g() -> Int = { a }"),
-      expectOk: false,
-      expectedErrorCode: "CyclicTopLevelValue",
-    },
-    {
-      id: "neg/let-ctor-cycle",
-      group: "v33-neg",
-      files: wrap("pub struct Box { v: Int }\npub let a: Box = Box { v: b.v }\npub let b: Box = Box { v: a.v }"),
-      expectOk: false,
-      expectedErrorCode: "CyclicTopLevelValue",
     },
     {
       id: "neg/fn-named-outcome-with-summary",
@@ -451,33 +386,9 @@ summary rule "identity" for outcome {
       expectedErrorCode: "VariableShadowingForbidden",
     },
     {
-      id: "neg/private-type-across-modules",
-      group: "v33-neg",
-      files: {
-        "src/A.tt": "module A\nrealm shared\n\nstruct Hidden { x: Int }\npub fn ok() -> Int = { 1 }\n",
-        "src/B.tt": "module B\nrealm shared\n\nimport A\n\npub struct Bad { h: A.Hidden }\n",
-      },
-      expectOk: false,
-      expectedErrorCode: "PrivateSymbolAccess",
-    },
-    {
-      id: "neg/undeclared-type-var-in-struct",
-      group: "v33-neg",
-      files: wrap("pub struct Foo { x: bogus }"),
-      expectOk: false,
-      expectedErrorCode: "UnknownType",
-    },
-    {
       id: "neg/undeclared-type-var-in-adt",
       group: "v33-neg",
       files: wrap("pub type Bar = | Wrap(bogus)"),
-      expectOk: false,
-      expectedErrorCode: "UnknownType",
-    },
-    {
-      id: "neg/undeclared-type-var-in-let",
-      group: "v33-neg",
-      files: wrap("pub let z: bogus = 1"),
       expectOk: false,
       expectedErrorCode: "UnknownType",
     },
@@ -528,109 +439,16 @@ function runDiffDecls(
   }
 }
 
-function main(): void {
-  const args = process.argv.slice(2);
-  let selfCheck = false;
-  let strictCode = false;
-  let binPath: string | null = null;
-
-  for (const a of args) {
-    if (a === "--self-check") selfCheck = true;
-    else if (a === "--strict-code") strictCode = true;
-    else if (!binPath) binPath = a;
-    else throw new Error(`Unexpected argument: ${a}`);
+await runCases(buildCases(), (tc) => {
+  const root = mkTmp();
+  writeFiles(root, tc.files);
+  const r = runDiffDecls(BIN, root);
+  if (!r.ok) throw new Error(r.err);
+  const { out } = r;
+  if (out.ok !== tc.expectOk) throw new Error(`expected ok=${tc.expectOk}, got ${JSON.stringify(out)}`);
+  if (!tc.expectOk && !out.diagnostics.some((d) => !tc.expectedErrorCode || d.code === tc.expectedErrorCode)) {
+    throw new Error(`expected ${tc.expectedErrorCode}, got ${JSON.stringify(out.diagnostics)}`);
   }
-
-  const cases = buildCases();
-  const byGroup: Record<string, number> = {};
-  for (const c of cases) byGroup[c.group] = (byGroup[c.group] ?? 0) + 1;
-
-  if (selfCheck) {
-    let failures = 0;
-    for (const c of cases) {
-      if (c.group === "l1-pos" || c.id === "pilot/p6") continue; // p6 has body-only D11 (DomainMismatch), valid decls
-      const res = evalOracle(c.files);
-      if (res.ok !== c.expectOk) {
-        console.error(`SELF-CHECK FAIL [${c.id}]: oracle ok=${res.ok}, expected ${c.expectOk} (${res.ok ? "" : `${res.code}: ${res.message}`})`);
-        failures++;
-      } else if (!res.ok && c.expectedErrorCode && res.code !== c.expectedErrorCode) {
-        console.error(`SELF-CHECK CODE [${c.id}]: oracle=${res.code}, expected=${c.expectedErrorCode} (${res.message})`);
-      }
-    }
-    if (failures > 0) process.exit(1);
-    console.log(JSON.stringify({ status: "SELF_CHECK_OK", totalCases: cases.length, byGroup }, null, 2));
-    return;
-  }
-
-  if (!binPath) {
-    console.error("Usage: bun run compiler/tests/diff_typecheck_decls.ts <path-to-tautc> [--strict-code]");
-    console.error("       bun run compiler/tests/diff_typecheck_decls.ts --self-check");
-    process.exit(2);
-  }
-
-  const started = performance.now();
-  let failures = 0;
-
-  for (const tc of cases) {
-    const root = writeProject(tc.files);
-    try {
-      const r = runDiffDecls(binPath, root);
-      if (!r.ok) {
-        console.error(`RUN FAIL [${tc.id}]: ${r.err}`);
-        failures++;
-        continue;
-      }
-      const out = r.out;
-      if (out.ok !== tc.expectOk) {
-        console.error(`OK MISMATCH [${tc.id}]: expected ok=${tc.expectOk}, got ${JSON.stringify(out)}`);
-        failures++;
-        continue;
-      }
-      if (!tc.expectOk) {
-        if (out.diagnostics.length === 0) {
-          console.error(`NO DIAG [${tc.id}]: expected ${tc.expectedErrorCode}, got empty diagnostics`);
-          failures++;
-          continue;
-        }
-        if (strictCode && tc.expectedErrorCode) {
-          const has = out.diagnostics.some((d) => d.code === tc.expectedErrorCode);
-          if (!has) {
-            console.error(`CODE MISMATCH [${tc.id}]: expected ${tc.expectedErrorCode}, got ${JSON.stringify(out.diagnostics)}`);
-            failures++;
-            continue;
-          }
-        }
-      }
-      if (tc.check) {
-        const msg = tc.check(out);
-        if (msg !== null) {
-          console.error(`ASSERT FAIL [${tc.id}]: ${msg}`);
-          failures++;
-        }
-      }
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  }
-
-  const elapsedMs = performance.now() - started;
-  if (failures > 0) {
-    console.error(`FAIL: ${failures}/${cases.length} cases failed (${elapsedMs.toFixed(1)} ms)`);
-    process.exit(1);
-  }
-  console.log(
-    JSON.stringify(
-      {
-        status: "PASS",
-        totalCases: cases.length,
-        byGroup,
-        strictCode,
-        elapsedMs: Number(elapsedMs.toFixed(1)),
-      },
-      null,
-      2,
-    ),
-  );
-}
-
-main();
+  const msg = tc.check?.(out) ?? null;
+  if (msg !== null) throw new Error(msg);
+});

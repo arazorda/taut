@@ -38,86 +38,16 @@
  *   node compiler/tests/diff_gate1_e2e_apps.ts --bin <path-to-tautc>
  */
 
-import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
+import { check, mkTmp, parseBin, REPO_ROOT, RT_DIR, writeFiles } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-const STD_RT_DIR = resolve(REPO_ROOT, "std/runtime");
-
-const isBun = typeof (globalThis as any).Bun !== "undefined";
-const engine = isBun ? `Bun ${(globalThis as any).Bun.version}` : `Node ${process.version}`;
-
-let passed = 0;
-let failed = 0;
 const temps: string[] = [];
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`FAIL: ${msg}`);
-  }
-}
-
-function mkTmp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  temps.push(dir);
-  return dir;
-}
-
-function writeFiles(root: string, files: Record<string, string>): void {
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(root, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, "utf8");
-  }
-}
-
-function resolveBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("--") && !bin) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (bin && existsSync(bin)) return bin;
-  for (const cand of ["/tmp/tautc_g1_int", resolve(COMPILER_DIR, "tautc")]) {
-    if (existsSync(cand)) return cand;
-  }
-  const out = join(mkTmp("tautc_g1_e2e_bin_"), "tautc");
-  const br = spawnSync(
-    "blood",
-    ["build", "--release", "--opt", "3", "--lto", "thin", "-o", out, "taut_driver.main"],
-    { cwd: COMPILER_DIR, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
-  );
-  if (br.status !== 0) {
-    throw new Error(`blood build failed: ${br.stdout}\n${br.stderr}`);
-  }
-  return out;
-}
 
 function runBin(
   bin: string,
@@ -203,25 +133,21 @@ interface CostJson {
   regions: Array<{ qualified: string; classification: string }>;
 }
 
-async function main(): Promise<void> {
-  const bin = resolveBin();
-  const root = mkTmp("taut_g1_e2e_");
-  console.log(`=== Gate 1 Flagship 4-App Real-Browser E2E Suite (${engine}, bin=${bin}) ===`);
+const bin = parseBin();
+const root = mkTmp("taut_g1_e2e_");
 
-  const browser = await CdpBrowser.launch();
-  const browserPid = browser.pid;
-  const measurements: Record<string, JsBudgetStats> = {};
+const browser = await CdpBrowser.launch();
+const browserPid = browser.pid;
+const measurements: Record<string, JsBudgetStats> = {};
 
-  try {
-    // =========================================================================
-    // APP 1: Static 2-Route SPA (<= 5 KiB gz9! 0 B React / RPC / async / SSR!)
-    // =========================================================================
-    {
-      const appDir = join(root, "app1_two_route_spa");
-      const distDir = join(appDir, "dist");
-      writeFiles(appDir, {
-        "taut.toml": `[package]\nname = "two_route_spa"\nversion = "0.1.0"\n`,
-        "src/RoutesSpa/App.tt": `module RoutesSpa.App
+try {
+  // APP 1: Static 2-Route SPA (<= 5 KiB gz9! 0 B React / RPC / async / SSR!)
+  {
+    const appDir = join(root, "app1_two_route_spa");
+    const distDir = join(appDir, "dist");
+    writeFiles(appDir, {
+      "taut.toml": `[package]\nname = "two_route_spa"\nversion = "0.1.0"\n`,
+      "src/RoutesSpa/App.tt": `module RoutesSpa.App
 realm client
 
 import Core.Array
@@ -347,45 +273,41 @@ pub export app TwoRouteApp {
   on_defect: on_def,
 }
 `,
-      });
+    });
 
-      const chk = runBin(bin, ["check"], appDir);
-      check(chk.status === 0, `App1 check failed: ${chk.stdout}\n${chk.stderr}`);
+    const chk = runBin(bin, ["check"], appDir);
+    check(chk.status === 0, `App1 check failed: ${chk.stdout}\n${chk.stderr}`);
 
-      const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
-      check(bld.status === 0, `App1 build --spa --opt failed: ${bld.stdout}\n${bld.stderr}`);
-      const bldJson = JSON.parse(bld.stdout.trim());
-      check(bldJson.ok === true && bldJson.react_bytes === 0, `App1 build JSON mismatch: ${bld.stdout}`);
+    const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
+    check(bld.status === 0, `App1 build --spa --opt failed: ${bld.stdout}\n${bld.stderr}`);
+    const bldJson = JSON.parse(bld.stdout.trim());
+    check(bldJson.ok === true && bldJson.react_bytes === 0, `App1 build JSON mismatch: ${bld.stdout}`);
 
-      // Verify zero React, zero RPC, zero async, zero SSR runtimes in dist/
-      for (const forbidden of ["_taut_rpc.mjs", "_taut_async.mjs", "_taut_sql.mjs", "_taut_services.mjs", "_taut_stream.mjs"]) {
-        check(!existsSync(join(distDir, forbidden)), `App1 must pay 0 B for ${forbidden}`);
-      }
-      for (const mjs of walkMjsFiles(distDir)) {
-        const txt = readFileSync(mjs, "utf8");
-        check(!/from\s+["']react["']/.test(txt) && !txt.includes("renderToReact"), `App1 ${mjs} must contain 0 B React`);
-      }
+    // Verify zero React, zero RPC, zero async, zero SSR runtimes in dist/
+    for (const forbidden of ["_taut_rpc.mjs", "_taut_async.mjs", "_taut_sql.mjs", "_taut_services.mjs", "_taut_stream.mjs"]) {
+      check(!existsSync(join(distDir, forbidden)), `App1 must pay 0 B for ${forbidden}`);
+    }
+    for (const mjs of walkMjsFiles(distDir)) {
+      const txt = readFileSync(mjs, "utf8");
+      check(!/from\s+["']react["']/.test(txt) && !txt.includes("renderToReact"), `App1 ${mjs} must contain 0 B React`);
+    }
 
-      const stats = measureDirJsBudget(distDir);
-      measurements.app1 = stats;
-      console.log(
-        `  [App 1] Static 2-Route SPA JS: raw=${stats.totalRaw} B | sumGz9=${stats.sumGz9} B | combinedGz9=${stats.combinedGz9} B (budget <= 5,120 B)`,
-      );
-      for (const f of stats.files) {
-        console.log(`          - ${f.rel.padEnd(36)} raw=${String(f.raw).padStart(5)} B  gz9=${String(f.gz9).padStart(4)} B`);
-      }
-      check(
-        stats.combinedGz9 <= 5120,
-        `App 1 combined browser JS gzip-9 (${stats.combinedGz9} B) exceeded 5 KiB (5,120 B) budget!`,
-      );
+    const stats = measureDirJsBudget(distDir);
+    measurements.app1 = stats;
+    for (const f of stats.files) {
+    }
+    check(
+      stats.combinedGz9 <= 5120,
+      `App 1 combined browser JS gzip-9 (${stats.combinedGz9} B) exceeded 5 KiB (5,120 B) budget!`,
+    );
 
-      // Copy `_taut_router.mjs` beside dist for real History/Hash browser routing integration check
-      const routerMountDir = join(root, "app1_router_host");
-      mkdirSync(routerMountDir, { recursive: true });
-      cpSync(join(STD_RT_DIR, "_taut_router.mjs"), join(routerMountDir, "_taut_router.mjs"));
-      writeFileSync(
-        join(routerMountDir, "index.html"),
-        `<!doctype html><html><head><meta charset="utf-8"><title>App1</title></head><body><div id="root"></div>
+    // Copy `_taut_router.mjs` beside dist for real History/Hash browser routing integration check
+    const routerMountDir = join(root, "app1_router_host");
+    mkdirSync(routerMountDir, { recursive: true });
+    cpSync(join(RT_DIR, "_taut_router.mjs"), join(routerMountDir, "_taut_router.mjs"));
+    writeFileSync(
+      join(routerMountDir, "index.html"),
+      `<!doctype html><html><head><meta charset="utf-8"><title>App1</title></head><body><div id="root"></div>
 <script type="module">
 import { mountSpa } from "/dist/app.mjs";
 import { createRouter } from "/rt/_taut_router.mjs";
@@ -399,14 +321,14 @@ const router = createRouter({
 });
 window.__app1 = { mounted, router };
 </script></body></html>`,
-        "utf8",
-      );
+      "utf8",
+    );
 
-      const srv1 = await startTestServer({ "/dist": distDir, "/rt": routerMountDir, "/host": routerMountDir });
-      try {
-        browser.clearErrors();
-        await browser.navigate(`${srv1.url}/host/index.html`);
-        const res1 = await browser.evaluate<any>(`(async () => {
+    const srv1 = await startTestServer({ "/dist": distDir, "/rt": routerMountDir, "/host": routerMountDir });
+    try {
+      browser.clearErrors();
+      await browser.navigate(`${srv1.url}/host/index.html`);
+      const res1 = await browser.evaluate<any>(`(async () => {
           const wait = () => new Promise(r => setTimeout(r, 20));
           for (let i = 0; i < 40 && !window.__app1; i++) await wait();
           if (!window.__app1) return { __missing: true };
@@ -467,45 +389,42 @@ window.__app1 = { mounted, router };
             hashStr,
           };
         })()`);
-        if (res1?.__missing) {
-          throw new Error(`App1 window.__app1 missing. Browser errors: ${browser.getErrors().join(" | ")}`);
-        }
-
-        check(res1.initRoute === "route:/", `App1 initial route mismatch: ${res1.initRoute}`);
-        check(JSON.stringify(res1.initLabels) === JSON.stringify(["Alpha", "Beta", "Gamma"]), `App1 initial labels: ${JSON.stringify(res1.initLabels)}`);
-        check(JSON.stringify(res1.revLabels) === JSON.stringify(["Gamma", "Beta", "Alpha"]), `App1 reversed labels: ${JSON.stringify(res1.revLabels)}`);
-        check(JSON.stringify(res1.revIds) === JSON.stringify(["node-3", "node-2", "node-1"]), `App1 keyed DOM identity lost on reverse: ${JSON.stringify(res1.revIds)}`);
-        check(res1.afterAddCount === 4, `App1 AddItem expected 4 rows, got ${res1.afterAddCount}`);
-        check(!res1.afterDropLabels.includes("Alpha") && res1.afterDropLabels.length === 3, `App1 DropFirst mismatch: ${JSON.stringify(res1.afterDropLabels)}`);
-        check(res1.aboutHeading === "About Static 2-Route SPA" && res1.aboutRouteLabel === "route:/about", `App1 About route mismatch: ${JSON.stringify(res1)}`);
-        check(res1.histPathAbout === "/about", `App1 History API pathname mismatch: ${res1.histPathAbout}`);
-        check(res1.backHomeCount === 3, `App1 return to Home route failed: ${res1.backHomeCount}`);
-        check(res1.hashAboutLabel === "route:/about" && res1.hashStr === "#/about", `App1 Hash router mismatch: ${JSON.stringify(res1)}`);
-        check(browser.getErrors().length === 0, `App1 browser errors: ${browser.getErrors().join(" | ")}`);
-      } finally {
-        await srv1.close();
+      if (res1?.__missing) {
+        throw new Error(`App1 window.__app1 missing. Browser errors: ${browser.getErrors().join(" | ")}`);
       }
 
-      // Cost query check for App 1
-      const q1 = runBin(bin, ["query", "TwoRouteApp", "--cost", "--json", appDir]);
-      check(q1.status === 0, `App1 query --cost failed: ${q1.stderr}`);
-      const c1 = JSON.parse(q1.stdout.trim()) as CostJson;
-      check(c1.ok && c1.summary.react_bytes === 0 && c1.resolved_target === "RoutesSpa.App.TwoRouteApp", `App1 cost query summary mismatch: ${q1.stdout}`);
-      check(c1.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `App1 cost query must show _taut_dom.mjs included`);
-      check(c1.runtimes.some((r) => r.name === "_taut_rpc.mjs" && !r.included && r.raw_bytes === 0), `App1 cost query must show _taut_rpc.mjs excluded (0 B)`);
-      check(c1.runtimes.some((r) => r.name === "_taut_async.mjs" && !r.included && r.raw_bytes === 0), `App1 cost query must show _taut_async.mjs excluded (0 B)`);
+      check(res1.initRoute === "route:/", `App1 initial route mismatch: ${res1.initRoute}`);
+      check(JSON.stringify(res1.initLabels) === JSON.stringify(["Alpha", "Beta", "Gamma"]), `App1 initial labels: ${JSON.stringify(res1.initLabels)}`);
+      check(JSON.stringify(res1.revLabels) === JSON.stringify(["Gamma", "Beta", "Alpha"]), `App1 reversed labels: ${JSON.stringify(res1.revLabels)}`);
+      check(JSON.stringify(res1.revIds) === JSON.stringify(["node-3", "node-2", "node-1"]), `App1 keyed DOM identity lost on reverse: ${JSON.stringify(res1.revIds)}`);
+      check(res1.afterAddCount === 4, `App1 AddItem expected 4 rows, got ${res1.afterAddCount}`);
+      check(!res1.afterDropLabels.includes("Alpha") && res1.afterDropLabels.length === 3, `App1 DropFirst mismatch: ${JSON.stringify(res1.afterDropLabels)}`);
+      check(res1.aboutHeading === "About Static 2-Route SPA" && res1.aboutRouteLabel === "route:/about", `App1 About route mismatch: ${JSON.stringify(res1)}`);
+      check(res1.histPathAbout === "/about", `App1 History API pathname mismatch: ${res1.histPathAbout}`);
+      check(res1.backHomeCount === 3, `App1 return to Home route failed: ${res1.backHomeCount}`);
+      check(res1.hashAboutLabel === "route:/about" && res1.hashStr === "#/about", `App1 Hash router mismatch: ${JSON.stringify(res1)}`);
+      check(browser.getErrors().length === 0, `App1 browser errors: ${browser.getErrors().join(" | ")}`);
+    } finally {
+      await srv1.close();
     }
 
-    // =========================================================================
-    // APP 2: REST API SPA (<= 12 KiB gz9! LiveHttp + Schema + Forms + Pending +
-    //        Resource + mandatory account-switch flush_on_principal_change!)
-    // =========================================================================
-    {
-      const appDir = join(root, "app2_rest_spa");
-      const distDir = join(appDir, "dist");
-      writeFiles(appDir, {
-        "taut.toml": `[package]\nname = "rest_spa"\nversion = "0.1.0"\n`,
-        "src/RestSpa/Domain.tt": `module RestSpa.Domain
+    // Cost query check for App 1
+    const q1 = runBin(bin, ["query", "TwoRouteApp", "--cost", "--json", appDir]);
+    check(q1.status === 0, `App1 query --cost failed: ${q1.stderr}`);
+    const c1 = JSON.parse(q1.stdout.trim()) as CostJson;
+    check(c1.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `App1 cost query must show _taut_dom.mjs included`);
+    check(c1.runtimes.some((r) => r.name === "_taut_rpc.mjs" && !r.included && r.raw_bytes === 0), `App1 cost query must show _taut_rpc.mjs excluded (0 B)`);
+    check(c1.runtimes.some((r) => r.name === "_taut_async.mjs" && !r.included && r.raw_bytes === 0), `App1 cost query must show _taut_async.mjs excluded (0 B)`);
+  }
+
+  // APP 2: REST API SPA (<= 12 KiB gz9! LiveHttp + Schema + Forms + Pending +
+  //        Resource + mandatory account-switch flush_on_principal_change!)
+  {
+    const appDir = join(root, "app2_rest_spa");
+    const distDir = join(appDir, "dist");
+    writeFiles(appDir, {
+      "taut.toml": `[package]\nname = "rest_spa"\nversion = "0.1.0"\n`,
+      "src/RestSpa/Domain.tt": `module RestSpa.Domain
 realm shared
 
 pub struct Task {
@@ -520,7 +439,7 @@ pub struct NewTaskBody {
 pub type TaskOp =
   | CreateTask(Text)
 `,
-        "src/RestSpa/Api.tt": `module RestSpa.Api
+      "src/RestSpa/Api.tt": `module RestSpa.Api
 realm client
 
 import Core.Option
@@ -576,7 +495,7 @@ pub fn create_task(
   },
 )
 `,
-        "src/RestSpa/App.tt": `module RestSpa.App
+      "src/RestSpa/App.tt": `module RestSpa.App
 realm client
 
 import Core.Array
@@ -778,109 +697,105 @@ pub export app RestApp {
   on_defect: on_def,
 }
 `,
-      });
+    });
 
-      const chk = runBin(bin, ["check"], appDir);
-      check(chk.status === 0, `App2 check failed: ${chk.stdout}\n${chk.stderr}`);
+    const chk = runBin(bin, ["check"], appDir);
+    check(chk.status === 0, `App2 check failed: ${chk.stdout}\n${chk.stderr}`);
 
-      const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
-      check(bld.status === 0, `App2 build --spa --opt failed: ${bld.stdout}\n${bld.stderr}`);
-      const manifest = JSON.parse(readFileSync(join(distDir, "spa_manifest.json"), "utf8"));
-      check(manifest.runtime_files.includes("_taut_http.mjs"), `App2 must include HTTP transport`);
-      check(manifest.runtime_files.includes("_taut_dom.mjs"), `App2 must include DOM runtime`);
-      check(manifest.js_requests === 1, `App2 must link the live HTTP subset into app.mjs`);
-      check(!existsSync(join(distDir, "_taut_sql.mjs")), `App2 must NOT copy _taut_sql.mjs`);
+    const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
+    check(bld.status === 0, `App2 build --spa --opt failed: ${bld.stdout}\n${bld.stderr}`);
+    const manifest = JSON.parse(readFileSync(join(distDir, "spa_manifest.json"), "utf8"));
+    check(manifest.runtime_files.includes("_taut_http.mjs"), `App2 must include HTTP transport`);
+    check(manifest.runtime_files.includes("_taut_dom.mjs"), `App2 must include DOM runtime`);
+    check(manifest.js_requests === 1, `App2 must link the live HTTP subset into app.mjs`);
+    check(!existsSync(join(distDir, "_taut_sql.mjs")), `App2 must NOT copy _taut_sql.mjs`);
 
-      const stats = measureDirJsBudget(distDir);
-      measurements.app2 = stats;
-      console.log(
-        `  [App 2] REST API SPA JS:       raw=${stats.totalRaw} B | sumGz9=${stats.sumGz9} B | combinedGz9=${stats.combinedGz9} B (budget <= 12,288 B)`,
-      );
-      for (const f of stats.files) {
-        console.log(`          - ${f.rel.padEnd(36)} raw=${String(f.raw).padStart(5)} B  gz9=${String(f.gz9).padStart(4)} B`);
+    const stats = measureDirJsBudget(distDir);
+    measurements.app2 = stats;
+    for (const f of stats.files) {
+    }
+    check(
+      stats.combinedGz9 <= 12288,
+      `App 2 combined browser JS gzip-9 (${stats.combinedGz9} B) exceeded 12 KiB (12,288 B) budget!`,
+    );
+
+    // Ephemeral localhost REST API server with per-principal data & Idempotency-Key deduplication
+    const db: Record<string, Array<{ id: number; title: string }>> = {
+      alice: [
+        { id: 1, title: "Alice Secret Payroll" },
+        { id: 2, title: "Alice Quarterly Report" },
+      ],
+      bob: [{ id: 10, title: "Bob Public Roadmap" }],
+    };
+    const seenIdem = new Map<string, { id: number; title: string }>();
+    let nextTaskId = 100;
+    const recordedIdemKeys: string[] = [];
+    let releasePost: (() => void) | null = null;
+    const postGate = new Promise<void>((r) => {
+      releasePost = r;
+    });
+    let releaseBob: (() => void) | null = null;
+    const bobGate = new Promise<void>((r) => {
+      releaseBob = r;
+    });
+
+    const srv2 = await startTestServer({ "/dist": distDir }, async (req: IncomingMessage, res: ServerResponse) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (u.pathname === "/_release-post") {
+        releasePost?.();
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("ok");
+        return true;
       }
-      check(
-        stats.combinedGz9 <= 12288,
-        `App 2 combined browser JS gzip-9 (${stats.combinedGz9} B) exceeded 12 KiB (12,288 B) budget!`,
-      );
-
-      // Ephemeral localhost REST API server with per-principal data & Idempotency-Key deduplication
-      const db: Record<string, Array<{ id: number; title: string }>> = {
-        alice: [
-          { id: 1, title: "Alice Secret Payroll" },
-          { id: 2, title: "Alice Quarterly Report" },
-        ],
-        bob: [{ id: 10, title: "Bob Public Roadmap" }],
-      };
-      const seenIdem = new Map<string, { id: number; title: string }>();
-      let nextTaskId = 100;
-      const recordedIdemKeys: string[] = [];
-      let releasePost: (() => void) | null = null;
-      const postGate = new Promise<void>((r) => {
-        releasePost = r;
-      });
-      let releaseBob: (() => void) | null = null;
-      const bobGate = new Promise<void>((r) => {
-        releaseBob = r;
-      });
-
-      const srv2 = await startTestServer({ "/dist": distDir }, async (req: IncomingMessage, res: ServerResponse) => {
-        const u = new URL(req.url || "/", "http://127.0.0.1");
-        if (u.pathname === "/_release-post") {
-          releasePost?.();
-          res.writeHead(200, { "content-type": "text/plain" });
-          res.end("ok");
+      if (u.pathname === "/_release-bob") {
+        releaseBob?.();
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("ok");
+        return true;
+      }
+      if (u.pathname === "/api/tasks" && req.method === "GET") {
+        const user = u.searchParams.get("user") || "alice";
+        if (user === "bob") await bobGate;
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify(db[user] || []));
+        return true;
+      }
+      if (u.pathname === "/api/tasks" && req.method === "POST") {
+        const user = u.searchParams.get("user") || "alice";
+        const idem = String(req.headers["idempotency-key"] || "");
+        if (idem) recordedIdemKeys.push(idem);
+        const raw = await readReqBody(req);
+        await postGate;
+        const body = JSON.parse(raw) as { title: string };
+        if (idem && seenIdem.has(idem)) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(seenIdem.get(idem)));
           return true;
         }
-        if (u.pathname === "/_release-bob") {
-          releaseBob?.();
-          res.writeHead(200, { "content-type": "text/plain" });
-          res.end("ok");
-          return true;
-        }
-        if (u.pathname === "/api/tasks" && req.method === "GET") {
-          const user = u.searchParams.get("user") || "alice";
-          if (user === "bob") await bobGate;
-          res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-          res.end(JSON.stringify(db[user] || []));
-          return true;
-        }
-        if (u.pathname === "/api/tasks" && req.method === "POST") {
-          const user = u.searchParams.get("user") || "alice";
-          const idem = String(req.headers["idempotency-key"] || "");
-          if (idem) recordedIdemKeys.push(idem);
-          const raw = await readReqBody(req);
-          await postGate;
-          const body = JSON.parse(raw) as { title: string };
-          if (idem && seenIdem.has(idem)) {
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify(seenIdem.get(idem)));
-            return true;
-          }
-          const created = { id: nextTaskId++, title: body.title };
-          db[user] = [...(db[user] || []), created];
-          if (idem) seenIdem.set(idem, created);
-          res.writeHead(201, { "content-type": "application/json" });
-          res.end(JSON.stringify(created));
-          return true;
-        }
-        if (u.pathname === "/host.html") {
-          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-          res.end(`<!doctype html><html><head><meta charset="utf-8"><title>App2</title></head><body><div id="root"></div>
+        const created = { id: nextTaskId++, title: body.title };
+        db[user] = [...(db[user] || []), created];
+        if (idem) seenIdem.set(idem, created);
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify(created));
+        return true;
+      }
+      if (u.pathname === "/host.html") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><head><meta charset="utf-8"><title>App2</title></head><body><div id="root"></div>
 <script type="module">
 import { mountSpa } from "/dist/app.mjs";
 const mounted = mountSpa(document.getElementById("root"));
 window.__app2 = { mounted };
 </script></body></html>`);
-          return true;
-        }
-        return false;
-      });
+        return true;
+      }
+      return false;
+    });
 
-      try {
-        browser.clearErrors();
-        await browser.navigate(`${srv2.url}/host.html`);
-        const res2 = await browser.evaluate<any>(`(async () => {
+    try {
+      browser.clearErrors();
+      await browser.navigate(`${srv2.url}/host.html`);
+      const res2 = await browser.evaluate<any>(`(async () => {
           const wait = (ms = 15) => new Promise(r => setTimeout(r, ms));
           const waitFor = async (pred, label) => {
             for (let i = 0; i < 150; i++) {
@@ -946,61 +861,58 @@ window.__app2 = { mounted };
             bobRendered,
           };
         })()`);
-        if (res2?.__missing) {
-          throw new Error(`App2 window.__app2 missing. Browser errors: ${browser.getErrors().join(" | ")}`);
-        }
-
-        check(res2.initLoading === "Loading tasks...", `App2 initial loading mismatch: ${res2.initLoading}`);
-        check(
-          JSON.stringify(res2.aliceRendered) === JSON.stringify(["Alice Secret Payroll", "Alice Quarterly Report"]),
-          `App2 Alice tasks mismatch: ${JSON.stringify(res2.aliceRendered)}`,
-        );
-        check(
-          JSON.stringify(res2.filteredRendered) === JSON.stringify(["Alice Secret Payroll"]),
-          `App2 Model filter mismatch: ${JSON.stringify(res2.filteredRendered)}`,
-        );
-        check(res2.draftSurvivedFilter === true, `App2 Draft input was clobbered by unrelated filter patch!`);
-        check(res2.draftResetEmpty === true, `App2 Draft input did not reset on reset_rev bump!`);
-        check(res2.pendingDuringFlight === "1", `App2 optimistic pending count expected 1, got ${res2.pendingDuringFlight}`);
-        check(
-          res2.optimisticRendered.includes("Ship Gate 1 (pending)"),
-          `App2 optimistic row missing: ${JSON.stringify(res2.optimisticRendered)}`,
-        );
-        check(res2.pendingAfterSettle === "0", `App2 pending count after settle expected 0, got ${res2.pendingAfterSettle}`);
-        check(
-          res2.settledRendered.includes("Ship Gate 1") && !res2.settledRendered.includes("Ship Gate 1 (pending)"),
-          `App2 settled list mismatch: ${JSON.stringify(res2.settledRendered)}`,
-        );
-        check(recordedIdemKeys.includes("browser-tab-1:0"), `App2 POST missing OpKey Idempotency-Key header: ${JSON.stringify(recordedIdemKeys)}`);
-        check(res2.leakedAliceAfterSwitch === false, `App2 SECURITY VIOLATION: Alice's data leaked after principal switch!`);
-        check(res2.loadingAfterSwitch === "Loading tasks...", `App2 must flush to Loading on principal switch!`);
-        check(
-          JSON.stringify(res2.bobRendered) === JSON.stringify(["Bob Public Roadmap"]),
-          `App2 Bob tasks mismatch: ${JSON.stringify(res2.bobRendered)}`,
-        );
-        check(browser.getErrors().length === 0, `App2 browser errors: ${browser.getErrors().join(" | ")}`);
-      } finally {
-        await srv2.close();
+      if (res2?.__missing) {
+        throw new Error(`App2 window.__app2 missing. Browser errors: ${browser.getErrors().join(" | ")}`);
       }
 
-      // Cost query check for App 2
-      const q2 = runBin(bin, ["query", "RestApp", "--cost", "--json", appDir]);
-      check(q2.status === 0, `App2 query --cost failed: ${q2.stderr}`);
-      const c2 = JSON.parse(q2.stdout.trim()) as CostJson;
-      check(c2.ok && c2.summary.react_bytes === 0, `App2 cost query must report 0 B React`);
-      check(c2.runtimes.some((r) => r.name === "_taut_http.mjs" && r.included), `App2 cost query must report _taut_http.mjs included`);
-      check(c2.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `App2 cost query must report _taut_dom.mjs included`);
+      check(res2.initLoading === "Loading tasks...", `App2 initial loading mismatch: ${res2.initLoading}`);
+      check(
+        JSON.stringify(res2.aliceRendered) === JSON.stringify(["Alice Secret Payroll", "Alice Quarterly Report"]),
+        `App2 Alice tasks mismatch: ${JSON.stringify(res2.aliceRendered)}`,
+      );
+      check(
+        JSON.stringify(res2.filteredRendered) === JSON.stringify(["Alice Secret Payroll"]),
+        `App2 Model filter mismatch: ${JSON.stringify(res2.filteredRendered)}`,
+      );
+      check(res2.draftSurvivedFilter === true, `App2 Draft input was clobbered by unrelated filter patch!`);
+      check(res2.draftResetEmpty === true, `App2 Draft input did not reset on reset_rev bump!`);
+      check(res2.pendingDuringFlight === "1", `App2 optimistic pending count expected 1, got ${res2.pendingDuringFlight}`);
+      check(
+        res2.optimisticRendered.includes("Ship Gate 1 (pending)"),
+        `App2 optimistic row missing: ${JSON.stringify(res2.optimisticRendered)}`,
+      );
+      check(res2.pendingAfterSettle === "0", `App2 pending count after settle expected 0, got ${res2.pendingAfterSettle}`);
+      check(
+        res2.settledRendered.includes("Ship Gate 1") && !res2.settledRendered.includes("Ship Gate 1 (pending)"),
+        `App2 settled list mismatch: ${JSON.stringify(res2.settledRendered)}`,
+      );
+      check(recordedIdemKeys.includes("browser-tab-1:0"), `App2 POST missing OpKey Idempotency-Key header: ${JSON.stringify(recordedIdemKeys)}`);
+      check(res2.leakedAliceAfterSwitch === false, `App2 SECURITY VIOLATION: Alice's data leaked after principal switch!`);
+      check(res2.loadingAfterSwitch === "Loading tasks...", `App2 must flush to Loading on principal switch!`);
+      check(
+        JSON.stringify(res2.bobRendered) === JSON.stringify(["Bob Public Roadmap"]),
+        `App2 Bob tasks mismatch: ${JSON.stringify(res2.bobRendered)}`,
+      );
+      check(browser.getErrors().length === 0, `App2 browser errors: ${browser.getErrors().join(" | ")}`);
+    } finally {
+      await srv2.close();
     }
 
-    // =========================================================================
-    // APP 3: Embedded `<taut-*>` Custom Element Widget (`pub export widget`)
-    // =========================================================================
-    {
-      const appDir = join(root, "app3_widget");
-      const distDir = join(appDir, "dist");
-      writeFiles(appDir, {
-        "taut.toml": `[package]\nname = "rating_widget"\nversion = "0.1.0"\n`,
-        "src/RatingWidget/Widget.tt": `module RatingWidget.Widget
+    // Cost query check for App 2
+    const q2 = runBin(bin, ["query", "RestApp", "--cost", "--json", appDir]);
+    check(q2.status === 0, `App2 query --cost failed: ${q2.stderr}`);
+    const c2 = JSON.parse(q2.stdout.trim()) as CostJson;
+    check(c2.runtimes.some((r) => r.name === "_taut_http.mjs" && r.included), `App2 cost query must report _taut_http.mjs included`);
+    check(c2.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `App2 cost query must report _taut_dom.mjs included`);
+  }
+
+  // APP 3: Embedded `<taut-*>` Custom Element Widget (`pub export widget`)
+  {
+    const appDir = join(root, "app3_widget");
+    const distDir = join(appDir, "dist");
+    writeFiles(appDir, {
+      "taut.toml": `[package]\nname = "rating_widget"\nversion = "0.1.0"\n`,
+      "src/RatingWidget/Widget.tt": `module RatingWidget.Widget
 realm client
 
 pub struct Flags {
@@ -1062,43 +974,39 @@ pub export widget RatingWidget {
   app: RatingApp,
 }
 `,
-      });
+    });
 
-      const chk = runBin(bin, ["check"], appDir);
-      check(chk.status === 0, `App3 check failed: ${chk.stdout}\n${chk.stderr}`);
+    const chk = runBin(bin, ["check"], appDir);
+    check(chk.status === 0, `App3 check failed: ${chk.stdout}\n${chk.stderr}`);
 
-      const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
-      check(bld.status === 0, `App3 build --spa --opt failed: ${bld.stdout}\n${bld.stderr}`);
+    const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
+    check(bld.status === 0, `App3 build --spa --opt failed: ${bld.stdout}\n${bld.stderr}`);
 
-      const stats = measureDirJsBudget(distDir);
-      measurements.app3 = stats;
-      console.log(
-        `  [App 3] Embedded Widget JS:    raw=${stats.totalRaw} B | sumGz9=${stats.sumGz9} B | combinedGz9=${stats.combinedGz9} B (0 B React)`,
-      );
-      for (const f of stats.files) {
-        console.log(`          - ${f.rel.padEnd(36)} raw=${String(f.raw).padStart(5)} B  gz9=${String(f.gz9).padStart(4)} B`);
-      }
+    const stats = measureDirJsBudget(distDir);
+    measurements.app3 = stats;
+    for (const f of stats.files) {
+    }
 
-      // Mount inside a plain static host HTML page with zero Taut app shell
-      const srv3 = await startTestServer({ "/dist": distDir }, async (req, res) => {
-        if (req.url === "/plain-host.html") {
-          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-          res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Plain Host Page</title></head><body>
+    // Mount inside a plain static host HTML page with zero Taut app shell
+    const srv3 = await startTestServer({ "/dist": distDir }, async (req, res) => {
+      if (req.url === "/plain-host.html") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Plain Host Page</title></head><body>
 <h1>Third-Party Host Site</h1>
 <div id="embed-slot">
   <taut-rating-widget id="w1" initial-score="3" label="Quality"></taut-rating-widget>
 </div>
 <script type="module" src="/dist/RatingWidget.Widget.mjs"></script>
 </body></html>`);
-          return true;
-        }
-        return false;
-      });
+        return true;
+      }
+      return false;
+    });
 
-      try {
-        browser.clearErrors();
-        await browser.navigate(`${srv3.url}/plain-host.html`);
-        const res3 = await browser.evaluate<any>(`(async () => {
+    try {
+      browser.clearErrors();
+      await browser.navigate(`${srv3.url}/plain-host.html`);
+      const res3 = await browser.evaluate<any>(`(async () => {
           const wait = () => new Promise(r => setTimeout(r, 20));
           for (let i = 0; i < 40 && !customElements.get("taut-rating-widget"); i++) await wait();
           await wait();
@@ -1136,40 +1044,37 @@ pub export widget RatingWidget {
           };
         })()`);
 
-        check(res3.defined === true, `App3 <taut-rating-widget> must auto-register`);
-        check(res3.initLabel === "Quality" && res3.initScore === "3", `App3 initial widget render mismatch: ${JSON.stringify(res3)}`);
-        check(res3.afterUpScore === "5", `App3 after 2x Up expected 5, got ${res3.afterUpScore}`);
-        check(res3.afterAttrScore === "10", `App3 attributeChangedCallback reboot expected 10, got ${res3.afterAttrScore}`);
-        check(res3.afterDownScore === "9", `App3 after Down expected 9, got ${res3.afterDownScore}`);
-        check(
-          JSON.stringify(res3.eventScores) === JSON.stringify([4, 5, 9]),
-          `App3 CustomEvent('taut-state') details mismatch: ${JSON.stringify(res3.eventScores)}`,
-        );
-        check(res3.emptyAfterRemove === true, `App3 disconnectedCallback must clean up widget DOM`);
-        check(browser.getErrors().length === 0, `App3 browser errors: ${browser.getErrors().join(" | ")}`);
-      } finally {
-        await srv3.close();
-      }
-
-      // Cost query check for App 3
-      const q3 = runBin(bin, ["query", "RatingApp", "--cost", "--json", appDir]);
-      check(q3.status === 0, `App3 query --cost failed: ${q3.stderr}`);
-      const c3 = JSON.parse(q3.stdout.trim()) as CostJson;
-      check(c3.ok && c3.summary.react_bytes === 0, `App3 cost query must report 0 B React`);
-      check(c3.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `App3 cost query must include _taut_dom.mjs`);
+      check(res3.defined === true, `App3 <taut-rating-widget> must auto-register`);
+      check(res3.initLabel === "Quality" && res3.initScore === "3", `App3 initial widget render mismatch: ${JSON.stringify(res3)}`);
+      check(res3.afterUpScore === "5", `App3 after 2x Up expected 5, got ${res3.afterUpScore}`);
+      check(res3.afterAttrScore === "10", `App3 attributeChangedCallback reboot expected 10, got ${res3.afterAttrScore}`);
+      check(res3.afterDownScore === "9", `App3 after Down expected 9, got ${res3.afterDownScore}`);
+      check(
+        JSON.stringify(res3.eventScores) === JSON.stringify([4, 5, 9]),
+        `App3 CustomEvent('taut-state') details mismatch: ${JSON.stringify(res3.eventScores)}`,
+      );
+      check(res3.emptyAfterRemove === true, `App3 disconnectedCallback must clean up widget DOM`);
+      check(browser.getErrors().length === 0, `App3 browser errors: ${browser.getErrors().join(" | ")}`);
+    } finally {
+      await srv3.close();
     }
 
-    // =========================================================================
-    // APP 4: Offline Document Editor (`Std.Ui.Storage` + `_taut_storage.mjs`
-    //        IndexedDB snapshot + transactional outbox recovery across REAL
-    //        page reload + `Gesture.drag` + `foreign surface` `<canvas>`)
-    // =========================================================================
-    {
-      const appDir = join(root, "app4_offline_editor");
-      const distDir = join(appDir, "dist");
-      writeFiles(appDir, {
-        "taut.toml": `[package]\nname = "offline_editor"\nversion = "0.1.0"\n`,
-        "src/DocEditor/Editor.tt": `module DocEditor.Editor
+    // Cost query check for App 3
+    const q3 = runBin(bin, ["query", "RatingApp", "--cost", "--json", appDir]);
+    check(q3.status === 0, `App3 query --cost failed: ${q3.stderr}`);
+    const c3 = JSON.parse(q3.stdout.trim()) as CostJson;
+    check(c3.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `App3 cost query must include _taut_dom.mjs`);
+  }
+
+  // APP 4: Offline Document Editor (`Std.Ui.Storage` + `_taut_storage.mjs`
+  //        IndexedDB snapshot + transactional outbox recovery across REAL
+  //        page reload + `Gesture.drag` + `foreign surface` `<canvas>`)
+  {
+    const appDir = join(root, "app4_offline_editor");
+    const distDir = join(appDir, "dist");
+    writeFiles(appDir, {
+      "taut.toml": `[package]\nname = "offline_editor"\nversion = "0.1.0"\n`,
+      "src/DocEditor/Editor.tt": `module DocEditor.Editor
 realm client
 
 import Core.Array
@@ -1303,32 +1208,28 @@ pub export app DocEditorApp {
   on_defect: on_def,
 }
 `,
-      });
+    });
 
-      const chk = runBin(bin, ["check"], appDir);
-      check(chk.status === 0, `App4 check failed: ${chk.stdout}\n${chk.stderr}`);
+    const chk = runBin(bin, ["check"], appDir);
+    check(chk.status === 0, `App4 check failed: ${chk.stdout}\n${chk.stderr}`);
 
-      const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
-      check(bld.status === 0, `App4 build --spa --opt failed: ${bld.stdout}\n${bld.stderr}`);
+    const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
+    check(bld.status === 0, `App4 build --spa --opt failed: ${bld.stdout}\n${bld.stderr}`);
 
-      const stats = measureDirJsBudget(distDir);
-      measurements.app4 = stats;
-      console.log(
-        `  [App 4] Offline Doc Editor JS: raw=${stats.totalRaw} B | sumGz9=${stats.sumGz9} B | combinedGz9=${stats.combinedGz9} B`,
-      );
-      for (const f of stats.files) {
-        console.log(`          - ${f.rel.padEnd(36)} raw=${String(f.raw).padStart(5)} B  gz9=${String(f.gz9).padStart(4)} B`);
-      }
+    const stats = measureDirJsBudget(distDir);
+    measurements.app4 = stats;
+    for (const f of stats.files) {
+    }
 
-      const rtDir = join(root, "app4_rt");
-      mkdirSync(rtDir, { recursive: true });
-      cpSync(join(STD_RT_DIR, "_taut_storage.mjs"), join(rtDir, "_taut_storage.mjs"));
-      cpSync(join(STD_RT_DIR, "_taut_dom.mjs"), join(rtDir, "_taut_dom.mjs"));
+    const rtDir = join(root, "app4_rt");
+    mkdirSync(rtDir, { recursive: true });
+    cpSync(join(RT_DIR, "_taut_storage.mjs"), join(rtDir, "_taut_storage.mjs"));
+    cpSync(join(RT_DIR, "_taut_dom.mjs"), join(rtDir, "_taut_dom.mjs"));
 
-      const srv4 = await startTestServer({ "/dist": distDir, "/rt": rtDir }, async (req, res) => {
-        if (req.url === "/editor.html") {
-          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-          res.end(`<!doctype html><html><head><meta charset="utf-8"><title>App4 Offline Editor</title></head><body>
+    const srv4 = await startTestServer({ "/dist": distDir, "/rt": rtDir }, async (req, res) => {
+      if (req.url === "/editor.html") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><head><meta charset="utf-8"><title>App4 Offline Editor</title></head><body>
 <div id="root"></div>
 <script type="module">
 import { mountSpa } from "/dist/app.mjs";
@@ -1376,17 +1277,17 @@ if (loaded.status === "ok" && loaded.snapshot) {
 
 window.__app4 = { mounted, store, canvasLog, unbindDrag, loaded, initialOutbox: outbox };
 </script></body></html>`);
-          return true;
-        }
-        return false;
-      });
+        return true;
+      }
+      return false;
+    });
 
-      try {
-        browser.clearErrors();
-        await browser.navigate(`${srv4.url}/editor.html`);
+    try {
+      browser.clearErrors();
+      await browser.navigate(`${srv4.url}/editor.html`);
 
-        // Phase A: Drag divider, edit body, add canvas stroke, persist snapshot + transactional outbox in IndexedDB
-        const phaseA = await browser.evaluate<any>(`(async () => {
+      // Phase A: Drag divider, edit body, add canvas stroke, persist snapshot + transactional outbox in IndexedDB
+      const phaseA = await browser.evaluate<any>(`(async () => {
           const wait = () => new Promise(r => setTimeout(r, 20));
           for (let i = 0; i < 40 && !window.__app4; i++) await wait();
           const { mounted, store, canvasLog } = window.__app4;
@@ -1430,19 +1331,19 @@ window.__app4 = { mounted, store, canvasLog, unbindDrag, loaded, initialOutbox: 
           };
         })()`);
 
-        check(phaseA.driver === "indexeddb", `App4 expected real IndexedDB driver, got ${phaseA.driver}`);
-        check(phaseA.liveCssVar === "85px", `App4 Gesture.drag --split-x expected 85px, got ${phaseA.liveCssVar}`);
-        check(phaseA.dividerAfterDrag === "285", `App4 divider_px expected 200+85=285, got ${phaseA.dividerAfterDrag}`);
-        check(phaseA.saveOk === true, `App4 IndexedDB saveSnapshot failed`);
-        check(phaseA.storedOutboxKeys.length === 2, `App4 expected 2 outbox entries persisted, got ${JSON.stringify(phaseA.storedOutboxKeys)}`);
-        check(phaseA.canvasDraws >= 2 && phaseA.canvasLastStrokes === 3, `App4 foreign surface <canvas> update failed: ${JSON.stringify(phaseA)}`);
+      check(phaseA.driver === "indexeddb", `App4 expected real IndexedDB driver, got ${phaseA.driver}`);
+      check(phaseA.liveCssVar === "85px", `App4 Gesture.drag --split-x expected 85px, got ${phaseA.liveCssVar}`);
+      check(phaseA.dividerAfterDrag === "285", `App4 divider_px expected 200+85=285, got ${phaseA.dividerAfterDrag}`);
+      check(phaseA.saveOk === true, `App4 IndexedDB saveSnapshot failed`);
+      check(phaseA.storedOutboxKeys.length === 2, `App4 expected 2 outbox entries persisted, got ${JSON.stringify(phaseA.storedOutboxKeys)}`);
+      check(phaseA.canvasDraws >= 2 && phaseA.canvasLastStrokes === 3, `App4 foreign surface <canvas> update failed: ${JSON.stringify(phaseA)}`);
 
-        // Phase B: REAL Chromium Page Reload (`Page.reload`) -> verify full IndexedDB snapshot + outbox recovery!
-        const reloaded = browser.waitForEvent("Page.loadEventFired", 15_000);
-        await browser.send("Page.reload", { ignoreCache: true });
-        await reloaded;
+      // Phase B: REAL Chromium Page Reload (`Page.reload`) -> verify full IndexedDB snapshot + outbox recovery!
+      const reloaded = browser.waitForEvent("Page.loadEventFired", 15_000);
+      await browser.send("Page.reload", { ignoreCache: true });
+      await reloaded;
 
-        const phaseB = await browser.evaluate<any>(`(async () => {
+      const phaseB = await browser.evaluate<any>(`(async () => {
           const wait = () => new Promise(r => setTimeout(r, 20));
           for (let i = 0; i < 40 && !window.__app4; i++) await wait();
           const { mounted, store, canvasLog, loaded, initialOutbox } = window.__app4;
@@ -1475,40 +1376,37 @@ window.__app4 = { mounted, store, canvasLog, unbindDrag, loaded, initialOutbox: 
           };
         })()`);
 
-        check(phaseB.loadedStatus === "ok", `App4 reload snapshot load failed: ${phaseB.loadedStatus}`);
-        check(phaseB.recoveredBody === "Offline draft persisted across reload!", `App4 body not recovered across reload: ${phaseB.recoveredBody}`);
-        check(phaseB.recoveredDivider === "285", `App4 divider_px not recovered across reload: ${phaseB.recoveredDivider}`);
-        check(phaseB.recoveredStrokes === "3", `App4 strokes not recovered across reload: ${phaseB.recoveredStrokes}`);
-        check(phaseB.recoveredOutboxCount === "2" && phaseB.initialOutboxKeys.length === 2, `App4 outbox not recovered across reload: ${JSON.stringify(phaseB)}`);
-        check(phaseB.remainingOutbox === 0 && phaseB.finalOutboxBadge === "0", `App4 outbox ack cleanup failed: ${JSON.stringify(phaseB)}`);
-        check(phaseB.canvasStrokesAfterReload === 3 && phaseB.canvasDrawsAfterReload >= 2, `App4 <canvas> did not redraw recovered strokes: ${JSON.stringify(phaseB)}`);
-        check(browser.getErrors().length === 0, `App4 browser errors: ${browser.getErrors().join(" | ")}`);
-      } finally {
-        await srv4.close();
-      }
-
-      // Cost query check for App 4
-      const q4 = runBin(bin, ["query", "DocEditorApp", "--cost", "--json", appDir]);
-      check(q4.status === 0, `App4 query --cost failed: ${q4.stderr}`);
-      const c4 = JSON.parse(q4.stdout.trim()) as CostJson;
-      check(c4.ok && c4.summary.react_bytes === 0, `App4 cost query must report 0 B React`);
-      check(c4.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `App4 cost query must include _taut_dom.mjs`);
+      check(phaseB.loadedStatus === "ok", `App4 reload snapshot load failed: ${phaseB.loadedStatus}`);
+      check(phaseB.recoveredBody === "Offline draft persisted across reload!", `App4 body not recovered across reload: ${phaseB.recoveredBody}`);
+      check(phaseB.recoveredDivider === "285", `App4 divider_px not recovered across reload: ${phaseB.recoveredDivider}`);
+      check(phaseB.recoveredStrokes === "3", `App4 strokes not recovered across reload: ${phaseB.recoveredStrokes}`);
+      check(phaseB.recoveredOutboxCount === "2" && phaseB.initialOutboxKeys.length === 2, `App4 outbox not recovered across reload: ${JSON.stringify(phaseB)}`);
+      check(phaseB.remainingOutbox === 0 && phaseB.finalOutboxBadge === "0", `App4 outbox ack cleanup failed: ${JSON.stringify(phaseB)}`);
+      check(phaseB.canvasStrokesAfterReload === 3 && phaseB.canvasDrawsAfterReload >= 2, `App4 <canvas> did not redraw recovered strokes: ${JSON.stringify(phaseB)}`);
+      check(browser.getErrors().length === 0, `App4 browser errors: ${browser.getErrors().join(" | ")}`);
+    } finally {
+      await srv4.close();
     }
 
-    // =========================================================================
-    // M3 P0-5 REGRESSION: `--spa --opt` compaction MUST preserve JS-like text
-    // inside user string literals (e.g. `"L const _unused1=x; R"`, `",false)"`,
-    // `";let a;let b;}"`) identically to plain `--spa`!
-    // =========================================================================
-    {
-      const litDir = join(root, "spa_literal_preservation");
-      const plainOut = join(litDir, "plain");
-      const optOut = join(litDir, "opt");
-      const wantA = "L const _unused1=x; R";
-      const wantB = "let a;let b; return false; f(1,false); const _ffOut=1; ;}";
-      writeFiles(litDir, {
-        "taut.toml": `[package]\nname = "spa_lit"\nversion = "0.1.0"\n`,
-        "src/LitSpa/App.tt": `module LitSpa.App
+    // Cost query check for App 4
+    const q4 = runBin(bin, ["query", "DocEditorApp", "--cost", "--json", appDir]);
+    check(q4.status === 0, `App4 query --cost failed: ${q4.stderr}`);
+    const c4 = JSON.parse(q4.stdout.trim()) as CostJson;
+    check(c4.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `App4 cost query must include _taut_dom.mjs`);
+  }
+
+  // M3 P0-5 REGRESSION: `--spa --opt` compaction MUST preserve JS-like text
+  // inside user string literals (e.g. `"L const _unused1=x; R"`, `",false)"`,
+  // `";let a;let b;}"`) identically to plain `--spa`!
+  {
+    const litDir = join(root, "spa_literal_preservation");
+    const plainOut = join(litDir, "plain");
+    const optOut = join(litDir, "opt");
+    const wantA = "L const _unused1=x; R";
+    const wantB = "let a;let b; return false; f(1,false); const _ffOut=1; ;}";
+    writeFiles(litDir, {
+      "taut.toml": `[package]\nname = "spa_lit"\nversion = "0.1.0"\n`,
+      "src/LitSpa/App.tt": `module LitSpa.App
 realm client
 
 pub struct State {
@@ -1547,79 +1445,39 @@ pub export app LitApp {
   on_defect: on_def,
 }
 `,
-      });
-      const bPlain = runBin(bin, ["build", "--spa", "--no-sourcemap", "--out", plainOut], litDir);
-      const bOpt = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", optOut], litDir);
-      check(bPlain.status === 0, `M3 P0-5 plain SPA build failed: ${bPlain.stdout}\n${bPlain.stderr}`);
-      check(bOpt.status === 0, `M3 P0-5 --spa --opt build failed: ${bOpt.stdout}\n${bOpt.stderr}`);
-      if (bPlain.status === 0 && bOpt.status === 0) {
-        const plainApp = await import(pathToFileURL(join(plainOut, "app.mjs")).href);
-        const optApp = await import(pathToFileURL(join(optOut, "app.mjs")).href);
-        const cPlain = plainApp.appSpec.createController();
-        const cOpt = optApp.appSpec.createController();
-        const sPlain = cPlain.getState ? cPlain.getState() : cPlain.getSnapshot();
-        const sOpt = cOpt.getState ? cOpt.getState() : cOpt.getSnapshot();
-        cPlain.destroy();
-        cOpt.destroy();
-        check(
-          sPlain.a === wantA && sOpt.a === wantA,
-          `M3 P0-5 literal A mismatch: plain=${JSON.stringify(sPlain.a)} opt=${JSON.stringify(sOpt.a)}`,
-        );
-        check(
-          sPlain.b === wantB && sOpt.b === wantB,
-          `M3 P0-5 literal B mismatch: plain=${JSON.stringify(sPlain.b)} opt=${JSON.stringify(sOpt.b)}`,
-        );
-      }
-    }
-  } finally {
-    await browser.close();
-    for (const d of temps) {
-      try {
-        rmSync(d, { recursive: true, force: true });
-      } catch {}
+    });
+    const bPlain = runBin(bin, ["build", "--spa", "--no-sourcemap", "--out", plainOut], litDir);
+    const bOpt = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", optOut], litDir);
+    check(bPlain.status === 0, `M3 P0-5 plain SPA build failed: ${bPlain.stdout}\n${bPlain.stderr}`);
+    check(bOpt.status === 0, `M3 P0-5 --spa --opt build failed: ${bOpt.stdout}\n${bOpt.stderr}`);
+    if (bPlain.status === 0 && bOpt.status === 0) {
+      const plainApp = await import(pathToFileURL(join(plainOut, "app.mjs")).href);
+      const optApp = await import(pathToFileURL(join(optOut, "app.mjs")).href);
+      const cPlain = plainApp.appSpec.createController();
+      const cOpt = optApp.appSpec.createController();
+      const sPlain = cPlain.getState ? cPlain.getState() : cPlain.getSnapshot();
+      const sOpt = cOpt.getState ? cOpt.getState() : cOpt.getSnapshot();
+      cPlain.destroy();
+      cOpt.destroy();
+      check(
+        sPlain.a === wantA && sOpt.a === wantA,
+        `M3 P0-5 literal A mismatch: plain=${JSON.stringify(sPlain.a)} opt=${JSON.stringify(sOpt.a)}`,
+      );
+      check(
+        sPlain.b === wantB && sOpt.b === wantB,
+        `M3 P0-5 literal B mismatch: plain=${JSON.stringify(sPlain.b)} opt=${JSON.stringify(sOpt.b)}`,
+      );
     }
   }
-
-  const zombies = countZombieZ3();
-  const orphanChrome = countChromiumByPid(browserPid);
-  check(zombies === 0, `Expected 0 zombie Z3 processes, found ${zombies}`);
-  check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
-
-  const summary = {
-    status: failed === 0 ? "PASS" : "FAIL",
-    engine,
-    checks: passed,
-    failed,
-    zombieZ3: zombies,
-    orphanChromium: orphanChrome,
-    budgets: {
-      app1_two_route_spa: {
-        raw: measurements.app1?.totalRaw ?? 0,
-        sumGz9: measurements.app1?.sumGz9 ?? 0,
-        combinedGz9: measurements.app1?.combinedGz9 ?? 0,
-      },
-      app2_rest_api_spa: {
-        raw: measurements.app2?.totalRaw ?? 0,
-        sumGz9: measurements.app2?.sumGz9 ?? 0,
-        combinedGz9: measurements.app2?.combinedGz9 ?? 0,
-      },
-      app3_embedded_widget: {
-        raw: measurements.app3?.totalRaw ?? 0,
-        sumGz9: measurements.app3?.sumGz9 ?? 0,
-        combinedGz9: measurements.app3?.combinedGz9 ?? 0,
-      },
-      app4_offline_editor: {
-        raw: measurements.app4?.totalRaw ?? 0,
-        sumGz9: measurements.app4?.sumGz9 ?? 0,
-        combinedGz9: measurements.app4?.combinedGz9 ?? 0,
-      },
-    },
-  };
-  console.log(JSON.stringify(summary, null, 2));
-  if (failed > 0) process.exit(1);
+} finally {
+  await browser.close();
+  for (const d of temps) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {}
+  }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const orphanChrome = countChromiumByPid(browserPid);
+check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
+

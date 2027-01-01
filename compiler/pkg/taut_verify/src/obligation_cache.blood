@@ -58,16 +58,16 @@ pub fn ObligationCache.save(move c: ObligationCache) needs { std.sys.Fs } {
     let digest = sha256_hex_safe(payload)
     if digest.len() != 64u64 { return }
     let data = "${digest}${payload}"
-    let _ = try { std.sys.Fs.write_atomic(c.path, std.bytes.of_str(data).view_of())? } catch { _ => () }
+    let _ = std.sys.Fs.write_atomic(c.path, std.bytes.of_str(data).view_of()) ?? ()
 }
 
 // Include the full query, not its display id. All declarations, imported
 // facts, path conditions and the negated goal are serialized before lookup.
-fn obligation_key(c: view ObligationCache, query: view Z3Query, seed: u64, limit: u64) -> str {
-    if c.scope.len() == 0u64 { return "" }
-    let body_hash = sha256_hex_safe(query.smt_body)
+fn obligation_key(sess: view Z3Session, smt_body: view str, want_model: bool) -> str {
+    if sess.local.scope.len() == 0u64 { return "" }
+    let body_hash = sha256_hex_safe(smt_body)
     if body_hash.len() != 64u64 { return "" }
-    sha256_hex_safe("unsat-v1:${c.scope}:${seed}:${limit}:${query.want_model}:${body_hash}")
+    sha256_hex_safe("unsat-v1:${sess.local.scope}:${sess.random_seed}:${sess.rlimit}:${want_model}:${body_hash}")
 }
 
 // A generated sample may be skipped only for the exact executable claim.
@@ -79,11 +79,11 @@ struct RuleKeyNode {
     names: Vec<str>,
 }
 
-priv fn key_node() -> RuleKeyNode {
+fn key_node() -> RuleKeyNode {
     RuleKeyNode { digest: "", names: Vec.new() }
 }
 
-priv fn key_token(mut node: RuleKeyNode, mut bytes: std.bytes.Bytes, tok: taut_syntax.Token, raw: view str) {
+fn key_token(mut node: RuleKeyNode, mut bytes: std.bytes.Bytes, tok: taut_syntax.Token, raw: view str) {
     if tok.kind == taut_syntax.TokenKind.Ident { node.names.push(raw.to_owned()) }
     bytes.push_str("${raw.len()}:")
     bytes.push_str(raw)
@@ -98,11 +98,10 @@ pub fn rule_input_keys(
     let ambient = key_node()
     let base = std.bytes.Bytes.new()
     base.push_str(sha256_hex_safe(scope))
-    let edges = fn_dependencies(env, asts.view_of(), index)
+    let edges = fn_callees(env, asts.view_of(), module_trees(env, asts.view_of(), index))
     let i = 0u64
     while i < env.fns.len() { nodes.push(key_node()); i = i + 1u64 }
-    let mi = 0u64
-    while mi < env.modules.len() {
+    for mi in 0..env.modules.len() {
         let m = env.modules[mi]
         let ai = match index.get_view_str(m.path) { .Some(v) => v, .None => return std.Map.new() }
         let si = 0u64
@@ -113,8 +112,7 @@ pub fn rule_input_keys(
         let stream = try { taut_syntax.tokenize(source)? } catch { _ => return std.Map.new() }
         base.push_str(sha256_hex_safe(m.path))
         let spans: Vec<(u32, u32, u32)> = Vec.new()
-        let di = 0u64
-        while di < ast.decls.len() {
+        for di in 0..ast.decls.len() {
             match ast.decls[di] {
                 taut_syntax.TopDecl.Fn(fd) => {
                     let name = ast.idents[fd.name.to_u64()].name
@@ -124,10 +122,8 @@ pub fn rule_input_keys(
                     let decl = std.bytes.Bytes.new()
                     decl.push_str(sha256_hex_safe("${m.name}.${name}"))
                     decl.push_str(sha256_hex_safe(canon_lock_expr(ast, fd.body)))
-                    let ei = 0u32
-                    while ei < fd.ens_clauses.len {
+                    for ei in 0..fd.ens_clauses.len {
                         decl.push_str(sha256_hex_safe(canon_lock_expr(ast, ast.id_pool[(fd.ens_clauses.start + ei).to_u64()])))
-                        ei = ei + 1u32
                     }
                     let canonical = try { decl.into_str()? } catch { _ => return std.Map.new() }
                     nodes[fi.to_u64()].digest = sha256_hex_safe(canonical)
@@ -136,11 +132,8 @@ pub fn rule_input_keys(
                 taut_syntax.TopDecl.Simulate(t) => spans.push((t.span.start, t.span.end, taut_syntax.NO_ID)),
                 _ => {},
             }
-            di = di + 1u64
         }
-        let ri = 0u64
-        while ri < ast.rules.len() {
-            let r = ast.rules[ri]
+        for r in ast.rules {
             // A law about a direct call can become a premise of any
             // other caller. Include potential relations before proof
             // selection, without adding them to the actual recursion SCC.
@@ -149,13 +142,11 @@ pub fn rule_input_keys(
                 let li = match m.name_to_idx.get_view_str(law_name) { .Some(v) => v, .None => return std.Map.new() }
                 let law = match find_fn_decl_by_name(ast, law_name) { .Some(v) => v, .None => return std.Map.new() }
                 let possible = edges[li.to_u64()].clone()
-                let k = 0u64
-                while k < possible.len() {
+                for k in 0..possible.len() {
                     let id = possible[k].to_u64()
                     if env.fns[id].mod_idx.to_u64() == mi && direct_application(ast, r, law, env.fns[id]) != taut_syntax.NO_ID {
                         edges[id].push(li)
                     }
-                    k = k + 1u64
                 }
             }
             if r.subject.len() > 0u64 {
@@ -168,11 +159,9 @@ pub fn rule_input_keys(
                 }
                 spans[k] = (r.span.start, r.span.end, fi)
             }
-            ri = ri + 1u64
         }
         let ti = 0u64
-        let k = 0u64
-        while k < spans.len() {
+        for k in 0..spans.len() {
             let (start, end, owner) = spans[k]
             let span_bytes = std.bytes.Bytes.new()
             while ti < stream.tokens.len() && stream.tokens[ti].start < end {
@@ -187,14 +176,12 @@ pub fn rule_input_keys(
                 let hash = nodes[owner.to_u64()].digest.clone()
                 nodes[owner.to_u64()].digest = sha256_hex_safe("${hash}:${text}")
             }
-            k = k + 1u64
         }
         while ti < stream.tokens.len() {
             let token = stream.tokens[ti]
             key_token(mut ambient, mut base, token, stream.text_of(token, source))
             ti = ti + 1u64
         }
-        mi = mi + 1u64
     }
     let shared = try { base.into_str()? } catch { _ => return std.Map.new() }
     let root_hash = sha256_hex_safe(shared)
@@ -215,15 +202,13 @@ pub fn rule_input_keys(
     i = 0u64
     while i <= nodes.len() {
         let names = if i == nodes.len() { ambient.names.view_of() } else { nodes[i].names.view_of() }
-        let j = 0u64
-        while j < names.len() {
+        for j in 0..names.len() {
             let id = match heads.get_view_str(names[j]) { .Some(v) => v, .None => taut_syntax.NO_ID }
             while id != taut_syntax.NO_ID {
                 if i == nodes.len() { common.push(id) }
                 else if i != id.to_u64() { edges[i].push(id) }
                 id = next[id.to_u64()]
             }
-            j = j + 1u64
         }
         i = i + 1u64
     }
@@ -245,8 +230,7 @@ pub fn rule_input_keys(
             i = i + 1u64
         }
     }
-    mi = 0u64
-    while mi < env.modules.len() {
+    for mi in 0..env.modules.len() {
         let m = env.modules[mi]
         let ai = match index.get_view_str(m.path) { .Some(v) => v, .None => return std.Map.new() }
         let ri = 0u64
@@ -294,12 +278,11 @@ pub fn rule_input_keys(
             if digest.len() != 64u64 { return std.Map.new() }
             result.insert("${m.name}/${rule.label}", digest)
         }
-        mi = mi + 1u64
     }
     result
 }
 
-priv fn obligation_digest(nodes: [RuleKeyNode], edges: [Vec<u32>], move pending: Vec<u32>,
+fn obligation_digest(nodes: [RuleKeyNode], edges: [Vec<u32>], move pending: Vec<u32>,
     identity: view str, root_hash: view str) -> str {
     let seen: std.Set<u32> = std.Set.new()
     let members: Vec<str> = Vec.new()
@@ -309,13 +292,11 @@ priv fn obligation_digest(nodes: [RuleKeyNode], edges: [Vec<u32>], move pending:
         if v.to_u64() >= nodes.len() { return "" }
         seen.insert(v)
         members.push(nodes[v.to_u64()].digest.clone())
-        let j = 0u64
-        while j < edges[v.to_u64()].len() {
+        for j in 0..edges[v.to_u64()].len() {
             pending.push(edges[v.to_u64()][j])
-            j = j + 1u64
         }
     }
-    sort_str_vec(mut members)
+    members.sort()
     let b = std.bytes.Bytes.new()
     b.push_str("rule-pass-v4:${identity}:${root_hash}:")
     for digest in move members { b.push_str(digest) }

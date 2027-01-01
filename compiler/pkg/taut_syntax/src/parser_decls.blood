@@ -1,0 +1,926 @@
+namespace taut_syntax
+
+/// What precedes a declaration's own keyword.
+@derive(Copy)
+struct DeclHead { attrs: SliceRange, is_pub: bool, is_export: bool, start: NodeSpan }
+
+fn parse_attrs(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
+    let first: u64 = p.ast.attrs.len()
+    while p.at(.At) {
+        let start: NodeSpan = p.next().span()
+        let name: u32 = p.expect_ident("attribute name")?
+        if p.ident(name) == "complete" {
+            fail SyntaxDiag.at(.ExpectedToken, "Unknown attribute @complete. State the property in a rule", start)
+        }
+        let args: Vec<u32> = []
+        if p.at_glued(.LParen) {
+            let list = p.open_list(.LParen)?
+            while list.more(p) {
+                let arg: u32 = parse_expr(mut p)?
+                args.push(arg)
+                list.expr_item(mut p, p.expr_span(arg), arg)
+            }
+            let _ = list.finish(mut p, "attribute argument list")?
+        }
+        let range: SliceRange = p.add_ids(move args)
+        p.ast.attrs.push(Attr { name, args: range, span: p.since(start) })
+    }
+    range_since(first, p.ast.attrs)
+}
+
+fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
+    let attrs: SliceRange = parse_attrs(mut p)?
+    let start: NodeSpan = if attrs.len > 0 { p.ast.attrs[attrs.start.to_u64()].span } else { p.peek(0).span() }
+    let is_pub: bool = p.eat(.KwPub)
+    if is_pub && (p.at(.KwImport) || p.at_word(0, "use")) {
+        fail SyntaxDiag.hinted(
+            .BarrelReexportForbidden, "Barrel re-exports are forbidden in Taut", p.prev().span(),
+            "Import symbols directly from the module that declares them.",
+        )
+    }
+    if p.eat(.KwForeign) { return parse_foreign_decl(mut p, DeclHead { attrs, is_pub, is_export: false, start })? }
+    let head = DeclHead { attrs, is_pub, is_export: p.eat(.KwExport), start }
+    if p.at(.Ident) && parse_contextual_decl(mut p, head)? is .Some(decl) { return decl }
+    if p.at(.KwFn) { return parse_fn_decl(mut p, head, .Fn)? }
+    if head.is_export {
+        fail p.err(.ExpectedToken, "Expected 'fn', 'remote fn', 'machine', 'app', or 'widget' after 'export'")
+    }
+    let keyword: TokenKind = p.kind(0)
+    match keyword {
+        .KwDomain | .KwOpaque | .KwStruct | .KwType | .KwError | .KwLet => {},
+        _ => fail p.err(.UnexpectedToken, "Expected top-level declaration"),
+    }
+    let _ = p.next()
+    match keyword {
+        .KwDomain => parse_domain_decl(mut p, head)?,
+        .KwOpaque => parse_opaque_decl(mut p, head)?,
+        .KwStruct => {
+            let name: u32 = p.expect_upper("struct name")?
+            let type_params: SliceRange = parse_type_params(mut p)?
+            let (fields, _) = parse_field_decls(mut p, "struct field list")?
+            let invariants: SliceRange = parse_invariants(mut p)?
+            .Struct(StructDecl { attrs, is_pub, name, type_params, fields, invariants, span: p.since(start) })
+        },
+        .KwType => parse_adt_decl(mut p, head, false)?,
+        .KwError => {
+            let name: u32 = p.expect_upper("error type name")?
+            let _ = p.expect(.Eq, "'='")?
+            let variants: SliceRange = parse_variants(mut p)?
+            .Error(ErrorDecl { attrs, is_pub, name, variants, span: p.since(start) })
+        },
+        _ => {
+            let name: u32 = p.expect_ident("value name")?
+            if is_pub && !p.at(.Colon) { fail p.err(.MissingTypeAnnotation, "Public value requires an explicit type annotation") }
+            let ty: u32 = if p.eat(.Colon) { parse_type(mut p)? } else { NO_ID }
+            let _ = p.expect(.Eq, "'='")?
+            let value: u32 = parse_expr(mut p)?
+            .Let(LetDecl { attrs, is_pub, name, ty, value, span: p.since(start) })
+        },
+    }
+}
+
+/// Declarations whose keyword is an ordinary identifier everywhere else.
+fn parse_contextual_decl(mut p: Parser, head: DeclHead) -> Option<TopDecl> fails { SyntaxDiag } {
+    let word: str = p.text(p.peek(0)).to_owned()
+    let after: TokenKind = p.kind(1)
+    let is_named: bool = after == .UpperIdent
+    if word == "remote" && after == .KwFn {
+        let _ = p.next()
+        return .Some(parse_fn_decl(mut p, head, .Remote)?)
+    }
+    if is_named || head.is_export {
+        match word {
+            "machine" => return .Some(parse_machine_decl(mut p, head)?),
+            "app" => return .Some(parse_app_decl(mut p, head)?),
+            "widget" => return .Some(parse_widget_decl(mut p, head)?),
+            _ => {},
+        }
+    }
+    if head.is_export { return .None }
+    let is_law: bool = word == "proof" && p.at_word(1, "law")
+    if is_law || (after == .KwFn && (word == "spec" || word == "proof")) {
+        let _ = p.next()
+        if is_law { let _ = p.next() }
+        return .Some(parse_fn_decl(mut p, head, if is_law { .ProofLaw } else if word == "spec" { .Spec } else { .Proof })?)
+    }
+    match word {
+        "assume" if is_named || after == .Ident => .Some(parse_assume_decl(mut p, head)?),
+        "layer" if is_named => .Some(parse_layer_decl(mut p, head)?),
+        "test" | "simulate" if after == .StringLit => .Some(parse_test_decl(mut p, head)?),
+        "auth" => .Some(parse_auth_decl(mut p, head)?),
+        "cap" if is_named => .Some(parse_cap_decl(mut p, head, false)?),
+        "propagating" if p.at_word(1, "cap") && p.kind(2) == .UpperIdent => {
+            let _ = p.next()
+            .Some(parse_cap_decl(mut p, head, true)?)
+        },
+        "view" => .Some(parse_view_decl(mut p, head)?),
+        "open" if after == .KwType => {
+            let _ = p.next()
+            let _ = p.next()
+            .Some(parse_adt_decl(mut p, head, true)?)
+        },
+        _ => .None,
+    }
+}
+
+fn parse_type_params(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
+    p.reject_angle_generics()?
+    if !p.at_glued(.LParen) { return SliceRange.empty() }
+    let list = p.open_list(.LParen)?
+    let first: u64 = p.ast.idents.len()
+    while list.more(p) {
+        let id: u32 = p.expect_ident("type parameter")?
+        list.item(mut p, p.ident_span(id))
+    }
+    let _ = list.finish(mut p, "type parameter list")?
+    range_since(first, p.ast.idents)
+}
+
+fn parse_invariants(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
+    let ids: Vec<u32> = []
+    while p.eat(.KwInvariant) { ids.push(parse_expr(mut p)?) }
+    p.add_ids(move ids)
+}
+
+fn parse_adt_decl(mut p: Parser, head: DeclHead, is_open: bool) -> TopDecl fails { SyntaxDiag } {
+    let name: u32 = p.expect_upper("type name")?
+    let type_params: SliceRange = parse_type_params(mut p)?
+    let _ = p.expect(.Eq, "'='")?
+    let variants: SliceRange = parse_variants(mut p)?
+    .Adt(AdtDecl { attrs: head.attrs, is_pub: head.is_pub, is_open, name, type_params, variants, span: p.since(head.start) })
+}
+
+fn parse_variants(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
+    let first: u64 = p.ast.variants.len()
+    let _ = p.eat(.Pipe)
+    loop {
+        let name: u32 = p.expect_upper("variant name")?
+        let is_tuple: bool = p.at_glued(.LParen)
+        let is_record: bool = p.at_glued(.LBrace)
+        let tuple_types: SliceRange = if is_tuple { parse_type_list(mut p, "variant tuple payload")? } else { SliceRange.empty() }
+        let record_fields: SliceRange = if is_record {
+            parse_field_decls(mut p, "variant record payload")?.0
+        } else {
+            SliceRange.empty()
+        }
+        let span: NodeSpan = p.since(p.ident_span(name))
+        p.ast.variants.push(VariantDecl { name, is_tuple, is_record, tuple_types, record_fields, span })
+        if !p.eat(.Pipe) { return range_since(first, p.ast.variants) }
+    }
+}
+
+fn parse_range_bound(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let start: NodeSpan = p.peek(0).span()
+    let is_negative: bool = p.eat(.Minus)
+    let tok: Token = p.peek(0)
+    let raw: str = p.text(tok).to_owned()
+    let atom: u32 = match tok.kind {
+        .IntLit => p.add_expr(.IntLit { raw }, tok.span()),
+        .DecimalLit => p.add_expr(.DecLit { raw }, tok.span()),
+        _ => fail p.err(.InvalidDomainRange, "Expected integer or decimal literal for domain bound"),
+    }
+    let _ = p.next()
+    if is_negative { p.add_expr(.Unary { op: .Neg, operand: atom }, p.since(start)) } else { atom }
+}
+
+fn parse_domain_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let name: u32 = p.expect_upper("domain name")?
+    let _ = p.expect(.Eq, "'='")?
+    let base_type: u32 = parse_type(mut p)?
+    let has_range: bool = p.eat(.KwIn)
+    let (range_min, range_max): (u32, u32) = (NO_ID, NO_ID)
+    if has_range {
+        range_min = parse_range_bound(mut p)?
+        if p.at(.DotDot) {
+            fail p.err(.InvalidDomainRange, "Domain range bounds must be inclusive (`..=`), not exclusive (`..`)")
+        }
+        let _ = p.expect(.DotDotEq, "'..='")?
+        range_max = parse_range_bound(mut p)?
+    }
+    let invariants: SliceRange = parse_invariants(mut p)?
+    .Domain(DomainDecl {
+        attrs: head.attrs, is_pub: head.is_pub, name, base_type, has_range, range_min, range_max, invariants,
+        span: p.since(head.start),
+    })
+}
+
+fn parse_opaque_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let is_foreign: bool = p.eat(.KwForeign)
+    let _ = p.expect(.KwType, "'type'")?
+    let name: u32 = p.expect_upper("opaque type name")?
+    let type_params: SliceRange = parse_type_params(mut p)?
+    if !is_foreign && !p.at(.Eq) { fail p.err(.ExpectedToken, "Expected '=' and representation type for opaque type") }
+    let base_type: u32 = if p.eat(.Eq) { parse_type(mut p)? } else { NO_ID }
+    let invariants: SliceRange = parse_invariants(mut p)?
+    .Opaque(OpaqueDecl {
+        attrs: head.attrs, is_pub: head.is_pub, is_foreign, name, type_params, base_type, invariants, span: p.since(head.start),
+    })
+}
+
+/// Parses `(name: Type, _ name: Type)`; only private declarations may leave out a type.
+fn parse_fn_params(mut p: Parser, require_types: bool) -> SliceRange fails { SyntaxDiag } {
+    let first: u64 = p.ast.fn_params.len()
+    let list = p.open_list(.LParen)?
+    while list.more(p) {
+        let start: NodeSpan = p.peek(0).span()
+        let positional: bool = p.eat(.Underscore)
+        let name: u32 = p.expect_ident("parameter name")?
+        let (ty, span): (u32, NodeSpan) = (NO_ID, p.since(start))
+        if p.eat(.Colon) {
+            ty = parse_type(mut p)?
+            span = start.to(p.type_span(ty))
+        } else if require_types {
+            fail p.err(.MissingTypeAnnotation, "Parameter in public declaration requires an explicit type annotation")
+        }
+        p.ast.fn_params.push(FnParam { name, positional, ty, span })
+        list.item(mut p, span)
+    }
+    let _ = list.finish(mut p, "parameter list")?
+    range_since(first, p.ast.fn_params)
+}
+
+fn parse_where_bounds(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
+    let first: u64 = p.ast.where_bounds.len()
+    if !p.eat(.KwWhere) { return SliceRange.empty() }
+    loop {
+        let type_var: u32 = p.expect_ident("type variable")?
+        let _ = p.expect(.Colon, "':'")?
+        let traits: Vec<u32> = [p.expect_upper("trait name")?]
+        while p.eat(.Plus) { traits.push(p.expect_upper("trait name")?) }
+        let ids: SliceRange = p.add_ids(move traits)
+        p.ast.where_bounds.push(WhereBound { type_var, traits: ids, span: p.since(p.ident_span(type_var)) })
+        if !p.eat(.Comma) { return range_since(first, p.ast.where_bounds) }
+    }
+}
+
+/// The `requires` and `ensures` clauses of one signature.
+struct Contracts { requires_ids: Vec<u32>, ensures_ids: Vec<u32> }
+
+fn Contracts.parse_clause(mut c: Contracts, mut p: Parser) -> bool fails { SyntaxDiag } {
+    let is_requires: bool = p.eat(.KwRequires)
+    if !is_requires && !p.eat(.KwEnsures) { return false }
+    let claim: u32 = parse_expr(mut p)?
+    if is_requires { c.requires_ids.push(claim) } else { c.ensures_ids.push(claim) }
+    true
+}
+
+fn parse_fn_decl(mut p: Parser, head: DeclHead, modifier: FnModifier) -> TopDecl fails { SyntaxDiag } {
+    let is_law: bool = modifier == .ProofLaw
+    if !is_law { let _ = p.expect(.KwFn, "'fn'")? }
+    let name: u32 = p.expect_ident(if is_law { "law name" } else { "function name" })?
+    let is_public: bool = head.is_pub || head.is_export
+    let params: SliceRange = parse_fn_params(mut p, is_public)?
+    if is_public && !is_law && !p.at(.Arrow) {
+        fail p.err(.MissingTypeAnnotation, "Public function requires an explicit '-> ReturnType' signature")
+    }
+    let ret_type: u32 = if p.eat(.Arrow) { parse_type(mut p)? } else { NO_ID }
+    let where_bounds: SliceRange = parse_where_bounds(mut p)?
+    let rows = EffectRows.none()
+    let contracts = Contracts { requires_ids: [], ensures_ids: [] }
+    let decreases: u32 = NO_ID
+    let remote = RemoteFnMeta.none()
+    loop {
+        if rows.parse_clause(mut p, "in function signature")? || contracts.parse_clause(mut p)? { continue }
+        if p.at(.KwDecreases) {
+            p.reject_duplicate(decreases != NO_ID, "`decreases` clause in function signature")?
+            let _ = p.next()
+            decreases = parse_expr(mut p)?
+        } else if modifier != .Remote || !remote.parse_clause(mut p, rows.has_fails)? {
+            break
+        }
+    }
+    let remote_meta: u32 = NO_ID
+    if remote.has_http || remote.has_auth || remote.has_status || remote.has_idempotent {
+        remote_meta = p.ast.remote_metas.len().to_u32()
+        p.ast.remote_metas.push(remote)
+    }
+    if modifier != .Remote && !is_law && !p.at(.Eq) { fail p.err(.ExpectedToken, "Expected '=' and function body") }
+    let body: u32 = if p.eat(.Eq) { parse_expr(mut p)? } else { NO_ID }
+    let req_clauses: SliceRange = p.add_ids(move contracts.requires_ids)
+    let ens_clauses: SliceRange = p.add_ids(move contracts.ensures_ids)
+    .Fn(FnDecl {
+        attrs: head.attrs, is_pub: head.is_pub, is_export: head.is_export, modifier, name, params, ret_type, where_bounds,
+        fails_set: rows.fails_set, fails: rows.fails, has_uses: rows.has_uses, uses: rows.uses,
+        req_clauses, ens_clauses, decreases, remote_meta, body, span: p.since(head.start),
+    })
+}
+
+fn RemoteFnMeta.none() -> RemoteFnMeta {
+    RemoteFnMeta {
+        has_http: false, http_method: .Get, http_path: "",
+        has_auth: false, auth_is_public: false, auth_policy: NO_ID,
+        auth_span: NodeSpan { start: 0, end: 0, line: 1, col: 1, end_line: 1, end_col: 1 },
+        has_status: false, status_entries: SliceRange.empty(), has_idempotent: false, idempotent: false,
+    }
+}
+
+/// Parses one HTTP clause of a `remote fn`; false when none comes next.
+fn RemoteFnMeta.parse_clause(mut meta: RemoteFnMeta, mut p: Parser, has_fails: bool) -> bool fails { SyntaxDiag } {
+    let start: NodeSpan = p.peek(0).span()
+    if p.at_word(0, "http") {
+        p.reject_duplicate(meta.has_http, "`http` clause in remote function signature")?
+        let _ = p.next()
+        meta.has_http = true
+        meta.http_method = parse_http_method(mut p)?
+        meta.http_path = p.string(p.expect(.StringLit, "HTTP route path string literal")?)
+    } else if p.at_word(0, "auth") {
+        if starts_auth_decl(p, meta.has_auth || has_fails) { return false }
+        p.reject_duplicate(meta.has_auth, "`auth` clause in remote function signature")?
+        let _ = p.next()
+        meta.has_auth = true
+        meta.auth_is_public = p.eat_word("public")
+        if !meta.auth_is_public {
+            if !p.at(.UpperIdent) {
+                fail SyntaxDiag.hinted(
+                    .ExpectedToken, "Expected 'public' or auth policy name after 'auth'", p.peek(0).span(),
+                    "Use `auth public` or an uppercase auth policy path such as `auth Facilitator`.",
+                )
+            }
+            meta.auth_policy = parse_upper_path(mut p)?
+        }
+        meta.auth_span = p.since(start)
+    } else if p.at_word(0, "status") {
+        p.reject_duplicate(meta.has_status, "`status` clause in remote function signature")?
+        let _ = p.next()
+        meta.has_status = true
+        meta.status_entries = parse_remote_status_entries(mut p)?
+    } else if p.at_word(0, "idempotent") {
+        p.reject_duplicate(meta.has_idempotent, "`idempotent` clause in remote function signature")?
+        let _ = p.next()
+        meta.has_idempotent = true
+        meta.idempotent = p.eat(.KwTrue)
+        if !meta.idempotent && !p.eat(.KwFalse) {
+            fail SyntaxDiag.hinted(
+                .ExpectedToken, "Expected 'true' or 'false' after 'idempotent'", p.peek(0).span(),
+                "Write `idempotent true` or `idempotent false`.",
+            )
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+/// Tells `auth Policy fails E` as the next declaration from an `auth Policy` clause of the current function.
+fn starts_auth_decl(p: Parser, has_auth_or_fails: bool) -> bool {
+    if p.kind(1) != .UpperIdent { return false }
+    let word: Token = p.peek(0)
+    let after: Token = p.peek(2)
+    after.kind == .Arrow || (after.kind == .KwFails
+        && (has_auth_or_fails || (word.line > p.prev().end_line && word.col == 1 && after.line == word.line)))
+}
+
+fn parse_http_method(mut p: Parser) -> HttpMethod fails { SyntaxDiag } {
+    let tok: Token = p.next()
+    let name: view str = p.text(tok)
+    HttpMethod.from_name(name) ?? fail SyntaxDiag.hinted(
+        .UnexpectedToken, "Invalid HTTP method '${name}'", tok.span(),
+        "HTTP method must be one of `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `HEAD`.",
+    )
+}
+
+fn parse_http_status(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let tok: Token = p.expect(.IntLit, "HTTP status code integer literal")?
+    let raw: view str = p.text(tok)
+    if raw.len() > 3 {
+        fail SyntaxDiag.hinted(
+            .UnexpectedToken, "Invalid HTTP status code '${raw}'", tok.span(),
+            "HTTP status codes must be 3-digit integers in 100..=599 (e.g. `200`, `201`, `204`, `404`).",
+        )
+    }
+    let code: u64 = std.text.parse_u64(raw) ?? fail SyntaxDiag.hinted(
+        .InvalidNumberLiteral, "Invalid HTTP status code '${raw}'", tok.span(),
+        "HTTP status codes must be plain decimal integers without underscores or suffixes (e.g. `404`).",
+    )
+    if code < 100 || code > 599 {
+        fail SyntaxDiag.hinted(
+            .UnexpectedToken, "HTTP status code '${raw}' is out of range (must be 100..=599)", tok.span(),
+            "Use a standard 3-digit HTTP status code such as `200`, `201`, `204`, `400`, `401`, `403`, `404`, `409`, or `500`.",
+        )
+    }
+    code.to_u32()
+}
+
+fn parse_remote_status_entries(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
+    let first: u64 = p.ast.remote_status_entries.len()
+    let list = p.open_list(.LBrace)?
+    let seen_ok: bool = false
+    while list.more(p) {
+        let start: NodeSpan = p.peek(0).span()
+        let is_ok: bool = p.at_word(0, "ok")
+        let error_path: u32 = NO_ID
+        if is_ok {
+            p.reject_duplicate(seen_ok, "'ok' entry in 'status' clause")?
+            let _ = p.next()
+            seen_ok = true
+        } else if p.at(.UpperIdent) {
+            error_path = parse_upper_path(mut p)?
+        } else {
+            fail SyntaxDiag.hinted(
+                .ExpectedToken, "Expected 'ok' or error path in 'status' clause", start,
+                "Status entries map `ok` or an uppercase error/variant path to an HTTP status code, e.g. `ok: 201, NotFound: 404,`.",
+            )
+        }
+        let _ = p.expect(.Colon, "':'")?
+        let code: u32 = parse_http_status(mut p)?
+        let span: NodeSpan = p.since(start)
+        p.ast.remote_status_entries.push(RemoteStatusEntry { is_ok, error_path, code, span })
+        list.item(mut p, span)
+    }
+    let _ = list.finish(mut p, "remote status map")?
+    range_since(first, p.ast.remote_status_entries)
+}
+
+fn parse_foreign_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    if p.eat(.KwFn) { return parse_foreign_fn_decl(mut p, head)? }
+    let word: Token = p.peek(0)
+    let kind: str = p.text(word).to_owned()
+    if kind is "npm" | "component" | "element" | "surface" { let _ = p.next() }
+    match kind {
+        "npm" => {
+            if head.is_pub {
+                fail SyntaxDiag.hinted(
+                    .UnexpectedToken, "`foreign npm` declarations cannot be marked `pub`", word.span(),
+                    "Remove `pub`; npm package bindings are module-local.",
+                )
+            }
+            let pkg_name: str = p.string(p.expect(.StringLit, "npm package string literal")?)
+            let _ = p.expect(.KwAs, "'as'")?
+            let binding: u32 = p.expect_upper("package binding name")?
+            .ForeignNpm(ForeignNpmDecl { attrs: head.attrs, pkg_name, binding, span: p.since(head.start) })
+        },
+        "component" => {
+            let name: u32 = p.expect_upper("foreign component name")?
+            let params: SliceRange = parse_fn_params(mut p, true)?
+            let ret_type: u32 = if p.eat(.Arrow) { parse_type(mut p)? } else { NO_ID }
+            let first: u64 = p.ast.foreign_clauses.len()
+            while at_foreign_clause(p) { parse_foreign_clause(mut p, true)? }
+            let clauses: SliceRange = range_since(first, p.ast.foreign_clauses)
+            .ForeignComponent(ForeignComponentDecl {
+                attrs: head.attrs, is_pub: head.is_pub, name, params, ret_type, clauses, span: p.since(head.start),
+            })
+        },
+        "element" => parse_foreign_element_decl(mut p, head)?,
+        "surface" => parse_foreign_surface_decl(mut p, head)?,
+        _ => fail p.err(.ExpectedToken, "Expected 'npm', 'fn', 'component', 'element', or 'surface' after 'foreign'"),
+    }
+}
+
+/// `foreign fn Package.Module.name`: uppercase segments, then the function's own name.
+fn parse_foreign_target(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let first: u64 = p.ast.idents.len()
+    let start: NodeSpan = p.peek(0).span()
+    loop {
+        if !p.at(.UpperIdent) {
+            let _ = p.expect_ident("foreign function name")?
+            break
+        }
+        let _ = p.expect_upper("module name")?
+        if !p.eat(.Dot) { break }
+    }
+    p.add_path(first, p.since(start))
+}
+
+fn parse_foreign_fn_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let target: u32 = parse_foreign_target(mut p)?
+    let params: SliceRange = parse_fn_params(mut p, true)?
+    let _ = p.expect(.Arrow, "'->'")?
+    let ret_type: u32 = parse_type(mut p)?
+    let rows = EffectRows.none()
+    let first: u64 = p.ast.foreign_clauses.len()
+    while true {
+        if at_foreign_clause(p) {
+            parse_foreign_clause(mut p, false)?
+        } else if !rows.parse_clause(mut p, "in foreign function signature")? {
+            break
+        }
+    }
+    .ForeignFn(ForeignFnDecl {
+        attrs: head.attrs, is_pub: head.is_pub, target, params, ret_type,
+        fails_set: rows.fails_set, fails: rows.fails, has_uses: rows.has_uses, uses: rows.uses,
+        clauses: range_since(first, p.ast.foreign_clauses), span: p.since(head.start),
+    })
+}
+
+fn at_foreign_clause(p: Parser) -> bool {
+    p.at(.Ident) && match p.text(p.peek(0)) {
+        "via" | "access" | "idempotent" | "cancel" | "retains" | "encode" | "decode" | "timeout" | "from" => true,
+        "props" | "events" | "status" | "content" | "memo" | "ssr" | "trusted" | "owner" | "reason" => true,
+        _ => false,
+    }
+}
+
+fn parse_foreign_clause(mut p: Parser, is_component: bool) fails { SyntaxDiag } {
+    let name: u32 = p.expect_ident("foreign clause name")?
+    let value: u32 = if is_component && p.ident(name) == "content" && p.at(.LBrace) {
+        parse_content_labels_expr(mut p)?
+    } else {
+        parse_expr(mut p)?
+    }
+    p.ast.foreign_clauses.push(ForeignClause { name, value, span: p.since(p.ident_span(name)) })
+}
+
+/// `content { Flow, Phrasing }`, kept as a block whose statements are the labels.
+fn parse_content_labels_expr(mut p: Parser) -> u32 fails { SyntaxDiag } {
+    let list = p.open_list(.LBrace)?
+    let labels: Vec<u32> = []
+    while list.more(p) {
+        let path: u32 = parse_upper_path(mut p)?
+        let span: NodeSpan = p.path_span(path)
+        labels.push(p.add_expr(.PathExpr { path }, span))
+        list.item(mut p, span)
+    }
+    let span: NodeSpan = list.finish(mut p, "content label set")?
+    let tail: u32 = labels.try_pop() ?? NO_ID
+    let first: u64 = p.ast.stmts.len()
+    for expr in labels { p.ast.stmts.push(StmtNode { kind: .Expr { expr }, span: p.expr_span(expr) }) }
+    p.add_expr(.Block { stmts: range_since(first, p.ast.stmts), tail, is_view: false }, span)
+}
+
+fn parse_foreign_element_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let tag: Token = p.expect(.StringLit, "custom element tag string literal (e.g. \"sl-dialog\")")?
+    let _ = p.expect(.KwAs, "'as'")?
+    let name: u32 = p.expect_upper("foreign element binding name")?
+    let first: u64 = p.ast.foreign_elem_members.len()
+    let list = p.open_list(.LBrace)?
+    while list.more(p) {
+        let word: Token = p.expect(.Ident, "foreign element member kind ('attr', 'prop', or 'event')")?
+        let kind_name: view str = p.text(word)
+        let kind: u8 = match kind_name {
+            "attr" => 0,
+            "prop" => 1,
+            "event" => 2,
+            _ => fail SyntaxDiag.at(
+                .UnexpectedToken, "Unknown foreign element member '${kind_name}' (expected 'attr', 'prop', or 'event')", word.span(),
+            ),
+        }
+        let is_str_name: bool = p.at(.StringLit)
+        let label: Token = if is_str_name { p.next() } else { p.expect(.Ident, "member name identifier or string literal")? }
+        let member: str = if is_str_name { p.string(label) } else { p.text(label).to_owned() }
+        let _ = p.expect(.Colon, "':'")?
+        let ty: u32 = parse_type(mut p)?
+        let span: NodeSpan = p.type_span(ty)
+        p.ast.foreign_elem_members.push(ForeignElemMember { kind, name: member, is_str_name, ty, span: word.span().to(span) })
+        list.labeled_item(mut p, word.span(), span)
+    }
+    let _ = list.finish(mut p, "foreign element declaration")?
+    .ForeignElement(ForeignElementDecl {
+        attrs: head.attrs, is_pub: head.is_pub, tag_name: p.string(tag), tag_span: tag.span(), name,
+        members: range_since(first, p.ast.foreign_elem_members), span: p.since(head.start),
+    })
+}
+
+/// The `field:` label of one entry in a `machine`, `app`, `widget` or `foreign surface` body.
+fn parse_field_label(mut p: Parser, desc: view str) -> Token fails { SyntaxDiag } {
+    let label: Token = p.expect(.Ident, desc)?
+    let _ = p.expect(.Colon, "':'")?
+    label
+}
+
+fn reject_set_field(p: Parser, is_set: bool, label: Token, owner: view str) fails { SyntaxDiag } {
+    if is_set {
+        fail SyntaxDiag.at(.DuplicateClause, "Duplicate '${p.text(label)}' field in ${owner} declaration", label.span())
+    }
+}
+
+fn unknown_field(p: Parser, label: Token, owner: view str, expected: view str) -> SyntaxDiag {
+    SyntaxDiag.at(.UnexpectedToken, "Unknown ${owner} field '${p.text(label)}' (expected ${expected})", label.span())
+}
+
+fn set_field(p: Parser, mut slot: u32, value: u32, label: Token, owner: view str) fails { SyntaxDiag } {
+    reject_set_field(p, slot != NO_ID, label, owner)?
+    slot = value
+}
+
+fn parse_foreign_surface_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let name: u32 = p.expect_upper("foreign surface name")?
+    let (snapshot_ty, msg_ty): (u32, u32) = (NO_ID, NO_ID)
+    let list = p.open_list(.LBrace)?
+    while list.more(p) {
+        let label: Token = parse_field_label(mut p, "foreign surface field ('snapshot' or 'msg')")?
+        let ty: u32 = parse_type(mut p)?
+        match p.text(label) {
+            "snapshot" => set_field(p, mut snapshot_ty, ty, label, "foreign surface")?,
+            "msg" => set_field(p, mut msg_ty, ty, label, "foreign surface")?,
+            _ => fail unknown_field(p, label, "foreign surface", "'snapshot' or 'msg'"),
+        }
+        list.labeled_item(mut p, label.span(), p.type_span(ty))
+    }
+    let _ = list.finish(mut p, "foreign surface declaration")?
+    .ForeignSurface(ForeignSurfaceDecl {
+        attrs: head.attrs, is_pub: head.is_pub, name, snapshot_ty, msg_ty, span: p.since(head.start),
+    })
+}
+
+fn parse_widget_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let _ = p.next()
+    let name: u32 = p.expect_upper("widget name")?
+    let list = p.open_list(.LBrace)?
+    let (has_tag, tag): (bool, Token) = (false, list.open)
+    let app_expr: u32 = NO_ID
+    while list.more(p) {
+        let label: Token = parse_field_label(mut p, "widget field ('tag' or 'app')")?
+        let value: NodeSpan = match p.text(label) {
+            "tag" => {
+                reject_set_field(p, has_tag, label, "widget")?
+                has_tag = true
+                tag = p.expect(.StringLit, "custom element tag string literal (e.g. \"taut-checkout\")")?
+                tag.span()
+            },
+            "app" => {
+                reject_set_field(p, app_expr != NO_ID, label, "widget")?
+                app_expr = parse_expr(mut p)?
+                p.expr_span(app_expr)
+            },
+            _ => fail unknown_field(p, label, "widget", "'tag' or 'app'"),
+        }
+        list.labeled_item(mut p, label.span(), value)
+    }
+    let _ = list.finish(mut p, "widget declaration")?
+    .Widget(WidgetDecl {
+        attrs: head.attrs, is_pub: head.is_pub, is_export: head.is_export, name, has_tag,
+        tag_name: if has_tag { p.string(tag) } else { "" }, tag_span: tag.span(), app_expr, span: p.since(head.start),
+    })
+}
+
+fn parse_machine_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let _ = p.next()
+    let name: u32 = p.expect_upper("machine name")?
+    let (state_ty, flags_ty, cmd_ty, init_expr): (u32, u32, u32, u32) = (NO_ID, NO_ID, NO_ID, NO_ID)
+    let (legacy_msg_ty, legacy_update): (u32, u32) = (NO_ID, NO_ID)
+    let (ui_msg_ty, server_msg_ty, on_ui, on_server_expr): (u32, u32, u32, u32) = (NO_ID, NO_ID, NO_ID, NO_ID)
+    let (has_legacy, is_split): (bool, bool) = (false, false)
+    let list = p.open_list(.LBrace)?
+    while list.more(p) {
+        let label: Token = parse_field_label(
+            mut p, "machine field ('state', 'flags', 'ui_msg', 'server_msg', 'cmd', 'init', 'on_ui', 'on_server')",
+        )?
+        let value: NodeSpan = match p.text(label) {
+            "state" => parse_type_field(mut p, mut state_ty, label)?,
+            "flags" => parse_type_field(mut p, mut flags_ty, label)?,
+            "msg" => { has_legacy = true; parse_type_field(mut p, mut legacy_msg_ty, label)? },
+            "ui_msg" => { is_split = true; parse_type_field(mut p, mut ui_msg_ty, label)? },
+            "server_msg" => { is_split = true; parse_type_field(mut p, mut server_msg_ty, label)? },
+            "cmd" => parse_type_field(mut p, mut cmd_ty, label)?,
+            "init" => parse_expr_field(mut p, mut init_expr, label)?,
+            "update" => { has_legacy = true; parse_expr_field(mut p, mut legacy_update, label)? },
+            "on_ui" => { is_split = true; parse_expr_field(mut p, mut on_ui, label)? },
+            "on_server" => { is_split = true; parse_expr_field(mut p, mut on_server_expr, label)? },
+            _ => fail unknown_field(
+                p, label, "machine", "'state', 'flags', 'ui_msg', 'server_msg', 'cmd', 'init', 'on_ui', or 'on_server'",
+            ),
+        }
+        if has_legacy && is_split {
+            fail SyntaxDiag.at(
+                .UnexpectedToken,
+                "Cannot mix legacy 'msg'/'update' fields with split-channel 'ui_msg'/'server_msg'/'on_ui'/'on_server' fields in machine declaration",
+                label.span(),
+            )
+        }
+        list.labeled_item(mut p, label.span(), value)
+    }
+    let _ = list.finish(mut p, "machine declaration")?
+    .Machine(MachineDecl {
+        attrs: head.attrs, is_pub: head.is_pub, is_export: head.is_export, is_split, name, state_ty, flags_ty,
+        msg_ty: if is_split { ui_msg_ty } else { legacy_msg_ty }, server_msg_ty, cmd_ty, init_expr,
+        update_expr: if is_split { on_ui } else { legacy_update }, on_server_expr, span: p.since(head.start),
+    })
+}
+
+fn parse_type_field(mut p: Parser, mut slot: u32, label: Token) -> NodeSpan fails { SyntaxDiag } {
+    reject_set_field(p, slot != NO_ID, label, "machine")?
+    slot = parse_type(mut p)?
+    p.type_span(slot)
+}
+
+fn parse_expr_field(mut p: Parser, mut slot: u32, label: Token) -> NodeSpan fails { SyntaxDiag } {
+    reject_set_field(p, slot != NO_ID, label, "machine")?
+    slot = parse_expr(mut p)?
+    p.expr_span(slot)
+}
+
+fn parse_app_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let _ = p.next()
+    let app = AppDecl {
+        attrs: head.attrs, is_pub: head.is_pub, is_export: head.is_export, name: p.expect_upper("app name")?,
+        machine_expr: NO_ID, view_expr: NO_ID, needs_expr: NO_ID, load_expr: NO_ID, perform_expr: NO_ID,
+        subscriptions_expr: NO_ID, on_defect_expr: NO_ID, route_expr: NO_ID, span: head.start,
+    }
+    let list = p.open_list(.LBrace)?
+    while list.more(p) {
+        let label: Token = parse_field_label(
+            mut p, "app field ('machine', 'view', 'needs', 'load', 'perform', 'subscriptions', 'on_defect', 'route')",
+        )?
+        let value: u32 = parse_expr(mut p)?
+        match p.text(label) {
+            "machine" => set_field(p, mut app.machine_expr, value, label, "app")?,
+            "view" => set_field(p, mut app.view_expr, value, label, "app")?,
+            "needs" => set_field(p, mut app.needs_expr, value, label, "app")?,
+            "load" => set_field(p, mut app.load_expr, value, label, "app")?,
+            "perform" => set_field(p, mut app.perform_expr, value, label, "app")?,
+            "subscriptions" => set_field(p, mut app.subscriptions_expr, value, label, "app")?,
+            "on_defect" => set_field(p, mut app.on_defect_expr, value, label, "app")?,
+            "route" => set_field(p, mut app.route_expr, value, label, "app")?,
+            _ => fail unknown_field(
+                p, label, "app", "'machine', 'view', 'needs', 'load', 'perform', 'subscriptions', 'on_defect', or 'route'",
+            ),
+        }
+        list.labeled_item(mut p, label.span(), p.expr_span(value))
+    }
+    let _ = list.finish(mut p, "app declaration")?
+    app.span = p.since(head.start)
+    .App(app)
+}
+
+fn parse_assume_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let _ = p.next()
+    let name: u32 = p.expect_ident("assume declaration name")?
+    let params: SliceRange = if p.at(.LParen) { parse_fn_params(mut p, false)? } else { SliceRange.empty() }
+    let ret_type: u32 = if p.eat(.Arrow) { parse_type(mut p)? } else { NO_ID }
+    let contracts = Contracts { requires_ids: [], ensures_ids: [] }
+    while contracts.parse_clause(mut p)? {}
+    if !p.eat(.Eq) && !p.eat(.Colon) { fail p.err(.ExpectedToken, "Expected '=' or ':' and assumption expression") }
+    let body: u32 = parse_expr(mut p)?
+    let req_clauses: SliceRange = p.add_ids(move contracts.requires_ids)
+    let ens_clauses: SliceRange = p.add_ids(move contracts.ensures_ids)
+    .Assume(AssumeDecl {
+        attrs: head.attrs, is_pub: head.is_pub, name, params, ret_type, req_clauses, ens_clauses, body, span: p.since(head.start),
+    })
+}
+
+/// A brace list of uppercase paths, as pooled ids.
+fn parse_path_set(mut p: Parser, what: view str) -> SliceRange fails { SyntaxDiag } {
+    let list = p.open_list(.LBrace)?
+    let paths: Vec<u32> = []
+    while list.more(p) {
+        let path: u32 = parse_upper_path(mut p)?
+        paths.push(path)
+        list.item(mut p, p.path_span(path))
+    }
+    let _ = list.finish(mut p, what)?
+    p.add_ids(move paths)
+}
+
+/// The name and region of the one `Scope(r)` parameter a scoped layer declares, or `NO_ID`s.
+fn find_scope_param(p: Parser, params: SliceRange) -> (u32, u32) fails { SyntaxDiag } {
+    let (scope, scope_region): (u32, u32) = (NO_ID, NO_ID)
+    for i in 0..params.len {
+        let param: view FnParam = p.ast.fn_params[(params.start + i).to_u64()]
+        let .Named { path, args } = p.ast.types[param.ty.to_u64()].kind else { continue }
+        let type_name: str = p.ast.path_str(path)
+        if type_name != "Scope" && type_name != "Core.Scope" { continue }
+        p.reject_duplicate(scope != NO_ID, "`Scope(r)` parameter")?
+        scope = param.name
+        if args.len != 1 { continue }
+        let arg: view TypeArg = p.ast.type_args[args.start.to_u64()]
+        if !arg.is_int && p.ast.types[arg.ty.to_u64()].kind is .Var { name } { scope_region = name }
+    }
+    (scope, scope_region)
+}
+
+fn parse_layer_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let _ = p.next()
+    let name: u32 = p.expect_upper("layer name")?
+    let params: SliceRange = if p.at(.LParen) { parse_fn_params(mut p, true)? } else { SliceRange.empty() }
+    let (scope_param_name, scope_region_name) = find_scope_param(p, params)?
+    let provides: SliceRange = if p.eat_word("provides") {
+        parse_path_set(mut p, "layer provides list")?
+    } else {
+        SliceRange.empty()
+    }
+    let rows = EffectRows.none()
+    while rows.parse_clause(mut p, "in layer declaration")? {}
+    let _ = p.expect(.Eq, "'='")?
+    let is_binding_list: bool = p.at(.LBrace) && (p.kind(1) == .RBrace || (p.kind(1) == .UpperIdent && p.kind(2) == .Colon))
+    let bindings: SliceRange = if is_binding_list { parse_layer_bindings(mut p)? } else { SliceRange.empty() }
+    let body_expr: u32 = if is_binding_list { NO_ID } else { parse_expr(mut p)? }
+    .Layer(LayerDecl {
+        attrs: head.attrs, is_pub: head.is_pub, name, params,
+        has_scope_param: scope_param_name != NO_ID, scope_param_name, scope_region_name, provides,
+        has_uses: rows.has_uses, uses_clause: rows.uses,
+        has_fails: rows.has_fails, fails_set: rows.fails_set, fails_clause: rows.fails,
+        bindings, has_body_expr: !is_binding_list, body_expr, span: p.since(head.start),
+    })
+}
+
+fn parse_layer_bindings(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
+    let first: u64 = p.ast.layer_bindings.len()
+    let list = p.open_list(.LBrace)?
+    while list.more(p) {
+        let cap: u32 = p.expect_upper("capability name")?
+        let _ = p.expect(.Colon, "':'")?
+        let value: u32 = parse_expr(mut p)?
+        let start: NodeSpan = p.ident_span(cap)
+        p.ast.layer_bindings.push(LayerBinding { cap, value, span: start.to(p.expr_span(value)) })
+        list.labeled_item(mut p, start, p.expr_span(value))
+    }
+    let _ = list.finish(mut p, "layer binding list")?
+    range_since(first, p.ast.layer_bindings)
+}
+
+fn parse_test_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let is_simulate: bool = p.text(p.next()) == "simulate"
+    let name: str = p.string(p.next())
+    let rows = EffectRows.none()
+    while rows.parse_clause(mut p, "in test/simulate declaration")? {}
+    let _ = p.expect(.Eq, "'='")?
+    let body: u32 = parse_expr(mut p)?
+    let scenario = TestDecl {
+        attrs: head.attrs, name, has_uses: rows.has_uses, uses_clause: rows.uses,
+        has_fails: rows.has_fails, fails_set: rows.fails_set, fails_clause: rows.fails, body, span: p.since(head.start),
+    }
+    if is_simulate { .Simulate(scenario) } else { .Test(scenario) }
+}
+
+fn parse_auth_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let _ = p.next()
+    let name: u32 = p.expect_upper("auth policy name")?
+    let principal_type: u32 = if p.eat(.Arrow) { parse_type(mut p)? } else { NO_ID }
+    let rows = EffectRows.none()
+    let clause: Token = p.peek(0)
+    if clause.kind != .KwFails { fail p.err(.ExpectedToken, "Expected 'fails'") }
+    let _ = rows.parse_clause(mut p, "in auth policy declaration")?
+    if rows.fails.len == 0 {
+        fail SyntaxDiag.hinted(
+            .ExpectedToken, "Auth policy 'fails' clause must specify at least one error type", clause.span(),
+            "Write e.g. `pub auth Facilitator fails Unauthorized`.",
+        )
+    }
+    for i in 0..rows.fails.len {
+        let path: u32 = p.ast.id_pool[(rows.fails.start + i).to_u64()]
+        if p.ast.path_row_info(path).0.is_row {
+            fail SyntaxDiag.at(
+                .UnexpectedToken, "Failure row variables are not allowed in 'auth' policy declarations", p.path_span(path),
+            )
+        }
+    }
+    .Auth(AuthDecl {
+        attrs: head.attrs, is_pub: head.is_pub, name, principal_type, fails_set: rows.fails_set, fails: rows.fails,
+        span: p.since(head.start),
+    })
+}
+
+fn parse_cap_decl(mut p: Parser, head: DeclHead, is_propagating: bool) -> TopDecl fails { SyntaxDiag } {
+    let _ = p.next()
+    let name: u32 = p.expect_upper("capability name")?
+    let has_realm: bool = p.eat(.KwIn)
+    let (realm, realm_mask): (Realm, u8) = (.Shared, 0)
+    if has_realm {
+        p.expect_word("realm")?
+        realm = parse_realm(mut p, "capability", "Capability")?
+        realm_mask = realm.bit()
+        while p.eat(.Pipe) { realm_mask = realm_mask | parse_realm(mut p, "capability", "Capability")?.bit() }
+    }
+    let first: u64 = p.ast.cap_ops.len()
+    if p.eat(.LBrace) {
+        while !p.at(.RBrace) && !p.at(.Eof) { parse_cap_op(mut p, head.is_pub)? }
+        let _ = p.expect(.RBrace, "'}'")?
+    }
+    .Cap(CapDecl {
+        attrs: head.attrs, is_pub: head.is_pub, is_propagating, name, has_realm, realm, realm_mask,
+        ops: range_since(first, p.ast.cap_ops), span: p.since(head.start),
+    })
+}
+
+fn parse_cap_op(mut p: Parser, cap_is_pub: bool) fails { SyntaxDiag } {
+    let start: NodeSpan = p.peek(0).span()
+    let explicit_pub: bool = p.eat(.KwPub)
+    let _ = p.expect(.KwFn, "'fn' in capability body")?
+    let name: u32 = p.expect_ident("capability operation name")?
+    let params: SliceRange = parse_fn_params(mut p, true)?
+    let _ = p.expect(.Arrow, "'->'")?
+    let ret_type: u32 = parse_type(mut p)?
+    let rows = EffectRows.none()
+    while rows.parse_clause(mut p, "on capability operation")? {}
+    if p.at(.KwWhere) {
+        fail p.err(.UnexpectedToken, "Capability operations must be monomorphic (`where` bounds are forbidden)")
+    }
+    p.ast.cap_ops.push(CapOpDecl {
+        is_pub: explicit_pub || cap_is_pub, explicit_pub, name, params, ret_type,
+        fails_set: rows.fails_set, fails: rows.fails, has_uses: rows.has_uses, uses: rows.uses, span: p.since(start),
+    })
+}
+
+fn parse_view_decl(mut p: Parser, head: DeclHead) -> TopDecl fails { SyntaxDiag } {
+    let _ = p.next()
+    let name: u32 = p.expect_ident("view name")?
+    let params: SliceRange = parse_fn_params(mut p, true)?
+    let _ = p.expect(.Arrow, "'->'")?
+    let ret_type: u32 = parse_type(mut p)?
+    let labels: Vec<u32> = []
+    if p.eat_word("content") {
+        let list = p.open_list(.LBrace)?
+        while list.more(p) {
+            let label: u32 = p.expect_upper("content model label")?
+            labels.push(label)
+            list.item(mut p, p.ident_span(label))
+        }
+        let _ = list.finish(mut p, "content label set")?
+    }
+    let _ = p.expect(.Eq, "'='")?
+    let body: u32 = parse_block(mut p, true)?
+    let content_labels: SliceRange = p.add_ids(move labels)
+    .View(ViewDecl {
+        attrs: head.attrs, is_pub: head.is_pub, name, params, ret_type, content_labels, body, span: p.since(head.start),
+    })
+}

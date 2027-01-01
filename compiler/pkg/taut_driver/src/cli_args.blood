@@ -1,0 +1,173 @@
+namespace taut_driver
+
+/// Ends a command: `message` goes to stderr and `json` to stdout.
+struct CliExit {
+    code: u8,
+    message: str,
+    json: str,
+}
+
+fn usage_error(message: view str) -> CliExit { CliExit { code: 2, message: message.to_owned(), json: "" } }
+
+fn failure(message: view str) -> CliExit { CliExit { code: 1, message: message.to_owned(), json: "" } }
+
+fn diagnostic_json(code: view str, file: view str, line: u32, col: u32, message: view str) -> str {
+    let (code_json, file_json, message_json) = (taut_audit.json_str(code), taut_audit.json_str(file), taut_audit.json_str(message))
+    "{\"code\":${code_json},\"file\":${file_json},\"line\":${line},\"col\":${col},\"message\":${message_json}}"
+}
+
+fn diagnostics_json(diags: view Vec<taut_typecheck.DeclDiag>) -> str {
+    std.text.join([diagnostic_json(d.code, d.file, d.line, d.col, d.message) for d in diags], ",")
+}
+
+/// A failed report with one `diagnostic`. `extra` holds further members, each after a comma.
+fn error_json(code: view str, extra: view str, diagnostic: view str) -> str {
+    "{\"ok\":false,\"error\":${taut_audit.json_str(code)}${extra},\"diagnostics\":[${diagnostic}]}\n"
+}
+
+/// `"name":"value"` pairs for a JSON object.
+fn json_fields(fields: [(view str, view str)]) -> str {
+    std.text.join(["\"${name}\":${taut_audit.json_str(value)}" for (name, value) in fields], ",")
+}
+
+fn json_option(value: view Option<str>) -> str { match value { .Some(text) => taut_audit.json_str(text), .None => "null" } }
+
+/// The arguments of one command, checked against `FLAGS`.
+struct CliArgs {
+    /// In the order given. A switch has the value "".
+    flags: Vec<(str, str)>,
+    operands: Vec<str>,
+}
+
+fn CliArgs.parse(cmd: view str, raw: view Vec<str>, max_operands: u64) -> CliArgs fails { CliExit } {
+    let args = CliArgs { flags: Vec.new(), operands: Vec.new() }
+    let i = 1
+    while i < raw.len() {
+        let arg: view str = raw[i]
+        i = i + 1
+        let flag = joined_flag(arg)
+        let kind = match flag_value_kind(cmd, flag) {
+            .Some(kind) => kind,
+            .None => {
+                // These three read an unknown `-x` as a file or directory name.
+                let named = !arg.starts_with("-") || cmd == "cache" || cmd == "__diff-eval" || cmd == "__diff-parse"
+                if !named || args.operands.len() == max_operands { fail stray_argument(cmd, arg) }
+                args.operands.push(arg.to_owned())
+                continue
+            },
+        }
+        let value: str = ""
+        if flag.len() < arg.len() {
+            value = arg[flag.len() + 1..arg.len()].clone()
+            if value.is_empty() { reject_empty_value(cmd, flag)? }
+        } else if !kind.is_empty() {
+            if i == raw.len() { fail missing_value(cmd, flag) }
+            value = raw[i].clone()
+            i = i + 1
+        }
+        if kind == "<N>" && parse_u64_strict(value).is_none() { fail usage_error("tautc ${cmd}: invalid ${flag} '${value}'") }
+        if kind == "<bun|node>" && value != "bun" && value != "node" {
+            fail usage_error("tautc ${cmd}: ${flag} must be 'bun' or 'node', got '${value}'")
+        }
+        args.flags.push((flag.to_owned(), value.clone()))
+    }
+    args
+}
+
+fn CliArgs.has(args: view CliArgs, flag: view str) -> bool { args.flags.any({ (f: (str, str)) -> bool => f.0 == flag }) }
+
+/// The last value given for `flag`, or "".
+fn CliArgs.text(args: view CliArgs, flag: view str) -> str {
+    let value = ""
+    for (name, given) in args.flags { if name == flag { value = given.clone() } }
+    value
+}
+
+fn CliArgs.number(args: view CliArgs, flag: view str) -> Option<u64> { parse_u64_strict(args.text(flag)) }
+
+/// Whichever of the two flags came last, or none.
+fn CliArgs.toggle(args: view CliArgs, on: view str, off: view str) -> Option<bool> {
+    let choice: Option<bool> = .None
+    for (name, _) in args.flags {
+        if name == on { choice = .Some(true) }
+        if name == off { choice = .Some(false) }
+    }
+    choice
+}
+
+fn CliArgs.operand(args: view CliArgs, i: u64) -> str {
+    if i < args.operands.len() { args.operands[i].clone() } else { "" }
+}
+
+/// The `--flag` part of `--flag=value` for the flags that allow that form, else the whole argument.
+fn joined_flag(arg: view str) -> view str {
+    let end = arg.find("=") ?? return arg
+    let flag: view str = arg[0..end]
+    match flag {
+        "--emit-sql-manifest" | "--runtime-unit" | "--project" | "--kind" | "--realm" | "--target" | "--status" | "--limit" | "--offset" => flag,
+        _ => arg,
+    }
+}
+
+/// "" for a switch, else the placeholder of the value that follows. None if `cmd` has no such flag.
+fn flag_value_kind(cmd: view str, flag: view str) -> Option<str> {
+    for (command, forms, _) in FLAGS {
+        if command == cmd && flag_kind_in(forms, flag) is .Some(kind) { return .Some(kind) }
+    }
+    .None
+}
+
+fn flag_kind_in(forms: view str, flag: view str) -> Option<str> {
+    let owned = forms.to_owned()
+    for form in std.text.split_views(owned, " / ") {
+        if form == flag { return .Some("") }
+        if form.starts_with(flag) && form.byte(flag.len()) == ' ' { return .Some(form[flag.len() + 1..form.len()].clone()) }
+    }
+    .None
+}
+
+/// For code that skips over values before the command is known.
+fn cli_flag_takes_value(flag: view str) -> bool {
+    for (_, forms, _) in FLAGS {
+        if flag_kind_in(forms, flag) is .Some(kind) { return !kind.is_empty() }
+    }
+    false
+}
+
+fn missing_value(cmd: view str, flag: view str) -> CliExit {
+    let need = match flag {
+        "--emit-sql-manifest" => return usage_error("tautc ${cmd}: ${flag} requires a <path> argument (or '-' for stdout)"),
+        "--runtime-unit" => "a unit name",
+        "--project" => "a directory path",
+        "--limit" | "--offset" => "a non-negative integer",
+        _ => match cmd {
+            "init" | "verify" | "lock" | "mutate-spec" | "import-jsx" | "docs" => "a value",
+            _ => return stray_argument(cmd, flag),
+        },
+    }
+    usage_error("tautc ${cmd}: '${flag}' requires ${need}")
+}
+
+fn reject_empty_value(cmd: view str, flag: view str) fails { CliExit } {
+    match flag {
+        "--emit-sql-manifest" => fail usage_error("tautc ${cmd}: ${flag} requires a non-empty <path>"),
+        "--runtime-unit" => fail usage_error("tautc ${cmd}: '${flag}' requires a non-empty unit name"),
+        "--project" => fail usage_error("tautc ${cmd}: '${flag}' requires a non-empty directory path"),
+        _ => {},
+    }
+}
+
+fn stray_argument(cmd: view str, arg: view str) -> CliExit {
+    usage_error(match cmd {
+        "spec" => "tautc: unexpected argument '${arg}' for 'spec' (expected optional '--json')",
+        "__diff-lex" => "tautc: unexpected argument '${arg}' for '__diff-lex' (reads stdin)",
+        "__diff-parse" | "__diff-eval" => "tautc: unexpected argument '${arg}' for '${cmd}'",
+        "__diff-resolve" | "__diff-decls" => "tautc: '${cmd}' requires exactly one <project-root> argument",
+        "__diff-typecheck" | "__diff-l1" | "__openapi" => "tautc: '${cmd}' requires '--stdin' or <project-root>",
+        "cache" => "tautc cache clean: unexpected argument '${arg}'",
+        "lock --deps" => "tautc lock: unexpected argument '${arg}'",
+        "doctor" | "lsp" | "help" => "tautc ${cmd}: unexpected argument '${arg}'",
+        "--help" => "tautc --help: unknown option '${arg}'",
+        _ => if arg.starts_with("-") { "tautc ${cmd}: unknown option '${arg}'" } else { "tautc ${cmd}: unexpected argument '${arg}'" },
+    })
+}

@@ -1,14 +1,13 @@
 namespace taut_driver
 
-// The foreground owns the LSP state. One worker receives only the newest
-// immutable overlay, and uses the same compiler binary and rule pipeline
-// as the CLI. No previews write project files, locks or cache records.
+// Foreground owns LSP state; one background worker evaluates the newest overlay
+// using the same compiler binary and rule pipeline as the CLI.
+
 struct EditorRequest {
     generation: u64,
     root: str,
     overlay: str,
     versions: str,
-    // Finished proof report for this generation, taken by the foreground.
     evidence: str,
     refresh_lenses: bool,
 }
@@ -18,138 +17,108 @@ fn no_job(generation: u64) -> EditorRequest {
 }
 
 fn editor_request(state: view taut_lsp.LspState) -> EditorRequest needs { std.sys.Fs } {
-    if state.shutdown_requested || state.root_path.len() == 0u64 || state.open_uris.len() == 0u64 { return no_job(state.revision) }
-    let docs = std.bytes.Bytes.new()
-    let versions = std.bytes.Bytes.new()
-    docs.push_str("[")
-    versions.push_str("[")
-    let i = 0u64
-    while i < state.open_uris.len() {
+    if state.shutdown_requested || state.root_path.is_empty() || state.open_uris.is_empty() { return no_job(state.revision) }
+    let (docs, versions) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    docs.push_byte('[')
+    versions.push_byte('[')
+    for i in 0..state.open_uris.len() {
         let uri = state.open_uris[i]
-        let text = match state.open_docs.get_view_str(uri) { .Some(t) => t, .None => return no_job(state.revision) }
+        let text = state.open_docs.get_view_str(uri) ?? return no_job(state.revision)
         let version = match state.versions.get_view_str(uri) { .Some(v) => "${v}", .None => "null" }
-        if i > 0u64 { docs.push_str(","); versions.push_str(",") }
+        if i > 0 { docs.push_byte(','); versions.push_byte(',') }
         let u = taut_lsp.json_str(uri)
         versions.push_str("{\"uri\":${u},\"version\":${version}}")
         docs.push_str("{\"uri\":${u},\"text\":")
         taut_lsp.push_json_str(mut docs, text)
-        docs.push_str("}")
-        if docs.len() > 8388608u64 { return no_job(state.revision) }
-        i = i + 1u64
+        docs.push_byte('}')
+        if docs.len() > 8388608 { return no_job(state.revision) }
     }
-    docs.push_str("]")
-    versions.push_str("]")
-    let overlay = try { docs.into_str()? } catch { _ => return no_job(state.revision) }
-    let versions_json = try { versions.into_str()? } catch { _ => return no_job(state.revision) }
-    EditorRequest { generation: state.revision, root: state.root_path.clone(), overlay, versions: versions_json, evidence: "", refresh_lenses: state.refreshes_lenses }
+    docs.push_byte(']')
+    versions.push_byte(']')
+    EditorRequest {
+        generation: state.revision, root: state.root_path.clone(),
+        overlay: docs.into_str_lossy(), versions: versions.into_str_lossy(),
+        evidence: "", refresh_lenses: state.refreshes_lenses,
+    }
 }
 
 struct EditorInputs {
     manifest: TautManifest,
-    files: LoadedTtInputs,
-    imports: DependencySnapshot,
+    files: TtFiles,
+    imports: Dependencies,
     key: str,
 }
 
-fn editor_digest(mut buf: std.bytes.Bytes, paths: [str], sources: [str]) {
-    let i = 0u64
-    while i < paths.len() {
-        buf.push_str(taut_verify.sha256_hex_safe(paths[i]))
-        buf.push_str(taut_verify.sha256_hex_safe(sources[i]))
-        i = i + 1u64
+fn editor_digest(mut buf: std.bytes.Bytes, files: view TtFiles) {
+    for i in 0..files.paths.len() {
+        buf.push_str(taut_verify.sha256_hex_safe(files.paths[i]))
+        buf.push_str(taut_verify.sha256_hex_safe(files.contents[i]))
     }
 }
 
 fn editor_inputs(root: view str, overlay: view str) -> Option<EditorInputs> needs { std.sys.Host } {
-    let raw = try { std.sys.Fs.read_text("${root}/taut.toml")? } catch { _ => return .None }
-    let parsed = parse_taut_manifest(raw)
-    if !parsed.ok { return .None }
-    let manifest = parsed.manifest
-    let files = try { load_tt_inputs_with_src_dir(root, manifest.src_dir)? } catch { _ => return .None }
-    if !files.ok { return .None }
+    let raw = std.sys.Fs.read_text("${root}/taut.toml") ?? return .None
+    let manifest = parse_taut_manifest(raw) ?? return .None
+    let files = load_tt_files(root, manifest.src_dir) ?? return .None
     let doc = taut_lsp.parse_json(overlay) ?? return .None
     let n = taut_lsp.json_arr_len(doc, doc.root)
-    if n == 0u32 { return .None }
-    let i = 0u32
-    while i < n {
+    if n == 0 { return .None }
+    for i in 0..n {
         let entry = taut_lsp.json_arr_at(doc, doc.root, i) ?? return .None
-        let uri_key = taut_lsp.json_get(doc, entry, "uri") ?? return .None
-        let text_key = taut_lsp.json_get(doc, entry, "text") ?? return .None
-        let uri = taut_lsp.json_as_str(doc, uri_key) ?? return .None
-        let text = taut_lsp.json_as_str(doc, text_key) ?? return .None
+        let uri = taut_lsp.json_as_str(doc, taut_lsp.json_get(doc, entry, "uri")?)?
+        let text = taut_lsp.json_as_str(doc, taut_lsp.json_get(doc, entry, "text")?)?
         let path = taut_lsp.uri_to_path(uri)
         if !path.starts_with("${strip_trailing_slash(root)}/") || !path.ends_with(".tt") { return .None }
         let rel = taut_lsp.make_rel_path_with_src(root, path, manifest.src_dir)
-        let slot = 0u64
-        while slot < files.rel_paths.len() && files.rel_paths[slot] != rel { slot = slot + 1u64 }
-        if slot == files.rel_paths.len() {
-            files.rel_paths.push(rel)
-            files.contents.push(text)
-        } else { files.contents[slot] = text }
-        i = i + 1u32
+        let slot = files.paths.index_of(rel) ?? files.paths.len()
+        if slot == files.paths.len() { files.push(rel, text) } else { files.contents[slot] = text }
     }
-    let imports = try { load_dependencies(root, manifest)? } catch { _ => return .None }
-    if imports.err_msg.len() > 0u64 { return .None }
+    let imports = load_dependencies(root, manifest) ?? return .None
     let bytes = std.bytes.Bytes.new()
     bytes.push_str("${taut_cache.COMPILER_CACHE_VERSION}:${taut_verify.RULE_SAMPLE_VERSION}:${taut_verify.RULE_SCHEDULE_VERSION}:${taut_core.PINNED_STD_SHA256}:")
     bytes.push_str(taut_verify.sha256_hex_safe(raw))
     bytes.push_str(taut_verify.sha256_hex_safe(imports.modes))
-    editor_digest(mut bytes, files.rel_paths.view_of(), files.contents.view_of())
-    bytes.push_str("/")
-    editor_digest(mut bytes, imports.paths.view_of(), imports.sources.view_of())
-    let dep = 0u64
-    while dep < imports.paths.len() {
-        match imports.published.get_view_str(imports.paths[dep]) {
-            .Some(src) => bytes.push_str(taut_verify.sha256_hex_safe(src)),
-            .None => {},
-        }
-        dep = dep + 1u64
+    editor_digest(mut bytes, files)
+    bytes.push_byte('/')
+    editor_digest(mut bytes, imports.files)
+    for p in imports.files.paths {
+        if imports.published.get_view_str(p) is .Some(src) { bytes.push_str(taut_verify.sha256_hex_safe(src)) }
     }
-    let digest = try { bytes.into_str()? } catch { _ => return .None }
-    let key = taut_verify.sha256_hex_safe(digest)
-    if key.len() != 64u64 { return .None }
+    let key = taut_verify.sha256_hex_safe(bytes.into_str_lossy())
+    if key.len() != 64 { return .None }
     .Some(EditorInputs { manifest, files, imports, key })
 }
 
-// Private pipe protocol. The first line identifies the exact in-memory
-// inputs consumed by the subsequent test or proof report.
-fn editor_child(root: view str, command: view str, args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let overlay = try { read_all_stdin()? } catch { _ => return 1u8 }
-    let snapshot = editor_inputs(root, overlay) ?? return 1u8
-    let std_files = match resolve_active_std(args, true) {
-        StdResolveResult.Ok(s) => s, _ => return 1u8,
-    }
+fn editor_child(root: view str, command: view str, std_args: view StdArgs) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let overlay = read_stdin()? ?? return 1
+    let snapshot = editor_inputs(root, overlay) ?? return 1
+    let std_lib = load_std(std_args, true) ?? return 1
     std.sys.Stdio.write_out("${snapshot.key}\n")?
-    let code = run_rule_inputs("editor-${command}", root, snapshot.manifest, taut_syntax.RuleMode.Rules, true,
-        false, 0u64, "null", "", "", snapshot.files, snapshot.imports, false, std_files, .None)?
-    // Resolve the disk side again after evaluation. No matching trailer
-    // means the result was interrupted or its dependency graph moved.
-    let current = editor_inputs(root, overlay) ?? return 1u8
+    let req = RuleRequest.new(if command == "verify" { .Verify } else { .Test }, root, snapshot.manifest, true)
+    req.editor = true
+    req.rlimit = 0
+    let code = run_rules(req, snapshot.files, snapshot.imports, std_lib)?
+    let current = editor_inputs(root, overlay) ?? return 1
     if current.key == snapshot.key { std.sys.Stdio.write_out("\n${current.key}\n")? }
     code
 }
 
 fn editor_result(job: EditorRequest, phase: view str, output: view str) -> str {
     let raw = output.trim()
-    if raw.len() <= 130u64 || raw.byte(64u64) != 10u8 || raw.byte(raw.len() - 65u64) != 10u8 { return "" }
-    let key = raw[0u64..64u64]
-    if raw[(raw.len() - 64u64)..raw.len()] != key { return "" }
-    let report = raw[65u64..(raw.len() - 64u64)].trim()
+    if raw.len() <= 130 || raw.byte(64) != '\n' || raw.byte(raw.len() - 65) != '\n' { return "" }
+    let key = raw[0..64]
+    if raw[raw.len() - 64..raw.len()] != key { return "" }
+    let report = raw[65..raw.len() - 64].trim()
     let doc = taut_lsp.parse_json(report) ?? return ""
     let _ = taut_lsp.json_get(doc, doc.root, "ok") ?? return ""
     "{\"jsonrpc\":\"2.0\",\"method\":\"taut/verification\",\"params\":{\"preview\":true,\"phase\":\"${phase}\",\"key\":\"${key}\",\"documents\":${job.versions},\"result\":${report}}}"
 }
 
 fn editor_phase(queue: view std.sync.Mutex<EditorRequest>, job: EditorRequest, exe: view str,
-    phase: view str, args: view StdCliArgs) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    phase: view str, std_args: view StdArgs) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let cmd = std.sys.command(exe.to_owned())
-    std.sys.arg(mut cmd, "lsp")
-    std.sys.arg(mut cmd, "--overlay-${phase}")
-    std.sys.arg(mut cmd, job.root)
-    if args.has_std_dir {
-        std.sys.arg(mut cmd, "--std-dir")
-        std.sys.arg(mut cmd, args.std_dir)
-    }
+    for a in ["lsp", "--overlay-${phase}", job.root.clone()] { std.sys.arg(mut cmd, a) }
+    if std_args.dir is .Some(dir) { std.sys.arg(mut cmd, "--std-dir"); std.sys.arg(mut cmd, dir.clone()) }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture,
         own_group: true, reset_sigpipe: true,
@@ -158,19 +127,19 @@ fn editor_phase(queue: view std.sync.Mutex<EditorRequest>, job: EditorRequest, e
         catch { _ => { std.sys.IoChild.abort(move child); return false } }
     std.sys.IoChild.close_stdin(mut child)
     while true {
-        let fresh = queue.with { mut latest => latest.root.len() > 0u64 && latest.generation == job.generation }
-        if !fresh { std.sys.IoChild.abort(move child); return false }
-        let done = try { std.sys.IoChild.wait_within(mut child, 12000000u64)? }
+        if !queue.with({ mut latest => !latest.root.is_empty() && latest.generation == job.generation }) {
+            std.sys.IoChild.abort(move child)
+            return false
+        }
+        let done = try { std.sys.IoChild.wait_within(mut child, 12000000)? }
             catch { _ => { std.sys.IoChild.abort(move child); return false } }
-        if done is Option.Some(_) { break }
+        if done.is_some() { break }
     }
     let output = std.sys.IoChild.close(move child)?
     let message = editor_result(job, phase, output.stdout)
-    if message.len() == 0u64 { return false }
-    // Serialize the final epoch test and the whole frame with foreground
-    // document acceptance, including both Content-Length and body.
+    if message.is_empty() { return false }
     queue.with { mut latest =>
-        if latest.root.len() == 0u64 || latest.generation != job.generation { false } else {
+        if latest.root.is_empty() || latest.generation != job.generation { false } else {
             if phase == "verify" { latest.evidence = message.clone() }
             try {
                 taut_lsp.write_lsp_message(message)?
@@ -184,22 +153,20 @@ fn editor_phase(queue: view std.sync.Mutex<EditorRequest>, job: EditorRequest, e
 }
 
 fn editor_worker(queue: view std.sync.Mutex<EditorRequest>, signal: std.sync.Channel<bool>, exe: view str,
-    args: view StdCliArgs) needs { std.sys.Process, std.sys.Stdio } {
+    std_args: view StdArgs) needs { std.sys.Process, std.sys.Stdio } {
     while true {
         let _ = try { signal.recv()? } catch { _ => return }
-        // Coalesce bursts without retaining a queue of obsolete source trees.
         while true {
-            match signal.recv_timeout(35000000u64) {
+            match signal.recv_timeout(35000000) {
                 .Ok(_) => {},
                 .Err(.Closed) => return,
                 .Err(.Timeout) => break,
             }
         }
         let job = queue.with { mut latest => latest.clone() }
-        if job.root.len() == 0u64 { continue }
-        let quick = try { editor_phase(queue, job, exe, "test", args)? } catch { _ => false }
-        if quick {
-            let _ = try { editor_phase(queue, job, exe, "verify", args)? } catch { _ => false }
+        if job.root.is_empty() { continue }
+        if editor_phase(queue, job, exe, "test", std_args) ?? false {
+            let _ = editor_phase(queue, job, exe, "verify", std_args) ?? false
         }
     }
 }
@@ -208,37 +175,33 @@ fn editor_foreground(queue: view std.sync.Mutex<EditorRequest>, signal: std.sync
     let state = taut_lsp.LspState.new()
     let stream = taut_lsp.LspStream.new()
     while true {
-        let msg = taut_lsp.read_lsp_message(mut stream)? ?? return if state.shutdown_requested { 0u8 } else { 1u8 }
+        let msg = taut_lsp.read_lsp_message(mut stream)? ?? return if state.shutdown_requested { 0 } else { 1 }
         let (exit, code, refresh) = queue.with { mut latest =>
-            if latest.evidence.len() > 0u64 {
+            if !latest.evidence.is_empty() {
                 taut_lsp.LspState.accept_evidence(mut state, latest.generation, std.mem.take(mut latest.evidence))
             }
             let revision = state.revision
             let r = taut_lsp.handle_lsp_message(mut state, msg)
             let changed = state.revision != revision || state.shutdown_requested
             if changed { latest = editor_request(state) }
-            let i = 0u64
             let wrote = true
-            while i < r.messages.len() {
-                try { taut_lsp.write_lsp_message(r.messages[i])? } catch { _ => { wrote = false } }
-                i = i + 1u64
-            }
-            (!wrote || r.should_exit, if wrote { r.exit_code } else { 1u8 }, changed && latest.root.len() > 0u64)
+            for m in r.messages { try { taut_lsp.write_lsp_message(m)? } catch { _ => { wrote = false } } }
+            (!wrote || r.should_exit, if wrote { r.exit_code } else { 1 }, changed && !latest.root.is_empty())
         }
         if exit { return code }
         if refresh { let _ = signal.try_send(true) }
     }
-    0u8
+    0
 }
 
-fn run_editor(args: view StdCliArgs) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
-    let exe = resolve_exe_paths()
-    let queue = std.sync.Mutex.new(no_job(0u64))
-    let signal: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+fn run_editor(std_args: view StdArgs) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let exe = match find_executable() { .Some(e) => e.realpath, .None => "tautc" }
+    let queue = std.sync.Mutex.new(no_job(0))
+    let signal: std.sync.Channel<bool> = std.sync.Channel.new(1)
     let result = scope {
-        let worker = fork { editor_worker(queue, signal, exe.realpath, args) }
-        let code = try { editor_foreground(queue, signal)? } catch { _ => 1u8 }
-        queue.with { mut latest => latest = no_job(latest.generation + 1u64) }
+        let worker = fork { editor_worker(queue, signal, exe, std_args) }
+        let code = editor_foreground(queue, signal) ?? 1
+        queue.with { mut latest => latest = no_job(latest.generation + 1) }
         std.sync.Channel.close(signal)
         std.tasks.Task.join_ok(move worker)
         code

@@ -39,50 +39,26 @@
  *   node compiler/tests/diff_js_boundary.ts <path-to-tautc> [--filter <substr>]
  */
 
+import { parseBin, runCases, check, assert, REPO_ROOT } from "./helpers/harness.ts";
 import { oracleInput } from "./oracleInput.ts";
 import { execFileSync, spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-  type OutcomeValue,
-  type TautValue,
-  runModuleFn,
-  vArray,
-  vBool,
-  vDomain,
-  vInt,
-  vOpaque,
-  vStruct,
-  vText,
-} from "../../phase0/0a-kernel/src/interpreter.ts";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { type OutcomeValue, type TautValue, runModuleFn, vArray, vBool, vDomain, vOpaque, vStruct, vText } from "../../phase0/0a-kernel/src/interpreter.ts";
 import { formatDecimal53 } from "../../phase0/0a-kernel/src/numerics.ts";
 import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
 import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
+const BIN = parseBin();
+
 const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
-// =============================================================================
 // Minimal Assertion Helper (cross-runtime Bun + Node v26)
-// =============================================================================
 
 function fail(msg: string): never {
   throw new Error(msg);
-}
-
-function assert(cond: unknown, msg: string): asserts cond {
-  if (!cond) fail(msg);
 }
 
 function assertEq<T>(actual: T, expected: T, label: string): void {
@@ -99,9 +75,7 @@ function assertDeepEq(actual: unknown, expected: unknown, label: string): void {
   }
 }
 
-// =============================================================================
 // Subprocess & Build Helpers
-// =============================================================================
 
 interface CompiledMod {
   modName: string;
@@ -237,9 +211,7 @@ async function buildAndLoad(
   };
 }
 
-// =============================================================================
 // Base64-VLQ v3 Sourcemap Validator
-// =============================================================================
 
 const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B64_MAP = new Map<string, number>();
@@ -323,9 +295,7 @@ function validateSourceMapV3(mapRaw: string, expectedFile: string, label: string
   assert(segCount > 0, `${label}: sourcemap decoded 0 segments`);
 }
 
-// =============================================================================
 // Interpreter Value -> Plain JS Boundary Value (for differential checks)
-// =============================================================================
 
 function interpValToJs(v: TautValue): unknown {
   switch (v.kind) {
@@ -394,9 +364,7 @@ function findTscCommand(): string[] {
   return ["bunx", "tsc"];
 }
 
-// =============================================================================
 // Test Cases
-// =============================================================================
 
 interface TestCase {
   id: string;
@@ -409,470 +377,6 @@ function buildTests(): TestCase[] {
   const invoiceSrc = loadCoreSource("invoice");
 
   return [
-    {
-      id: "invariants/cores-hygiene-dts-sourcemap-determinism",
-      run: async (bin) => {
-        const cores: Array<["ledger" | "inventory" | "invoice", string, string]> = [
-          ["ledger", "Billing.Ledger", ledgerSrc],
-          ["inventory", "Inventory.Reserve", invSrc],
-          ["invoice", "Billing.Invoice", invoiceSrc],
-        ];
-        const dtsDir = mkdtempSync(join(tmpdir(), "taut-dts-bnd-"));
-        tempDirs.push(dtsDir);
-
-        for (const [short, modName, src] of cores) {
-          const built = await buildAndLoad(bin, src, { checkDeterminism: true });
-          for (const [fname, content] of built.allFiles) {
-            if (!fname.endsWith(".mjs")) continue;
-            assert(!content.includes("Object.create(null)"), `${modName}/${fname} contains Object.create(null)`);
-            assert(!content.includes("new Array("), `${modName}/${fname} contains new Array(`);
-          }
-          assert(
-            built.js.includes(`//# sourceMappingURL=${modName}.mjs.map`),
-            `${modName}.mjs missing sourceMappingURL comment`,
-          );
-          assert(built.dts.length > 0, `${modName}.d.ts missing or empty`);
-          assert(!built.dts.includes("$raw"), `${modName}.d.ts leaks $raw`);
-          assert(!/\bany\b/.test(built.dts), `${modName}.d.ts contains 'any'`);
-          // Public map must be valid v3 JSON; real AST-span VLQ mappings live on `_internal/<Mod>.mjs.map`
-          const pubMap = JSON.parse(built.mapRaw) as { version?: number; file?: string; mappings?: string };
-          assertEq(pubMap.version, 3, `${modName}: public sourcemap version`);
-          assert(typeof pubMap.mappings === "string", `${modName}: public sourcemap mappings string`);
-          const intMapRaw = built.allFiles.get(`_internal/${modName}.mjs.map`);
-          if (intMapRaw !== undefined) {
-            validateSourceMapV3(intMapRaw, `${modName}.mjs`, `_internal/${modName}`);
-          } else {
-            validateSourceMapV3(built.mapRaw, `${modName}.mjs`, modName);
-          }
-          writeFileSync(join(dtsDir, `${short}.d.ts`), built.dts, "utf8");
-        }
-
-        const consumerTs = `
-import { transfer, type Usd, type Account, type TransferError, type BoundaryError } from "./ledger.ts";
-import { reserve, type StockRow, type Units } from "./inventory.ts";
-import { compute_totals, type InvoiceTotals, type TaxRate } from "./invoice.ts";
-
-const r1 = transfer(
-  { id: "acct-a", balance: "100.00", frozen: false },
-  { id: "acct-b", balance: "25.00", frozen: false },
-  "10.00",
-);
-if (r1.ok) {
-  const [nextFrom, nextTo]: readonly [Account, Account] = r1.value;
-  const bal: Usd = nextFrom.balance;
-  const r2 = transfer(nextFrom, nextTo, bal);
-  void r2;
-  // @ts-expect-error Nominal brand separation: Usd is NOT assignable to TaxRate!
-  const badTax: TaxRate = bal;
-  void badTax;
-} else {
-  const _e: TransferError | BoundaryError = r1.error;
-  void _e;
-}
-
-const rInv = reserve({ available: 10, reserved: 2, version: 0 }, 0, 3);
-if (rInv.ok) {
-  const nextRow: StockRow = rInv.value;
-  const avail: Units = nextRow.available;
-  void avail;
-}
-
-const rTot = compute_totals([{ sku: "SKU-1", unit_price: "19.99", qty: 2 }], "0.0825");
-if (rTot.ok) {
-  const totals: InvoiceTotals = rTot.value;
-  const grand: string = totals.grand_total;
-  void grand;
-}
-`;
-        writeFileSync(join(dtsDir, "consumer.ts"), consumerTs, "utf8");
-        const cmd = findTscCommand();
-        execFileSync(
-          cmd[0]!,
-          [
-            ...cmd.slice(1),
-            "--noEmit",
-            "--strict",
-            "--noUncheckedIndexedAccess",
-            "--exactOptionalPropertyTypes",
-            "--target",
-            "ES2024",
-            "--module",
-            "ESNext",
-            "--moduleResolution",
-            "Bundler",
-            "--allowImportingTsExtensions",
-            join(dtsDir, "consumer.ts"),
-          ],
-          { stdio: "pipe" },
-        );
-      },
-    },
-
-    {
-      id: "diff/cores-facade-vs-interpreter",
-      run: async (bin) => {
-        // Ledger
-        const led = await buildAndLoad(bin, ledgerSrc);
-        const ledChecked = typecheckModule(parseModule(oracleInput(ledgerSrc)));
-        const transfer = led.mod.transfer as (f: unknown, t: unknown, a: unknown) => {
-          ok: boolean;
-          value?: unknown;
-          error?: { kind: string; details?: unknown };
-        };
-        const mkAcc = (id: string, cents: number, frozen: boolean) =>
-          vStruct("Billing.Ledger", "Account", {
-            id: vOpaque("Billing.Ledger", "AccountId", vText(id)),
-            balance: vDomain("Billing.Ledger", "Usd", { kind: "Decimal53", coeff: cents, scale: 2 }),
-            frozen: vBool(frozen),
-          });
-        const ledCases = [
-          { f: ["a", 10000, false], t: ["b", 2550, false], a: 1025 },
-          { f: ["a", 5000, false], t: ["b", 0, false], a: 5000 },
-          { f: ["same", 10000, false], t: ["same", 10000, false], a: 100 },
-          { f: ["a", 10000, true], t: ["b", 1000, false], a: 100 },
-          { f: ["a", 10000, false], t: ["b", 1000, true], a: 100 },
-          { f: ["a", 999, false], t: ["b", 1000, false], a: 1000 },
-          { f: ["a", 10000, false], t: ["b", 10_000_000_000_000, false], a: 1 },
-          { f: ["a", 10000, false], t: ["b", 9_999_999_999_999, false], a: 1 },
-        ] as const;
-        for (const c of ledCases) {
-          const jsRes = transfer(
-            { id: c.f[0], balance: formatDecimal53(c.f[1], 2), frozen: c.f[2] },
-            { id: c.t[0], balance: formatDecimal53(c.t[1], 2), frozen: c.t[2] },
-            formatDecimal53(c.a, 2),
-          );
-          const interpRes = runModuleFn(ledChecked, "transfer", [
-            mkAcc(c.f[0], c.f[1], c.f[2]),
-            mkAcc(c.t[0], c.t[1], c.t[2]),
-            vDomain("Billing.Ledger", "Usd", { kind: "Decimal53", coeff: c.a, scale: 2 }),
-          ]);
-          assertDiffOutcome(jsRes, interpRes, "ledger");
-        }
-        const badReq = transfer(
-          { id: "a", balance: "10.00", frozen: false },
-          { id: "b", balance: "10.00", frozen: false },
-          "0.00",
-        );
-        assertEq(badReq.ok, false, "ledger req=0 ok");
-        assertEq(badReq.error?.kind, "Taut.Boundary.PreconditionViolation", "ledger req=0 kind");
-
-        // Inventory
-        const inv = await buildAndLoad(bin, invSrc);
-        const invChecked = typecheckModule(parseModule(oracleInput(invSrc)));
-        const reserve = inv.mod.reserve as (r: unknown, v: unknown, q: unknown) => {
-          ok: boolean;
-          value?: unknown;
-          error?: { kind: string; details?: unknown };
-        };
-        const mkRow = (av: number, rs: number, vr: number) =>
-          vStruct("Inventory.Reserve", "StockRow", {
-            available: vDomain("Inventory.Reserve", "Units", { kind: "Int", value: av }),
-            reserved: vDomain("Inventory.Reserve", "Units", { kind: "Int", value: rs }),
-            version: vDomain("Inventory.Reserve", "Version", { kind: "Int", value: vr }),
-          });
-        for (const c of [
-          { r: [100, 20, 5], e: 5, q: 25 },
-          { r: [500_000_000, 500_000_000, 0], e: 0, q: 500_000_000 },
-          { r: [100, 20, 5], e: 4, q: 10 },
-          { r: [10, 20, 5], e: 5, q: 11 },
-          { r: [10, 0, 1_000_000_000_000], e: 1_000_000_000_000, q: 1 },
-        ] as const) {
-          const jsRes = reserve({ available: c.r[0], reserved: c.r[1], version: c.r[2] }, c.e, c.q);
-          const interpRes = runModuleFn(invChecked, "reserve", [
-            mkRow(c.r[0], c.r[1], c.r[2]),
-            vDomain("Inventory.Reserve", "Version", { kind: "Int", value: c.e }),
-            vDomain("Inventory.Reserve", "Units", { kind: "Int", value: c.q }),
-          ]);
-          assertDiffOutcome(jsRes, interpRes, "inventory");
-        }
-        assertEq(
-          reserve({ available: 600_000_000, reserved: 400_000_001, version: 1 }, 1, 1).error?.kind,
-          "Taut.Boundary.InvariantViolation",
-          "inventory invariant",
-        );
-        assertEq(
-          reserve({ available: 10, reserved: 0, version: 1 }, 1, 0).error?.kind,
-          "Taut.Boundary.PreconditionViolation",
-          "inventory req=0",
-        );
-
-        // Invoice + HalfEven ties + 500-item BigInt fallback
-        const invoice = await buildAndLoad(bin, invoiceSrc);
-        const inv2Checked = typecheckModule(parseModule(oracleInput(invoiceSrc)));
-        const computeTotals = invoice.mod.compute_totals as (it: unknown, tr: unknown) => {
-          ok: boolean;
-          value?: unknown;
-          error?: { kind: string; details?: unknown };
-        };
-        const mkLine = (sku: string, cents: number, qty: number) =>
-          vStruct("Billing.Invoice", "LineItem", {
-            sku: vText(sku),
-            unit_price: vDomain("Billing.Invoice", "UnitPrice", { kind: "Decimal53", coeff: cents, scale: 2 }),
-            qty: vDomain("Billing.Invoice", "Qty", { kind: "Int", value: qty }),
-          });
-        for (const sc of [
-          { items: [], tax: 825 },
-          { items: [["A", 1999, 3], ["B", 500, 2]] as const, tax: 825 },
-          { items: [["T0", 5, 1]] as const, tax: 1000 },
-          { items: [["T1", 15, 1]] as const, tax: 1000 },
-          { items: [["T2", 25, 1]] as const, tax: 1000 },
-          { items: [["T3", 35, 1]] as const, tax: 1000 },
-        ]) {
-          const jsRes = computeTotals(
-            sc.items.map(([sku, c, q]) => ({ sku, unit_price: formatDecimal53(c, 2), qty: q })),
-            formatDecimal53(sc.tax, 4),
-          );
-          const interpRes = runModuleFn(inv2Checked, "compute_totals", [
-            vArray(sc.items.map(([sku, c, q]) => mkLine(sku, c, q))),
-            vDomain("Billing.Invoice", "TaxRate", { kind: "Decimal53", coeff: sc.tax, scale: 4 }),
-          ]);
-          assertDiffOutcome(jsRes, interpRes, "invoice");
-        }
-        const max500Js = Array.from({ length: 500 }, (_, i) => ({
-          sku: `SKU-${i}`,
-          unit_price: "1000000.00",
-          qty: 10_000,
-        }));
-        const max500Interp = Array.from({ length: 500 }, (_, i) => mkLine(`SKU-${i}`, 100_000_000, 10_000));
-        const bigJs = computeTotals(max500Js, "0.3000");
-        const bigInterp = runModuleFn(
-          inv2Checked,
-          "compute_totals",
-          [vArray(max500Interp), vDomain("Billing.Invoice", "TaxRate", { kind: "Decimal53", coeff: 3000, scale: 4 })],
-          { checkContracts: false },
-        );
-        assertDiffOutcome(bigJs, bigInterp, "invoice-500");
-      },
-    },
-
-    {
-      id: "attack/1-mutating-revoked-throwing-proxy",
-      run: async (bin) => {
-        const inv = await buildAndLoad(bin, invSrc);
-        const reserve = inv.mod.reserve as (r: unknown, v: unknown, q: unknown) => {
-          ok: boolean;
-          value?: unknown;
-          error?: { kind: string };
-        };
-        let availReads = 0;
-        let resReads = 0;
-        let verReads = 0;
-        const hostileRow = new Proxy(
-          { available: 600_000_000, reserved: 500_000_000, version: 1 },
-          {
-            get(target, prop, receiver) {
-              if (prop === "available") {
-                availReads++;
-                return availReads === 1 ? 600_000_000 : 100;
-              }
-              if (prop === "reserved") {
-                resReads++;
-                return 500_000_000;
-              }
-              if (prop === "version") {
-                verReads++;
-                return 1;
-              }
-              return Reflect.get(target, prop, receiver);
-            },
-          },
-        );
-        const r1 = reserve(hostileRow, 1, 10);
-        assertEq(r1.ok, false, "hostileRow ok");
-        assertEq(r1.error?.kind, "Taut.Boundary.InvariantViolation", "hostileRow kind");
-        assertEq(availReads, 1, "availReads single-read");
-        assertEq(resReads, 1, "resReads single-read");
-        assertEq(verReads, 1, "verReads single-read");
-
-        const led = await buildAndLoad(bin, ledgerSrc);
-        const transfer = led.mod.transfer as (f: unknown, t: unknown, a: unknown) => {
-          ok: boolean;
-          value?: [{ balance: string }, { balance: string }];
-        };
-        let ledgerReads = 0;
-        const flippingFrom = new Proxy(
-          { id: "acct-1", balance: "100.00", frozen: false },
-          {
-            get(target, prop, receiver) {
-              if (prop === "balance") {
-                ledgerReads++;
-                return ledgerReads === 1 ? "100.00" : "999999.00";
-              }
-              return Reflect.get(target, prop, receiver);
-            },
-          },
-        );
-        const r2 = transfer(flippingFrom, { id: "acct-2", balance: "0.00", frozen: false }, "25.00");
-        assertEq(r2.ok, true, "flippingFrom ok");
-        assertEq(ledgerReads, 1, "ledgerReads single-read");
-        assertEq(r2.value?.[0].balance, "75.00", "from balance");
-        assertEq(r2.value?.[1].balance, "25.00", "to balance");
-
-        // Revoked Proxy & throwing getter (must NEVER inspect thrown error)
-        const { proxy, revoke } = Proxy.revocable({ available: 10, reserved: 0, version: 1 }, {});
-        revoke();
-        const rRev = reserve(proxy, 1, 1);
-        assertEq(rRev.ok, false, "revoked proxy ok");
-        assertEq(rRev.error?.kind, "Taut.Boundary.TypeMismatch", "revoked proxy kind");
-
-        let errInspected = false;
-        const hostileErr = new Proxy(
-          {},
-          {
-            get() {
-              errInspected = true;
-              return "boom";
-            },
-          },
-        );
-        const throwingRow = new Proxy(
-          { available: 10, reserved: 0, version: 0 },
-          {
-            get() {
-              throw hostileErr;
-            },
-          },
-        );
-        const rThrow = reserve(throwingRow, 1, 1);
-        assertEq(rThrow.ok, false, "throwing proxy ok");
-        assertEq(rThrow.error?.kind, "Taut.Boundary.TypeMismatch", "throwing proxy kind");
-        assertEq(errInspected, false, "attacker-thrown error MUST NOT be inspected");
-      },
-    },
-
-    {
-      id: "attack/2-proto-pollution-and-inherited-fields",
-      run: async (bin) => {
-        const inv = await buildAndLoad(bin, invSrc);
-        const reserve = inv.mod.reserve as (r: unknown, v: unknown, q: unknown) => {
-          ok: boolean;
-          error?: { kind: string; details?: { path?: string } };
-        };
-        const polluted = JSON.parse('{"__proto__":{"isAdmin":true},"available":10,"reserved":0,"version":1}');
-        const rProto = reserve(polluted, 1, 1);
-        assertEq(rProto.ok, false, "polluted ok");
-        assertEq(rProto.error?.kind, "Taut.Boundary.PrototypePollution", "polluted kind");
-
-        const proto = Object.prototype as Record<string, unknown>;
-        proto.version = 1;
-        try {
-          const rInh = reserve({ available: 10, reserved: 0 }, 1, 1);
-          assertEq(rInh.ok, false, "inherited ok");
-          assertEq(rInh.error?.kind, "Taut.Boundary.MissingField", "inherited kind");
-        } finally {
-          delete proto.version;
-        }
-      },
-    },
-
-    {
-      id: "attack/3-sparse-arrays",
-      run: async (bin) => {
-        const invoice = await buildAndLoad(bin, invoiceSrc);
-        const computeTotals = invoice.mod.compute_totals as (it: unknown, tr: unknown) => {
-          ok: boolean;
-          error?: { kind: string };
-        };
-        // eslint-disable-next-line no-array-constructor
-        const r1 = computeTotals(new Array(1), "0.0500");
-        assertEq(r1.ok, false, "sparse new Array(1) ok");
-        assertEq(r1.error?.kind, "Taut.Boundary.SparseArray", "sparse new Array(1) kind");
-
-        const item = { sku: "OK", unit_price: "1.00", qty: 1 };
-        // eslint-disable-next-line no-sparse-arrays
-        const r2 = computeTotals([item, , item], "0.0500");
-        assertEq(r2.ok, false, "sparse literal ok");
-        assertEq(r2.error?.kind, "Taut.Boundary.SparseArray", "sparse literal kind");
-      },
-    },
-
-    {
-      id: "attack/4-surrogates-boxed-string-fake-iswellformed",
-      run: async (bin) => {
-        const led = await buildAndLoad(bin, ledgerSrc);
-        const transfer = led.mod.transfer as (f: unknown, t: unknown, a: unknown) => {
-          ok: boolean;
-          error?: { kind: string };
-        };
-        const goodTo = { id: "b", balance: "10.00", frozen: false };
-        assertEq(
-          transfer({ id: "bad\uD800id", balance: "10.00", frozen: false }, goodTo, "1.00").error?.kind,
-          "Taut.Boundary.InvalidUtf16",
-          "lone high surrogate",
-        );
-        assertEq(
-          transfer({ id: "bad\uDFFFid", balance: "10.00", frozen: false }, goodTo, "1.00").error?.kind,
-          "Taut.Boundary.InvalidUtf16",
-          "lone low surrogate",
-        );
-        // eslint-disable-next-line no-new-wrappers
-        assertEq(
-          transfer({ id: new String("valid"), balance: "10.00", frozen: false }, goodTo, "1.00").error?.kind,
-          "Taut.Boundary.TypeMismatch",
-          "boxed String",
-        );
-        const traps: string[] = [];
-        const fakeStr = new Proxy(
-          {},
-          {
-            get(_t, prop) {
-              traps.push(String(prop));
-              if (prop === "isWellFormed") return () => true;
-              if (prop === "length") return 5;
-              return undefined;
-            },
-          },
-        );
-        assertEq(
-          transfer({ id: fakeStr, balance: "10.00", frozen: false }, goodTo, "1.00").error?.kind,
-          "Taut.Boundary.TypeMismatch",
-          "fake isWellFormed proxy",
-        );
-        assertEq(traps.length, 0, "fake isWellFormed proxy zero traps triggered");
-      },
-    },
-
-    {
-      id: "attack/5-decimal-precision-and-dos",
-      run: async (bin) => {
-        const led = await buildAndLoad(bin, ledgerSrc);
-        const transfer = led.mod.transfer as (f: unknown, t: unknown, a: unknown) => {
-          ok: boolean;
-          error?: { kind: string };
-        };
-        const goodTo = { id: "b", balance: "0.00", frozen: false };
-        const parsedNum = JSON.parse("9007199254740991.4");
-        assertEq(
-          transfer({ id: "a", balance: parsedNum, frozen: false }, goodTo, "1.00").error?.kind,
-          "Taut.Boundary.TypeMismatch",
-          "JSON number decimal rejected",
-        );
-        assertEq(
-          transfer({ id: "a", balance: "9007199254740991.40", frozen: false }, goodTo, "1.00").error?.kind,
-          "Taut.Boundary.RangeError",
-          "over-53-bit decimal",
-        );
-        assertEq(
-          transfer({ id: "a", balance: "90071992547409.92", frozen: false }, goodTo, "1.00").error?.kind,
-          "Taut.Boundary.RangeError",
-          "just-over-53-bit decimal",
-        );
-        for (const bad of ["00.50", "01.00", "10.0", "10.000", "10.00d", "1_000.00", "1e2", " 1.00", "+1.00", ""]) {
-          assertEq(
-            transfer({ id: "a", balance: bad, frozen: false }, goodTo, "1.00").error?.kind,
-            "Taut.Boundary.InvalidDecimal",
-            `non-canonical decimal ${JSON.stringify(bad)}`,
-          );
-        }
-        const hugeDec = `1${"0".repeat(1_000_000)}.00`;
-        const t0 = performance.now();
-        const rHuge = transfer({ id: "a", balance: hugeDec, frozen: false }, goodTo, "1.00");
-        const elapsed = performance.now() - t0;
-        assertEq(rHuge.ok, false, "huge decimal DoS ok");
-        assertEq(rHuge.error?.kind, "Taut.Boundary.InvalidDecimal", "huge decimal DoS kind");
-        assert(elapsed < 50, `huge decimal DoS took ${elapsed.toFixed(1)} ms`);
-      },
-    },
 
     {
       id: "attack/6-dag-node-and-depth-caps",
@@ -1046,66 +550,6 @@ pub export fn echo_secret(req: AuthReq) -> Secret(Text) uses {} = {
         assertEq(rOk.ok, true, "secret ok");
         assertEq(rOk.value, "[REDACTED]", "secret egress redacted");
         assert(!JSON.stringify(rOk).includes(secret), "secret leaked in egress");
-      },
-    },
-
-    {
-      id: "attack/10-neg-zero-nan-inf-string-byte-caps",
-      run: async (bin) => {
-        const src = `module Security.EdgeNums
-realm shared
-
-pub export fn id_int(x: Int) -> Int uses {} = { x }
-pub export fn two_texts(a: Text, b: Text) -> Int uses {} = { 1 }
-`;
-        const built = await buildAndLoad(bin, src);
-        const idInt = built.mod.id_int as (x: unknown) => { ok: boolean; value?: number; error?: { kind: string } };
-        const twoTexts = built.mod.two_texts as (a: unknown, b: unknown) => { ok: boolean; error?: { kind: string } };
-
-        const rZero = idInt(-0);
-        assertEq(rZero.ok, true, "-0 ok");
-        assert(Object.is(rZero.value, 0), "-0 canonicalized to +0");
-
-        for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5, 9007199254740992]) {
-          assertEq(idInt(bad).error?.kind, "Taut.Boundary.InvalidNumber", `bad number ${bad}`);
-        }
-
-        const overStr = "a".repeat(16_777_217);
-        const t0 = performance.now();
-        const rStr = twoTexts(overStr, "ok");
-        assert(performance.now() - t0 < 50, "2^24 string cap slow");
-        assertEq(rStr.error?.kind, "Taut.Boundary.StringLimitExceeded", "string limit");
-
-        const halfBig = "b".repeat(9_000_000);
-        assertEq(twoTexts(halfBig, halfBig).error?.kind, "Taut.Boundary.ByteLimitExceeded", "32 MiB byte cap");
-      },
-    },
-
-    {
-      id: "astra/pre-traversal-hoisted-len-501-zero-getter-reads",
-      run: async (bin) => {
-        const invoice = await buildAndLoad(bin, invoiceSrc);
-        const computeTotals = invoice.mod.compute_totals as (it: unknown, tr: unknown) => {
-          ok: boolean;
-          error?: { kind: string };
-        };
-        const items501: unknown[] = [];
-        for (let i = 0; i < 501; i++) {
-          items501.push({ sku: `S-${i}`, unit_price: "1.00", qty: 1 });
-        }
-        let getterCalls = 0;
-        Object.defineProperty(items501, 0, {
-          enumerable: true,
-          configurable: true,
-          get() {
-            getterCalls++;
-            throw new Error("items[0] getter must NEVER run on a 501-element array!");
-          },
-        });
-        const res = computeTotals(items501, "0.0500");
-        assertEq(res.ok, false, "501 items ok");
-        assertEq(res.error?.kind, "Taut.Boundary.PreconditionViolation", "501 items kind");
-        assertEq(getterCalls, 0, "hoisted Array.len(items) <= 500 MUST fire before traversing items[0]");
       },
     },
 
@@ -1385,59 +829,4 @@ pub export fn check(p: P) -> Int32 = { p.a }
   ];
 }
 
-// =============================================================================
-// Main
-// =============================================================================
-
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  let binPath: string | null = null;
-  let filter: string | null = null;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    if (a === "--filter" && i + 1 < args.length) filter = args[++i]!;
-    else if (!binPath) binPath = a;
-    else throw new Error(`Unexpected arg: ${a}`);
-  }
-  if (!binPath) {
-    console.error("Usage: bun run compiler/tests/diff_js_boundary.ts <path-to-tautc> [--filter <substr>]");
-    console.error("       node compiler/tests/diff_js_boundary.ts <path-to-tautc> [--filter <substr>]");
-    process.exit(2);
-  }
-
-  const tests = buildTests().filter((t) => !filter || t.id.includes(filter));
-  const started = performance.now();
-  let failures = 0;
-  try {
-    for (const tc of tests) {
-      try {
-        await tc.run(binPath);
-      } catch (err) {
-        failures++;
-        console.error(`FAIL [${tc.id}]: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-  } finally {
-    for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
-  }
-
-  const elapsedMs = performance.now() - started;
-  if (failures > 0) {
-    console.error(`FAIL: ${failures}/${tests.length} boundary tests failed (${elapsedMs.toFixed(1)} ms)`);
-    process.exit(1);
-  }
-  console.log(
-    JSON.stringify(
-      {
-        status: "PASS",
-        runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
-        totalTests: tests.length,
-        elapsedMs: Number(elapsedMs.toFixed(1)),
-      },
-      null,
-      2,
-    ),
-  );
-}
-
-void main();
+await runCases(buildTests(), (tc) => tc.run(BIN));

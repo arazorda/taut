@@ -1,0 +1,160 @@
+-- Std.SqlAsync operations on a simulated or live Postgres. Targets named `live*` use a registered adapter.
+module App.Pg
+realm server
+
+import Core.Array
+import Core.Int
+import Core.Option
+import Core.Outcome
+import Core.Text
+import Std.Sql
+import Std.SqlAsync
+import Std.Stream
+import TautPg.Driver
+import TautPg.Validator
+
+@derive(Schema)
+pub struct Item {
+  id: Int,
+  label: Text,
+}
+
+pub fn on(
+  target: Text,
+  body: fn() -> a fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Async, ..e },
+) -> a
+  fails Std.Sql.SqlError
+  uses { Host, Async, ..e }
+= if Text.starts_with(target, prefix: "live") {
+  TautPg.Driver.with_live_pg(adapter_name: target, body: body).await?
+} else {
+  TautPg.Driver.with_sim_pg(key: target, body: body).await?
+}
+
+fn ok(_ n: Int) -> Outcome(Int, Text) = Ok(n)
+
+fn all_items() -> Std.SqlAsync.AsyncSql(Std.Sql.SqlRead)
+= Std.SqlAsync.read(sql: "SELECT id, label FROM items ORDER BY id ASC", params: [])
+
+fn relabel(
+  id: Int,
+  from: Text,
+  to: Text,
+) -> Std.SqlAsync.AsyncSql(Std.Sql.SqlWrite)
+= Std.SqlAsync.write(sql: "UPDATE items SET label = ? WHERE id = ? AND label = ?", params: [Std.Sql.SqlParam.Text(to), Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(from)])
+
+pub export fn validate(sql: Text) -> Outcome(Unit, Text)
+= TautPg.Validator.validate_pg_read_sql(sql: sql, require_leading_read_kw: true)
+
+pub export fn rewrite(sql: Text) -> Outcome((Text, Int), Text)
+= match TautPg.Validator.rewrite_pg_placeholders(sql: sql) {
+  Ok(r) => Ok((r.sql, r.param_count)),
+  Fail(m) => Fail(m),
+}
+
+pub export fn migrate(target: Text) -> Unit
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= on(target: target, body: fn() => Std.SqlAsync.migrate(migrations: [Std.Sql.Migration { version: 1, name: "items", sql: "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT NOT NULL)" }]).await?).await?
+
+pub export fn insert(target: Text, ids: Array(Int)) -> Unit
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= on(target: target, body: fn() => {
+  let _ = Array.map_seq_async(ids, fn(id) => {
+    Std.SqlAsync.execute(q: Std.SqlAsync.write(sql: "INSERT INTO items (id, label) VALUES (?, ?)", params: [Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text("item_" ++ Int.to_text(id))])).await?
+  }).await
+}).await?
+
+pub export fn items(target: Text) -> Array(Item)
+  fails Std.Sql.SqlError
+  uses { Host, Async }
+= on(target: target, body: fn() => Std.SqlAsync.all(q: all_items(), row: Item.schema).await?).await?
+
+pub export fn lookup(target: Text, ids: Array(Int)) -> Array(Item)
+  fails Std.Sql.SqlError
+  uses { Host, Async }
+= on(target: target, body: fn() => {
+  Array.map_par_async(ids, max_concurrency: 64, fn(id) => {
+    let q = Std.SqlAsync.concat(parts: [
+      Std.SqlAsync.read(sql: "SELECT id, label FROM items WHERE id = ?", params: [Std.Sql.SqlParam.Int(id)]),
+      Std.SqlAsync.when(cond: false, piece: Std.SqlAsync.read(sql: "AND id = ?", params: [Std.Sql.SqlParam.Int(-1)])),
+      Std.SqlAsync.when(cond: true, piece: Std.SqlAsync.read(sql: "AND label = ?", params: [Std.Sql.SqlParam.Text("item_" ++ Int.to_text(id))])),
+    ])
+    Std.SqlAsync.one(q: q, row: Item.schema).await?
+  }).await
+}).await?
+
+-- Reads any literal, so that the driver's own read guard decides.
+pub export fn read_raw(target: Text, sql: StaticText) -> Array(Int)
+  fails Std.Sql.SqlError
+  uses { Host, Async }
+= on(target: target, body: fn() => Std.SqlAsync.all(q: Std.SqlAsync.read(sql: sql, params: []), row: Int.schema).await?).await?
+
+-- Relabels one row, holds the transaction open, then commits or refuses.
+pub export fn update(target: Text, id: Int, to: Text, hold_ms: Int, refuse: Bool) -> Std.SqlAsync.CommitOutcome(Int, Text)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= on(target: target, body: fn() => {
+  Std.SqlAsync.transaction(body: fn(tx) => {
+    let changed = Std.SqlAsync.tx_execute(tx: tx, q: relabel(id: id, from: "item_" ++ Int.to_text(id), to: to)).await?
+    Scope.sleep(hold_ms).await
+    if refuse { Fail("refused") } else { ok(changed) }
+  }).await?
+}).await?
+
+pub export fn insert_returning(target: Text, id: Int) -> Std.SqlAsync.CommitOutcome(Int, Text)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= on(target: target, body: fn() => {
+  Std.SqlAsync.transaction(body: fn(tx) => {
+    let q = Std.SqlAsync.write(sql: "INSERT INTO items (id, label) VALUES (?, 'returned') RETURNING id, label", params: [Std.Sql.SqlParam.Int(id)])
+    ok(Array.len(Std.SqlAsync.tx_all_writing(tx: tx, q: q, row: Item.schema).await?))
+  }).await?
+}).await?
+
+pub export fn update_read_only(target: Text) -> Std.SqlAsync.CommitOutcome(Int, Text)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= on(target: target, body: fn() => {
+  Std.SqlAsync.read_transaction(body: fn(tx) => ok(Std.SqlAsync.tx_execute(tx: tx, q: relabel(id: 1, from: "item_1", to: "x")).await?)).await?
+}).await?
+
+pub export fn nested_transaction(target: Text) -> Std.SqlAsync.CommitOutcome(Int, Text)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= on(target: target, body: fn() => {
+  Std.SqlAsync.transaction(body: fn(_outer) => {
+    let _ = Std.SqlAsync.transaction(body: fn(_inner) => ok(1)).await?
+    ok(1)
+  }).await?
+}).await?
+
+pub export fn pool_query_in_transaction(target: Text) -> Std.SqlAsync.CommitOutcome(Int, Text)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= on(target: target, body: fn() => {
+  Std.SqlAsync.transaction(body: fn(_tx) => ok(Array.len(Std.SqlAsync.all(q: all_items(), row: Item.schema).await?))).await?
+}).await?
+
+-- Reads at most `take` rows of a bounded stream after a pause.
+pub export fn stream(target: Text, max_rows: Int, max_bytes: Int, take: Int, idle_ms: Int, pause_ms: Int) -> (Int, Array(Std.Sql.SqlError))
+  fails Std.Sql.SqlError
+  uses { Host, Async }
+= on(target: target, body: fn() => {
+  with_scope(fn(s) => {
+    let rows = Std.SqlAsync.stream_with_idle_timeout(scope: s, q: all_items(), row: Item.schema, max_rows: max_rows, max_bytes: max_bytes, idle_timeout_ms: idle_ms).await?
+    Scope.sleep(pause_ms).await
+    let taken = Std.Stream.collect(stream: Std.Stream.take(stream: rows, n: take)).await
+    let failures = Array.filter_map(taken, fn(r) => match r {
+      Ok(_) => Core.Option.Option.None,
+      Fail(e) => Core.Option.Option.Some(e),
+    })
+    (Array.len(taken) - Array.len(failures), failures)
+  }).await
+}).await?
+
+pub export fn update_with_timeout(target: Text, ms: Int) -> Std.SqlAsync.CommitOutcome(Int, Text)
+  fails Std.Sql.SqlError
+  uses { Host, Write, Async }
+= Scope.timeout(ms, fn() => update(target: target, id: 1, to: "x", hold_ms: 0, refuse: false).await?).await

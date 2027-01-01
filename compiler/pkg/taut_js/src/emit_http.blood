@@ -22,688 +22,319 @@ fn jwi(mut b: std.bytes.Bytes, v: i64) { b.push_i64(v) }
 fn http_scalar_coerce_js(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, expr_js: view str, depth: u32) -> str {
     if depth > 6u32 { return expr_js.to_owned() }
     match env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Int | taut_typecheck.TypeKind.Int32 | taut_typecheck.TypeKind.WrapInt32 => {
-            "(typeof ${expr_js} === \"string\" && /^-?\\d+$/.test(${expr_js}) ? Number(${expr_js}) : ${expr_js})"
+        .Int | .Int32 | .WrapInt32 => "(typeof ${expr_js} === \"string\" && /^-?\\d+$/.test(${expr_js}) ? Number(${expr_js}) : ${expr_js})",
+        .Bool => "(${expr_js} === \"true\" ? true : (${expr_js} === \"false\" ? false : ${expr_js}))",
+        .Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
+            .Some(idx_v) => http_scalar_coerce_js(env, env.domains[idx_v.to_u64()].base_ty, expr_js, depth + 1u32),
+            .None => expr_js.to_owned(),
         },
-        taut_typecheck.TypeKind.Bool => {
-            "(${expr_js} === \"true\" ? true : (${expr_js} === \"false\" ? false : ${expr_js}))"
-        },
-        taut_typecheck.TypeKind.Domain { def, .. } => {
-            match env.domain_by_def.get_view(def.raw) {
-                Option.Some(idx_v) => http_scalar_coerce_js(env, env.domains[idx_v.to_u64()].base_ty, expr_js, depth + 1u32),
-                Option.None => expr_js.to_owned(),
-            }
-        },
-        taut_typecheck.TypeKind.Opaque { def, args } => {
-            if args.len == 0u32 {
-                match env.opaque_by_def.get_view(def.raw) {
-                    Option.Some(idx_v) => {
-                        let op: view taut_typecheck.OpaqueInfo = env.opaques[idx_v.to_u64()]
-                        if !op.is_foreign {
-                            return http_scalar_coerce_js(env, op.base_ty, expr_js, depth + 1u32)
-                        }
-                    },
-                    Option.None => {},
-                }
-            }
-            expr_js.to_owned()
+        .Opaque { def, args } if args.len == 0u32 => match env.opaque_by_def.get_view(def.raw) {
+            .Some(idx_v) if !env.opaques[idx_v.to_u64()].is_foreign => http_scalar_coerce_js(env, env.opaques[idx_v.to_u64()].base_ty, expr_js, depth + 1u32),
+            _ => expr_js.to_owned(),
         },
         _ => expr_js.to_owned(),
     }
 }
 
-@inline(never)
 fn http_is_struct_or_record(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
-    match env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Struct { .. } => true,
-        taut_typecheck.TypeKind.Record { .. } => true,
-        _ => false,
-    }
+    env.pool.kind(ty) is .Struct { .. } | .Record { .. }
 }
 
-@inline(never)
 fn http_unwrap_option_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> Option<taut_typecheck.TypeId> {
-    match env.pool.kind(ty) {
-        taut_typecheck.TypeKind.Adt { def, args, .. } => {
-            if args.len == 1u32 {
-                let dnm: view str = env.pool.def_name(def)
-                if dnm == "Core.Option.Option" || dnm == "Option" || dnm.ends_with(".Option") {
-                    return Option.Some(env.pool.id_at(args, 0u32))
-                }
-            }
-            Option.None
-        },
-        _ => Option.None,
+    if env.pool.kind(ty) is .Adt { def, args, .. } && args.len == 1u32 {
+        let dnm = env.pool.def_name(def)
+        if dnm == "Core.Option.Option" || dnm == "Option" || dnm.ends_with(".Option") { return .Some(env.pool.id_at(args, 0u32)) }
     }
+    .None
 }
 
 @inline(never)
 fn http_collect_route_fail_defs(env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo) -> Vec<taut_typecheck.DefId> {
     let out: Vec<taut_typecheck.DefId> = Vec.new()
     let seen: std.Set<u32> = std.Set.new()
-    let i: u64 = 0u64
-    while i < finfo.fails_defs.len() {
-        let d = finfo.fails_defs[i]
-        if !seen.contains(d.raw) {
-            let _ = seen.insert(d.raw)
-            out.push(d)
-        }
-        i = i + 1u64
-    }
+    for d in finfo.fails_defs { if seen.insert(d.raw) { out.push(d) } }
     if finfo.has_remote_auth && !finfo.remote_auth_is_public && finfo.remote_auth_policy_idx != taut_typecheck.NO_DEF {
-        let ainfo: view taut_typecheck.AuthInfo = env.auths[finfo.remote_auth_policy_idx.to_u64()]
-        let ai: u64 = 0u64
-        while ai < ainfo.fails_defs.len() {
-            let d = ainfo.fails_defs[ai]
-            if !seen.contains(d.raw) {
-                let _ = seen.insert(d.raw)
-                out.push(d)
-            }
-            ai = ai + 1u64
-        }
+        for d in env.auths[finfo.remote_auth_policy_idx.to_u64()].fails_defs { if seen.insert(d.raw) { out.push(d) } }
     }
     out
+}
+
+fn http_push_status_entry(mut out: std.bytes.Bytes, mut emitted: std.Set<str>, mut first: bool, key: view str, code: u32) {
+    if !emitted.insert(key.to_owned()) { return }
+    if !first { jw(mut out, ", ") }
+    first = false
+    jw2(mut out, fg_json_str(key), ": ")
+    jwu(mut out, code.to_u64())
 }
 
 @inline(never)
 fn emit_http_status_map_obj_js(mut out: std.bytes.Bytes, env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo) {
     jw(mut out, "Object.freeze({")
     let emitted: std.Set<str> = std.Set.new()
-    let first: bool = true
-    // Variant-level entries first (take precedence over type-level).
-    // Emit module-qualified `Mod.ErrType.Variant`, qualified `ErrType.Variant`, and short `Variant`.
-    let si: u64 = 0u64
-    while si < finfo.remote_status_entries.len() {
-        let se: view taut_typecheck.RemoteStatusInfo = finfo.remote_status_entries[si]
-        if !se.is_ok && se.variant_name.len() > 0u64 {
-            if se.error_def.raw != taut_typecheck.NO_DEF {
-                match env.error_by_def.get_view(se.error_def.raw) {
-                    Option.Some(eidx_v) => {
-                        let einfo: view taut_typecheck.ErrorInfo = env.errors[eidx_v.to_u64()]
-                        if einfo.mod_idx.to_u64() < env.modules.len() {
-                            let mqk: str = "${env.modules[einfo.mod_idx.to_u64()].name}.${einfo.name}.${se.variant_name}"
-                            if !emitted.contains(mqk.clone()) {
-                                let _ = emitted.insert(mqk.clone())
-                                if !first { jw(mut out, ", ") }
-                                first = false
-                                jw2(mut out, fg_json_str(mqk), ": ")
-                                jwu(mut out, (se.code).to_u64())
-                            }
-                        }
-                        let qk: str = "${einfo.name}.${se.variant_name}"
-                        if !emitted.contains(qk.clone()) {
-                            let _ = emitted.insert(qk.clone())
-                            if !first { jw(mut out, ", ") }
-                            first = false
-                            jw2(mut out, fg_json_str(qk), ": ")
-                            jwu(mut out, (se.code).to_u64())
-                        }
-                    },
-                    Option.None => {},
-                }
+    let first = true
+    for se in finfo.remote_status_entries {
+        if se.is_ok || se.variant_name.is_empty() { continue }
+        if se.error_def.raw != taut_typecheck.NO_DEF && env.error_by_def.get_view(se.error_def.raw) is .Some(eidx_v) {
+            let einfo: view taut_typecheck.ErrorInfo = env.errors[eidx_v.to_u64()]
+            if einfo.mod_idx.to_u64() < env.modules.len() {
+                http_push_status_entry(mut out, mut emitted, mut first, "${env.modules[einfo.mod_idx.to_u64()].name}.${einfo.name}.${se.variant_name}", se.code)
             }
-            if !emitted.contains(se.variant_name.clone()) {
-                let _ = emitted.insert(se.variant_name.clone())
-                if !first { jw(mut out, ", ") }
-                first = false
-                jw2(mut out, fg_json_str(se.variant_name), ": ")
-                jwu(mut out, (se.code).to_u64())
-            }
+            http_push_status_entry(mut out, mut emitted, mut first, "${einfo.name}.${se.variant_name}", se.code)
         }
-        si = si + 1u64
+        http_push_status_entry(mut out, mut emitted, mut first, se.variant_name, se.code)
     }
-    // Type-level entries expand to module-qualified + qualified `ErrType.Variant` + bare `Variant`
-    // for all unmapped variants of that error type, plus the error type name itself.
-    let si2: u64 = 0u64
-    while si2 < finfo.remote_status_entries.len() {
-        let se: view taut_typecheck.RemoteStatusInfo = finfo.remote_status_entries[si2]
-        if !se.is_ok && se.variant_name.len() == 0u64 {
-            if se.error_def.raw != taut_typecheck.NO_DEF {
-                match env.error_by_def.get_view(se.error_def.raw) {
-                    Option.Some(eidx_v) => {
-                        let einfo: view taut_typecheck.ErrorInfo = env.errors[eidx_v.to_u64()]
-                        let has_mod: bool = einfo.mod_idx.to_u64() < env.modules.len()
-                        if has_mod {
-                            let mtk: str = "${env.modules[einfo.mod_idx.to_u64()].name}.${einfo.name}"
-                            if !emitted.contains(mtk.clone()) {
-                                let _ = emitted.insert(mtk.clone())
-                                if !first { jw(mut out, ", ") }
-                                first = false
-                                jw2(mut out, fg_json_str(mtk), ": ")
-                                jwu(mut out, (se.code).to_u64())
-                            }
-                        }
-                        if !emitted.contains(einfo.name.clone()) {
-                            let _ = emitted.insert(einfo.name.clone())
-                            if !first { jw(mut out, ", ") }
-                            first = false
-                            jw2(mut out, fg_json_str(einfo.name), ": ")
-                            jwu(mut out, (se.code).to_u64())
-                        }
-                        let vi: u64 = 0u64
-                        while vi < einfo.variants.len() {
-                            let vn: view str = einfo.variants[vi].name
-                            if has_mod {
-                                let mqv: str = "${env.modules[einfo.mod_idx.to_u64()].name}.${einfo.name}.${vn}"
-                                if !emitted.contains(mqv.clone()) {
-                                    let _ = emitted.insert(mqv.clone())
-                                    if !first { jw(mut out, ", ") }
-                                    first = false
-                                    jw2(mut out, fg_json_str(mqv), ": ")
-                                    jwu(mut out, (se.code).to_u64())
-                                }
-                            }
-                            let qv: str = "${einfo.name}.${vn}"
-                            if !emitted.contains(qv.clone()) {
-                                let _ = emitted.insert(qv.clone())
-                                if !first { jw(mut out, ", ") }
-                                first = false
-                                jw2(mut out, fg_json_str(qv), ": ")
-                                jwu(mut out, (se.code).to_u64())
-                            }
-                            if !emitted.contains(vn.to_owned()) {
-                                let _ = emitted.insert(vn.to_owned())
-                                if !first { jw(mut out, ", ") }
-                                first = false
-                                jw2(mut out, fg_json_str(vn), ": ")
-                                jwu(mut out, (se.code).to_u64())
-                            }
-                            vi = vi + 1u64
-                        }
-                    },
-                    Option.None => {},
+    for se in finfo.remote_status_entries {
+        if se.is_ok || !se.variant_name.is_empty() { continue }
+        if se.error_def.raw != taut_typecheck.NO_DEF {
+            if env.error_by_def.get_view(se.error_def.raw) is .Some(eidx_v) {
+                let einfo: view taut_typecheck.ErrorInfo = env.errors[eidx_v.to_u64()]
+                let mod_pfx = if einfo.mod_idx.to_u64() < env.modules.len() { "${env.modules[einfo.mod_idx.to_u64()].name}." } else { "" }
+                if !mod_pfx.is_empty() { http_push_status_entry(mut out, mut emitted, mut first, "${mod_pfx}${einfo.name}", se.code) }
+                http_push_status_entry(mut out, mut emitted, mut first, einfo.name, se.code)
+                for v in einfo.variants {
+                    if !mod_pfx.is_empty() { http_push_status_entry(mut out, mut emitted, mut first, "${mod_pfx}${einfo.name}.${v.name}", se.code) }
+                    http_push_status_entry(mut out, mut emitted, mut first, "${einfo.name}.${v.name}", se.code)
+                    http_push_status_entry(mut out, mut emitted, mut first, v.name, se.code)
                 }
-            } else if se.error_path.len() > 0u64 && !emitted.contains(se.error_path.clone()) {
-                let _ = emitted.insert(se.error_path.clone())
-                if !first { jw(mut out, ", ") }
-                first = false
-                jw2(mut out, fg_json_str(se.error_path), ": ")
-                jwu(mut out, (se.code).to_u64())
             }
+        } else if !se.error_path.is_empty() {
+            http_push_status_entry(mut out, mut emitted, mut first, se.error_path, se.code)
         }
-        si2 = si2 + 1u64
     }
     jw(mut out, "})")
 }
 
-@inline(never)
-fn emit_http_url_builder_js(
-    mut out: std.bytes.Bytes,
-    env: taut_typecheck.TypeEnv,
-    finfo: view taut_typecheck.FnInfo,
+struct HttpParamSplit {
+    is_query_method: bool,
     path_set: std.Set<str>,
-    query_indices: [u64],
-    base_expr: view str,
-) {
-    jw5(mut out, "  let _url = (", base_expr, ") + ", fg_json_str(finfo.remote_http_path), ";\n")
-    let ppi: u64 = 0u64
-    while ppi < finfo.remote_path_params.len() {
-        let pnm: view str = finfo.remote_path_params[ppi]
-        let pmang: str = mangle_js_ident(pnm)
-        let needle: str = "{${pnm}}"
-        jw5(mut out, "  _url = _url.replace(", fg_json_str(needle), ", encodeURIComponent(String(", pmang, ")));\n")
-        ppi = ppi + 1u64
-    }
-    if query_indices.len() > 0u64 {
-        jw(mut out, "  const _qs = new URLSearchParams();\n")
-        let qi: u64 = 0u64
-        while qi < query_indices.len() {
-            let pidx: u64 = query_indices[qi]
-            let pnm: view str = finfo.param_names[pidx]
-            let pmang: str = mangle_js_ident(pnm)
-            match http_unwrap_option_ty(env, finfo.param_types[pidx]) {
-                Option.Some(_) => {
-                    jw5(mut out, "  if (", pmang, " !== undefined && ", pmang, " !== null) {\n")
-                    jw3(mut out, "    const _isOpt = typeof ", pmang, " === \"object\";\n")
-                    jw5(mut out, "    if (!(_isOpt && (", pmang, "._tag === 0 || ", pmang, ".tag === \"None\"))) {\n")
-                    jw5(mut out, "      const _qv = (_isOpt && (", pmang, "._tag === 1 || ", pmang, ".tag === \"Some\")) ? (Object.hasOwn(")
-                    jw5(mut out, pmang, ", \"_0\") ? ", pmang, "._0 : ", pmang)
-                    jw3(mut out, ".value) : ", pmang, ";\n")
-                    jw3(mut out, "      if (_qv !== undefined && _qv !== null) _qs.set(", fg_json_str(pnm), ", String(_qv));\n")
-                    jw(mut out, "    }\n  }\n")
-                },
-                Option.None => {
-                    jw5(mut out, "  _qs.set(", fg_json_str(pnm), ", String(", pmang, "));\n")
-                },
-            }
-            qi = qi + 1u64
-        }
-        jw(mut out, "  const _qstr = _qs.toString();\n  if (_qstr) _url += (_url.includes(\"?\") ? \"&\" : \"?\") + _qstr;\n")
-    }
-    let _ = path_set
+    path_indices: Vec<u64>,
+    query_indices: Vec<u64>,
+    body_indices: Vec<u64>,
+    body_mode: str,
 }
 
-/// Emits a Fetch-compatible HTTP/SSE route descriptor (`<name>_route`) in `<Mod>.mjs`,
-/// collected into `export const __tautHttpRoutes = Object.freeze([...])` for `_taut_http_server.mjs`.
 @inline(never)
-pub fn emit_http_route_descriptor(
-    mut ctx: JsEmitCtx,
-    env: taut_typecheck.TypeEnv,
-    finfo: view taut_typecheck.FnInfo,
-    mname: view str,
-    mprefix: view str,
-    raw_sym: view str,
-    is_async_fn: bool,
-    mut pub_exports: Vec<str>,
-    mut route_syms: Vec<str>,
-) {
-    ctx.uses_rpc_runtime = true
-    let r_sym: str = "${finfo.name}_route"
-    let qname: str = "${mname}.${finfo.name}"
-    let contract_qname: Option<str> = find_shared_remote_contract_qname(env, ctx.mod_idx, finfo.name)
-    let primary_name: str = match contract_qname {
-        .Some(cn) => cn,
-        .None => qname.clone(),
-    }
-    let method_str: str = taut_syntax.HttpMethod.as_str(finfo.remote_http_method)
-    let has_principal: bool = finfo.has_remote_auth && !finfo.remote_auth_is_public && finfo.remote_auth_policy_idx != taut_typecheck.NO_DEF
-    let principal_skip: i32 = if has_principal { 0i32 } else { -1i32 }
-    let scope_skip: i32 = finfo.remote_scope_param_idx
-    let auth_short: str = if has_principal {
-        env.auths[finfo.remote_auth_policy_idx.to_u64()].name.clone()
-    } else {
-        ""
-    }
-    let is_query_method: bool = finfo.remote_http_method == taut_syntax.HttpMethod.Get
-        || finfo.remote_http_method == taut_syntax.HttpMethod.Head
-        || finfo.remote_http_method == taut_syntax.HttpMethod.Delete
-
+fn http_split_params(env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo, principal_skip: i32) -> HttpParamSplit {
+    let is_query_method = finfo.remote_http_method == .Get || finfo.remote_http_method == .Head || finfo.remote_http_method == .Delete
     let path_set: std.Set<str> = std.Set.new()
-    let ppi: u64 = 0u64
-    while ppi < finfo.remote_path_params.len() {
-        let _ = path_set.insert(finfo.remote_path_params[ppi].clone())
-        ppi = ppi + 1u64
+    for p in finfo.remote_path_params { let _ = path_set.insert(p.clone()) }
+    let path_indices: Vec<u64> = Vec.new(); let query_indices: Vec<u64> = Vec.new(); let body_indices: Vec<u64> = Vec.new()
+    for pi in 0..finfo.param_names.len() {
+        if pi.to_i32() == principal_skip || pi.to_i32() == finfo.remote_scope_param_idx { continue }
+        if path_set.contains(finfo.param_names[pi]) { path_indices.push(pi) }
+        else if is_query_method { query_indices.push(pi) }
+        else { body_indices.push(pi) }
     }
-    let path_indices: Vec<u64> = Vec.new()
-    let query_indices: Vec<u64> = Vec.new()
-    let body_indices: Vec<u64> = Vec.new()
-    let pi: u64 = 0u64
-    while pi < finfo.param_names.len() {
-        if pi.to_i32() != principal_skip && pi.to_i32() != scope_skip {
-            if path_set.contains(finfo.param_names[pi].clone()) {
-                path_indices.push(pi)
-            } else if is_query_method {
-                query_indices.push(pi)
-            } else {
-                body_indices.push(pi)
-            }
-        }
-        pi = pi + 1u64
-    }
-    let body_mode: view str = if body_indices.len() == 0u64 {
-        "none"
-    } else if body_indices.len() == 1u64 && http_is_struct_or_record(env, finfo.param_types[body_indices[0u64]]) {
-        "single"
-    } else {
-        "object"
-    }
+    let body_mode = if body_indices.is_empty() { "none" }
+        else if body_indices.len() == 1u64 && http_is_struct_or_record(env, finfo.param_types[body_indices[0u64]]) { "single" }
+        else { "object" }
+    HttpParamSplit { is_query_method, path_set, path_indices, query_indices, body_indices, body_mode }
+}
 
-    let hns: str = "${mprefix}$$http$$${finfo.name}"
-    let fg: FacadeGen = FacadeGen.new(env, ctx.mod_name, mprefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
-    let needs_budget: bool = false
-    let bi_chk: u64 = 0u64
-    while bi_chk < finfo.param_types.len() {
-        if bi_chk.to_i32() != principal_skip && bi_chk.to_i32() != scope_skip {
-            if fg_needs_budget(env, finfo.param_types[bi_chk], 0u32) { needs_budget = true; break }
+@inline(never)
+fn emit_http_url_builder_js(
+    mut out: std.bytes.Bytes, env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo,
+    query_indices: [u64], base_expr: view str,
+) {
+    jw(mut out, "  let _url = (${base_expr}) + ${fg_json_str(finfo.remote_http_path)};\n")
+    for pnm in finfo.remote_path_params {
+        jw(mut out, "  _url = _url.replace(${fg_json_str("{${pnm}}")}, encodeURIComponent(String(${mangle_js_ident(pnm)})));\n")
+    }
+    if query_indices.is_empty() { return }
+    jw(mut out, "  const _qs = new URLSearchParams();\n")
+    for pidx in query_indices {
+        let pnm = finfo.param_names[pidx]; let pmang = mangle_js_ident(pnm)
+        if http_unwrap_option_ty(env, finfo.param_types[pidx]) is .Some(_) {
+            jw(mut out, """
+                  if (${pmang} !== undefined && ${pmang} !== null) {
+                    const _isOpt = typeof ${pmang} === "object";
+                    if (!(_isOpt && (${pmang}._tag === 0 || ${pmang}.tag === "None"))) {
+                      const _qv = (_isOpt && (${pmang}._tag === 1 || ${pmang}.tag === "Some")) ? (Object.hasOwn(${pmang}, "_0") ? ${pmang}._0 : ${pmang}.value) : ${pmang};
+                      if (_qv !== undefined && _qv !== null) _qs.set(${fg_json_str(pnm)}, String(_qv));
+                    }
+                  }
+
+                """)
+        } else { jw(mut out, "  _qs.set(${fg_json_str(pnm)}, String(${pmang}));\n") }
+    }
+    jw(mut out, "  const _qstr = _qs.toString();\n  if (_qstr) _url += (_url.includes(\"?\") ? \"&\" : \"?\") + _qstr;\n")
+}
+
+fn http_emit_auth_meta_fields(mut out: std.bytes.Bytes, has_principal: bool, auth_short: view str, finfo: view taut_typecheck.FnInfo, env: taut_typecheck.TypeEnv) {
+    if has_principal {
+        jw(mut out, "  auth: ${fg_json_str(auth_short)},\n  authPolicy: ${fg_json_str(finfo.remote_auth_policy_qname)},\n")
+    } else { jw(mut out, "  auth: null,\n  authPolicy: \"public\",\n") }
+    jw(mut out, "  idempotent: ${finfo.remote_idempotent},\n  isStream: ${finfo.remote_is_stream},\n  okStatus: ${finfo.remote_ok_status},\n  statusMap: ")
+    emit_http_status_map_obj_js(mut out, env, finfo)
+    jw(mut out, ",\n")
+}
+
+@inline(never)
+pub fn emit_http_route_descriptor(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo, raw_sym: view str) {
+    me.pub_ctx.uses_rpc_runtime = true
+    let r_sym = "${finfo.name}_route"
+    let primary_name = remote_contract_qname(env, me.pub_ctx.mod_idx, finfo.name)
+    let method_str = taut_syntax.HttpMethod.as_str(finfo.remote_http_method)
+    let has_principal = takes_principal(finfo)
+    let principal_skip = if has_principal { 0i32 } else { -1i32 }
+    let scope_skip = finfo.remote_scope_param_idx
+    let auth_short = if has_principal { env.auths[finfo.remote_auth_policy_idx.to_u64()].name.clone() } else { "" }
+    let sp = http_split_params(env, finfo, principal_skip)
+
+    let fg = FacadeGen.in_public(env, "${me.prefix}$$http$$${finfo.name}", me.pub_ctx.mod_idx)
+    let needs_budget = false
+    for bi_chk in 0..finfo.param_types.len() {
+        if bi_chk.to_i32() != principal_skip && bi_chk.to_i32() != scope_skip && fg_needs_budget(env, finfo.param_types[bi_chk], 0u32) {
+            needs_budget = true; break
         }
-        bi_chk = bi_chk + 1u64
     }
     let budget_js: view str = if needs_budget { "_b" } else { "null" }
 
-    let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
-    jw3(mut rb, "export const ", r_sym, " = Object.freeze({\n")
-    jw3(mut rb, "  name: ", fg_json_str(primary_name), ",\n")
-    jw3(mut rb, "  method: ", fg_json_str(method_str), ",\n")
-    jw3(mut rb, "  path: ", fg_json_str(finfo.remote_http_path), ",\n")
-    jw(mut rb, "  pathParams: Object.freeze([")
-    let i_pp: u64 = 0u64
-    while i_pp < finfo.remote_path_params.len() {
-        if i_pp > 0u64 { jw(mut rb, ", ") }
-        jw(mut rb, fg_json_str(finfo.remote_path_params[i_pp]))
-        i_pp = i_pp + 1u64
-    }
-    jw(mut rb, "]),\n  queryParams: Object.freeze([")
-    let i_qp: u64 = 0u64
-    while i_qp < query_indices.len() {
-        if i_qp > 0u64 { jw(mut rb, ", ") }
-        jw(mut rb, fg_json_str(finfo.param_names[query_indices[i_qp]]))
-        i_qp = i_qp + 1u64
-    }
-    jw(mut rb, "]),\n")
-    jw3(mut rb, "  bodyMode: ", fg_json_str(body_mode), ",\n")
-    jw(mut rb, "  bodyParamNames: Object.freeze([")
-    let i_bp: u64 = 0u64
-    while i_bp < body_indices.len() {
-        if i_bp > 0u64 { jw(mut rb, ", ") }
-        jw(mut rb, fg_json_str(finfo.param_names[body_indices[i_bp]]))
-        i_bp = i_bp + 1u64
-    }
-    jw(mut rb, "]),\n")
-    if has_principal {
-        jw3(mut rb, "  auth: ", fg_json_str(auth_short), ",\n")
-        jw3(mut rb, "  authPolicy: ", fg_json_str(finfo.remote_auth_policy_qname), ",\n")
-    } else {
-        jw(mut rb, "  auth: null,\n  authPolicy: \"public\",\n")
-    }
-    jw3(mut rb, "  idempotent: ", if finfo.remote_idempotent { "true" } else { "false" }, ",\n")
-    jw3(mut rb, "  isStream: ", if finfo.remote_is_stream { "true" } else { "false" }, ",\n")
-    jw(mut rb, "  okStatus: ")
-    jwu(mut rb, (finfo.remote_ok_status).to_u64())
-    jw(mut rb, ",\n  statusMap: ")
-    emit_http_status_map_obj_js(mut rb, env, finfo)
-    jw(mut rb, ",\n")
+    let rb = std.bytes.Bytes.with_capacity(2048u64)
+    let pp_js = std.text.join([fg_json_str(p) for p in finfo.remote_path_params], ", ")
+    let qp_js = std.text.join([fg_json_str(finfo.param_names[i]) for i in sp.query_indices], ", ")
+    let bp_js = std.text.join([fg_json_str(finfo.param_names[i]) for i in sp.body_indices], ", ")
+    jw(mut rb, "export const ${r_sym} = Object.freeze({\n  name: ${fg_json_str(primary_name)},\n  method: ${fg_json_str(method_str)},\n  path: ${fg_json_str(finfo.remote_http_path)},\n  pathParams: Object.freeze([${pp_js}]),\n  queryParams: Object.freeze([${qp_js}]),\n  bodyMode: ${fg_json_str(sp.body_mode)},\n  bodyParamNames: Object.freeze([${bp_js}]),\n")
+    http_emit_auth_meta_fields(mut rb, has_principal, auth_short, finfo, env)
 
     // decodeParams(rawParams)
     jw(mut rb, "  decodeParams(raw) {\n")
-    if path_indices.len() == 0u64 {
-        jw(mut rb, "    return { ok: true, value: {} };\n")
-    } else {
+    if sp.path_indices.is_empty() { jw(mut rb, "    return { ok: true, value: {} };\n") } else {
         jw(mut rb, "    if (!raw || typeof raw !== \"object\") return { ok: false, error: { kind: \"DecodeError\", message: \"missing path params\", path: [] } };\n    try {\n")
         if needs_budget { jw(mut rb, "      const _b = new _Budget();\n") }
         jw(mut rb, "      const _out = {};\n")
-        let j: u64 = 0u64
-        while j < path_indices.len() {
-            let pidx: u64 = path_indices[j]
-            let pnm: view str = finfo.param_names[pidx]
-            let pk: str = fg_json_str(pnm)
-            let pty: taut_typecheck.TypeId = finfo.param_types[pidx]
-            jw5(mut rb, "      if (!Object.hasOwn(raw, ", pk, ")) return { ok: false, error: { kind: \"DecodeError\", message: \"missing path param\", path: [", pk, "] } };\n")
-            let coerced: str = http_scalar_coerce_js(env, pty, "raw[${pk}]", 0u32)
-            let in_e: str = fg_emit_ingress_call(mut fg, env, pty, coerced, "0", budget_js, "false")
-            let gd: str = fg_ingress_fail_guard(env, fg.pool, pty, "_dp${j}")
-            jw(mut rb, "      const _dp")
-            jwu(mut rb, j)
-            jw3(mut rb, " = ", in_e, ";\n")
-            jw5(mut rb, "      if (", gd, ") return { ok: false, error: { kind: \"DecodeError\", message: \"invalid path param\", path: [", pk, "] } };\n")
-            jw3(mut rb, "      _out[", pk, "] = _dp")
-            jwu(mut rb, j)
-            jw(mut rb, ";\n")
-            j = j + 1u64
+        for j in 0..sp.path_indices.len() {
+            let pidx = sp.path_indices[j]; let pk = fg_json_str(finfo.param_names[pidx]); let pty = finfo.param_types[pidx]
+            let in_e = fg_emit_ingress_call(mut fg, env, pty, http_scalar_coerce_js(env, pty, "raw[${pk}]", 0u32), "0", budget_js, "false")
+            let gd = fg_ingress_fail_guard(env, fg.pool, pty, "_dp${j}")
+            jw(mut rb, "      if (!Object.hasOwn(raw, ${pk})) return { ok: false, error: { kind: \"DecodeError\", message: \"missing path param\", path: [${pk}] } };\n      const _dp${j} = ${in_e};\n      if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid path param\", path: [${pk}] } };\n      _out[${pk}] = _dp${j};\n")
         }
         jw(mut rb, "      return { ok: true, value: _out };\n    } catch { return { ok: false, error: { kind: \"DecodeError\", message: \"invalid path params\", path: [] } }; }\n")
     }
-    jw(mut rb, "  },\n")
-
-    // decodeQuery(rawQuery)
-    jw(mut rb, "  decodeQuery(raw) {\n")
-    if query_indices.len() == 0u64 {
-        jw(mut rb, "    return { ok: true, value: {} };\n")
-    } else {
+    jw(mut rb, "  },\n  decodeQuery(raw) {\n")
+    if sp.query_indices.is_empty() { jw(mut rb, "    return { ok: true, value: {} };\n") } else {
         jw(mut rb, "    const _src = (raw && typeof raw === \"object\") ? raw : {};\n    try {\n")
         if needs_budget { jw(mut rb, "      const _b = new _Budget();\n") }
         jw(mut rb, "      const _out = {};\n")
-        let j: u64 = 0u64
-        while j < query_indices.len() {
-            let pidx: u64 = query_indices[j]
-            let pnm: view str = finfo.param_names[pidx]
-            let pk: str = fg_json_str(pnm)
-            let pty: taut_typecheck.TypeId = finfo.param_types[pidx]
+        for j in 0..sp.query_indices.len() {
+            let pidx = sp.query_indices[j]; let pk = fg_json_str(finfo.param_names[pidx]); let pty = finfo.param_types[pidx]
             match http_unwrap_option_ty(env, pty) {
-                Option.Some(inner_t) => {
-                    let coerced: str = http_scalar_coerce_js(env, inner_t, "_src[${pk}]", 0u32)
-                    let in_e: str = fg_emit_ingress_call(mut fg, env, inner_t, coerced, "0", budget_js, "false")
-                    let gd: str = fg_ingress_fail_guard(env, fg.pool, inner_t, "_dq${j}")
-                    jw5(mut rb, "      if (!Object.hasOwn(_src, ", pk, ") || _src[", pk, "] === undefined || _src[")
-                    jw2(mut rb, pk, "] === null) {\n")
-                    jw3(mut rb, "        _out[", pk, "] = Object.freeze(Object.defineProperty({ _tag: 0 }, \"tag\", { value: \"None\", enumerable: false, writable: false, configurable: false }));\n")
-                    jw(mut rb, "      } else {\n        const _dq")
-                    jwu(mut rb, j)
-                    jw3(mut rb, " = ", in_e, ";\n")
-                    jw5(mut rb, "        if (", gd, ") return { ok: false, error: { kind: \"DecodeError\", message: \"invalid query param\", path: [", pk, "] } };\n")
-                    jw3(mut rb, "        _out[", pk, "] = Object.freeze(Object.defineProperty({ _tag: 1, _0: _dq")
-                    jwu(mut rb, j)
-                    jw(mut rb, " }, \"tag\", { value: \"Some\", enumerable: false, writable: false, configurable: false }));\n      }\n")
-                },
-                Option.None => {
-                    let coerced: str = http_scalar_coerce_js(env, pty, "_src[${pk}]", 0u32)
-                    let in_e: str = fg_emit_ingress_call(mut fg, env, pty, coerced, "0", budget_js, "false")
-                    let gd: str = fg_ingress_fail_guard(env, fg.pool, pty, "_dq${j}")
-                    jw5(mut rb, "      if (!Object.hasOwn(_src, ", pk, ") || _src[", pk, "] === undefined) return { ok: false, error: { kind: \"DecodeError\", message: \"missing query param\", path: [")
-                    jw2(mut rb, pk, "] } };\n")
-                    jw(mut rb, "      const _dq")
-                    jwu(mut rb, j)
-                    jw3(mut rb, " = ", in_e, ";\n")
-                    jw5(mut rb, "      if (", gd, ") return { ok: false, error: { kind: \"DecodeError\", message: \"invalid query param\", path: [", pk, "] } };\n")
-                    jw3(mut rb, "      _out[", pk, "] = _dq")
-                    jwu(mut rb, j)
-                    jw(mut rb, ";\n")
-                },
+                .Some(inner_t) => {
+                    let in_e = fg_emit_ingress_call(mut fg, env, inner_t, http_scalar_coerce_js(env, inner_t, "_src[${pk}]", 0u32), "0", budget_js, "false")
+                    let gd = fg_ingress_fail_guard(env, fg.pool, inner_t, "_dq${j}")
+                    jw(mut rb, "      if (!Object.hasOwn(_src, ${pk}) || _src[${pk}] === undefined || _src[${pk}] === null) {\n        _out[${pk}] = Object.freeze(Object.defineProperty({ _tag: 0 }, \"tag\", { value: \"None\", enumerable: false, writable: false, configurable: false }));\n      } else {\n        const _dq${j} = ${in_e};\n        if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid query param\", path: [${pk}] } };\n        _out[${pk}] = Object.freeze(Object.defineProperty({ _tag: 1, _0: _dq${j} }, \"tag\", { value: \"Some\", enumerable: false, writable: false, configurable: false }));\n      }\n")
+                }
+                .None => {
+                    let in_e = fg_emit_ingress_call(mut fg, env, pty, http_scalar_coerce_js(env, pty, "_src[${pk}]", 0u32), "0", budget_js, "false")
+                    let gd = fg_ingress_fail_guard(env, fg.pool, pty, "_dq${j}")
+                    jw(mut rb, "      if (!Object.hasOwn(_src, ${pk}) || _src[${pk}] === undefined) return { ok: false, error: { kind: \"DecodeError\", message: \"missing query param\", path: [${pk}] } };\n      const _dq${j} = ${in_e};\n      if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid query param\", path: [${pk}] } };\n      _out[${pk}] = _dq${j};\n")
+                }
             }
-            j = j + 1u64
         }
         jw(mut rb, "      return { ok: true, value: _out };\n    } catch { return { ok: false, error: { kind: \"DecodeError\", message: \"invalid query params\", path: [] } }; }\n")
     }
-    jw(mut rb, "  },\n")
-
-    // decodeBody(rawBody)
-    jw(mut rb, "  decodeBody(raw) {\n")
-    if body_indices.len() == 0u64 {
-        jw(mut rb, "    return { ok: true, value: {} };\n")
-    } else if body_mode == "single" {
-        let pidx: u64 = body_indices[0u64]
-        let pnm: view str = finfo.param_names[pidx]
-        let pk: str = fg_json_str(pnm)
-        let pty: taut_typecheck.TypeId = finfo.param_types[pidx]
+    jw(mut rb, "  },\n  decodeBody(raw) {\n")
+    if sp.body_indices.is_empty() { jw(mut rb, "    return { ok: true, value: {} };\n") }
+    else if sp.body_mode == "single" {
+        let pidx = sp.body_indices[0u64]; let pk = fg_json_str(finfo.param_names[pidx]); let pty = finfo.param_types[pidx]
         jw(mut rb, "    try {\n")
         if needs_budget { jw(mut rb, "      const _b = new _Budget();\n") }
-        let in_e: str = fg_emit_ingress_call(mut fg, env, pty, "raw", "0", budget_js, "false")
-        let gd: str = fg_ingress_fail_guard(env, fg.pool, pty, "_db0")
-        jw3(mut rb, "      const _db0 = ", in_e, ";\n")
-        jw3(mut rb, "      if (", gd, ") return { ok: false, error: { kind: \"DecodeError\", message: \"invalid request body\", path: [] } };\n")
-        jw3(mut rb, "      return { ok: true, value: { ", pk, ": _db0 } };\n")
-        jw(mut rb, "    } catch { return { ok: false, error: { kind: \"DecodeError\", message: \"invalid request body\", path: [] } }; }\n")
+        let in_e = fg_emit_ingress_call(mut fg, env, pty, "raw", "0", budget_js, "false")
+        let gd = fg_ingress_fail_guard(env, fg.pool, pty, "_db0")
+        jw(mut rb, "      const _db0 = ${in_e};\n      if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid request body\", path: [] } };\n      return { ok: true, value: { ${pk}: _db0 } };\n    } catch { return { ok: false, error: { kind: \"DecodeError\", message: \"invalid request body\", path: [] } }; }\n")
     } else {
-        jw(mut rb, "    if (!raw || typeof raw !== \"object\" || Array.isArray(raw)) return { ok: false, error: { kind: \"DecodeError\", message: \"expected JSON object body\", path: [] } };\n    try {\n")
         let pp_fn = ensure_fg_plain_proto_fn(mut fg)
-        jw(mut rb, "      const _pr = Object.getPrototypeOf(raw);\n")
-        jw3(mut rb, "      if (_pr !== Object.prototype && _pr !== null && !", pp_fn, "(raw, _pr)) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid body prototype\", path: [] } };\n")
-        jw(mut rb, "      if (Object.hasOwn(raw, \"__proto__\")) return { ok: false, error: { kind: \"DecodeError\", message: \"forbidden key\", path: [\"__proto__\"] } };\n      if (Object.keys(raw).length !== ")
-        jwu(mut rb, body_indices.len())
-        jw(mut rb, ") return { ok: false, error: { kind: \"DecodeError\", message: \"unexpected body keys\", path: [] } };\n")
+        jw(mut rb, "    if (!raw || typeof raw !== \"object\" || Array.isArray(raw)) return { ok: false, error: { kind: \"DecodeError\", message: \"expected JSON object body\", path: [] } };\n    try {\n      const _pr = Object.getPrototypeOf(raw);\n      if (_pr !== Object.prototype && _pr !== null && !${pp_fn}(raw, _pr)) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid body prototype\", path: [] } };\n      if (Object.hasOwn(raw, \"__proto__\")) return { ok: false, error: { kind: \"DecodeError\", message: \"forbidden key\", path: [\"__proto__\"] } };\n      if (Object.keys(raw).length !== ${sp.body_indices.len()}) return { ok: false, error: { kind: \"DecodeError\", message: \"unexpected body keys\", path: [] } };\n")
         if needs_budget { jw(mut rb, "      const _b = new _Budget();\n") }
         jw(mut rb, "      const _out = {};\n")
-        let j: u64 = 0u64
-        while j < body_indices.len() {
-            let pidx: u64 = body_indices[j]
-            let pnm: view str = finfo.param_names[pidx]
-            let pk: str = fg_json_str(pnm)
-            let pty: taut_typecheck.TypeId = finfo.param_types[pidx]
-            jw5(mut rb, "      if (!Object.hasOwn(raw, ", pk, ")) return { ok: false, error: { kind: \"DecodeError\", message: \"missing body field\", path: [", pk, "] } };\n")
-            let in_e: str = fg_emit_ingress_call(mut fg, env, pty, "raw[${pk}]", "0", budget_js, "false")
-            let gd: str = fg_ingress_fail_guard(env, fg.pool, pty, "_db${j}")
-            jw(mut rb, "      const _db")
-            jwu(mut rb, j)
-            jw3(mut rb, " = ", in_e, ";\n")
-            jw5(mut rb, "      if (", gd, ") return { ok: false, error: { kind: \"DecodeError\", message: \"invalid body field\", path: [", pk, "] } };\n")
-            jw3(mut rb, "      _out[", pk, "] = _db")
-            jwu(mut rb, j)
-            jw(mut rb, ";\n")
-            j = j + 1u64
+        for j in 0..sp.body_indices.len() {
+            let pidx = sp.body_indices[j]; let pk = fg_json_str(finfo.param_names[pidx]); let pty = finfo.param_types[pidx]
+            let in_e = fg_emit_ingress_call(mut fg, env, pty, "raw[${pk}]", "0", budget_js, "false")
+            let gd = fg_ingress_fail_guard(env, fg.pool, pty, "_db${j}")
+            jw(mut rb, "      if (!Object.hasOwn(raw, ${pk})) return { ok: false, error: { kind: \"DecodeError\", message: \"missing body field\", path: [${pk}] } };\n      const _db${j} = ${in_e};\n      if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid body field\", path: [${pk}] } };\n      _out[${pk}] = _db${j};\n")
         }
         jw(mut rb, "      return { ok: true, value: _out };\n    } catch { return { ok: false, error: { kind: \"DecodeError\", message: \"invalid request body\", path: [] } }; }\n")
     }
-    jw(mut rb, "  },\n")
-
-    // encodeResponse(val)
-    let resp_ty: taut_typecheck.TypeId = if finfo.remote_is_stream { finfo.remote_stream_elem_ty } else { finfo.ret_type }
-    let eg_resp: str = fg_emit_egress_call(mut fg, env, resp_ty, "val")
-    jw(mut rb, "  encodeResponse(val) {\n")
-    jw3(mut rb, "    return ", eg_resp, ";\n")
-    jw(mut rb, "  },\n")
-
-    // encodeError(err)
-    let all_fail_defs: Vec<taut_typecheck.DefId> = http_collect_route_fail_defs(env, finfo)
-    jw(mut rb, "  encodeError(err) {\n")
-    if all_fail_defs.len() > 0u64 {
-        let err_eg: str = emit_error_egress_js(mut fg, env, all_fail_defs.view_of(), "err")
-        jw3(mut rb, "    const _ew = (() => {\n", err_eg, "    })();\n")
-        jw(mut rb, "    const _eo = _ew.error;\n")
-    } else {
-        jw(mut rb, "    const _eo = err;\n")
-    }
-    jw(mut rb, "    const _rawTag = (err && typeof err === \"object\" && typeof err.tag === \"string\") ? err.tag : (typeof err === \"string\" ? err : \"\");\n    const _tag = (_eo && typeof _eo === \"object\" && typeof _eo.tag === \"string\") ? _eo.tag : (_rawTag || (typeof _eo === \"string\" ? _eo : \"\"));\n    const _msg = (_eo && typeof _eo === \"object\" && typeof _eo.message === \"string\") ? _eo.message : \"\";\n    const _kind = (_eo && typeof _eo === \"object\" && typeof _eo.kind === \"string\") ? _eo.kind : \"\";\n    const _lastDot = _kind.lastIndexOf(\".\");\n    const _kindShort = _lastDot >= 0 ? _kind.slice(_lastDot + 1) : _kind;\n    const _kindPref = _lastDot >= 0 ? _kind.slice(0, _lastDot) : \"\";\n    const _prevDot = _kindPref.lastIndexOf(\".\");\n    const _kindErr = _prevDot >= 0 ? _kindPref.slice(_prevDot + 1) : _kindPref;\n    const _kindQual = (_kindErr && _kindShort) ? (_kindErr + \".\" + _kindShort) : \"\";\n")
-    jw5(mut rb, "    const _st = ", r_sym, ".statusMap[_kind] ?? ", r_sym, ".statusMap[_kindQual] ?? ")
-    jw5(mut rb, r_sym, ".statusMap[_tag] ?? ", r_sym, ".statusMap[_msg] ?? ", r_sym)
-    jw3(mut rb, ".statusMap[_kindShort] ?? ", r_sym, ".statusMap[_kindErr] ?? 400;\n")
-    jw(mut rb, "    return { status: _st, error: _eo };\n  },\n")
-
-    // handler({ params, query, body, principal, ctx, scope, signal })
-    jw(mut rb, "  async handler(_rcx = {}) {\n")
-    jw3(mut rb, "    const _dp = ", r_sym, ".decodeParams(_rcx.params ?? {});\n")
-    jw(mut rb, "    if (!_dp.ok) return { ok: false, status: 422, isDecodeError: true, error: _dp.error };\n")
-    jw3(mut rb, "    const _dq = ", r_sym, ".decodeQuery(_rcx.query ?? {});\n")
-    jw(mut rb, "    if (!_dq.ok) return { ok: false, status: 422, isDecodeError: true, error: _dq.error };\n")
-    jw3(mut rb, "    const _db = ", r_sym, ".decodeBody(_rcx.body);\n")
-    jw(mut rb, "    if (!_db.ok) return { ok: false, status: 422, isDecodeError: true, error: _db.error };\n")
-    jw3(mut rb, "    const _res = await ", raw_sym, "(")
-    let need_comma: bool = false
-    if is_async_fn {
-        jw(mut rb, "_rcx.ctx ?? null")
-        need_comma = true
-    }
-    let ai: u64 = 0u64
-    while ai < finfo.param_names.len() {
-        if need_comma { jw(mut rb, ", ") }
-        need_comma = true
-        if ai.to_i32() == principal_skip {
-            jw(mut rb, "_rcx.principal")
-        } else if ai.to_i32() == scope_skip {
-            jw(mut rb, "_rcx.scope ?? null")
-        } else {
-            let pnm: view str = finfo.param_names[ai]
-            let pk: str = fg_json_str(pnm)
-            if path_set.contains(pnm.to_owned()) {
-                jw3(mut rb, "_dp.value[", pk, "]")
-            } else if is_query_method {
-                jw3(mut rb, "_dq.value[", pk, "]")
-            } else {
-                jw3(mut rb, "_db.value[", pk, "]")
-            }
+    let resp_ty = if finfo.remote_is_stream { finfo.remote_stream_elem_ty } else { finfo.ret_type }
+    let eg_resp = fg_emit_egress_call(mut fg, env, resp_ty, "val")
+    let all_fail_defs = http_collect_route_fail_defs(env, finfo)
+    jw(mut rb, "  },\n  encodeResponse(val) {\n    return ${eg_resp};\n  },\n  encodeError(err) {\n")
+    if !all_fail_defs.is_empty() {
+        jw(mut rb, "    const _ew = (() => {\n${emit_error_egress_js(mut fg, env, all_fail_defs.view_of(), "err")}    })();\n    const _eo = _ew.error;\n")
+    } else { jw(mut rb, "    const _eo = err;\n") }
+    jw(mut rb, "    const _rawTag = (err && typeof err === \"object\" && typeof err.tag === \"string\") ? err.tag : (typeof err === \"string\" ? err : \"\");\n    const _tag = (_eo && typeof _eo === \"object\" && typeof _eo.tag === \"string\") ? _eo.tag : (_rawTag || (typeof _eo === \"string\" ? _eo : \"\"));\n    const _msg = (_eo && typeof _eo === \"object\" && typeof _eo.message === \"string\") ? _eo.message : \"\";\n    const _kind = (_eo && typeof _eo === \"object\" && typeof _eo.kind === \"string\") ? _eo.kind : \"\";\n    const _lastDot = _kind.lastIndexOf(\".\");\n    const _kindShort = _lastDot >= 0 ? _kind.slice(_lastDot + 1) : _kind;\n    const _kindPref = _lastDot >= 0 ? _kind.slice(0, _lastDot) : \"\";\n    const _prevDot = _kindPref.lastIndexOf(\".\");\n    const _kindErr = _prevDot >= 0 ? _kindPref.slice(_prevDot + 1) : _kindPref;\n    const _kindQual = (_kindErr && _kindShort) ? (_kindErr + \".\" + _kindShort) : \"\";\n    const _st = ${r_sym}.statusMap[_kind] ?? ${r_sym}.statusMap[_kindQual] ?? ${r_sym}.statusMap[_tag] ?? ${r_sym}.statusMap[_msg] ?? ${r_sym}.statusMap[_kindShort] ?? ${r_sym}.statusMap[_kindErr] ?? 400;\n    return { status: _st, error: _eo };\n  },\n  async handler(_rcx = {}) {\n    const _dp = ${r_sym}.decodeParams(_rcx.params ?? {});\n    if (!_dp.ok) return { ok: false, status: 422, isDecodeError: true, error: _dp.error };\n    const _dq = ${r_sym}.decodeQuery(_rcx.query ?? {});\n    if (!_dq.ok) return { ok: false, status: 422, isDecodeError: true, error: _dq.error };\n    const _db = ${r_sym}.decodeBody(_rcx.body);\n    if (!_db.ok) return { ok: false, status: 422, isDecodeError: true, error: _db.error };\n")
+    let call_args: Vec<str> = Vec.new()
+    if fn_info_is_async(finfo) { call_args.push("_rcx.ctx ?? null") }
+    for ai in 0..finfo.param_names.len() {
+        if ai.to_i32() == principal_skip { call_args.push("_rcx.principal") }
+        else if ai.to_i32() == scope_skip { call_args.push("_rcx.scope ?? null") }
+        else {
+            let pnm = finfo.param_names[ai]; let pk = fg_json_str(pnm)
+            call_args.push(if sp.path_set.contains(pnm) { "_dp.value[${pk}]" } else if sp.is_query_method { "_dq.value[${pk}]" } else { "_db.value[${pk}]" })
         }
-        ai = ai + 1u64
     }
-    jw(mut rb, ");\n    if (_res instanceof _Fail) {\n")
-    jw3(mut rb, "      const _enc = ", r_sym, ".encodeError(_res.error);\n")
-    jw(mut rb, "      return { ok: false, status: _enc.status, isDecodeError: false, error: _enc.error };\n    }\n")
-    if finfo.remote_is_stream {
-        jw3(mut rb, "    return { ok: true, status: 200, isStream: true, stream: _res, encodeEvent: ", r_sym, ".encodeResponse };\n")
-    } else if finfo.remote_ok_status == 204u32 {
-        jw(mut rb, "    return { ok: true, status: 204, value: undefined };\n")
-    } else {
-        jw(mut rb, "    return { ok: true, status: ")
-        jwu(mut rb, (finfo.remote_ok_status).to_u64())
-        jw3(mut rb, ", value: ", r_sym, ".encodeResponse(_res) };\n")
-    }
-    jw(mut rb, "  },\n});\n\n")
+    let ok_ret = if finfo.remote_is_stream { "{ ok: true, status: 200, isStream: true, stream: _res, encodeEvent: ${r_sym}.encodeResponse }" }
+        else if finfo.remote_ok_status == 204u32 { "{ ok: true, status: 204, value: undefined }" }
+        else { "{ ok: true, status: ${finfo.remote_ok_status}, value: ${r_sym}.encodeResponse(_res) }" }
+    jw(mut rb, "    const _res = await ${raw_sym}(${std.text.join(call_args, ", ")});\n    if (_res instanceof _Fail) {\n      const _enc = ${r_sym}.encodeError(_res.error);\n      return { ok: false, status: _enc.status, isDecodeError: false, error: _enc.error };\n    }\n    return ${ok_ret};\n  },\n});\n\n")
 
-    if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
-    fg_emit_map_rt_once(mut ctx, fg)
-    let hi: u64 = 0u64
-    while hi < fg.ingress_fns.len() {
-        ctx.emit_str(fg.ingress_fns[hi])
-        hi = hi + 1u64
-    }
-    let ei: u64 = 0u64
-    while ei < fg.egress_fns.len() {
-        ctx.emit_str(fg.egress_fns[ei])
-        ei = ei + 1u64
-    }
-    dom_pb(mut ctx.out, rb)
-    pub_exports.push(r_sym.clone())
-    route_syms.push(r_sym)
+    fg.flush(mut me.pub_ctx)
+    dom_pb(mut me.pub_ctx.out, rb)
+    me.exports.push(r_sym.clone())
+    me.http_routes.push(r_sym)
 }
 
-/// Emits typed HTTP (`fetch`) or SSE (`_taut_sse_client.mjs`) client stubs for a `realm shared`
-/// HTTP `remote fn` contract in both `_internal/<Mod>.mjs` and `<Mod>.mjs`.
 @inline(never)
-pub fn emit_http_client_stub(
-    mut ctx: JsEmitCtx,
-    env: taut_typecheck.TypeEnv,
-    finfo: view taut_typecheck.FnInfo,
-    mprefix: view str,
-    mname: view str,
-    mut internal_exports: Vec<str>,
-    mut pub_exports: Vec<str>,
-    mut pub_ctx: JsEmitCtx,
-    mut uses_sse_int: bool,
-    mut uses_sse_pub: bool,
-    mut readers: Vec<FacadeGen>,
+fn emit_http_sse_body(
+    mut out: std.bytes.Bytes, env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo,
+    mut fg: FacadeGen, resp_ty: taut_typecheck.TypeId, qname: view str,
+    query_indices: [u64], opts_var: view str, needs_budget: bool, egress_ev: bool,
 ) {
-    ctx.uses_rpc_runtime = true
-    pub_ctx.uses_rpc_runtime = true
-    if finfo.remote_is_stream {
-        uses_sse_int = true
-        if finfo.is_pub || finfo.is_export { uses_sse_pub = true }
-    }
-    let raw_sym: str = "_fn$$${mprefix}$$${finfo.name}$$raw"
-    let pub_sym: str = mangle_js_ident(finfo.name)
-    let meta_sym: str = "${finfo.name}_http"
-    let qname: str = "${mname}.${finfo.name}"
-    let method_str: str = taut_syntax.HttpMethod.as_str(finfo.remote_http_method)
-    let has_principal: bool = finfo.has_remote_auth && !finfo.remote_auth_is_public && finfo.remote_auth_policy_idx != taut_typecheck.NO_DEF
-    let auth_short: str = if has_principal { env.auths[finfo.remote_auth_policy_idx.to_u64()].name.clone() } else { "" }
-    let scope_skip: i32 = finfo.remote_scope_param_idx
-    let is_query_method: bool = finfo.remote_http_method == taut_syntax.HttpMethod.Get
-        || finfo.remote_http_method == taut_syntax.HttpMethod.Head
-        || finfo.remote_http_method == taut_syntax.HttpMethod.Delete
+    let budget_js: view str = if needs_budget { "_b" } else { "null" }
+    emit_http_url_builder_js(mut out, env, finfo, query_indices, "${opts_var}.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
+    let in_ev = fg_emit_ingress_call(mut fg, env, resp_ty, "_rawEv", "0", budget_js, "false")
+    let ev_gd = fg_ingress_fail_guard(env, fg.pool, resp_ty, "_dev")
+    let out_ev = if egress_ev { fg_emit_egress_call(mut fg, env, resp_ty, "_dev") } else { "_dev" }
+    jw(mut out, "  return _sse_subscribeSse({\n    url: _url,\n    headers: ${opts_var}.headers ?? globalThis.__tautHttpHeaders ?? {},\n    key: ${opts_var}.key ?? ${fg_json_str(qname)},\n    sourceId: ${opts_var}.sourceId ?? _url,\n    fetchImpl: ${opts_var}.fetch ?? globalThis.__tautHttpFetch ?? globalThis.fetch,\n    onEvent: (_rawEv, _meta) => {\n")
+    if needs_budget { jw(mut out, "      const _b = new _Budget();\n") }
+    jw(mut out, "      const _dev = ${in_ev};\n      if (${ev_gd}) {\n        if (${opts_var}.onError) ${opts_var}.onError(new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)}));\n        return;\n      }\n      if (${opts_var}.onEvent) ${opts_var}.onEvent(${out_ev}, _meta);\n    },\n    onError: ${opts_var}.onError,\n    onOpen: ${opts_var}.onOpen,\n    revision: ${opts_var}.revision,\n    backoffMs: ${opts_var}.backoffMs,\n  });\n}\n")
+}
 
-    let path_set: std.Set<str> = std.Set.new()
-    let ppi: u64 = 0u64
-    while ppi < finfo.remote_path_params.len() {
-        let _ = path_set.insert(finfo.remote_path_params[ppi].clone())
-        ppi = ppi + 1u64
+@inline(never)
+pub fn emit_http_client_stub(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo) {
+    if me.http_readers.is_empty() {
+        let internal = FacadeGen.in_module(env, "${me.prefix}$$httpstub", me.ctx.mod_idx)
+        let public = FacadeGen.in_public(env, "${me.prefix}$$httpstubpub", me.ctx.mod_idx)
+        internal.http = true; public.http = true
+        me.http_readers.push(internal); me.http_readers.push(public)
     }
-    let query_indices: Vec<u64> = Vec.new()
-    let body_indices: Vec<u64> = Vec.new()
-    let pi: u64 = 0u64
-    while pi < finfo.param_names.len() {
-        if pi.to_i32() != scope_skip && !path_set.contains(finfo.param_names[pi].clone()) {
-            if is_query_method { query_indices.push(pi) } else { body_indices.push(pi) }
-        }
-        pi = pi + 1u64
-    }
-    let body_mode: view str = if body_indices.len() == 0u64 {
-        "none"
-    } else if body_indices.len() == 1u64 && http_is_struct_or_record(env, finfo.param_types[body_indices[0u64]]) {
-        "single"
-    } else {
-        "object"
-    }
+    me.ctx.uses_rpc_runtime = true; me.pub_ctx.uses_rpc_runtime = true
+    if finfo.remote_is_stream { me.uses_sse = true; if finfo.is_pub || finfo.is_export { me.pub_uses_sse = true } }
+    let raw_sym = "_fn$$${me.prefix}$$${finfo.name}$$raw"
+    let pub_sym = mangle_js_ident(finfo.name)
+    let meta_sym = "${finfo.name}_http"
+    let qname = "${me.name}.${finfo.name}"
+    let method_str = taut_syntax.HttpMethod.as_str(finfo.remote_http_method)
+    let has_principal = finfo.has_remote_auth && !finfo.remote_auth_is_public && finfo.remote_auth_policy_idx != taut_typecheck.NO_DEF
+    let auth_short = if has_principal { env.auths[finfo.remote_auth_policy_idx.to_u64()].name.clone() } else { "" }
+    let sp = http_split_params(env, finfo, -1i32)
 
     let meta_b = std.bytes.Bytes.new()
-    jw3(mut meta_b, "export const ", meta_sym, " = Object.freeze({\n")
-    jw3(mut meta_b, "  name: ", fg_json_str(qname), ",\n")
-    jw3(mut meta_b, "  method: ", fg_json_str(method_str), ",\n")
-    jw3(mut meta_b, "  path: ", fg_json_str(finfo.remote_http_path), ",\n")
-    if has_principal {
-        jw3(mut meta_b, "  auth: ", fg_json_str(auth_short), ",\n")
-        jw3(mut meta_b, "  authPolicy: ", fg_json_str(finfo.remote_auth_policy_qname), ",\n")
-    } else {
-        jw(mut meta_b, "  auth: null,\n  authPolicy: \"public\",\n")
-    }
-    jw3(mut meta_b, "  idempotent: ", if finfo.remote_idempotent { "true" } else { "false" }, ",\n")
-    jw3(mut meta_b, "  isStream: ", if finfo.remote_is_stream { "true" } else { "false" }, ",\n")
-    jw(mut meta_b, "  okStatus: ")
-    jwu(mut meta_b, (finfo.remote_ok_status).to_u64())
-    jw(mut meta_b, ",\n  statusMap: ")
-    emit_http_status_map_obj_js(mut meta_b, env, finfo)
-    jw(mut meta_b, ",\n});\n")
-    let meta_js: str = try { std.bytes.Bytes.into_str(move meta_b)? } catch { _ => "" }
+    jw(mut meta_b, "export const ${meta_sym} = Object.freeze({\n  name: ${fg_json_str(qname)},\n  method: ${fg_json_str(method_str)},\n  path: ${fg_json_str(finfo.remote_http_path)},\n")
+    http_emit_auth_meta_fields(mut meta_b, has_principal, auth_short, finfo, env)
+    jw(mut meta_b, "});\n")
+    let meta_js = std.bytes.Bytes.into_str(move meta_b) ?? ""
 
-    let all_fail_defs: Vec<taut_typecheck.DefId> = http_collect_route_fail_defs(env, finfo)
-    let resp_ty: taut_typecheck.TypeId = if finfo.remote_is_stream { finfo.remote_stream_elem_ty } else { finfo.ret_type }
-    let fg_pub = try { readers.pop()? } catch { _ => return }
-    let fg = try { readers.pop()? } catch { _ => return }
-    let ii: u64 = fg.ingress_fns.len()
-    let ei: u64 = fg.egress_fns.len()
-    if !fg.generated_ingress.contains("__http_number") {
-        fg.generated_ingress.insert("__http_number")
-        ctx.emit_str("const _httpFloats=new WeakMap();\nfunction _httpFloat(v){return _httpFloats.get(v)??v}\n")
+    let all_fail_defs = http_collect_route_fail_defs(env, finfo)
+    let resp_ty = if finfo.remote_is_stream { finfo.remote_stream_elem_ty } else { finfo.ret_type }
+    let fg_pub = try { me.http_readers.pop()? } catch { _ => return }
+    let fg = try { me.http_readers.pop()? } catch { _ => return }
+    if fg.generated_ingress.insert("__http_number") {
+        me.ctx.emit_str("const _httpFloats=new WeakMap();\nfunction _httpFloat(v){return _httpFloats.get(v)??v}\n")
     }
-    if !finfo.remote_is_stream && !fg.generated_ingress.contains("__http_transport") {
-        fg.generated_ingress.insert("__http_transport")
-        ctx.emit_str(http_client_helpers())
-        ctx.emit_str(r#"async function _httpResult(res,who,ok,b,decode,errors){
+    if !finfo.remote_is_stream && fg.generated_ingress.insert("__http_transport") {
+        me.ctx.emit_str(http_client_helpers())
+        me.ctx.emit_str(r#"async function _httpResult(res,who,ok,b,decode,errors){
   if(res.status===ok){
     if(!decode)return;
     const value=decode(await _httpRead(res,who),b);
@@ -718,206 +349,88 @@ pub fn emit_http_client_stub(
 }
 "#)
     }
-    internal_exports.push(raw_sym.clone())
-    let needs_budget: bool = fg_needs_budget(env, resp_ty, 0u32) || all_fail_defs.len() > 0u64
+    me.internal_exports.push(raw_sym.clone())
+    let needs_budget = fg_needs_budget(env, resp_ty, 0u32) || !all_fail_defs.is_empty()
     let budget_js: view str = if needs_budget { "_b" } else { "null" }
+    let int_params = std.text.join([", ${mangle_js_ident(p)}" for p in finfo.param_names], "")
 
-    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1536u64)
+    let sb = std.bytes.Bytes.with_capacity(1536u64)
     jw(mut sb, meta_js)
     if finfo.remote_is_stream {
-        jw3(mut sb, "export function ", raw_sym, "(_ctx")
-        pi = 0u64
-        while pi < finfo.param_names.len() {
-            jw2(mut sb, ", ", mangle_js_ident(finfo.param_names[pi]))
-            pi = pi + 1u64
-        }
-        jw(mut sb, ", _opts = {}) {\n")
-        emit_http_url_builder_js(mut sb, env, finfo, path_set.clone(), query_indices.view_of(), "_opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
-        let in_ev: str = fg_emit_ingress_call(mut fg, env, resp_ty, "_rawEv", "0", budget_js, "false")
-        let ev_gd: str = fg_ingress_fail_guard(env, fg.pool, resp_ty, "_dev")
-        jw(mut sb, "  return _sse_subscribeSse({\n    url: _url,\n    headers: _opts.headers ?? globalThis.__tautHttpHeaders ?? {},\n")
-        jw3(mut sb, "    key: _opts.key ?? ", fg_json_str(qname), ",\n")
-        jw(mut sb, "    sourceId: _opts.sourceId ?? _url,\n    fetchImpl: _opts.fetch ?? globalThis.__tautHttpFetch ?? globalThis.fetch,\n    onEvent: (_rawEv, _meta) => {\n")
-        if needs_budget { jw(mut sb, "      const _b = new _Budget();\n") }
-        jw3(mut sb, "      const _dev = ", in_ev, ";\n")
-        jw3(mut sb, "      if (", ev_gd, ") {\n")
-        jw3(mut sb, "        if (_opts.onError) _opts.onError(new _rpc_TautDefect(\"InvalidResponse\", ", fg_json_str(qname), "));\n")
-        jw(mut sb, "        return;\n      }\n      if (_opts.onEvent) _opts.onEvent(_dev, _meta);\n    },\n    onError: _opts.onError,\n    onOpen: _opts.onOpen,\n    revision: _opts.revision,\n    backoffMs: _opts.backoffMs,\n  });\n}\n\n")
+        jw(mut sb, "export function ${raw_sym}(_ctx${int_params}, _opts = {}) {\n")
+        emit_http_sse_body(mut sb, env, finfo, mut fg, resp_ty, qname, sp.query_indices.view_of(), "_opts", needs_budget, false)
+        dom_pc(mut sb, 10u8)
     } else {
-        jw3(mut sb, "export async function ", raw_sym, "(_ctx")
-        pi = 0u64
-        while pi < finfo.param_names.len() {
-            jw2(mut sb, ", ", mangle_js_ident(finfo.param_names[pi]))
-            pi = pi + 1u64
-        }
-        jw(mut sb, ", _opts = {}) {\n")
-        emit_http_url_builder_js(mut sb, env, finfo, path_set.clone(), query_indices.view_of(), "_opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
+        jw(mut sb, "export async function ${raw_sym}(_ctx${int_params}, _opts = {}) {\n")
+        emit_http_url_builder_js(mut sb, env, finfo, sp.query_indices.view_of(), "_opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
         jw3(mut sb, "  const _res = await _httpFetch(_url,", fg_json_str(method_str), ",_opts,_ctx")
-        if body_indices.len() > 0u64 {
-            if body_mode == "single" {
-                let bpidx: u64 = body_indices[0u64]
-                let eg_b: str = fg_emit_egress_call(mut fg, env, finfo.param_types[bpidx], mangle_js_ident(finfo.param_names[bpidx]))
-                jw3(mut sb, ", () => (", eg_b, ")")
+        if !sp.body_indices.is_empty() {
+            if sp.body_mode == "single" {
+                let bp = sp.body_indices[0u64]
+                jw3(mut sb, ", () => (", fg_emit_egress_call(mut fg, env, finfo.param_types[bp], mangle_js_ident(finfo.param_names[bp])), ")")
             } else {
-                jw(mut sb, ", () => ({")
-                let bi: u64 = 0u64
-                while bi < body_indices.len() {
-                    if bi > 0u64 { jw(mut sb, ", ") }
-                    let bpidx: u64 = body_indices[bi]
-                    let pnm: view str = finfo.param_names[bpidx]
-                    let eg_b: str = fg_emit_egress_call(mut fg, env, finfo.param_types[bpidx], mangle_js_ident(pnm))
-                    jw3(mut sb, fg_json_str(pnm), ": ", eg_b)
-                    bi = bi + 1u64
-                }
-                jw(mut sb, "})")
+                let fs = ["${fg_json_str(finfo.param_names[bp])}: ${fg_emit_egress_call(mut fg, env, finfo.param_types[bp], mangle_js_ident(finfo.param_names[bp]))}" for bp in sp.body_indices]
+                jw3(mut sb, ", () => ({", std.text.join(fs, ", "), "})")
             }
         }
-        jw(mut sb, ");\n")
-        jw3(mut sb, "  return _httpResult(_res,", fg_json_str(qname), ",")
-        jwu(mut sb, finfo.remote_ok_status.to_u64())
-        jw(mut sb, if needs_budget { ",new _Budget()," } else { ",null," })
-        if finfo.remote_ok_status == 204u32 {
-            jw(mut sb, "null")
-        } else {
-            let in_ret = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "_wire", "0", budget_js, "false")
-            jw3(mut sb, "(_wire,_b)=>(", in_ret, ")")
-        }
-        if all_fail_defs.len() > 0u64 {
-            // Key by the ordered set of nominal definitions. Short names can
-            // overlap; the generated comparisons retain exact alias precedence.
-            let key = std.bytes.Bytes.new()
-            jw(mut key, "http-errors")
-            let di: u64 = 0u64
-            while di < all_fail_defs.len() {
-                jw(mut key, "/")
-                jwu(mut key, all_fail_defs[di].raw.to_u64())
-                di = di + 1u64
-            }
-            let ek = try { key.to_str()? } catch { _ => "" }
-            let id = fg.ty_key_id(ek)
-            let decoder = "_httpErrors$$${id}"
-            if !fg.generated_ingress.contains(ek.clone()) {
-                fg.generated_ingress.insert(ek)
-                let code = emit_error_ingress_js(mut fg, env, all_fail_defs.view_of(), "_errObj", "_b")
-                fg.ingress_fns.push("function ${decoder}(_errObj,_b){\n${code}}\n")
+        jw(mut sb, ");\n  return _httpResult(_res,${fg_json_str(qname)},${finfo.remote_ok_status},${if needs_budget { "new _Budget()" } else { "null" }},")
+        if finfo.remote_ok_status == 204u32 { jw(mut sb, "null") }
+        else { jw3(mut sb, "(_wire,_b)=>(", fg_emit_ingress_call(mut fg, env, finfo.ret_type, "_wire", "0", budget_js, "false"), ")") }
+        if !all_fail_defs.is_empty() {
+            let ek = "http-errors${std.text.join(["/${d.raw}" for d in all_fail_defs], "")}"
+            let decoder = "_httpErrors$$${fg.ty_key_id(ek)}"
+            if fg.generated_ingress.insert(ek) {
+                fg.ingress_fns.push("function ${decoder}(_errObj,_b){\n${emit_error_ingress_js(mut fg, env, all_fail_defs.view_of(), "_errObj", "_b")}}\n")
             }
             jw2(mut sb, ",", decoder)
         }
         jw(mut sb, ");\n}\n\n")
     }
+    fg.flush(mut me.ctx); dom_pb(mut me.ctx.out, sb)
 
-    if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
-    fg_emit_map_rt_once(mut ctx, fg)
-    while ii < fg.ingress_fns.len() { ctx.emit_str(fg.ingress_fns[ii]); ii = ii + 1u64 }
-    while ei < fg.egress_fns.len() { ctx.emit_str(fg.egress_fns[ei]); ei = ei + 1u64 }
-    dom_pb(mut ctx.out, sb)
-
-    // Public facade export in `<Mod>.mjs`
     if finfo.is_pub || finfo.is_export {
-        let pii: u64 = fg_pub.ingress_fns.len()
-        let pei: u64 = fg_pub.egress_fns.len()
-        if !fg_pub.generated_ingress.contains("__http_number") {
-            fg_pub.generated_ingress.insert("__http_number")
-            pub_ctx.emit_str("const _httpFloats=new WeakMap();\nfunction _httpFloat(v){return _httpFloats.get(v)??v}\n")
+        if fg_pub.generated_ingress.insert("__http_number") {
+            me.pub_ctx.emit_str("const _httpFloats=new WeakMap();\nfunction _httpFloat(v){return _httpFloats.get(v)??v}\n")
         }
-        if !finfo.remote_is_stream && !fg_pub.generated_ingress.contains("__http_transport") {
-            fg_pub.generated_ingress.insert("__http_transport")
-            pub_ctx.emit_str(http_client_helpers())
-        }
-        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        if !finfo.remote_is_stream && fg_pub.generated_ingress.insert("__http_transport") { me.pub_ctx.emit_str(http_client_helpers()) }
+        let pb = std.bytes.Bytes.with_capacity(1024u64)
         jw(mut pb, meta_js)
-        let pub_needs_budget: bool = fg_needs_budget(env, resp_ty, 0u32)
+        let pub_needs_budget = fg_needs_budget(env, resp_ty, 0u32)
         let pub_budget_js: view str = if pub_needs_budget { "_b" } else { "null" }
         if finfo.remote_is_stream {
-            jw3(mut pb, "export function ", pub_sym, "(")
-            pi = 0u64
-            let need_c: bool = false
-            while pi < finfo.param_names.len() {
-                if pi.to_i32() != scope_skip {
-                    if need_c { jw(mut pb, ", ") }
-                    need_c = true
-                    jw(mut pb, mangle_js_ident(finfo.param_names[pi]))
-                }
-                pi = pi + 1u64
-            }
-            if need_c { jw(mut pb, ", ") }
-            jw(mut pb, "opts = {}) {\n")
-            emit_http_url_builder_js(mut pb, env, finfo, path_set.clone(), query_indices.view_of(), "opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
-            let pin_ev: str = fg_emit_ingress_call(mut fg_pub, env, resp_ty, "_rawEv", "0", pub_budget_js, "false")
-            let pev_gd: str = fg_ingress_fail_guard(env, fg_pub.pool, resp_ty, "_dev")
-            let peg_ev: str = fg_emit_egress_call(mut fg_pub, env, resp_ty, "_dev")
-            jw(mut pb, "  return _sse_subscribeSse({\n    url: _url,\n    headers: opts.headers ?? globalThis.__tautHttpHeaders ?? {},\n")
-            jw3(mut pb, "    key: opts.key ?? ", fg_json_str(qname), ",\n")
-            jw(mut pb, "    sourceId: opts.sourceId ?? _url,\n    fetchImpl: opts.fetch ?? globalThis.__tautHttpFetch ?? globalThis.fetch,\n    onEvent: (_rawEv, _meta) => {\n")
-            if pub_needs_budget { jw(mut pb, "      const _b = new _Budget();\n") }
-            jw3(mut pb, "      const _dev = ", pin_ev, ";\n")
-            jw3(mut pb, "      if (", pev_gd, ") {\n")
-            jw3(mut pb, "        if (opts.onError) opts.onError(new _rpc_TautDefect(\"InvalidResponse\", ", fg_json_str(qname), "));\n")
-            jw(mut pb, "        return;\n      }\n")
-            jw3(mut pb, "      if (opts.onEvent) opts.onEvent(", peg_ev, ", _meta);\n")
-            jw(mut pb, "    },\n    onError: opts.onError,\n    onOpen: opts.onOpen,\n    revision: opts.revision,\n    backoffMs: opts.backoffMs,\n  });\n}\n")
+            let pps = [mangle_js_ident(finfo.param_names[pi]) for pi in 0u64..finfo.param_names.len() if pi.to_i32() != finfo.remote_scope_param_idx]
+            pps.push("opts = {}")
+            jw(mut pb, "export function ${pub_sym}(${std.text.join(pps, ", ")}) {\n")
+            emit_http_sse_body(mut pb, env, finfo, mut fg_pub, resp_ty, qname, sp.query_indices.view_of(), "opts", pub_needs_budget, true)
         } else {
-            jw3(mut pb, "export async function ", pub_sym, "(")
-            pi = 0u64
-            while pi < finfo.param_names.len() {
-                if pi > 0u64 { jw(mut pb, ", ") }
-                jw(mut pb, mangle_js_ident(finfo.param_names[pi]))
-                pi = pi + 1u64
-            }
-            if finfo.param_names.len() > 0u64 { jw(mut pb, ", ") }
-            jw(mut pb, "opts = {}) {\n")
-            emit_http_url_builder_js(mut pb, env, finfo, path_set, query_indices.view_of(), "opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
+            let pps = [mangle_js_ident(p) for p in finfo.param_names]
+            pps.push("opts = {}")
+            jw(mut pb, "export async function ${pub_sym}(${std.text.join(pps, ", ")}) {\n")
+            emit_http_url_builder_js(mut pb, env, finfo, sp.query_indices.view_of(), "opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
             jw3(mut pb, "  const _res = await _httpFetch(_url,", fg_json_str(method_str), ",opts,null")
-            if body_indices.len() > 0u64 {
-                if body_mode == "single" {
-                    let bpidx: u64 = body_indices[0u64]
-                    jw3(mut pb, ", () => (", mangle_js_ident(finfo.param_names[bpidx]), ")")
-                } else {
-                    jw(mut pb, ", () => ({")
-                    let bi: u64 = 0u64
-                    while bi < body_indices.len() {
-                        if bi > 0u64 { jw(mut pb, ", ") }
-                        let pnm: view str = finfo.param_names[body_indices[bi]]
-                        jw3(mut pb, fg_json_str(pnm), ": ", mangle_js_ident(pnm))
-                        bi = bi + 1u64
-                    }
-                    jw(mut pb, "})")
+            if !sp.body_indices.is_empty() {
+                if sp.body_mode == "single" { jw3(mut pb, ", () => (", mangle_js_ident(finfo.param_names[sp.body_indices[0u64]]), ")") }
+                else {
+                    let fs = ["${fg_json_str(finfo.param_names[bp])}: ${mangle_js_ident(finfo.param_names[bp])}" for bp in sp.body_indices]
+                    jw3(mut pb, ", () => ({", std.text.join(fs, ", "), "})")
                 }
             }
-            jw(mut pb, ");\n  if (_res.status === ")
-            jwu(mut pb, (finfo.remote_ok_status).to_u64())
-            jw(mut pb, ") {\n")
-            if finfo.remote_ok_status == 204u32 {
-                jw(mut pb, "    return undefined;\n")
-            } else {
+            jw(mut pb, ");\n  if (_res.status === ${finfo.remote_ok_status}) {\n")
+            if finfo.remote_ok_status == 204u32 { jw(mut pb, "    return undefined;\n") } else {
                 if pub_needs_budget { jw(mut pb, "    const _b = new _Budget();\n") }
-                let pin_ret: str = fg_emit_ingress_call(mut fg_pub, env, finfo.ret_type, "_wire", "0", pub_budget_js, "false")
-                let pret_gd: str = fg_ingress_fail_guard(env, fg_pub.pool, finfo.ret_type, "_dr")
-                let peg_ret: str = fg_emit_egress_call(mut fg_pub, env, finfo.ret_type, "_dr")
-                jw3(mut pb, "    const _wire = await _httpRead(_res,", fg_json_str(qname), ");\n")
-                jw3(mut pb, "    const _dr = ", pin_ret, ";\n")
-                jw5(mut pb, "    if (", pret_gd, ") throw new _rpc_TautDefect(\"InvalidResponse\", ", fg_json_str(qname), ");\n")
-                jw3(mut pb, "    return ", peg_ret, ";\n")
+                let pin_ret = fg_emit_ingress_call(mut fg_pub, env, finfo.ret_type, "_wire", "0", pub_budget_js, "false")
+                let pret_gd = fg_ingress_fail_guard(env, fg_pub.pool, finfo.ret_type, "_dr")
+                let peg_ret = fg_emit_egress_call(mut fg_pub, env, finfo.ret_type, "_dr")
+                jw(mut pb, "    const _wire = await _httpRead(_res,${fg_json_str(qname)});\n    const _dr = ${pin_ret};\n    if (${pret_gd}) throw new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)});\n    return ${peg_ret};\n")
             }
-            jw3(mut pb, "  }\n  let _errBody = null;\n  try { _errBody = await _httpRead(_res,", fg_json_str(qname), ",false); } catch {}\n")
-            jw3(mut pb, "  const _err = new Error(\"HTTP \" + _res.status + \" from \" + ", fg_json_str(qname), ");\n")
-            jw(mut pb, "  _err.status = _res.status;\n  _err.error = _errBody?.error ?? _errBody;\n  throw _err;\n}\n")
+            jw(mut pb, "  }\n  let _errBody = null;\n  try { _errBody = await _httpRead(_res,${fg_json_str(qname)},false); } catch {}\n  const _err = new Error(\"HTTP \" + _res.status + \" from \" + ${fg_json_str(qname)});\n  _err.status = _res.status;\n  _err.error = _errBody?.error ?? _errBody;\n  throw _err;\n}\n")
         }
-        if fg_pub.uses_ui_runtime { pub_ctx.uses_ui_runtime = true }
-        fg_emit_map_rt_once(mut pub_ctx, fg_pub)
-        while pii < fg_pub.ingress_fns.len() { pub_ctx.emit_str(fg_pub.ingress_fns[pii]); pii = pii + 1u64 }
-        while pei < fg_pub.egress_fns.len() { pub_ctx.emit_str(fg_pub.egress_fns[pei]); pei = pei + 1u64 }
-        dom_pb(mut pub_ctx.out, pb)
-        pub_exports.push(meta_sym)
-        pub_exports.push(pub_sym)
+        fg_pub.flush(mut me.pub_ctx); dom_pb(mut me.pub_ctx.out, pb)
+        me.exports.push(meta_sym); me.exports.push(pub_sym)
     }
-    readers.push(fg)
-    readers.push(fg_pub)
+    me.http_readers.push(fg); me.http_readers.push(fg_pub)
 }
 
-// Both public and internal clients use the same transport and lexical JSON
-// reader. A json()-only host hook supplies materialized values, which still go
-// through the normal hostile-object checks. Real Response bodies never use it.
 @inline(never)
 fn http_client_helpers() -> str {
     r#"function _httpFetch(url,method,opts,ctx,body) {

@@ -1,0 +1,410 @@
+namespace taut_syntax
+
+// The printer drops comments. This file puts them back: it pairs source tokens with formatted tokens, one
+// declaration at a time, and places each comment beside the token it stood next to.
+
+struct Comment {
+    text: str,
+    is_inline: bool, // follows code on its line
+    anchor: u64, // the token before an inline comment, else the token after it
+}
+
+@derive(Copy)
+struct TokRange { lo: u64, hi: u64 }
+
+fn Parser.tok(p: Parser, i: u64) -> Token { p.ts.tokens[i] }
+
+/// The tokens of the module header (0), or of one import, declaration or rule.
+fn Parser.item_range(p: Parser, item: u64) -> TokRange {
+    let hi: u64 = if item + 1 < p.item_starts.len() { p.item_starts[item + 1] } else { p.ts.tokens.len() - 1 }
+    TokRange { lo: p.item_starts[item], hi }
+}
+
+/// Formats a module and keeps its comments. Returns `src` unchanged if the result would not parse or would lose a
+/// string: a formatter bug must never damage a file.
+pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
+    let source = parse_source_decls(src, false, true)?
+    let text: str = format_decls(source.ast, src, source.rule_slots)
+    let printed = reparse(source, text) ?? return src.to_owned()
+    let comments: Vec<Comment> = find_comments(source)
+    if comments.is_empty() { return text }
+    let commented: str = place_comments(source, printed, comments)
+    if reparse(source, commented) is .None { src.to_owned() } else { commented }
+}
+
+/// `text` parsed again, unless it lost an item or a string of `source`.
+fn reparse(source: Parser, text: view str) -> Option<Parser> {
+    let p = try { parse_source_decls(text, false, true)? } catch { _ => return .None }
+    let (before, after) = (source.ts.strings.clone(), p.ts.strings.clone())
+    before.sort()
+    after.sort()
+    if before == after && source.item_starts.len() == p.item_starts.len() { .Some(p) } else { .None }
+}
+
+/// Comments sit between tokens, so `--` inside a string is never one. A rule keeps its own text, comments included.
+fn find_comments(p: Parser) -> Vec<Comment> {
+    let comments: Vec<Comment> = []
+    let end: u64 = 0
+    let rules: view Vec<RuleDecl> = p.ast.rules
+    let rule: u64 = 0
+    for i in 0..p.ts.tokens.len() {
+        let tok: Token = p.tok(i)
+        let gap: view str = p.src[end..tok.start.to_u64()]
+        end = tok.end.to_u64()
+        if !gap.contains("--") { continue }
+        while rule < rules.len() && rules[rule].span.end <= tok.start { rule += 1 }
+        if rule < rules.len() && rules[rule].span.start < tok.start { continue }
+        let is_inline: bool = i > 0
+        let lines: str = gap.to_owned().replace("\r", "\n")
+        for line in lines.split("\n") {
+            if line.contains("--") {
+                comments.push(Comment { text: line.trim(), is_inline, anchor: if is_inline { i - 1 } else { i } })
+            }
+            is_inline = false
+        }
+    }
+    comments
+}
+
+fn nesting(kind: TokenKind) -> i32 {
+    match kind {
+        .LParen | .LBracket | .LBrace => 1,
+        .RParen | .RBracket | .RBrace => -1,
+        _ => 0,
+    }
+}
+
+/// The bracket that closes the one at `open`.
+fn find_close(p: Parser, open: u64) -> u64 {
+    let at: u64 = open
+    let depth: i32 = 1
+    while depth > 0 {
+        at += 1
+        depth += nesting(p.tok(at).kind)
+    }
+    at
+}
+
+/// The part of a declaration that the formatter may move as a whole, such as one clause or machine field.
+struct Block { key: str, range: TokRange }
+
+fn split_blocks(p: Parser, item: TokRange) -> Vec<Block> {
+    let start: u64 = item.lo
+    while p.tok(start).kind == .At {
+        start += 2
+        if p.tok(start).kind == .LParen { start = find_close(p, start) + 1 }
+    }
+    let keyword: u64 = start
+    while p.tok(keyword).kind is .KwPub | .KwExport { keyword += 1 }
+    match p.text(p.tok(keyword)) {
+        "machine" => split_fields(p, item, keyword + 2),
+        "foreign" => {
+            split_clauses(p, item, start, ["via", "access", "idempotent", "cancel", "retains", "encode", "decode", "timeout", "trusted"])
+        },
+        "remote" => split_clauses(p, item, start, ["http", "auth", "status", "idempotent"]),
+        _ => split_clauses(p, item, start, []),
+    }
+}
+
+fn split_fields(p: Parser, item: TokRange, open: u64) -> Vec<Block> {
+    let close: u64 = find_close(p, open)
+    let lo: u64 = open + 1
+    let blocks: Vec<Block> = [Block { key: "head", range: TokRange { lo: item.lo, hi: lo } }]
+    let depth: i32 = 0
+    for i in lo..close {
+        depth += nesting(p.tok(i).kind)
+        if (depth == 0 && p.tok(i).kind == .Comma) || i + 1 == close {
+            blocks.push(Block { key: p.text(p.tok(lo)).to_owned(), range: TokRange { lo, hi: i + 1 } })
+            lo = i + 1
+        }
+    }
+    blocks.push(Block { key: "end", range: TokRange { lo: close, hi: item.hi } })
+    blocks
+}
+
+/// Whether a clause can end at `kind`, so that a word after it may name the next clause.
+fn ends_clause(kind: TokenKind) -> bool {
+    kind is .Ident | .UpperIdent | .RParen | .RBrace | .RBracket | .IntLit | .DecimalLit | .FloatLit | .StringLit
+        | .MultilineStringLit | .KwTrue | .KwFalse | .KwUnreachable | .Question
+}
+
+/// Splits a signature at its clauses and body. `words` are the clause names that are ordinary identifiers.
+fn split_clauses(p: Parser, item: TokRange, start: u64, words: Vec<str>) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    let (key, lo): (str, u64) = ("head", item.lo)
+    let (seen_arrow, in_fn_type): (bool, bool) = (false, false)
+    let depth: i32 = 0
+    for i in start..item.hi {
+        let tok: Token = p.tok(i)
+        let starts_block: bool = depth == 0 && match tok.kind {
+            .KwRequires | .KwEnsures | .KwDecreases | .KwInvariant | .Eq => true,
+            .KwUses | .KwFails => !in_fn_type,
+            .Ident => seen_arrow && lo + 1 != i && ends_clause(p.tok(i - 1).kind) && words.contains(p.text(tok)),
+            _ => false,
+        }
+        if starts_block {
+            blocks.push(Block { key, range: TokRange { lo, hi: i } })
+            let word: str = p.text(tok).to_owned()
+            let repeat: u64 = blocks.count { block => block.key.starts_with(word) }
+            key = "$word:$repeat"
+            lo = i
+            in_fn_type = false
+            if tok.kind == .Eq { break }
+        }
+        if depth == 0 {
+            match tok.kind {
+                .Arrow => seen_arrow = true,
+                .KwFn if i > start && p.tok(i - 1).kind is .Arrow | .Colon => in_fn_type = true,
+                .KwWhere => in_fn_type = false,
+                _ => {},
+            }
+        }
+        depth += nesting(tok.kind)
+    }
+    let has_clauses: bool = blocks.len() > (if key.starts_with("=") { 1 } else { 0 })
+    if !has_clauses { return [Block { key: "all", range: item }] }
+    blocks.push(Block { key, range: TokRange { lo, hi: item.hi } })
+    blocks
+}
+
+/// The end of the `uses` or `fails` clause at `start`.
+fn effect_end(p: Parser, start: u64) -> u64 {
+    let at: u64 = start + 1
+    if p.tok(at).kind == .LBrace { return find_close(p, at) + 1 }
+    while p.tok(at).kind is .Ident | .UpperIdent {
+        at += 1
+        if p.tok(at).kind != .Dot { break }
+        at += 1
+    }
+    at
+}
+
+/// Pairs source tokens with formatted tokens. `pairs[i]` is the formatted token at or before source token `i`.
+struct Aligner { source: Parser, printed: Parser, pairs: Vec<u64> }
+
+/// What the formatter did to the next tokens.
+enum Step { Match, Drop(u64), Add(u64), Swap }
+
+/// Whether the next tokens match after skipping `ds` source and `df` formatted ones.
+fn Aligner.same(a: Aligner, s: TokRange, f: TokRange, ds: u64, df: u64) -> bool {
+    if s.lo + ds >= s.hi || f.lo + df >= f.hi { return false }
+    let (x, y) = (a.source.tok(s.lo + ds), a.printed.tok(f.lo + df))
+    x.kind == y.kind && match x.kind {
+        .Ident | .UpperIdent | .IntLit | .DecimalLit | .FloatLit => a.source.text(x) == a.printed.text(y),
+        _ => true,
+    }
+}
+
+fn paren_run(p: Parser, start: u64) -> u64 {
+    let len: u64 = 0
+    while p.tok(start + len).kind == .LParen { len += 1 }
+    len
+}
+
+/// Whether the next source paren only wraps another pair, `((x))`, that the formatter reduced.
+fn Aligner.is_extra_paren(a: Aligner, s: TokRange, f: TokRange) -> bool {
+    let p: view Parser = a.source
+    if p.tok(s.lo).kind != .LParen || f.lo >= f.hi { return false }
+    if p.tok(s.lo - 1).kind is .UpperIdent | .Ident | .KwFn | .KwInvariant | .RParen | .RBracket { return false }
+    let printed_run: u64 = paren_run(a.printed, f.lo)
+    printed_run > 0 && paren_run(p, s.lo) > printed_run && find_close(p, s.lo + 1) + 1 == find_close(p, s.lo)
+}
+
+/// Whether the source has `uses X fails Y` where the formatter wrote `fails Y uses X`, or the other way round.
+fn Aligner.is_swapped(a: Aligner, s: TokRange, f: TokRange) -> bool {
+    let (first, second): (TokenKind, TokenKind) = match a.source.tok(s.lo).kind {
+        .KwUses => (.KwUses, .KwFails),
+        .KwFails => (.KwFails, .KwUses),
+        _ => return false,
+    }
+    if f.lo >= f.hi || a.printed.tok(f.lo).kind != second { return false }
+    let (s_mid, f_mid) = (effect_end(a.source, s.lo), effect_end(a.printed, f.lo))
+    s_mid < s.hi && a.source.tok(s_mid).kind == second && f_mid < f.hi && a.printed.tok(f_mid).kind == first
+}
+
+/// The next step inside `s` and `f`. `is_closing` means the next source token closes a bracket already dropped.
+fn Aligner.next_step(a: Aligner, s: TokRange, f: TokRange, is_closing: bool) -> Step {
+    if is_closing || a.is_extra_paren(s, f) { return .Drop(1) }
+    if a.same(s, f, 0, 0) { return .Match }
+    if a.is_swapped(s, f) { return .Swap }
+    let p: view Parser = a.source
+    let kind: TokenKind = p.tok(s.lo).kind
+    let is_empty_set: bool = s.lo + 2 < s.hi && p.tok(s.lo + 1).kind == .LBrace && p.tok(s.lo + 2).kind == .RBrace
+    if is_empty_set && kind is .KwUses | .KwFails { return .Drop(3) }
+    let added: TokenKind = if f.lo < f.hi { a.printed.tok(f.lo).kind } else { .Eof }
+    if added == .Pipe || (added == .Comma && (nesting(kind) < 0 || a.same(s, f, 0, 1))) { return .Add(1) }
+    if kind is .Pipe | .Comma { return .Drop(1) }
+    if kind == .LParen {
+        if s.lo + 1 < s.hi && p.tok(s.lo + 1).kind == .RParen { return .Drop(2) }
+        let run: u64 = paren_run(p, s.lo)
+        if a.same(s, f, run, 0) { return .Drop(run) }
+    }
+    for n in 1..=2u64 {
+        if a.same(s, f, n, 0) { return .Drop(n) }
+        if a.same(s, f, 0, n) { return .Add(n) }
+    }
+    .Drop(1)
+}
+
+fn Aligner.align(mut a: Aligner, source: TokRange, printed: TokRange) {
+    let (s, f) = (source, printed)
+    let last: u64 = f.lo // where dropped tokens go
+    let dropped_parens: Vec<bool> = [] // for each open source paren, whether the formatter dropped it
+    let in_dropped_set: bool = false // `fails { E }` prints as `fails E`
+    while s.lo < s.hi {
+        let kind: TokenKind = a.source.tok(s.lo).kind
+        let in_dropped_paren: bool = !dropped_parens.is_empty() && dropped_parens[dropped_parens.len() - 1]
+        let is_closing: bool = (kind == .RParen && in_dropped_paren) || (kind == .RBrace && in_dropped_set)
+        let step: Step = a.next_step(s, f, is_closing)
+        let taken: u64 = match step {
+            .Match => 1,
+            .Drop(n) => n,
+            .Add(n) => {
+                f.lo += n
+                continue
+            },
+            .Swap => {
+                let (s_mid, f_mid) = (effect_end(a.source, s.lo), effect_end(a.printed, f.lo))
+                let (s_end, f_end) = (effect_end(a.source, s_mid), effect_end(a.printed, f_mid))
+                a.align(TokRange { lo: s_mid, hi: s_end }, TokRange { lo: f.lo, hi: f_mid })
+                a.align(TokRange { lo: s.lo, hi: s_mid }, TokRange { lo: f_mid, hi: f_end })
+                last = f_end - 1
+                s.lo = s_end
+                f.lo = f_end
+                continue
+            },
+        }
+        let is_match: bool = step is .Match
+        if is_match {
+            last = f.lo
+            f.lo += 1
+        } else if kind is .LBrace | .RBrace {
+            in_dropped_set = kind == .LBrace && a.source.tok(s.lo - 1).kind == .KwFails
+        }
+        for i in s.lo..(s.lo + taken) {
+            a.pairs[i] = last
+            match a.source.tok(i).kind {
+                .LParen => dropped_parens.push(!is_match),
+                .RParen => { let _ = dropped_parens.try_pop() },
+                _ => {},
+            }
+        }
+        s.lo += taken
+    }
+}
+
+fn Aligner.align_item(mut a: Aligner, item: u64) {
+    let (s, f) = (a.source.item_range(item), a.printed.item_range(item))
+    let (s_blocks, f_blocks) = (split_blocks(a.source, s), split_blocks(a.printed, f))
+    if s_blocks.len() == 1 || f_blocks.len() == 1 { return a.align(s, f) }
+    let target: u64 = 0
+    for block in s_blocks {
+        target = f_blocks.find_index { other => other.key == block.key } ?? target
+        a.align(block.range, f_blocks[target].range)
+    }
+}
+
+/// Where a formatted token stands on its line.
+@derive(Copy, Eq)
+enum Place {
+    Elsewhere,
+    InReturn, // past the `->` of a signature
+    AfterParams, // past the `)` of a line that starts with `) ->`
+}
+
+fn find_places(printed: Parser) -> Vec<Place> {
+    let places: Vec<Place> = []
+    let (line, depth): (u32, i32) = (0, 0)
+    let (is_let, in_return, after_params): (bool, bool, bool) = (false, false, false)
+    for i in 0..(printed.ts.tokens.len() - 1) {
+        let tok: Token = printed.tok(i)
+        let starts_line: bool = tok.line != line
+        if starts_line {
+            let next: TokenKind = printed.tok(i + 1).kind
+            is_let = tok.kind == .KwLet || (tok.kind == .KwPub && next == .KwLet)
+            after_params = tok.kind == .RParen && next == .Arrow
+            line = tok.line
+            depth = 0
+            in_return = false
+        }
+        places.push(if after_params && !starts_line { .AfterParams } else if in_return && !is_let { .InReturn } else { .Elsewhere })
+        match tok.kind {
+            .Eq | .FatArrow => in_return = false,
+            .Arrow if depth == 0 => in_return = true,
+            .LParen => depth += 1,
+            .RParen => depth = std.num.max(depth - 1, 0),
+            _ => {},
+        }
+    }
+    places
+}
+
+/// The formatted token and 0-based line that a comment belongs to.
+@derive(Copy)
+struct Spot { tok: u64, line: u64, place: Place }
+
+/// Whether an inline comment can stay at the end of its line instead of moving above it.
+fn stays_inline(printed: Parser, spot: Spot, is_only_return_comment: bool) -> bool {
+    let line: u32 = printed.tok(spot.tok).end_line
+    let next: Token = printed.tok(spot.tok + 1)
+    if next.line != line { return true }
+    let before_added_paren: bool = spot.place == .InReturn && next.kind == .RParen && printed.tok(spot.tok + 2).line != line
+    is_only_return_comment && (spot.place == .AfterParams || before_added_paren)
+}
+
+fn place_comments(source: Parser, printed: Parser, comments: Vec<Comment>) -> str {
+    let eof: u64 = source.ts.tokens.len() - 1
+    let a = Aligner { source: source.clone(), printed: printed.clone(), pairs: [0 for _ in 0..eof] }
+    let next: u64 = 0
+    for item in 0..source.item_starts.len() {
+        let first: u64 = next
+        while next < comments.len() && comments[next].anchor < source.item_range(item).hi { next += 1 }
+        if next > first { a.align_item(item) }
+    }
+    let places: Vec<Place> = find_places(printed)
+    let spots: Vec<Spot> = []
+    for comment in comments {
+        if comment.anchor == eof { break }
+        let tok: u64 = a.pairs[comment.anchor]
+        let at: Token = printed.tok(tok)
+        let line: u32 = if comment.is_inline { at.end_line } else { at.line }
+        spots.push(Spot { tok, line: line.to_u64() - 1, place: places[tok] })
+    }
+    let lines: Vec<str> = printed.src.lines()
+    let return_comments: Vec<u32> = [0 for _ in lines]
+    let last_comment: Vec<u64> = [0 for _ in lines]
+    for i in 0..spots.len() {
+        let spot: Spot = spots[i]
+        last_comment[spot.line] = i
+        if spot.place != .Elsewhere { return_comments[spot.line] += 1 }
+    }
+    let above: Vec<Vec<str>> = [[] for _ in lines]
+    let beside: Vec<Vec<str>> = [[] for _ in lines]
+    for i in 0..spots.len() {
+        let (spot, text) = (spots[i], comments[i].text.clone())
+        let is_only_return_comment: bool = return_comments[spot.line] == 1
+        let tok: Token = printed.tok(spot.tok)
+        if !comments[i].is_inline {
+            if spot.place == .AfterParams && is_only_return_comment { beside[spot.line].push(text) } else { above[spot.line].push(text) }
+        } else if tok.kind == .MultilineStringLit {
+            // Nothing can follow a `\\` line.
+            let is_comma_next: bool = spot.line + 1 < lines.len() && lines[spot.line + 1].trim_view() == ","
+            if is_comma_next { beside[spot.line + 1].push(text) } else { above[tok.line.to_u64() - 1].push(text) }
+        } else if last_comment[spot.line] == i && stays_inline(printed, spot, is_only_return_comment) {
+            beside[spot.line].push(text)
+        } else {
+            above[spot.line].push(text)
+        }
+    }
+    let out: str = ""
+    for i in 0..lines.len() {
+        let line: view str = lines[i]
+        let indent: view str = line[0..(line.len() - line.trim_start_view().len())]
+        for text in above[i] { out.push("$indent$text\n") }
+        out.push(line)
+        for text in beside[i] { out.push("  $text") }
+        out.push("\n")
+    }
+    for i in spots.len()..comments.len() { out.push("${comments[i].text}\n") }
+    out
+}

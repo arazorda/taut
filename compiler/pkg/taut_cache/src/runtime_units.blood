@@ -1,0 +1,454 @@
+namespace taut_cache
+
+// The std runtime units that emitted modules import: which ones a build needs, and writing them to
+// the output directory as separate files or as one linked `_taut_rt.<hash12>.mjs`.
+
+const RT_ASYNC: u64 = 1
+const RT_UI: u64 = 2
+const RT_UI_DTS: u64 = 4
+const RT_RPC: u64 = 16
+const RT_RPC_DTS: u64 = 32
+const RT_ROUTER: u64 = 1024
+const RT_STORAGE: u64 = 2048
+const RT_HTTP_SERVER: u64 = 4096
+const RT_CORE: u64 = 16777216
+
+/// `(id, mask bit of the JavaScript, mask bit of the declarations)` in link order: a unit imports only
+/// earlier ones. The core unit has no declarations.
+const RT_UNITS: [(str, u64, u64); 23] = [
+    ("core", RT_CORE, 0),
+    ("async", RT_ASYNC, RT_ASYNC),
+    ("rpc", RT_RPC, RT_RPC_DTS),
+    ("bytes", 65536, 65536),
+    ("coord", 131072, 131072),
+    ("cache", 262144, 262144),
+    ("pool", 524288, 524288),
+    ("outbox", 1048576, 1048576),
+    ("batch", 2097152, 2097152),
+    ("http_client", 4194304, 4194304),
+    ("server", 8388608, 8388608),
+    ("services", 64, 64),
+    ("stream", 128, 128),
+    ("sql", 256, 256),
+    ("dom", 8, 8),
+    ("ui", RT_UI, RT_UI_DTS),
+    ("router", RT_ROUTER, RT_ROUTER),
+    ("storage", RT_STORAGE, RT_STORAGE),
+    ("http", 512, 512),
+    ("http_server", RT_HTTP_SERVER, RT_HTTP_SERVER),
+    ("sse_client", 8192, 8192),
+    ("ssr", 16384, 16384),
+    ("hydrate", 32768, 32768),
+]
+
+fn rt_bit(id: str) -> u64 {
+    for (unit, js_bit, _) in RT_UNITS {
+        if unit == id { return js_bit }
+    }
+    0
+}
+
+fn rt_file(id: str) -> str {
+    if id == "core" { "_runtime.mjs" } else { "_taut_${id}.mjs" }
+}
+
+/// The unit that the relative import `spec` names, or `""`.
+fn rt_unit_of_spec(spec: str) -> str {
+    let file = spec.strip_prefix("./") ?? (spec.strip_prefix("../") ?? "")
+    if file == "_runtime.mjs" { return "core" }
+    let id = (file.strip_prefix("_taut_") ?? "").strip_suffix(".mjs") ?? ""
+    if rt_bit(id) == 0 { "" } else { id }
+}
+
+/// Runtime units that the import header of a module names.
+@inline(never)
+fn header_rt_mask(src: str) -> u64 {
+    let mask = 0u64
+    let at = 0u64
+    while next_header_import(src, at) is .Some(found) {
+        mask = mask | rt_bit(rt_unit_of_spec(found.spec))
+        at = found.end
+    }
+    mask
+}
+
+/// Declarations name the ui and rpc units through inline `import("./_taut_ui.d.ts")` types as well.
+fn dts_rt_mask(src: str) -> u64 {
+    let header = header_rt_mask(src)
+    let mask = 0u64
+    for (js_bit, dts_bit, stem) in [(RT_UI, RT_UI_DTS, "_taut_ui"), (RT_RPC, RT_RPC_DTS, "_taut_rpc")] {
+        if (header & js_bit) != 0 || src.contains("${stem}.d.ts") || src.contains("${stem}.d.mts") {
+            mask = mask | dts_bit
+        }
+    }
+    mask
+}
+
+/// Units that a compiled module needs at run time.
+fn module_rt_mask(f: view taut_js.EmittedJsFile) -> u64 {
+    if f.needs_async_runtime { file_rt_mask(f) | RT_ASYNC } else { file_rt_mask(f) }
+}
+
+/// Units that serve a std module's generated code without being imported by it.
+fn companion_rt_mask(module_name: str) -> u64 {
+    match module_name {
+        "Std.HttpServer" | "Std.Host.Server" => RT_HTTP_SERVER,
+        "Std.Ui.Router" => RT_ROUTER,
+        "Std.Ui.Storage" => RT_STORAGE,
+        _ => 0,
+    }
+}
+
+fn file_rt_mask(f: view taut_js.EmittedJsFile) -> u64 {
+    let js = std.text.from_utf8_lossy(f.js)
+    let mask = header_rt_mask(js)
+        | header_rt_mask(std.text.from_utf8_lossy(f.internal_js))
+        | dts_rt_mask(std.text.from_utf8_lossy(f.dts))
+        | companion_rt_mask(f.module_name)
+    if js.contains("export const __tautHttpRoutes =") { mask | RT_HTTP_SERVER } else { mask }
+}
+
+pub fn files_rt_mask(files: view Vec<taut_js.EmittedJsFile>) -> u64 {
+    let mask = 0u64
+    for f in files { mask = mask | file_rt_mask(f) }
+    mask
+}
+
+pub fn rt_mask_has_ui(rt_mask: u64) -> bool {
+    (rt_mask & RT_UI) != 0
+}
+
+fn std_text(std_snap: view Option<taut_core.StdSnapshot>, rel: str) -> str {
+    let .Some(snap) = std_snap else { return "" }
+    taut_core.StdSnapshot.get_text(snap, rel) ?? ""
+}
+
+/// JavaScript of unit `id`, or `""` when std does not ship it.
+fn rt_source(id: str, runtime_check_specs: bool, std_snap: view Option<taut_core.StdSnapshot>) -> str {
+    if id != "core" { return std_text(std_snap, "runtime/_taut_${id}.mjs") }
+    let raw = std_text(std_snap, "runtime/_taut_runtime.mjs")
+    if raw == "" { return std.bytes.Bytes.into_str(taut_js.emit_runtime_js(runtime_check_specs)) ?? "" }
+    if !runtime_check_specs { return raw }
+    raw.replace("// mode: runtime-check-specs=false\n", "// mode: runtime-check-specs=true\n")
+}
+
+fn rt_exports(id: str, std_snap: view Option<taut_core.StdSnapshot>) -> Vec<str> {
+    if std_snap is .Some(snap) && taut_core.StdSnapshot.find_runtime_unit_by_id(snap, id) is .Some(at) {
+        return snap.runtime_units[at].exports.clone()
+    }
+    if id == "core" { taut_js.runtime_export_names() } else { [] }
+}
+
+pub fn resolve_runtime_js_bytes(
+    std_snap: view Option<taut_core.StdSnapshot>,
+    runtime_check_specs: bool,
+) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(std.bytes.of_str(rt_source("core", runtime_check_specs, std_snap)))
+}
+
+pub fn resolve_async_runtime_js(std_snap: view Option<taut_core.StdSnapshot>) -> str {
+    std_text(std_snap, "runtime/_taut_async.mjs")
+}
+
+pub fn resolve_ui_runtime_js(std_snap: view Option<taut_core.StdSnapshot>) -> str {
+    std_text(std_snap, "runtime/_taut_ui.mjs")
+}
+
+pub fn resolve_ui_runtime_dts(std_snap: view Option<taut_core.StdSnapshot>) -> str {
+    std_text(std_snap, "runtime/_taut_ui.d.ts")
+}
+
+pub fn resolve_dom_runtime_js(std_snap: view Option<taut_core.StdSnapshot>) -> str {
+    std_text(std_snap, "runtime/_taut_dom.mjs")
+}
+
+pub fn resolve_dom_runtime_dts(std_snap: view Option<taut_core.StdSnapshot>) -> str {
+    std_text(std_snap, "runtime/_taut_dom.d.ts")
+}
+
+pub fn resolve_rpc_runtime_js(std_snap: view Option<taut_core.StdSnapshot>) -> str {
+    std_text(std_snap, "runtime/_taut_rpc.mjs")
+}
+
+pub fn resolve_rpc_runtime_dts(std_snap: view Option<taut_core.StdSnapshot>) -> str {
+    std_text(std_snap, "runtime/_taut_rpc.d.ts")
+}
+
+/// Adds the units that the units in `rt_mask` import. Units import only earlier ones, so one backward
+/// pass reaches them all.
+fn close_rt_mask(rt_mask: u64, std_snap: view Option<taut_core.StdSnapshot>) -> u64 {
+    let mask = rt_mask
+    let at = RT_UNITS.len()
+    while at > 0 {
+        at = at - 1
+        let (id, js_bit, _) = RT_UNITS[at]
+        if (mask & js_bit) != 0 && js_bit != RT_CORE {
+            mask = mask | header_rt_mask(std_text(std_snap, "runtime/_taut_${id}.mjs"))
+        }
+    }
+    mask
+}
+
+/// Writes `data` to `path` unless the file already holds exactly that.
+fn sync_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+    if current is .Some(held) && std.bytes.eq(held, data) { return }
+    std.sys.Fs.write_atomic(path, data)?
+}
+
+/// Removes a file that no output imports any more. One that cannot be removed does no harm.
+fn remove_unused(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => {} }
+}
+
+/// Writes the declarations of unit `id` for both `.d.ts` and `.d.mts` resolution.
+fn sync_rt_dts(out_dir: str, id: str, std_snap: view Option<taut_core.StdSnapshot>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dts = std_text(std_snap, "runtime/_taut_${id}.d.ts")
+    if dts == "" { return }
+    sync_file("${out_dir}/_taut_${id}.d.ts", dts)?
+    sync_file("${out_dir}/_taut_${id}.d.mts", dts)?
+}
+
+fn remove_rt_dts(out_dir: str, id: str) needs { std.sys.Fs } {
+    remove_unused("${out_dir}/_taut_${id}.d.ts")
+    remove_unused("${out_dir}/_taut_${id}.d.mts")
+}
+
+/// Makes the separate runtime files in `out_dir` exactly those that `rt_mask` needs.
+@inline(never)
+pub fn sync_runtimes_from_mask(
+    out_dir: view str,
+    rt_mask: u64,
+    runtime_check_specs: bool,
+    sync_core_rt: bool,
+    std_snap: view Option<taut_core.StdSnapshot>,
+    mut _out_stamp: std.Map<str, str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mask = close_rt_mask(rt_mask, std_snap) | if sync_core_rt { RT_CORE } else { 0u64 }
+    for (id, js_bit, dts_bit) in RT_UNITS {
+        let path = "${out_dir}/${rt_file(id)}"
+        if (mask & js_bit) == 0 {
+            remove_unused(path)
+        } else {
+            let js = rt_source(id, runtime_check_specs, std_snap)
+            if js != "" { sync_file(path, js)? }
+        }
+        if (mask & (js_bit | dts_bit)) != 0 && dts_bit != 0 {
+            sync_rt_dts(out_dir, id, std_snap)?
+        } else if dts_bit != 0 {
+            remove_rt_dts(out_dir, id)
+        }
+    }
+    remove_linked_runtimes(out_dir, "")
+}
+
+fn remove_linked_runtimes(out_dir: str, keep: str) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(out_dir) ?? [] {
+        if entry.name.starts_with("_taut_rt.") && entry.name.ends_with(".mjs") && entry.name != keep {
+            remove_unused("${out_dir}/${entry.name}")
+        }
+    }
+}
+
+/// Turns the specifiers of `import { a as b }` into the destructuring pattern `{ a : b }`.
+fn as_to_colon(clause: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(clause.len())
+    let lx = JsLexer { pos: 0 }
+    while lx.pos < clause.len() {
+        let gap = lx.pos
+        let token = lx.next(clause)
+        out.push_str(clause[gap..(lx.pos - token.len())])
+        if token == "as" { out.push_str(":") } else { out.push_str(token) }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Appends a runtime unit's source as the body of a function: imports of other units read their
+/// linked namespace, and `export` keywords go.
+@inline(never)
+fn push_unit_body(mut out: std.bytes.Bytes, src: str) {
+    let lx = JsLexer { pos: 0 }
+    let copied = 0u64
+    while lx.pos < src.len() {
+        lx.skip_trivia(src)
+        let statement = lx.stmt_start
+        let start = lx.pos
+        let word = lx.next(src)
+        if !statement { continue }
+        if word == "export" {
+            lx.skip_trivia(src)
+            let declaration = lx.pos
+            if !is_declaration_word(lx.next(src)) { continue }
+            out.push_str(src[copied..start])
+            copied = declaration
+        } else if word == "import" && parse_js_import(src, start) is .Some(found) {
+            let id = rt_unit_of_spec(found.spec)
+            if id == "" { continue }
+            out.push_str(src[copied..start])
+            out.push_str("const ${as_to_colon(found.clause)} = _u$$${id};")
+            copied = found.end
+            lx.pos = found.end
+            lx.stmt_start = true
+        }
+    }
+    out.push_str(src[copied..])
+}
+
+/// Links the units that `rt_mask` reaches into one module, each in its own namespace `_u$<id>`.
+/// Returns its file name and text, both empty when no unit is needed.
+@inline(never)
+pub fn assemble_linked_runtime(
+    rt_mask: u64,
+    runtime_check_specs: bool,
+    std_snap: view Option<taut_core.StdSnapshot>,
+) -> (str, std.bytes.Bytes) {
+    let mask = close_rt_mask(rt_mask, std_snap)
+    let units = std.bytes.Bytes.new()
+    for (id, js_bit, _) in RT_UNITS {
+        if (mask & js_bit) == 0 { continue }
+        let src = rt_source(id, runtime_check_specs, std_snap)
+        if src == "" { continue }
+        units.push_str("export const _u$$${id} = /*#__PURE__*/ (() => {\n")
+        push_unit_body(mut units, src)
+        units.push_str("\nreturn Object.freeze({${std.text.join(rt_exports(id, std_snap), ",")}});\n})();\n")
+    }
+    if units.len() == 0 { return ("", units) }
+    let out = std.bytes.Bytes.with_capacity(units.len() + 64)
+    out.push_str("// Generated by tautc (Stage 1a Single Runtime Linker)\n")
+    out.push_bytes(units)
+    ("_taut_rt.${digest_hex(taut_base.blake3_bytes(out))[..12]}.mjs", out)
+}
+
+/// Points the runtime imports in a module's header at the linked runtime `linked_fname`.
+@inline(never)
+pub fn rewrite_module_rt_imports(raw_bytes: [u8], linked_fname: view str, is_internal: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw_bytes.len() + 128)
+    let src = std.text.from_utf8_slice(raw_bytes) ?? ""
+    if linked_fname == "" || src == "" {
+        out.push_bytes(raw_bytes)
+        return out
+    }
+    let linked = if is_internal { "../${linked_fname}" } else { "./${linked_fname}" }
+    let copied = 0u64
+    let at = 0u64
+    let next_alias = 0u64
+    while next_header_import(src, at) is .Some(found) {
+        at = found.end
+        let id = rt_unit_of_spec(found.spec)
+        if id == "" { continue }
+        out.push_str(src[copied..found.start])
+        copied = found.end
+        if found.clause.starts_with("*") {
+            let alias = found.clause[(found.clause.rfind(" ") ?? 0) + 1..]
+            out.push_str("import { _u$$${id} as ${alias} } from \"${linked}\";")
+        } else {
+            out.push_str("import { _u$$${id} as _rt_${next_alias} } from \"${linked}\"; ")
+            out.push_str("const ${as_to_colon(found.clause)} = _rt_${next_alias};")
+            next_alias = next_alias + 1
+        }
+    }
+    out.push_str(src[copied..])
+    out
+}
+
+/// Points a module that was linked against `old_fname` at `new_fname`.
+fn relink_module(src: str, old_fname: str, new_fname: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let lx = JsLexer { pos: 0 }
+    let copied = 0u64
+    let after_from = false
+    while lx.pos < src.len() {
+        let token = lx.next(src)
+        if after_from && token.contains(old_fname) {
+            out.push_str(src[copied..(lx.pos - token.len())])
+            out.push_str(token.to_owned().replace(old_fname, new_fname))
+            copied = lx.pos
+        }
+        after_from = token == "from"
+    }
+    out.push_str(src[copied..])
+    out
+}
+
+/// Makes the linked runtime the only runtime file in `out_dir`, apart from the forwarding files of
+/// `requested` units. Returns its file name, `""` when no unit is needed.
+fn sync_linked_runtime(
+    out_dir: str,
+    rt_mask: u64,
+    runtime_check_specs: bool,
+    requested: view Vec<str>,
+    std_snap: view Option<taut_core.StdSnapshot>,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (fname, bytes) = assemble_linked_runtime(rt_mask, runtime_check_specs, std_snap)
+    if fname != "" { sync_file("${out_dir}/${fname}", bytes)? }
+    remove_linked_runtimes(out_dir, fname)
+    for (id, _, _) in RT_UNITS {
+        if requested.contains(id) { continue }
+        remove_unused("${out_dir}/${rt_file(id)}")
+        remove_rt_dts(out_dir, id)
+    }
+    remove_unused("${out_dir}/_taut_sim.mjs")
+    remove_unused("${out_dir}/_taut_sim_e2e.mjs")
+    for id in requested {
+        let exports = rt_exports(id, std_snap)
+        let body = if exports.len() == 0 {
+            "export default _u;"
+        } else {
+            "export const { ${std.text.join(exports, ", ")} } = _u;"
+        }
+        let header = "// Generated by tautc (linked runtime forwarding facade for '${id}')"
+        sync_file("${out_dir}/${rt_file(id)}", "${header}\nimport { _u$$${id} as _u } from \"./${fname}\";\n${body}\n")?
+        if id != "core" { sync_rt_dts(out_dir, id, std_snap)? }
+    }
+    fname
+}
+
+pub fn sync_linked_runtime_from_mask(
+    out_dir: view str,
+    rt_mask: u64,
+    runtime_check_specs: bool,
+    std_snap: view Option<taut_core.StdSnapshot>,
+    mut _out_stamp: std.Map<str, str>,
+) -> (str, bool, std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fname = sync_linked_runtime(out_dir, rt_mask, runtime_check_specs, [], std_snap)?
+    (fname, true, std.bytes.Bytes.new())
+}
+
+/// Runtime units that `taut.toml` or `--runtime-unit` asks for on top of the imported ones.
+struct RequestedUnits {
+    ids: Vec<str> = [],
+    mask: u64 = 0,
+    diagnostics: Vec<taut_typecheck.DeclDiag> = [],
+}
+
+/// Why unit `id` cannot be requested, as a diagnostic code and message.
+fn rt_request_error(id: str, std_snap: view Option<taut_core.StdSnapshot>) -> Option<(str, str)> {
+    if id == "" { return .Some(("InvalidRuntimeUnit", "Empty runtime unit name in build runtime_units")) }
+    let production = rt_bit(id) != 0
+    if std_snap is .Some(snap) && taut_core.StdSnapshot.find_runtime_unit_by_id(snap, id) is .Some(at) {
+        if snap.runtime_units[at].is_sim {
+            return .Some(("SimRuntimeUnitForbidden", "Runtime unit '${id}' is simulation-only (is_sim=true) and cannot be materialized in production builds"))
+        }
+        if production { return .None }
+        return .Some(("InvalidRuntimeUnit", "Runtime unit '${id}' is not a supported production runtime unit"))
+    }
+    if id == "sim" || id == "sim_e2e" {
+        return .Some(("SimRuntimeUnitForbidden", "Runtime unit '${id}' is simulation-only and cannot be materialized in production builds"))
+    }
+    if production && std_snap.is_none() { return .None }
+    .Some(("UnknownRuntimeUnit", "Unknown runtime unit '${id}'. Valid production runtime units: core, async, batch, bytes, cache, coord, dom, http, http_client, http_server, hydrate, outbox, pool, router, rpc, server, services, sql, sse_client, ssr, storage, stream, ui"))
+}
+
+fn resolve_requested_units(requested: view Vec<str>, std_snap: view Option<taut_core.StdSnapshot>) -> RequestedUnits {
+    let out = RequestedUnits {}
+    for raw in requested {
+        let id = raw.trim()
+        if rt_request_error(id, std_snap) is .Some((code, message)) {
+            out.diagnostics.push(taut_typecheck.DeclDiag.new(code, "taut.toml", 1, 1, message))
+        } else if !out.ids.contains(id) {
+            out.mask = out.mask | rt_bit(id)
+            out.ids.push(id)
+        }
+    }
+    out
+}

@@ -1,439 +1,71 @@
 namespace taut_driver
 
-// Rule verification, policy locks and spec mutation.
+// Rule verification, policy locks, and spec mutation.
 
-@inline(never)
-fn parse_u64_strict(s: view str) -> Option<u64> {
-    if s.len() == 0u64 {
-        return .None
-    }
-    let acc: u64 = 0u64
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        if b < 48u8 || b > 57u8 {
-            return .None
-        }
-        let d: u64 = (b - 48u8).to_u64()
-        if acc > (18446744073709551615u64 - d) / 10u64 {
-            return .None
-        }
-        acc = acc * 10u64 + d
-        i = i + 1u64
-    }
-    .Some(acc)
-}
-
-@inline(never)
-fn parent_dir_of(path: view str) -> str {
-    let last_slash: Option<u64> = .None
-    let i: u64 = 0u64
-    while i < path.len() {
-        if path.byte(i) == 47u8 {
-            last_slash = .Some(i)
-        }
-        i = i + 1u64
-    }
-    match last_slash {
-        .Some(pos) => {
-            if pos == 0u64 { "/" } else { path[0u64..pos] }
-        },
-        .None => ".",
-    }
-}
-
-fn strip_trailing_slash(path: view str) -> str {
-    let end: u64 = path.len()
-    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
-        end = end - 1u64
-    }
-    path[0u64..end]
-}
-
-struct LoadedTtInputs {
-    pub ok: bool,
-    pub err_msg: str,
-    pub is_file: bool,
-    pub default_dir: str,
-    pub rel_paths: Vec<str>,
-    pub contents: Vec<str>,
-}
-
-fn normalize_vsrc_path(rel: view str, src_dir: view str) -> str {
-    let clean: view str = src_dir
-    while clean.starts_with("./") {
-        clean = clean[2u64..clean.len()]
-    }
-    while clean.len() > 1u64 && clean.byte(clean.len() - 1u64) == 47u8 {
-        clean = clean[0u64..(clean.len() - 1u64)]
-    }
-    if clean.len() == 0u64 || clean == "src" {
-        return rel.to_owned()
-    }
-    if clean == "." {
-        return "src/${rel}"
-    }
-    let pfx: str = "${clean}/"
-    if rel.starts_with(pfx) {
-        return "src/${rel[pfx.len()..rel.len()]}"
-    }
-    rel.to_owned()
-}
-
-@inline(never)
-fn load_tt_inputs_with_src_dir(target: view str, src_dir: view str) -> LoadedTtInputs needs { std.sys.Host } fails { std.sys.IoError } {
-    let target_s: str = target.to_owned()
-    if target_s.ends_with(".tt") {
-        let text: str = try {
-            std.sys.Fs.read_text(target_s)?
-        } catch {
-            std.Malformed { .. } => {
-                return LoadedTtInputs {
-                    ok: false,
-                    err_msg: "file is not valid UTF-8: ${target_s}",
-                    is_file: true,
-                    default_dir: parent_dir_of(target_s),
-                    rel_paths: Vec.new(),
-                    contents: Vec.new(),
-                }
-            },
-            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-        }
-        let rel: str = try {
-            let ast: taut_syntax.Ast = taut_syntax.parse_module(text, false)?
-            taut_core.expected_rel_path(taut_syntax.Ast.path_str(ast, ast.header.name))
-        } catch {
-            taut_syntax.SyntaxDiag { .. } => target_s.clone(),
-        }
-        let rps: Vec<str> = Vec.new()
-        let cts: Vec<str> = Vec.new()
-        rps.push(rel)
-        cts.push(text)
-        return LoadedTtInputs {
-            ok: true,
-            err_msg: "",
-            is_file: true,
-            default_dir: parent_dir_of(target_s),
-            rel_paths: rps,
-            contents: cts,
-        }
-    }
-    let clean_dir: str = strip_trailing_slash(target_s)
-    let files: Vec<str> = taut_core.collect_tt_files_in_src(clean_dir, src_dir)?
-    taut_core.sort_strs(mut files)
-    let rps: Vec<str> = Vec.with_capacity(files.len())
-    let cts: Vec<str> = Vec.with_capacity(files.len())
-    let i: u64 = 0u64
-    while i < files.len() {
-        let rel: view str = files[i]
-        let text: str = try {
-            std.sys.Fs.read_text("${clean_dir}/${rel}")?
-        } catch {
-            std.Malformed { .. } => {
-                return LoadedTtInputs {
-                    ok: false,
-                    err_msg: "file is not valid UTF-8: ${clean_dir}/${rel}",
-                    is_file: false,
-                    default_dir: clean_dir,
-                    rel_paths: Vec.new(),
-                    contents: Vec.new(),
-                }
-            },
-            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-        }
-        rps.push(normalize_vsrc_path(rel, src_dir))
-        cts.push(text)
-        i = i + 1u64
-    }
-    LoadedTtInputs {
-        ok: true,
-        err_msg: "",
-        is_file: false,
-        default_dir: clean_dir,
-        rel_paths: rps,
-        contents: cts,
-    }
-}
-
-@inline(never)
-fn load_tt_inputs_auto_src(target: view str) -> LoadedTtInputs needs { std.sys.Host } fails { std.sys.IoError } {
-    if target.ends_with(".tt") {
-        return load_tt_inputs_with_src_dir(target, "src")?
-    }
-    let mres = load_manifest_if_present(target)?
-    if !mres.ok {
-        return LoadedTtInputs {
-            ok: false,
-            err_msg: "taut.toml:${mres.error.line}: ${mres.error.message}",
-            is_file: false,
-            default_dir: strip_trailing_slash(target),
-            rel_paths: Vec.new(),
-            contents: Vec.new(),
-        }
-    }
-    let sd: str = if mres.manifest.has_file && mres.manifest.src_dir.len() > 0u64 { mres.manifest.src_dir.clone() } else { "src" }
-    load_tt_inputs_with_src_dir(target, sd)?
-}
-
-fn load_tt_inputs(target: view str) -> LoadedTtInputs needs { std.sys.Host } fails { std.sys.IoError } {
-    load_tt_inputs_with_src_dir(target, "src")?
-}
-
-@inline(never)
-pub fn augment_with_reachable_std(
-    rel_paths: view Vec<str>,
-    contents: view Vec<str>,
-    std_snap_opt: view Option<taut_core.StdSnapshot>,
-) -> (Vec<str>, Vec<str>, Vec<(str, str)>) {
-    let std_pairs: Vec<(str, str)> = match std_snap_opt {
-        Option.Some(snap) => taut_typecheck.filter_reachable_std_pairs(contents, snap),
-        Option.None => Vec.new(),
-    }
-    let all_paths: Vec<str> = Vec.with_capacity(rel_paths.len() + std_pairs.len())
-    let all_srcs: Vec<str> = Vec.with_capacity(contents.len() + std_pairs.len())
-    let i: u64 = 0u64
-    while i < rel_paths.len() && i < contents.len() {
-        all_paths.push(rel_paths[i].clone())
-        all_srcs.push(contents[i].clone())
-        i = i + 1u64
-    }
-    let si: u64 = 0u64
-    while si < std_pairs.len() {
-        all_paths.push(std_pairs[si].0.clone())
-        all_srcs.push(std_pairs[si].1.clone())
-        si = si + 1u64
-    }
-    (all_paths, all_srcs, std_pairs)
-}
-
-@inline(never)
-pub fn run_verify_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let preview = false
-    let ci_mode: bool = false
-    let has_rlimit: bool = false
-    let rlimit: u64 = 1000000u64
-    let cache_dir: str = ""
-    let no_cache: bool = false
-    let emit_json: bool = false
-    let target_path: str = ""
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a: view str = args[i]
-        if a == "--rules-preview" {
-            preview = true
-        } else if a == "--ci" {
-            ci_mode = true
-        } else if a == "--no-cache" {
-            no_cache = true
-        } else if a == "--json" {
-            emit_json = true
-        } else if a == "--rlimit" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("tautc verify: '--rlimit' requires a value")
-                return 2u8
-            }
-            match parse_u64_flag_cli("verify", "--rlimit", args[i + 1u64]) {
-                .Some(n) => { rlimit = n; has_rlimit = true },
-                .None => return 2u8,
-            }
-            i = i + 1u64
-        } else if a == "--cache-dir" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("tautc verify: '--cache-dir' requires a value")
-                return 2u8
-            }
-            cache_dir = args[i + 1u64].clone()
-            i = i + 1u64
-        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-            std.sys.Stdio.eprintln("tautc verify: unknown option '${a}'")
-            return 2u8
-        } else if target_path.len() == 0u64 {
-            target_path = a.to_owned()
-        } else {
-            std.sys.Stdio.eprintln("tautc verify: unexpected argument '${a}'")
-            return 2u8
-        }
-        i = i + 1u64
-    }
-    let (ok_vs, std_snap_opt) = resolve_std_or_report(std_args, ci_mode, emit_json)?
-    if !ok_vs { return 1u8 }
-    target_path = match require_root_or_cwd("verify", target_path, "<file-or-dir> is required")? {
-        .Some(p) => p,
-        .None => return 2u8,
-    }
-    if preview && (!target_path.ends_with(".tt") || ci_mode) {
-        std.sys.Stdio.eprintln("tautc verify --rules-preview requires one isolated .tt file and cannot be used with --ci")
-        return 2u8
-    }
-    let v_man: TautManifest = match load_manifest_cli("verify", target_path)? {
-        .Some(m) => m,
-        .None => return 1u8,
-    }
-    if v_man.has_file {
-        if !has_rlimit && v_man.rlimit > 0u64 { rlimit = v_man.rlimit }
-        if cache_dir.len() == 0u64 && v_man.cache_dir.len() > 0u64 {
-            cache_dir = if v_man.cache_dir.starts_with("/") { v_man.cache_dir.clone() } else { "${target_path}/${v_man.cache_dir}" }
-        }
-    }
-    let mode = if preview { taut_syntax.RuleMode.Preview } else { taut_syntax.RuleMode.Rules }
-    let dir = if no_cache || ci_mode { "" } else if cache_dir.len() > 0u64 { cache_dir.clone() }
-        else { "${target_path}/.taut-cache" }
-    run_rules("verify", target_path, v_man, mode, emit_json, ci_mode, rlimit, "null", "", dir, std_snap_opt)?
-}
-
-pub fn run_lock_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    run_lock_cli_with_std(args, StdCliArgs.default())?
-}
-
-@inline(never)
-pub fn run_lock_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let do_check: bool = false
-    let locked_flag: bool = false
-    let update_lock_flag: bool = false
-    let out_path: str = ""
-    let emit_json: bool = false
-    let target_path: str = ""
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a: view str = args[i]
-        if a == "--check" {
-            do_check = true
-        } else if a == "--locked" {
-            locked_flag = true
-        } else if a == "--update-lock" {
-            update_lock_flag = true
-        } else if a == "--json" {
-            emit_json = true
-        } else if a == "--out" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("tautc lock: '--out' requires a value")
-                return 2u8
-            }
-            out_path = args[i + 1u64].clone()
-            i = i + 1u64
-        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-            std.sys.Stdio.eprintln("tautc lock: unknown option '${a}'")
-            return 2u8
-        } else if target_path.len() == 0u64 {
-            target_path = a.to_owned()
-        } else {
-            std.sys.Stdio.eprintln("tautc lock: unexpected argument '${a}'")
-            return 2u8
-        }
-        i = i + 1u64
-    }
-    if locked_flag && update_lock_flag {
-        std.sys.Stdio.eprintln("tautc lock: cannot combine '--locked' and '--update-lock'")
-        return 2u8
-    }
-    let (ok_ls, std_snap_opt) = resolve_std_or_report(std_args, true, emit_json)?
-    if !ok_ls { return 1u8 }
-    target_path = match require_root_or_cwd("lock", target_path, "<file-or-dir> is required")? {
-        .Some(p) => p,
-        .None => return 2u8,
-    }
-    let l_man: TautManifest = match load_manifest_cli("lock", target_path)? {
-        .Some(m) => m,
-        .None => return 1u8,
-    }
-    if !target_path.ends_with(".tt") {
-        if !enforce_pkg_lockfile_for_cmd("lock", resolve_real_project_dir(target_path), l_man, locked_flag, update_lock_flag, emit_json)? {
-            return 1u8
-        }
-    } else if locked_flag {
-        std.sys.Stdio.eprintln("tautc lock: --locked requires a project directory with taut.lock")
-        return 1u8
-    }
-    let action = if do_check { "lock-check" } else { "lock" }
-    run_rules(action, target_path, l_man, taut_syntax.RuleMode.Rules, emit_json, false, l_man.rlimit, "null", out_path, "", std_snap_opt)?
-}
-
-pub fn run_mutate_spec_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    run_mutate_spec_cli_with_std(args, StdCliArgs.default())?
-}
-
-@inline(never)
-pub fn run_mutate_spec_cli_with_std(args: Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let max_mutants: u64 = 25u64
-    let seed: u64 = 0u64
-    let rlimit: u64 = 1000000u64
-    let emit_json: bool = false
-    let target_path: str = ""
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a: view str = args[i]
-        if a == "--json" {
-            emit_json = true
-        } else if a == "--max-mutants" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("tautc mutate-spec: '--max-mutants' requires a value")
-                return 2u8
-            }
-            match parse_u64_flag_cli("mutate-spec", "--max-mutants", args[i + 1u64]) {
-                .Some(n) => max_mutants = n,
-                .None => return 2u8,
-            }
-            i = i + 1u64
-        } else if a == "--seed" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("tautc mutate-spec: '--seed' requires a value")
-                return 2u8
-            }
-            match parse_u64_flag_cli("mutate-spec", "--seed", args[i + 1u64]) {
-                .Some(n) => seed = n,
-                .None => return 2u8,
-            }
-            i = i + 1u64
-        } else if a == "--rlimit" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("tautc mutate-spec: '--rlimit' requires a value")
-                return 2u8
-            }
-            match parse_u64_flag_cli("mutate-spec", "--rlimit", args[i + 1u64]) {
-                .Some(n) => rlimit = n,
-                .None => return 2u8,
-            }
-            i = i + 1u64
-        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-            std.sys.Stdio.eprintln("tautc mutate-spec: unknown option '${a}'")
-            return 2u8
-        } else if target_path.len() == 0u64 {
-            target_path = a.to_owned()
-        } else {
-            std.sys.Stdio.eprintln("tautc mutate-spec: unexpected argument '${a}'")
-            return 2u8
-        }
-        i = i + 1u64
-    }
-    let (ok_ms, mut_std_snap_opt) = resolve_std_or_report(std_args, false, emit_json)?
-    if !ok_ms { return 1u8 }
-    if target_path.len() == 0u64 {
-        std.sys.Stdio.eprintln("tautc mutate-spec: <file-or-dir> is required")
-        return 2u8
-    }
-    let loaded = load_tt_inputs_auto_src(target_path)?
-    if !loaded.ok {
-        std.sys.Stdio.eprintln("tautc mutate-spec: ${loaded.err_msg}")
-        return 1u8
-    }
-    let (mut_paths, mut_srcs, _mut_std) = augment_with_reachable_std(loaded.rel_paths, loaded.contents, mut_std_snap_opt)
-    let opts = taut_verify.VerifyOptions {
-        z3_only: false,
-        ci_mode: false,
-        random_seed: seed,
-        rlimit,
-        z3_path: "",
-        replay_counterexamples: false,
-    }
-    let rep = taut_verify.mutate_spec_project(mut_paths, mut_srcs, opts, max_mutants)?
-    if rep.solver_error.len() > 0u64 {
-        return rule_error(emit_json, false, "SolverError ${rep.solver_error}")?
-    }
-    if emit_json {
-        let j: str = taut_verify.dump_mutate_report_json(rep)
-        std.sys.Stdio.write_out("${j}\n")?
+fn run_verify(raw: view Vec<str>, std_args: view StdArgs) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let args = CliArgs.parse("verify", raw, 1)?
+    let (preview, ci, json) = (args.has("--rules-preview"), args.has("--ci"), args.has("--json"))
+    let luse = lock_use("verify", args)?
+    let target = root_or_cwd("verify", args.operand(0), "<file-or-dir> is required")?
+    require_path("verify", target, json)?
+    let manifest = if !target.ends_with(".tt") {
+        let m = project_manifest("verify", target)?
+        enforce_pkg_lockfile("verify", target, m, luse, json)?
+        m
     } else {
-        std.sys.Stdio.write_out("${rep.module_path}: killed ${rep.killed}/${rep.total} (${rep.kill_rate_pct}%), survived ${rep.survived}\n")?
+        if luse == .Require { fail failure("tautc verify: --locked requires a project directory with taut.lock") }
+        TautManifest.defaults()
     }
-    if rep.survived == 0u64 && rep.total > 0u64 { 0u8 } else { 1u8 }
+    if preview && (!target.ends_with(".tt") || ci) {
+        fail usage_error("tautc verify --rules-preview requires one isolated .tt file and cannot be used with --ci")
+    }
+    let std_lib = require_std(std_args, ci, json)?
+    let req = RuleRequest.new(.Verify, target, manifest, json)
+    req.preview = preview
+    req.release = ci
+    req.rlimit = args.number("--rlimit") ?? if manifest.rlimit > 0 { manifest.rlimit } else { 1000000 }
+    req.cache_dir = if ci || args.has("--no-cache") { "" } else { result_dir(args, target, manifest) }
+    run_project_rules(req, std_lib)?
+}
+
+fn run_lock(raw: view Vec<str>, std_args: view StdArgs) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    if locks_packages(raw)? { return run_package_lock(raw)? }
+    let args = CliArgs.parse("lock", raw, 1)?
+    let json = args.has("--json")
+    let luse = lock_use("lock", args)?
+    let std_lib = require_std(std_args, true, json)?
+    let target = root_or_cwd("lock", args.operand(0), "<file-or-dir> is required")?
+    let manifest = project_manifest("lock", target)?
+    if !target.ends_with(".tt") {
+        enforce_pkg_lockfile("lock", target, manifest, luse, json)?
+    } else if luse == .Require {
+        fail failure("tautc lock: --locked requires a project directory with taut.lock")
+    }
+    let req = RuleRequest.new(if args.has("--check") { .LockCheck } else { .Lock }, target, manifest, json)
+    req.output = args.text("--out")
+    run_project_rules(req, std_lib)?
+}
+
+fn run_mutate_spec(raw: view Vec<str>, std_args: view StdArgs) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+    let args = CliArgs.parse("mutate-spec", raw, 1)?
+    let json = args.has("--json")
+    let std_lib = require_std(std_args, false, json)?
+    let target = args.operand(0)
+    if target.is_empty() { fail usage_error("tautc mutate-spec: <file-or-dir> is required") }
+    let manifest = if target.ends_with(".tt") { TautManifest.defaults() } else { project_manifest("mutate-spec", target)? }
+    let files = try { load_tt_files(target, manifest.src_dir)? } catch {
+        LoadError { message } => fail failure("tautc mutate-spec: ${message}"),
+        _ => ?,
+    }
+    let all = with_std(files, std_lib)
+    let opts = taut_verify.VerifyOptions {
+        unfold_package: false, editor: false, z3_only: false, ci_mode: false,
+        random_seed: args.number("--seed") ?? 0, rlimit: args.number("--rlimit") ?? 1000000,
+        z3_path: "", replay_counterexamples: false,
+    }
+    let rep = taut_verify.mutate_spec_project(all.paths, all.contents, opts, args.number("--max-mutants") ?? 25)?
+    if !rep.solver_error.is_empty() { fail rule_exit(json, false, "SolverError ${rep.solver_error}") }
+    if json { std.sys.Stdio.write_out("${taut_verify.dump_mutate_report_json(rep)}\n")? }
+    else { std.sys.Stdio.write_out("${rep.module_path}: killed ${rep.killed}/${rep.total} (${rep.kill_rate_pct}%), survived ${rep.survived}\n")? }
+    if rep.survived == 0 && rep.total > 0 { 0 } else { 1 }
 }

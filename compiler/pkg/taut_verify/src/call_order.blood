@@ -1,0 +1,172 @@
+namespace taut_verify
+
+// Functions are verified after the functions they call, so that a caller can use what was proved.
+// Proofs and executable functions share one order: a law may depend on an ordinary function, and a
+// function may use a law through `use_lemma`.
+
+/// The function that `name`, as written in module `mi`, refers to.
+fn resolve_fn(tenv: taut_typecheck.TypeEnv, mi: u64, name: view str) -> Option<u32> {
+    // The label after `rule: ` may contain dots of its own.
+    let label_at = std.text.find(name, ":") ?? name.len()
+    let path: Vec<str> = match std.text.rfind(name[0u64..label_at], ".") ?? 0u64 {
+        0u64 => [name.to_owned()],
+        dot => [name[0u64..dot].clone(), name[(dot + 1u64)..name.len()].clone()],
+    }
+    let found = taut_typecheck.resolve_symbol_path(tenv, mi.to_u32(), path)
+    if found.found && found.kind == taut_typecheck.DECL_KIND_FN { .Some(found.idx) } else { .None }
+}
+
+fn callee_name_str(ast: taut_syntax.Ast, cid: u32) -> str {
+    let id = unwrap_paren_blk(ast, cid)
+    match ast.exprs[id.to_u64()].kind {
+        .Var { name } => ast.idents[name.to_u64()].name.clone(),
+        .PathExpr { path } => ast.path_str(path),
+        .Field { target, field } => {
+            let base = callee_name_str(ast, target)
+            let member = ast.idents[field.to_u64()].name
+            if base.len() > 0u64 { "${base}.${member}" } else { member.clone() }
+        },
+        _ => "",
+    }
+}
+
+/// The subexpressions of `id` that can call functions.
+fn calling_children(ast: taut_syntax.Ast, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    match ast.exprs[id.to_u64()].kind {
+        .Paren { inner } => out.push(inner),
+        .Unary { operand, .. } => out.push(operand),
+        .Binary { left, right, .. } => out = [left, right],
+        .Index { target, index } => out = [target, index],
+        .Field { target, .. } | .TupleIndex { target, .. } | .TryProp { target } => out.push(target),
+        .Array { elems } | .Tuple { elems } => out = pool_ids(ast, elems),
+        .StructLit { spread, fields, .. } | .RecordLit { spread, fields } => {
+            out.push(spread)
+            for i in 0..fields.len { out.push(ast.field_inits[(fields.start + i).to_u64()].value) }
+        },
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len {
+                out.push(match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    .Let { value, .. } => value,
+                    .Expr { expr } => expr,
+                })
+            }
+            out.push(tail)
+        },
+        .If { cond, then_blk, else_expr } => out = [cond, then_blk, else_expr],
+        .Match { scrutinee, arms } | .TryCatch { body: scrutinee, arms } => {
+            out.push(scrutinee)
+            for i in 0..arms.len { out.push(ast.match_arms[(arms.start + i).to_u64()].body) }
+        },
+        .Fail { error: only } | .Pipe { right: only, .. } => out.push(only),
+        .Assume { body, .. } | .Lambda { body, .. } => out.push(body),
+        .Call { args, .. } => {
+            for i in 0..args.len { out.push(ast.call_args[(args.start + i).to_u64()].value) }
+        },
+        _ => {},
+    }
+    out.retain(|child| child != taut_syntax.NO_ID)
+    out
+}
+
+fn collect_callees(ast: taut_syntax.Ast, tenv: taut_typecheck.TypeEnv, mi: u64, id: u32, mut out: Vec<u32>) {
+    let callee = match ast.exprs[id.to_u64()].kind {
+        .Pipe { left, right } => {
+            collect_callees(ast, tenv, mi, left, mut out)
+            callee_name_str(ast, right)
+        },
+        .Call { callee, args, .. } => {
+            let name = callee_name_str(ast, callee)
+            if args.len > 0u32 && lookup_intrinsic_by_qname(name) == .Some(taut_core.IntrinsicId.SpecialUseLemma) {
+                callee_name_str(ast, ast.call_args[args.start.to_u64()].value)
+            } else { name }
+        },
+        _ => "",
+    }
+    if resolve_fn(tenv, mi, callee) is .Some(fn_idx) { out.push(fn_idx) }
+    for child in calling_children(ast, id) { collect_callees(ast, tenv, mi, child, mut out) }
+}
+
+/// Finds the groups of mutually recursive functions (Tarjan). A group is numbered after the groups it calls.
+struct CallGroups {
+    callees: Vec<Vec<u32>>,
+    /// Visit order of each function, starting at 1.
+    seen_at: Vec<u32>,
+    lowest: Vec<u32>,
+    group: Vec<Option<u32>>,
+    open: Vec<u32> = Vec.new(),
+    seen: u32 = 0u32,
+    groups: u32 = 0u32,
+}
+
+fn CallGroups.visit(mut g: CallGroups, v: u32) {
+    let at = v.to_u64()
+    g.seen = g.seen + 1u32
+    g.seen_at[at] = g.seen
+    g.lowest[at] = g.seen
+    g.open.push(v)
+    for i in 0..g.callees[at].len() {
+        let w = g.callees[at][i]
+        if g.seen_at[w.to_u64()] == 0u32 {
+            g.visit(w)
+            g.lowest[at] = std.num.min(g.lowest[at], g.lowest[w.to_u64()])
+        } else if g.group[w.to_u64()] is .None {
+            g.lowest[at] = std.num.min(g.lowest[at], g.seen_at[w.to_u64()])
+        }
+    }
+    if g.lowest[at] != g.seen_at[at] { return }
+    while g.group[at] is .None && g.open.try_pop() is .Some(w) { g.group[w.to_u64()] = .Some(g.groups) }
+    g.groups = g.groups + 1u32
+}
+
+/// The index in `asts` of every module's tree.
+fn module_trees(tenv: taut_typecheck.TypeEnv, asts: [taut_syntax.Ast], path_to_ast: std.Map<str, u64>) -> Vec<u64> {
+    [path_to_ast.get(m.path) ?? asts.len() for m in tenv.modules]
+}
+
+/// The functions that every function calls. `trees` gives the index in `asts` of each module's tree.
+fn fn_callees(tenv: taut_typecheck.TypeEnv, asts: [taut_syntax.Ast], trees: [u64]) -> Vec<Vec<u32>> {
+    let callees: Vec<Vec<u32>> = [Vec.new() for _ in 0..tenv.fns.len()]
+    for mi in 0..trees.len() {
+        let ast = asts[trees[mi]]
+        for (fn_idx, fd) in module_fns(tenv, ast, mi) {
+            let roots: Vec<u32> = [fd.body]
+            roots.append_copy(pool_ids(ast, fd.req_clauses))
+            roots.append_copy(pool_ids(ast, fd.ens_clauses))
+            roots.push(fd.decreases)
+            for root in roots {
+                if root != taut_syntax.NO_ID { collect_callees(ast, tenv, mi, root, mut callees[fn_idx.to_u64()]) }
+            }
+        }
+    }
+    callees
+}
+
+/// Group number of every function; equal numbers mean mutual recursion.
+fn call_groups(move callees: Vec<Vec<u32>>) -> Vec<u32> {
+    let n = callees.len()
+    let g = CallGroups { callees, seen_at: Vec.filled(n, 0u32), lowest: Vec.filled(n, 0u32), group: Vec.filled(n, .None) }
+    for v in 0..n { if g.seen_at[v] == 0u32 { g.visit(v.to_u32()) } }
+    [group ?? 0u32 for group in g.group]
+}
+
+/// The functions declared in module `mi`, in source order.
+fn module_fns(tenv: taut_typecheck.TypeEnv, ast: taut_syntax.Ast, mi: u64) -> Vec<(u32, taut_syntax.FnDecl)> {
+    let out: Vec<(u32, taut_syntax.FnDecl)> = Vec.new()
+    for d in ast.decls {
+        if d is taut_syntax.TopDecl.Fn(fd) && tenv.modules[mi].name_to_idx.get_view_str(ast.idents[fd.name.to_u64()].name) is .Some(idx) {
+            out.push((idx, fd))
+        }
+    }
+    out
+}
+
+/// The functions of module `mi` to verify, callees first. Rules that are only executed are left out.
+fn fns_in_call_order(ctx: VcCtx, mi: u64) -> Vec<(u32, taut_syntax.FnDecl)> {
+    let ast = ctx.asts[mi]
+    let fns = module_fns(ctx.tenv, ast, mi)
+    fns.retain(|f| !ast.rules.any(|rule| rule.name == f.1.name && (rule.closed || rule.sampled)))
+    // The sort is stable, so recursive functions keep their source order.
+    fns.sort_by(|a, b| ctx.scc_ids[a.0.to_u64()].cmp(ctx.scc_ids[b.0.to_u64()]))
+    fns
+}

@@ -1,0 +1,106 @@
+namespace taut_driver
+
+// Writing emitted modules together with the runtime files they import.
+
+fn std_file_on_disk(rel: view str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = Vec.new()
+    if std.sys.Env.var("TAUT_STD_DIR") is .Some(dir) && !dir.is_empty() { dirs.push(dir) }
+    if discover_std_dir() is .Some(dir) { dirs.push(dir) }
+    for dir in ["std", "../std", "../../std", "../../../std"] { dirs.push(dir.clone()) }
+    for dir in dirs {
+        let text = try { std.sys.Fs.read_text("${dir}/${rel}")? } catch { _ => "" }
+        if !text.is_empty() { return .Some(text) }
+    }
+    .None
+}
+
+/// A std runtime file: from the pinned snapshot, else from disk, else the copy the compiler embeds.
+fn resolve_sidecar_rt_str(
+    rt_file: view str,
+    snap_opt: view Option<taut_core.StdSnapshot>,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let rel = "runtime/${rt_file}"
+    if snap_opt is .Some(snap) && taut_core.StdSnapshot.get_text(snap, rel) is .Some(text) && !text.is_empty() { return text }
+    if std_file_on_disk(rel) is .Some(text) { return text }
+    match rt_file {
+        "_taut_sim.mjs" => taut_js.emit_sim_runtime_js(),
+        "_taut_dom.mjs" => taut_js.emit_dom_runtime_js(),
+        "_taut_ui.mjs" => taut_js.emit_ui_runtime_js(),
+        "_taut_async.mjs" => taut_js.emit_async_runtime_js(),
+        "_taut_rpc.mjs" => taut_js.emit_rpc_runtime_js(),
+        _ => "",
+    }
+}
+
+fn write_optional_sidecar_rt(
+    out_dir: view str,
+    rt_file: view str,
+    snap_opt: view Option<taut_core.StdSnapshot>,
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let text = resolve_sidecar_rt_str(rt_file, snap_opt)
+    if !text.is_empty() { std.sys.Fs.write_atomic("${out_dir}/${rt_file}", std.bytes.of_str(text).view_of())? }
+}
+
+fn ensure_fallback_core_sidecars(
+    res: view taut_js.JsBuildResult,
+    out_dir: view str,
+    snap_opt: view Option<taut_core.StdSnapshot>,
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    for file in ["_taut_dom.mjs", "_taut_ui.mjs", "_taut_async.mjs", "_taut_rpc.mjs"] {
+        let needed = res.files.any { f => js_imports_file(spa_text(f.js), file) || js_imports_file(spa_text(f.internal_js), file) }
+        if needed && !std.sys.Fs.exists("${out_dir}/${file}")? { write_optional_sidecar_rt(out_dir, file, snap_opt)? }
+    }
+}
+
+struct JsBundle {
+    out_dir: str,
+    check_specs: bool,
+    sourcemap: bool,
+    package_json: bool,
+    package: str,
+    /// Links the runtime files into one.
+    link_runtime: bool,
+}
+
+fn write_js_bundle(
+    res: view taut_js.JsBuildResult,
+    bundle: view JsBundle,
+    shims: view taut_cache.FfiShimPlan,
+    std_lib: view Option<taut_core.StdSnapshot>,
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir: view str = bundle.out_dir
+    std.sys.Fs.make_dir_all("${dir}/_internal")?
+    let units = taut_cache.files_rt_mask(res.files) | shims.extra_std_rt_mask
+    let stamp: std.Map<str, str> = std.Map.new()
+    let linked = ""
+    if bundle.link_runtime {
+        let (file, _, _) = taut_cache.sync_linked_runtime_from_mask(dir, units, bundle.check_specs, std_lib, mut stamp)?
+        linked = file
+    } else {
+        let _ = taut_cache.sync_runtimes_from_mask(dir, units, bundle.check_specs, true, std_lib, mut stamp)?
+        ensure_fallback_core_sidecars(res, dir, std_lib)?
+    }
+    let _ = taut_cache.sync_ffi_shims(dir, shims, bundle.link_runtime, linked, mut stamp)?
+    for f in res.files {
+        if bundle.link_runtime {
+            std.sys.Fs.write_atomic("${dir}/${f.file_name}", taut_cache.rewrite_module_rt_imports(f.js.view_of(), linked, false).view_of())?
+            std.sys.Fs.write_atomic("${dir}/${f.internal_file_name}", taut_cache.rewrite_module_rt_imports(f.internal_js.view_of(), linked, true).view_of())?
+        } else {
+            std.sys.Fs.write_atomic("${dir}/${f.file_name}", f.js.view_of())?
+            std.sys.Fs.write_atomic("${dir}/${f.internal_file_name}", f.internal_js.view_of())?
+        }
+        std.sys.Fs.write_atomic("${dir}/${f.dts_file_name}", f.dts.view_of())?
+        std.sys.Fs.write_atomic("${dir}/${f.dmts_file_name}", f.dts.view_of())?
+        if bundle.sourcemap {
+            std.sys.Fs.write_atomic("${dir}/${f.map_file_name}", f.source_map.view_of())?
+            std.sys.Fs.write_atomic("${dir}/${f.internal_map_file_name}", f.internal_source_map.view_of())?
+        }
+    }
+    if !bundle.sourcemap { taut_cache.prune_stale_tautc_sourcemaps(dir) }
+    if bundle.package_json {
+        let name = if bundle.package.is_empty() { "taut-app" } else { bundle.package.clone() }
+        let modules = [f.module_name.clone() for f in res.files]
+        let text = taut_cache.emit_package_json_bytes_ex(name, modules, !bundle.link_runtime && taut_cache.rt_mask_has_ui(units))
+        std.sys.Fs.write_atomic("${dir}/package.json", text.view_of())?
+    }
+}

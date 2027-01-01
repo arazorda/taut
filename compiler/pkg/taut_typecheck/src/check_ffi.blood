@@ -1,41 +1,27 @@
 namespace taut_typecheck
 
-// Checked FFI (`foreign npm` / `foreign fn`) validator and independent RFC 9110
-// `Write` / `NonIdempotent` transitive effect rules (SPEC §5.4).
+// Checks the clauses of `foreign fn` declarations and derives their `Write`,
+// `NonIdempotent` and `Host` effects (SPEC §5.4).
 
-/// Renders a concise textual description of a simple AST expression (used for
-/// `FfiBindingInfo` clause capture and OpenAPI `x-taut-invariant` descriptors).
-pub fn expr_brief_str(ast: taut_syntax.Ast, expr_id: u32) -> str {
-    expr_brief_str_rec(ast, expr_id, 0u32)
-}
-
-fn expr_brief_str_rec(ast: taut_syntax.Ast, expr_id: u32, depth: u32) -> str {
+/// Writes a simple expression as source text. Any other expression, or one more than 12 levels deep, gives "".
+pub fn expr_brief_str(ast: taut_syntax.Ast, expr_id: u32, depth: u32) -> str {
     if expr_id == taut_syntax.NO_ID || depth > 12u32 { return "" }
-    let en: view taut_syntax.ExprNode = ast.exprs[expr_id.to_u64()]
-    match en.kind {
+    match ast.exprs[expr_id.to_u64()].kind {
         taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
         taut_syntax.ExprKind.PathExpr { path } => taut_syntax.Ast.path_str(ast, path),
-        taut_syntax.ExprKind.BoolLit { val } => if val { "true" } else { "false" },
-        taut_syntax.ExprKind.IntLit { raw } => raw.clone(),
-        taut_syntax.ExprKind.DecLit { raw } => raw.clone(),
+        taut_syntax.ExprKind.BoolLit { val } => "${val}",
+        taut_syntax.ExprKind.IntLit { raw } | taut_syntax.ExprKind.DecLit { raw } => raw.clone(),
         taut_syntax.ExprKind.StrLit { val } => "\"${val}\"",
-        taut_syntax.ExprKind.Field { target, field } => {
-            let lhs: str = expr_brief_str_rec(ast, target, depth + 1u32)
-            let fnm: view str = ast.idents[field.to_u64()].name
-            "${lhs}.${fnm}"
-        },
+        taut_syntax.ExprKind.Field { target, field } => "${expr_brief_str(ast, target, depth + 1u32)}.${ast.idents[field.to_u64()].name}",
         taut_syntax.ExprKind.Unary { op, operand } => {
-            let ops: str = match op {
+            let sign: str = match op {
                 taut_syntax.UnOp.Neg => "-",
                 taut_syntax.UnOp.Not => "!",
             }
-            let inner: str = expr_brief_str_rec(ast, operand, depth + 1u32)
-            "${ops}${inner}"
+            "${sign}${expr_brief_str(ast, operand, depth + 1u32)}"
         },
         taut_syntax.ExprKind.Binary { op, left, right } => {
-            let l: str = expr_brief_str_rec(ast, left, depth + 1u32)
-            let r: str = expr_brief_str_rec(ast, right, depth + 1u32)
-            let ops: str = match op {
+            let sign: str = match op {
                 taut_syntax.BinOp.Add => "+",
                 taut_syntax.BinOp.Sub => "-",
                 taut_syntax.BinOp.Mul => "*",
@@ -51,488 +37,205 @@ fn expr_brief_str_rec(ast: taut_syntax.Ast, expr_id: u32, depth: u32) -> str {
                 taut_syntax.BinOp.Or => "||",
                 taut_syntax.BinOp.Concat => "++",
             }
-            "${l} ${ops} ${r}"
+            "${expr_brief_str(ast, left, depth + 1u32)} ${sign} ${expr_brief_str(ast, right, depth + 1u32)}"
         },
-        taut_syntax.ExprKind.Call { callee, args, trailing_block: _ } => {
-            let cs: str = expr_brief_str_rec(ast, callee, depth + 1u32)
-            let out = std.bytes.Bytes.new()
-            out.push_str(cs)
-            out.push_byte(40u8)
-            let ai: u32 = 0u32
-            while ai < args.len {
-                if ai > 0u32 { out.push_str(", ") }
-                let ca: view taut_syntax.CallArg = ast.call_args[(args.start + ai).to_u64()]
-                if ca.label != taut_syntax.NO_ID {
-                    out.push_str(ast.idents[ca.label.to_u64()].name)
-                    out.push_str(": ")
-                }
-                out.push_str(expr_brief_str_rec(ast, ca.value, depth + 1u32))
-                ai = ai + 1u32
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            let parts: Vec<str> = Vec.new()
+            for a in slice_of(ast.call_args, args) {
+                let label: str = if a.label == taut_syntax.NO_ID { "" } else { "${ast.idents[a.label.to_u64()].name}: " }
+                parts.push("${label}${expr_brief_str(ast, a.value, depth + 1u32)}")
             }
-            out.push_byte(41u8)
-            try { out.to_str()? } catch { std.Malformed { .. } => cs }
+            "${expr_brief_str(ast, callee, depth + 1u32)}(${std.text.join(parts, ", ")})"
         },
-        taut_syntax.ExprKind.Paren { inner } => {
-            let s: str = expr_brief_str_rec(ast, inner, depth + 1u32)
-            "(${s})"
-        },
+        taut_syntax.ExprKind.Paren { inner } => "(${expr_brief_str(ast, inner, depth + 1u32)})",
         _ => "",
     }
 }
 
-fn push_unique_cap(mut uses: Vec<str>, cap: view str) {
-    let i: u64 = 0u64
-    while i < uses.len() {
-        if uses[i] == cap { return }
-        i = i + 1u64
-    }
-    uses.push(cap.to_owned())
-}
-
-fn is_valid_schema_clause_expr(
-    env: TypeEnv,
-    mod_idx: u32,
-    ast: taut_syntax.Ast,
-    expr_id: u32,
-) -> bool {
-    let en: view taut_syntax.ExprNode = ast.exprs[expr_id.to_u64()]
-    match en.kind {
-        taut_syntax.ExprKind.Field { target, field } => {
-            let mem: view str = ast.idents[field.to_u64()].name
-            if mem != "schema" { return false }
-            let tn: view taut_syntax.ExprNode = ast.exprs[target.to_u64()]
-            match tn.kind {
-                taut_syntax.ExprKind.Var { name } => {
-                    let tname: view str = ast.idents[name.to_u64()].name
-                    let segs: Vec<str> = Vec.new()
-                    segs.push(tname.to_owned())
-                    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
-                    lk.found && (lk.kind == DECL_KIND_STRUCT || lk.kind == DECL_KIND_DOMAIN || lk.kind == DECL_KIND_OPAQUE || lk.kind == DECL_KIND_ADT)
-                },
-                taut_syntax.ExprKind.PathExpr { path } => {
-                    let segs: Vec<str> = path_to_segs(ast, path)
-                    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
-                    lk.found && (lk.kind == DECL_KIND_STRUCT || lk.kind == DECL_KIND_DOMAIN || lk.kind == DECL_KIND_OPAQUE || lk.kind == DECL_KIND_ADT)
-                },
-                _ => false,
-            }
-        },
-        taut_syntax.ExprKind.Var { name } => {
-            let nm: view str = ast.idents[name.to_u64()].name
-            let segs: Vec<str> = Vec.new()
-            segs.push(nm.to_owned())
-            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
-            if lk.found && lk.kind == DECL_KIND_LET {
-                let li: view LetInfo = env.lets[lk.idx.to_u64()]
-                return li.has_ty && is_schema_ty(env.pool, li.ty)
-            }
-            false
-        },
+fn is_valid_duration(s: view str) -> bool {
+    let digits: u64 = 0u64
+    while digits < s.len() && s.byte(digits) >= 48u8 && s.byte(digits) <= 57u8 { digits = digits + 1u64 }
+    if digits == 0u64 { return false }
+    // A number without a unit is in milliseconds.
+    if digits == s.len() { return true }
+    let unit: u64 = if s.byte(digits) == 95u8 { digits + 1u64 } else { digits }
+    match s[unit..s.len()] {
+        "" | "ms" | "millisecond" | "milliseconds" | "s" | "sec" | "second" | "seconds"
+        | "m" | "min" | "minute" | "minutes" | "h" | "hour" | "hours" => true,
         _ => false,
     }
 }
 
-fn is_valid_duration_literal(s: view str) -> bool {
-    if s.len() == 0u64 { return false }
-    let i: u64 = 0u64
-    let digits: u64 = 0u64
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        if b >= 48u8 && b <= 57u8 {
-            digits = digits + 1u64
-            i = i + 1u64
-        } else if b == 95u8 && digits > 0u64 {
-            i = i + 1u64
-            break
-        } else {
-            break
-        }
-    }
-    if digits == 0u64 { return false }
-    // Accept plain non-negative integer milliseconds (e.g. `timeout 5000`, `none(grace: 5000)`).
-    if i == s.len() { return true }
-    let unit: view str = s[i..s.len()]
-    unit == "ms" || unit == "millisecond" || unit == "milliseconds"
-        || unit == "s" || unit == "sec" || unit == "second" || unit == "seconds"
-        || unit == "m" || unit == "min" || unit == "minute" || unit == "minutes"
-        || unit == "h" || unit == "hour" || unit == "hours"
+fn is_valid_cancel(s: view str) -> bool {
+    if s == "AbortSignal" || s == "none" || s.starts_with("scope(") { return true }
+    let grace: str = std.text.strip_prefix(s, "none(grace: ") ?? ""
+    grace.ends_with(")") && is_valid_duration(grace[0u64..(grace.len() - 1u64)])
 }
 
-fn resolve_schema_clause_inner_ty(
-    env: TypeEnv,
-    mod_idx: u32,
-    ast: taut_syntax.Ast,
-    expr_id: u32,
-) -> Option<TypeId> {
-    let en: view taut_syntax.ExprNode = ast.exprs[expr_id.to_u64()]
-    match en.kind {
+/// What an `encode` or `decode` clause names.
+enum SchemaClause {
+    /// `User.schema`
+    Nominal { def: DefId },
+    /// A `let` binding of type `Schema(inner, ..)`
+    Binding { inner: TypeId },
+    Invalid,
+}
+
+fn resolve_schema_clause(env: TypeEnv, at: DeclSite, eid: u32) -> SchemaClause {
+    match at.ast.exprs[eid.to_u64()].kind {
         taut_syntax.ExprKind.Field { target, field } => {
-            let mem: view str = ast.idents[field.to_u64()].name
-            if mem != "schema" { return Option.None }
-            let segs: Vec<str> = match ast.exprs[target.to_u64()].kind {
-                taut_syntax.ExprKind.Var { name } => {
-                    let s: Vec<str> = Vec.new()
-                    s.push(ast.idents[name.to_u64()].name.clone())
-                    s
-                },
-                taut_syntax.ExprKind.PathExpr { path } => path_to_segs(ast, path),
-                _ => return Option.None,
+            if at.name(field) != "schema" { return SchemaClause.Invalid }
+            let segs: Vec<str> = match at.ast.exprs[target.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => [at.name(name).to_owned()],
+                taut_syntax.ExprKind.PathExpr { path } => path_to_segs(at.ast, path),
+                _ => return SchemaClause.Invalid,
             }
-            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
-            if !lk.found { return Option.None }
-            if lk.kind == DECL_KIND_STRUCT {
-                let si: view StructInfo = env.structs[lk.idx.to_u64()]
-                if si.type_params.len() == 0u64 {
-                    let empty_a: [TypeId; 0] = []
-                    return Option.Some(TypeId { raw: NO_TYPE })
-                }
+            let lk: SymbolLookup = resolve_symbol_path(env, at.mod_idx, segs)
+            let i: u64 = lk.idx.to_u64()
+            match lk.kind {
+                DECL_KIND_STRUCT => SchemaClause.Nominal { def: env.structs[i].def },
+                DECL_KIND_DOMAIN => SchemaClause.Nominal { def: env.domains[i].def },
+                DECL_KIND_OPAQUE => SchemaClause.Nominal { def: env.opaques[i].def },
+                DECL_KIND_ADT => SchemaClause.Nominal { def: env.adts[i].def },
+                _ => SchemaClause.Invalid,
             }
-            Option.None
         },
         taut_syntax.ExprKind.Var { name } => {
-            let segs: Vec<str> = Vec.new()
-            segs.push(ast.idents[name.to_u64()].name.clone())
-            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
-            if lk.found && lk.kind == DECL_KIND_LET {
-                let li: view LetInfo = env.lets[lk.idx.to_u64()]
-                if li.has_ty {
-                    match env.pool.kind(li.ty) {
-                        TypeKind.Schema { inner, .. } => return Option.Some(inner),
-                        _ => {},
-                    }
-                }
+            let lk: SymbolLookup = resolve_symbol_path(env, at.mod_idx, [at.name(name).to_owned()])
+            if lk.kind != DECL_KIND_LET { return SchemaClause.Invalid }
+            match env.pool.kind(env.lets[lk.idx.to_u64()].ty) {
+                TypeKind.Schema { inner, .. } => SchemaClause.Binding { inner },
+                _ => SchemaClause.Invalid,
             }
-            Option.None
         },
-        _ => Option.None,
+        _ => SchemaClause.Invalid,
     }
 }
 
-/// Validates `encode`/`decode` schema inner types against `foreign fn` parameter & return types.
-pub fn check_foreign_fn_schema_types(
-    mut env: TypeEnv,
-    ast: taut_syntax.Ast,
-    mod_idx: u32,
-    file: view str,
-    ff: taut_syntax.ForeignFnDecl,
-    param_types: [TypeId],
-    ret_type: TypeId,
-) {
-    let ci: u32 = 0u32
-    while ci < ff.clauses.len {
-        let fc: view taut_syntax.ForeignClause = ast.foreign_clauses[(ff.clauses.start + ci).to_u64()]
-        let cname: view str = ast.idents[fc.name.to_u64()].name
-        if cname == "encode" || cname == "decode" {
-            let en: view taut_syntax.ExprNode = ast.exprs[fc.value.to_u64()]
-            match en.kind {
-                taut_syntax.ExprKind.Field { target, field } => {
-                    if ast.idents[field.to_u64()].name == "schema" {
-                        let segs: Vec<str> = match ast.exprs[target.to_u64()].kind {
-                            taut_syntax.ExprKind.Var { name } => {
-                                let s: Vec<str> = Vec.new()
-                                s.push(ast.idents[name.to_u64()].name.clone())
-                                s
-                            },
-                            taut_syntax.ExprKind.PathExpr { path } => path_to_segs(ast, path),
-                            _ => Vec.new(),
-                        }
-                        if segs.len() > 0u64 {
-                            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
-                            if lk.found {
-                                let want_def: Option<DefId> = if lk.kind == DECL_KIND_STRUCT {
-                                    Option.Some(env.structs[lk.idx.to_u64()].def)
-                                } else if lk.kind == DECL_KIND_DOMAIN {
-                                    Option.Some(env.domains[lk.idx.to_u64()].def)
-                                } else if lk.kind == DECL_KIND_OPAQUE {
-                                    Option.Some(env.opaques[lk.idx.to_u64()].def)
-                                } else if lk.kind == DECL_KIND_ADT {
-                                    Option.Some(env.adts[lk.idx.to_u64()].def)
-                                } else {
-                                    Option.None
-                                }
-                                match want_def {
-                                    Option.Some(wd) => {
-                                        if cname == "decode" {
-                                            let got_def: Option<DefId> = match env.pool.kind(ret_type) {
-                                                TypeKind.Struct { def, .. } => Option.Some(def),
-                                                TypeKind.Domain { def, .. } => Option.Some(def),
-                                                TypeKind.Opaque { def, .. } => Option.Some(def),
-                                                TypeKind.Adt { def, .. } => Option.Some(def),
-                                                _ => Option.None,
-                                            }
-                                            let ok_match: bool = match got_def {
-                                                Option.Some(gd) => gd.raw == wd.raw,
-                                                Option.None => false,
-                                            }
-                                            if !ok_match {
-                                                let ws: view str = env.pool.def_name(wd)
-                                                let ts: str = format_type(env.pool, env.interner, ret_type)
-                                                env.push_diag(
-                                                    "TypeMismatch",
-                                                    file,
-                                                    fc.span.line,
-                                                    fc.span.col,
-                                                    "Foreign 'decode' schema '${ws}.schema' does not match type '${ts}'",
-                                                )
-                                            }
-                                        } else {
-                                            let found_enc: bool = false
-                                            let pi_e: u64 = 0u64
-                                            while pi_e < param_types.len() {
-                                                let pt: TypeId = param_types[pi_e]
-                                                let pdef: Option<DefId> = match env.pool.kind(pt) {
-                                                    TypeKind.Struct { def, .. } => Option.Some(def),
-                                                    TypeKind.Domain { def, .. } => Option.Some(def),
-                                                    TypeKind.Opaque { def, .. } => Option.Some(def),
-                                                    TypeKind.Adt { def, .. } => Option.Some(def),
-                                                    _ => Option.None,
-                                                }
-                                                match pdef {
-                                                    Option.Some(gd) => {
-                                                        if gd.raw == wd.raw {
-                                                            found_enc = true
-                                                            break
-                                                        }
-                                                    },
-                                                    Option.None => {},
-                                                }
-                                                pi_e = pi_e + 1u64
-                                            }
-                                            if !found_enc {
-                                                let ws: view str = env.pool.def_name(wd)
-                                                env.push_diag(
-                                                    "TypeMismatch",
-                                                    file,
-                                                    fc.span.line,
-                                                    fc.span.col,
-                                                    "Foreign 'encode' schema '${ws}.schema' does not match any parameter type",
-                                                )
-                                            }
-                                        }
-                                    },
-                                    Option.None => {},
-                                }
-                            }
-                        }
-                    }
-                },
-                taut_syntax.ExprKind.Var { .. } => {
-                    match resolve_schema_clause_inner_ty(env, mod_idx, ast, fc.value) {
-                        Option.Some(inner) => {
-                            if inner.raw != NO_TYPE {
-                                if cname == "decode" {
-                                    if !type_eq_strict(env.pool, inner, ret_type) {
-                                        let ws: str = format_type(env.pool, env.interner, inner)
-                                        let ts: str = format_type(env.pool, env.interner, ret_type)
-                                        env.push_diag(
-                                            "TypeMismatch",
-                                            file,
-                                            fc.span.line,
-                                            fc.span.col,
-                                            "Foreign 'decode' schema inner type '${ws}' does not match '${ts}'",
-                                        )
-                                    }
-                                } else {
-                                    let found_enc_v: bool = false
-                                    let pi_v: u64 = 0u64
-                                    while pi_v < param_types.len() {
-                                        if type_eq_strict(env.pool, inner, param_types[pi_v]) {
-                                            found_enc_v = true
-                                            break
-                                        }
-                                        pi_v = pi_v + 1u64
-                                    }
-                                    if !found_enc_v {
-                                        let ws: str = format_type(env.pool, env.interner, inner)
-                                        env.push_diag(
-                                            "TypeMismatch",
-                                            file,
-                                            fc.span.line,
-                                            fc.span.col,
-                                            "Foreign 'encode' schema inner type '${ws}' does not match any parameter type",
-                                        )
-                                    }
-                                }
-                            }
-                        },
-                        Option.None => {},
-                    }
-                },
-                _ => {},
-            }
-        }
-        ci = ci + 1u32
+/// Checks that the type an `encode` or `decode` clause names is in the signature of `fn_idx`.
+fn check_schema_clause(mut env: TypeEnv, at: DeclSite, fc: view taut_syntax.ForeignClause, fn_idx: u64) {
+    let clause: view str = at.name(fc.name)
+    let types: Vec<TypeId> = if clause == "decode" { [env.fns[fn_idx].ret_type] } else { env.fns[fn_idx].param_types.clone() }
+    let (shown, label, is_match) = match resolve_schema_clause(env, at, fc.value) {
+        SchemaClause.Invalid => return,
+        SchemaClause.Nominal { def } => {
+            let shown: str = "'${env.pool.def_name(def)}.schema'"
+            (shown, "type ", types.any { ty => nominal_def(env.pool, ty) is Option.Some(d) && d == def })
+        },
+        SchemaClause.Binding { inner } => {
+            let shown: str = "inner type '${format_type(env.pool, env.interner, inner)}'"
+            (shown, "", types.any { ty => type_eq_strict(env.pool, inner, ty) })
+        },
     }
-}
-
-/// Validates all clauses on a `foreign fn` declaration and applies independent RFC 9110
-/// `Write` (`access write`) and `NonIdempotent` (`idempotent false`) effects onto `uses`.
-pub fn check_foreign_fn_clauses(
-    mut env: TypeEnv,
-    ast: taut_syntax.Ast,
-    mod_idx: u32,
-    file: view str,
-    full_nm: view str,
-    ff: taut_syntax.ForeignFnDecl,
-    is_pure_foreign: bool,
-    mut uses: Vec<str>,
-) -> FfiBindingInfo {
-    let via_s: str = ""
-    let access_s: str = ""
-    let has_idem: bool = false
-    let idem_val: bool = false
-    let cancel_s: str = ""
-    let retains_s: str = ""
-    let encode_s: str = ""
-    let decode_s: str = ""
-    let timeout_s: str = ""
-    let has_status: bool = false
-
-    let ci: u32 = 0u32
-    while ci < ff.clauses.len {
-        let fc: view taut_syntax.ForeignClause = ast.foreign_clauses[(ff.clauses.start + ci).to_u64()]
-        let cname: view str = ast.idents[fc.name.to_u64()].name
-        let cval: str = expr_brief_str(ast, fc.value)
-        if cname == "status" {
-            has_status = true
-            env.push_diag(
-                "ForeignStatusInSource",
-                file,
-                fc.span.line,
-                fc.span.col,
-                "Approval 'status' clause is forbidden inside .tt source; approvals live solely in taut.contracts.lock",
-            )
-        } else if cname == "via" {
-            if cval != "Promise" && cval != "Sync" && cval != "Callback" && cval != "Value" {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'via' clause '${cval}' (expected Promise, Sync, Callback, or Value)")
-            }
-            if is_pure_foreign && cval == "Promise" {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "'@pure_foreign' function '${full_nm}' cannot declare 'via Promise'")
-            }
-            via_s = cval
-        } else if cname == "access" {
-            if cval != "read" && cval != "write" {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'access' clause '${cval}' (expected 'read' or 'write')")
-            } else if cval == "write" {
-                if is_pure_foreign {
-                    env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "'@pure_foreign' function '${full_nm}' cannot declare 'access write'")
-                }
-                // RFC 9110: `access write` adds `Write` ONLY (never `NonIdempotent`!).
-                push_unique_cap(mut uses, "Write")
-            }
-            access_s = cval
-        } else if cname == "idempotent" {
-            if cval == "true" {
-                has_idem = true
-                idem_val = true
-            } else if cval == "false" {
-                has_idem = true
-                idem_val = false
-                if is_pure_foreign {
-                    env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "'@pure_foreign' function '${full_nm}' cannot declare 'idempotent false'")
-                }
-                // RFC 9110: `idempotent false` adds `NonIdempotent` ONLY (never `Write`!).
-                push_unique_cap(mut uses, "NonIdempotent")
-            } else {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'idempotent' clause '${cval}' (expected 'true' or 'false')")
-            }
-        } else if cname == "cancel" {
-            let ok_cancel: bool = if cval == "AbortSignal" || cval == "none" || cval.starts_with("scope(") {
-                true
-            } else if cval.starts_with("none(grace: ") && cval.ends_with(")") && cval.len() > 13u64 {
-                let dur: view str = cval[12u64..(cval.len() - 1u64)]
-                is_valid_duration_literal(dur)
-            } else {
-                false
-            }
-            if !ok_cancel {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'cancel' clause '${cval}' (expected AbortSignal, none, none(grace: <duration>), or scope(r))")
-            }
-            cancel_s = cval
-        } else if cname == "retains" {
-            let ok_ret: bool = cval == "none" || cval.starts_with("scope(")
-            if !ok_ret {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'retains' clause '${cval}' (expected none or scope(r))")
-            }
-            retains_s = cval
-        } else if cname == "encode" {
-            if !is_valid_schema_clause_expr(env, mod_idx, ast, fc.value) {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'encode' schema '${cval}' (expected '<Type>.schema' or a Schema binding)")
-            }
-            encode_s = cval
-        } else if cname == "decode" {
-            if !is_valid_schema_clause_expr(env, mod_idx, ast, fc.value) {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'decode' schema '${cval}' (expected '<Type>.schema' or a Schema binding)")
-            }
-            decode_s = cval
-        } else if cname == "timeout" {
-            if cval.len() == 0u64 || !is_valid_duration_literal(cval) {
-                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'timeout' duration literal '${cval}' (expected e.g. 10_seconds or 500_ms)")
-            }
-            timeout_s = cval
-        } else {
-            env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Unknown foreign fn clause '${cname}'")
-        }
-        ci = ci + 1u32
-    }
-
-    if is_pure_foreign {
-        if uses.len() > 0u64 {
-            env.push_diag(
-                "InvalidForeignClause",
-                file,
-                ff.span.line,
-                ff.span.col,
-                "'@pure_foreign' function '${full_nm}' must be pure (uses {}) and cannot declare capabilities",
-            )
-        }
-        if !has_idem {
-            has_idem = true
-            idem_val = true
-        }
+    if is_match { return }
+    let expected: str = if clause == "decode" {
+        "${label}'${format_type(env.pool, env.interner, types[0u64])}'"
     } else {
-        // Fail closed: omitted `idempotent` on `foreign fn` implies `NonIdempotent`.
-        if !has_idem {
-            push_unique_cap(mut uses, "NonIdempotent")
-        }
-        // RFC-0002 R0-4: non-`std`, non-`@pure_foreign` `foreign fn` with empty `uses {}`
-        // auto-injects non-dischargeable `Host` so `uses {}` callers cannot bypass purity.
-        let is_std_mod: bool = env.modules[mod_idx.to_u64()].is_std
-        if !is_std_mod && uses.len() == 0u64 {
-            if !builtin_cap_allowed_in_realm("Host", env.modules[mod_idx.to_u64()].realm) {
-                env.push_diag(
-                    "CapabilityRealmViolation",
-                    file,
-                    ff.span.line,
-                    ff.span.col,
-                    "Impure foreign fn '${full_nm}' requires 'Host' (forbidden in 'realm shared'; add '@pure_foreign' if pure or move to client/server realm)",
-                )
-            }
-            push_unique_cap(mut uses, "Host")
-        }
+        "any parameter type"
     }
+    at.diag(mut env, "TypeMismatch", fc.span, "Foreign '${clause}' schema ${shown} does not match ${expected}")
+}
 
-    let uses_copy: Vec<str> = Vec.with_capacity(uses.len())
-    let ui: u64 = 0u64
-    while ui < uses.len() {
-        uses_copy.push(uses[ui].clone())
-        ui = ui + 1u64
+fn add_fn_cap(mut env: TypeEnv, fn_idx: u64, move cap: str) {
+    if !env.fns[fn_idx].uses_names.contains(cap) { env.fns[fn_idx].uses_names.push(cap) }
+}
+
+/// Checks the clauses of foreign function `fn_idx`, adds their effects to it and records its binding.
+fn check_foreign_fn_clauses(mut env: TypeEnv, at: DeclSite, ff: taut_syntax.ForeignFnDecl, fn_idx: u64) {
+    let name: str = env.fns[fn_idx].name.clone()
+    let is_pure: bool = env.fns[fn_idx].is_pure_foreign
+    let info = FfiBindingInfo { mod_idx: at.mod_idx, name: name.clone(), is_pure_foreign: is_pure }
+    let clauses: [taut_syntax.ForeignClause] = slice_of(at.ast.foreign_clauses, ff.clauses)
+    for fc in clauses {
+        let clause: view str = at.name(fc.name)
+        let val: str = expr_brief_str(at.ast, fc.value, 0u32)
+        match clause {
+            "status" => {
+                info.has_status_clause = true
+                at.diag(mut env, "ForeignStatusInSource", fc.span, "Approval 'status' clause is forbidden inside .tt source; approvals live solely in taut.contracts.lock")
+            },
+            "via" => {
+                if !(val is "Promise" | "Sync" | "Callback" | "Value") {
+                    at.diag(mut env, "InvalidForeignClause", fc.span, "Invalid 'via' clause '${val}' (expected Promise, Sync, Callback, or Value)")
+                }
+                if is_pure && val == "Promise" {
+                    at.diag(mut env, "InvalidForeignClause", fc.span, "'@pure_foreign' function '${name}' cannot declare 'via Promise'")
+                }
+                info.via = val
+            },
+            "access" => {
+                if !(val is "read" | "write") {
+                    at.diag(mut env, "InvalidForeignClause", fc.span, "Invalid 'access' clause '${val}' (expected 'read' or 'write')")
+                }
+                if val == "write" {
+                    if is_pure {
+                        at.diag(mut env, "InvalidForeignClause", fc.span, "'@pure_foreign' function '${name}' cannot declare 'access write'")
+                    }
+                    add_fn_cap(mut env, fn_idx, "Write")
+                }
+                info.access = val
+            },
+            "idempotent" => {
+                if val is "true" | "false" {
+                    info.has_idempotent = true
+                    info.idempotent = val == "true"
+                } else {
+                    at.diag(mut env, "InvalidForeignClause", fc.span, "Invalid 'idempotent' clause '${val}' (expected 'true' or 'false')")
+                }
+                if val == "false" {
+                    if is_pure {
+                        at.diag(mut env, "InvalidForeignClause", fc.span, "'@pure_foreign' function '${name}' cannot declare 'idempotent false'")
+                    }
+                    add_fn_cap(mut env, fn_idx, "NonIdempotent")
+                }
+            },
+            "cancel" => {
+                if !is_valid_cancel(val) {
+                    at.diag(mut env, "InvalidForeignClause", fc.span, "Invalid 'cancel' clause '${val}' (expected AbortSignal, none, none(grace: <duration>), or scope(r))")
+                }
+                info.cancel = val
+            },
+            "retains" => {
+                if val != "none" && !val.starts_with("scope(") {
+                    at.diag(mut env, "InvalidForeignClause", fc.span, "Invalid 'retains' clause '${val}' (expected none or scope(r))")
+                }
+                info.retains = val
+            },
+            "encode" | "decode" => {
+                if resolve_schema_clause(env, at, fc.value) is SchemaClause.Invalid {
+                    at.diag(mut env, "InvalidForeignClause", fc.span, "Invalid '${clause}' schema '${val}' (expected '<Type>.schema' or a Schema binding)")
+                }
+                if clause == "encode" { info.encode = val } else { info.decode = val }
+            },
+            "timeout" => {
+                if !is_valid_duration(val) {
+                    at.diag(mut env, "InvalidForeignClause", fc.span, "Invalid 'timeout' duration literal '${val}' (expected e.g. 10_seconds or 500_ms)")
+                }
+                info.timeout = val
+            },
+            _ => at.diag(mut env, "InvalidForeignClause", fc.span, "Unknown foreign fn clause '${clause}'"),
+        }
     }
-    let info = FfiBindingInfo {
-        mod_idx,
-        name: full_nm.to_owned(),
-        via: via_s,
-        access: access_s,
-        has_idempotent: has_idem,
-        idempotent: idem_val,
-        cancel: cancel_s,
-        retains: retains_s,
-        encode: encode_s,
-        decode: decode_s,
-        timeout: timeout_s,
-        uses: uses_copy,
-        has_status_clause: has_status,
-        is_pure_foreign,
+    if is_pure {
+        if !env.fns[fn_idx].uses_names.is_empty() {
+            at.diag(mut env, "InvalidForeignClause", ff.span, "'@pure_foreign' function '${name}' must be pure (uses {}) and cannot declare capabilities")
+        }
+        info.idempotent = info.idempotent || !info.has_idempotent
+        info.has_idempotent = true
+    } else {
+        // A function that does not state `idempotent` is assumed not to be.
+        if !info.has_idempotent { add_fn_cap(mut env, fn_idx, "NonIdempotent") }
+        // `Host` keeps a foreign function without effects from looking pure to its callers.
+        if !env.modules[at.mod_idx.to_u64()].is_std && env.fns[fn_idx].uses_names.is_empty() {
+            if !builtin_cap_allowed_in_realm("Host", env.modules[at.mod_idx.to_u64()].realm) {
+                at.diag(mut env, "CapabilityRealmViolation", ff.span, "Impure foreign fn '${name}' requires 'Host' (forbidden in 'realm shared'; add '@pure_foreign' if pure or move to client/server realm)")
+            }
+            add_fn_cap(mut env, fn_idx, "Host")
+        }
     }
-    info
+    info.uses = env.fns[fn_idx].uses_names.clone()
+    env.ffi_bindings.push(info)
+    for fc in clauses {
+        if at.name(fc.name) is "encode" | "decode" { check_schema_clause(mut env, at, fc, fn_idx) }
+    }
 }

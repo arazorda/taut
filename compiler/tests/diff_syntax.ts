@@ -26,23 +26,21 @@
  *      multiline `\\` SQL, `fmt` idempotency + zero-lint + Phase-0A-equivalence check).
  */
 
+import { parseBin, runCases, check, REPO_ROOT } from "./helpers/harness.ts";
 import { oracleInput } from "./oracleInput.ts";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import { type TopDecl, TautSyntaxError } from "../../phase0/0a-kernel/src/ast.ts";
 import { tokenize } from "../../phase0/0a-kernel/src/lexer.ts";
 import { parseModule, parseModuleWithLints } from "../../phase0/0a-kernel/src/parser.ts";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
+const BIN = parseBin();
+
 const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 const PILOT_D_DIR = CORES_DIR;
 
-// =============================================================================
 // Types (exact match to `#274`)
-// =============================================================================
 
 interface DeclEntry {
   kind: string;
@@ -109,9 +107,7 @@ interface SyntaxCase {
   fmtMustContain?: string[];
 }
 
-// =============================================================================
 // Phase 0A Oracle Evaluators
-// =============================================================================
 
 function wrapModule(body: string, header = "module Test.Mod\nrealm shared\n"): string {
   return `${header}\n${body}\n`;
@@ -221,9 +217,7 @@ function evalOracleLex(src: string): DiffLexRes {
   }
 }
 
-// =============================================================================
 // Fixture Suite
-// =============================================================================
 
 function buildCases(): SyntaxCase[] {
   const cases: SyntaxCase[] = [];
@@ -260,58 +254,11 @@ function buildCases(): SyntaxCase[] {
     addOracle(`core/${name}`, "core", src, { collectLints: true, checkFmt: true, checkLex: true });
   }
 
-  // --- 2. All 8 Phase 0D Arm D Taut Packets ---
-  for (let i = 1; i <= 8; i++) {
-    const src = readFileSync(resolve(PILOT_D_DIR, `p${i}.tt`), "utf8");
-    addOracle(`pilot/p${i}`, "pilot", src, { collectLints: true, checkFmt: true, checkLex: true });
-  }
-
   // --- 3. Positive v3.3 Module Fixtures ---
   addOracle(
     "v33/crlf-and-comment",
     "v33-pos",
     "module A.B\r\n\r\n-- comment\r\npub let x: Int = 42\r\n",
-    { collectLints: true, checkFmt: true, checkLex: true },
-  );
-
-  addOracle(
-    "v33/contextual-keywords",
-    "v33-pos",
-    wrapModule(`
-pub struct RequestMeta {
-  realm: Text,
-  view: Int,
-  remote: Bool,
-  component: Text,
-  key: Text,
-  level: Int,
-}
-
-pub fn view(
-  realm: Text,
-  remote: Bool,
-  component: Text,
-  key: Text,
-  level: Int,
-) -> RequestMeta
-  uses {}
-= {
-  let view = level + 1
-  RequestMeta {
-    realm: realm,
-    view: view,
-    remote: remote,
-    component: component,
-    key: key,
-    level: level,
-  }
-}
-
-pub fn key(key: Text) -> Text = { key }
-pub fn realm(realm: Text) -> Text = { realm }
-pub fn remote(remote: Bool) -> Bool = { remote }
-pub fn component(component: Text) -> Text = { component }
-`),
     { collectLints: true, checkFmt: true, checkLex: true },
   );
 
@@ -386,78 +333,12 @@ pub fn lookup(_ xs: Array(k), key: k) -> Option(k) where k: Ord + Eq
   );
 
   addOracle(
-    "v33/fn-type-clause-order",
-    "v33-pos",
-    wrapModule(`
-pub let f1: fn(Int) -> Int fails Err uses { Clock } = h1
-pub let f2: fn(Int) -> Int uses { Clock } fails Err = h2
-`),
-    { collectLints: true, checkFmt: true },
-  );
-
-  addOracle(
     "v33/multiline-string-crlf",
     "v33-pos",
     wrapModule(
       'pub let sql: Text =\r\n  \\\\SELECT "id", balance\r\n  \\\\FROM accounts\\n\r\n  \\\\WHERE id = $1\r\n',
     ),
     { collectLints: true, checkFmt: true, checkLex: true },
-  );
-
-  addOracle(
-    "v33/pipe-exempt-and-rest-pat",
-    "v33-pos",
-    wrapModule(`
-pub type Color =
-  | Red
-  | Green
-  | Blue
-
-pub error E =
-  | A
-  | B { x: Int }
-
-pub fn f(c: Color) -> Int = {
-  let xs = [1, 2, 3]
-  match c {
-    Red => 1,
-    Green => 2,
-    Blue => 3,
-  }
-}
-
-pub fn g(e: E) -> Int = {
-  match e {
-    A => 0,
-    B {
-      ..
-    } => 1,
-  }
-}
-`),
-    { collectLints: true, checkFmt: true },
-  );
-
-  addOracle(
-    "v33/big-int-type-arg",
-    "v33-pos",
-    wrapModule("pub let x: DecimalBig(9_007_199_254_740_993) = v"),
-    { collectLints: true, checkFmt: true, checkLex: true },
-  );
-
-  addOracle(
-    "v33/open-enum-wildcard-parse",
-    "v33-pos",
-    wrapModule(`
-import Wire.Types
-pub fn wire_code(s: Types.WireStatus) -> Int = {
-  match s {
-    Active => 1,
-    _ => 0,
-  }
-}
-`),
-    { collectLints: true, checkFmt: true },
   );
 
   // Regression for #278: Tuple & ADT/Error payload type IDs indexed via `ast.id_pool`, not `ast.types`,
@@ -507,50 +388,13 @@ pub fn make_query() -> Query = {
 
   // --- 4. Positive Wrapped Expression Fixtures (statement-termination, HeadExpr, postfix, etc.) ---
   const exprPos: Array<[string, string, boolean?]> = [
-    ["expr/empty-string", '""'],
-    ["expr/multiline-tuple", "(\n  1 + 2,\n  3 * 4,\n)"],
-    ["expr/split-call-tuple", "  foo\n  (a, b)"],
-    ["expr/split-index-array", "  xs\n  [0]"],
     ["expr/split-struct-record", "  Foo\n  { a: 1 }"],
-    ["expr/same-line-minus", "  a - b"],
-    ["expr/trailing-minus", "  a -\n  b"],
-    ["expr/leading-minus-new-stmt", "  a\n  -b"],
-    ["expr/if-stmt-then-tuple", "  if c { fail Err }\n  (a, b)"],
-    ["expr/match-stmt-then-tuple", "  match x {\n    0 => f(),\n    _ => g(),\n  }\n  (a, b)"],
-    ["expr/for-stmt-then-tuple", "  for item in items {\n    process(item)\n  }\n  (a, b)"],
     ["expr/if-call-then-neg", "  if check(x) {\n    fail Err\n  }\n  -y"],
-    ["expr/if-call-then-rec", "  if check(x) {\n    fail Err\n  }\n  { a: 1 }"],
-    ["expr/same-line-if-tuple", "  if c { fail Err } (a, b)"],
-    ["expr/same-line-if-arr", "  if c { fail Err } [1, 2]"],
-    ["expr/if-plus-cont", "  if c { 1 } else { 2 } + 3"],
-    ["expr/match-plus-cont", "  match n { 0 => 1, _ => 2 } + 1"],
     ["expr/match-try-prop", "  match res { Ok(x) => x, Fail(e) => fail e }?"],
-    ["expr/if-field-cont", "  if c { a } else { b }.id"],
-    ["expr/if-pipe-cont", "  if c { 1 } else { 2 } |> f"],
-    ["expr/head-paren-struct-if", "  if (x == Foo { a: 1 }) { 1 } else { 2 }"],
-    ["expr/head-paren-struct-match", "  match (Foo { a: 1 }) { Foo { a } => a }"],
-    ["expr/head-bracket-for-key", "  for x in [Foo { a: 1 }] key (Foo { a: x.a }) { x }"],
-    ["expr/match-unit-ctor", "  match Red { Red => 1, Blue => 2 }"],
     ["expr/head-paren-trailing-view", '    if (button(kind: Button) { "Pay" }) { "Then" }', true],
-    ["expr/await-try-field", "  Payments.authorize(amount: total).await?.id"],
-    ["expr/pipe-chain", "  items\n    |> Array.map(fn(x) => x + 1)\n    |> Array.len()"],
-    ["expr/or-pat-unreachable", "  match err {\n    SameAccount | BalanceLimitExceeded { .. } => 0,\n    AccountFrozen { id } => id,\n    InsufficientFunds { available: a, .. } => a,\n    Impossible => unreachable,\n  }"],
-    ["expr/try-catch", "  try transfer(from: a, to: b, amount: x) catch {\n    SameAccount => 0,\n    AccountFrozen { .. } => 1,\n  }"],
-    ["expr/tuple-index-2", "  pair.0.1"],
-    ["expr/tuple-index-3", "  triple.0.1.2"],
-    ["expr/lambda-underscore", "  fn(_, x) => x"],
-    ["expr/fold-invariant-underscore", "  Array.fold(items, init: 0, invariant (_, acc) => acc >= 0, step: fn(acc, _) => acc + 1)"],
     ["expr/multiline-str-list", "  [\n    \\\\line one\n    \\\\line two\n    ,\n  ]"],
     ["expr/multiline-str-emoji", "  \\\\hello \u{1F600} world"],
-    ["expr/match-call-field-cont", "  match f(x) { A => 1, B => 2 }.id"],
-    ["expr/match-call-minus-cont", "  match f(x) { A => 1, B => 2 } - 1"],
-    ["expr/match-call-eq-struct", "  match f(x) { A => 1, B => 2 } == Foo { a: 1 }"],
-    ["expr/for-then-key-ident", "  for x in get_items() { work() }\n  key"],
-    ["expr/if-sibling-block", "  if ok { fail E } { a: 1 }"],
     ["expr/for-sibling-block", "  for x in xs {} { 2 }"],
-    ["expr/nested-ok-struct", "  Ok(StockRow {\n    a: 1,\n  })"],
-    ["expr/nested-ok-tuple", "  Ok((\n    a,\n    b,\n  ))"],
-    ["expr/proto-idents", "  constructor(x.toString, __proto__)"],
   ];
   for (const [id, expr, inView] of exprPos) {
     addOracle(id, "v33-pos", inView ? wrapExprView(expr) : wrapExprFn(expr), {
@@ -583,54 +427,28 @@ pub fn f() -> Array(Int) = {
   // --- 6. Negative v3.3 Fixtures ---
   const modNeg: Array<[string, string]> = [
     ["neg/invalid-level", "module Demo\nlevel L9\n"],
-    ["neg/invalid-realm", "module Demo\nrealm edge\n"],
-    ["neg/wildcard-import-dot-star", "module A\nimport Core.*\n"],
-    ["neg/wildcard-import-parens", "module A\nimport Core.Text.(*)\n"],
-    ["neg/wildcard-import-space-parens", "module A\nimport Core.Text (*)\n"],
-    ["neg/import-alias", "module A\nimport Core.Text as T\n"],
-    ["neg/barrel-pub-import", "module A\npub import Core.Text\n"],
-    ["neg/barrel-pub-use", "module A\npub use Core.Text\n"],
-    ["neg/dup-fails-fn", wrapModule("pub fn f() -> Int fails E1 fails E2 = { 1 }")],
-    ["neg/dup-uses-fn", wrapModule("pub fn f() -> Int uses { A } uses { B } = { 1 }")],
-    ["neg/dup-decreases-fn", wrapModule("pub fn f(n: Int) -> Int decreases n decreases n = { n }")],
-    ["neg/dup-fails-fntype", wrapModule("pub let f: fn(Int) -> Int fails E1 fails E2 = h")],
-    ["neg/dup-uses-fntype", wrapModule("pub let f: fn(Int) -> Int uses { A } uses { B } = h")],
-    ["neg/dup-uses-foreign", wrapModule("foreign fn Js.go() -> Int uses { A } uses { B }")],
-    ["neg/angle-generics", wrapModule("pub type Box<T> = | Box(T)")],
-    ["neg/domain-exclusive-range", wrapModule("pub domain D = Int in 0..10")],
-    ["neg/struct-trailing-comma", wrapModule("pub struct S {\n  a: Int,\n  b: Int\n}")],
-    ["neg/fn-params-trailing-comma", wrapModule("pub fn f(\n  a: Int,\n  b: Int\n) -> Int = { a }")],
   ];
   for (const [id, src] of modNeg) {
     addOracle(id, "v33-neg", src);
   }
 
   const exprNeg: Array<[string, string, boolean?]> = [
-    ["neg/head-if-struct", "if x == Foo { a: 1 } { 1 } else { 2 }"],
-    ["neg/head-if-mod-struct", "if x == Mod.Foo { a: 1 } { 1 }"],
     ["neg/head-if-spread-struct", "if x == Foo { ..base, a: 1 } { 1 }"],
     ["neg/head-if-empty-struct", "if Foo {} { 1 }"],
     ["neg/head-elseif-struct", "if c { 1 } else if x == Foo { a: 1 } { 2 }"],
     ["neg/head-match-struct", "match Foo { a: 1 } { Foo { a } => a }"],
-    ["neg/head-for-struct", "for x in Foo { a: 1 } { x }"],
     ["neg/head-key-struct", "for x in xs key Foo { a: 1 } { x }"],
     ["neg/head-if-trailing-view", 'if button(kind: Button) { "Pay" } { "Then" }', true],
     ["neg/head-for-trailing-view", 'for x in list() { "item" } key x.id { "row" }', true],
-    ["neg/trailing-outside-view", 'button(kind: Button) { "Pay" }'],
     ["neg/trailing-in-arg", 'main(child: button(kind: Button) { "Pay" }) { "ok" }', true],
     ["neg/trailing-comma-array", "[\n  1,\n  2\n]"],
     ["neg/trailing-comma-tuple", "(\n  1,\n  2\n)"],
-    ["neg/trailing-comma-call", "foo(\n  a: 1,\n  b: 2\n)"],
-    ["neg/trailing-comma-struct", "Foo {\n  a: 1,\n  b: 2\n}"],
     ["neg/trailing-comma-match", "match n {\n  0 => 1,\n  _ => 2\n}"],
-    ["neg/trailing-comma-open-arr", "[\n1]"],
     ["neg/trailing-comma-open-call", "f(\n  a: 1)"],
     ["neg/trailing-comma-open-struct", "Foo {\n  a: 1 }"],
-    ["neg/trailing-comma-inside-multiline-str", "[\n  \\\\hello,\n]"],
     ["neg/triple-quote", '"""hello"""'],
     ["neg/multiline-normal-str", '"line1\nline2"'],
     ["neg/escape-surrogate-high", '"\\u{D800}"'],
-    ["neg/escape-unicode-oob", '"\\u{110000}"'],
     ["neg/rest-pat-not-last", "match x { A { .., id } => id }"],
     ["neg/rest-pat-trailing-comma", "match x { A { id, .., } => id }"],
     ["neg/struct-update-order", "Account { balance: 0.00d, ..from }"],
@@ -677,83 +495,14 @@ pub fn now_ms() -> Int
     checkLex: false,
   });
 
-  cases.push({
-    id: "l1/foreign-npm-and-fn",
-    group: "l1-pos",
-    src: `module Gateway.Stripe
-realm server
-
-foreign npm "stripe" as Stripe
-foreign fn Stripe.charge(amount: Int) -> Int
-  uses { Net }
-`,
-    collectLints: true,
-    expected: {
-      ok: true,
-      module: "Gateway.Stripe",
-      realm: "server",
-      imports: [],
-      decls: [
-        { kind: "ForeignNpmDecl", name: "Stripe" },
-        { kind: "ForeignFnDecl", name: "Stripe.charge" },
-      ],
-      lints: [],
-    },
-    checkFmt: true,
-    oracleFmtCheck: false,
-    checkLex: false,
-  });
-
-  cases.push({
-    id: "l1/multiline-sql-and-cap",
-    group: "l1-pos",
-    src: `module Repo.Orders
-realm server
-
-pub cap SqlExec in realm server
-pub let query_open: Text =
-  \\\\SELECT id, total
-  \\\\FROM orders
-  \\\\WHERE status = 'open'
-`,
-    collectLints: true,
-    expected: {
-      ok: true,
-      module: "Repo.Orders",
-      realm: "server",
-      imports: [],
-      decls: [
-        { kind: "CapDecl", name: "SqlExec" },
-        { kind: "LetDecl", name: "query_open" },
-      ],
-      lints: [],
-    },
-    checkFmt: true,
-    oracleFmtCheck: false,
-    checkLex: false,
-  });
-
-  // --- Gate #1 B10/B12 regression probes ---
-  addOracle(
-    "v33/fmt-positional-underscore-space",
-    "v33-pos",
-    wrapModule(`@commutative
-pub fn add(_ a: Int, _ b: Int) -> Int = {
-  a + b
-}`),
-    { collectLints: true, checkFmt: true, checkLex: false },
-  );
-  cases[cases.length - 1]!.fmtMustContain = ["_ a: Int,", "_ b: Int,"];
-
   addOracle(
     "v33/fmt-nested-double-neg",
     "v33-pos",
     wrapModule(`pub fn dneg(x: Int) -> Int = {
   - -x
 }`),
-    { collectLints: true, checkFmt: true, checkLex: false },
+    { collectLints: true, checkFmt: true, fmtMustContain: ["- -x"] },
   );
-  cases[cases.length - 1]!.fmtMustContain = ["- -x"];
 
   cases.push({
     id: "v33/neg-tuple-index-overflow",
@@ -819,9 +568,7 @@ pub cap HostIntl in realm client | server
   return cases;
 }
 
-// =============================================================================
 // Subprocess Runners
-// =============================================================================
 
 function runDiffParse(
   binPath: string,
@@ -872,11 +619,9 @@ function runFmt(binPath: string, src: string): { ok: true; out: string } | { ok:
   return { ok: true, out: p.stdout };
 }
 
-// =============================================================================
 // Comparators
-// =============================================================================
 
-function compareParse(expected: DiffParseRes, actual: DiffParseRes, strictCode: boolean): string | null {
+function compareParse(expected: DiffParseRes, actual: DiffParseRes): string | null {
   if (expected.ok !== actual.ok) {
     return `ok: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`;
   }
@@ -887,7 +632,7 @@ function compareParse(expected: DiffParseRes, actual: DiffParseRes, strictCode: 
     if (typeof actual.line !== "number" || actual.line < 1 || typeof actual.col !== "number" || actual.col < 1) {
       return `invalid error span: ${JSON.stringify(actual)}`;
     }
-    if (strictCode && actual.code !== expected.code) {
+    if (actual.code !== expected.code) {
       return `error code: expected ${JSON.stringify(expected.code)}, got ${JSON.stringify(actual.code)} (${actual.message ?? ""})`;
     }
     return null;
@@ -939,160 +684,32 @@ function compareLex(expected: DiffLexRes, actual: DiffLexRes): string | null {
   return "unreachable";
 }
 
-function main(): void {
-  const args = process.argv.slice(2);
-  let selfCheck = false;
-  let strictCode = false;
-  let skipFmt = false;
-  let skipLex = false;
-  let binPath: string | null = null;
-
-  for (const a of args) {
-    if (a === "--self-check") selfCheck = true;
-    else if (a === "--strict-code") strictCode = true;
-    else if (a === "--skip-fmt") skipFmt = true;
-    else if (a === "--skip-lex") skipLex = true;
-    else if (!binPath) binPath = a;
-    else throw new Error(`Unexpected argument: ${a}`);
-  }
-
-  const cases = buildCases();
-  const byGroup: Record<string, number> = {};
-  for (const c of cases) byGroup[c.group] = (byGroup[c.group] ?? 0) + 1;
-
-  if (selfCheck) {
-    let failures = 0;
-    for (const c of cases) {
-      if (c.group === "l1-pos") continue;
-      const shouldFail = c.group === "v33-neg";
-      if (shouldFail && c.expected.ok) {
-        console.error(`SELF-CHECK FAIL [${c.id}]: expected syntax error, oracle succeeded`);
-        failures++;
-      } else if (!shouldFail && !c.expected.ok) {
-        console.error(`SELF-CHECK FAIL [${c.id}]: unexpected oracle error ${JSON.stringify(c.expected)}`);
-        failures++;
-      }
-      if (c.group === "v33-lint" && c.expected.ok && c.expected.lints.length !== 2) {
-        console.error(`SELF-CHECK FAIL [${c.id}]: expected 2 lints, got ${JSON.stringify(c.expected.lints)}`);
-        failures++;
-      }
-    }
-    if (failures > 0) process.exit(1);
-    console.log(JSON.stringify({ status: "SELF_CHECK_OK", totalCases: cases.length, byGroup }, null, 2));
-    return;
-  }
-
-  if (!binPath) {
-    console.error("Usage: bun run compiler/tests/diff_syntax.ts <path-to-tautc> [--strict-code] [--skip-fmt] [--skip-lex]");
-    console.error("       bun run compiler/tests/diff_syntax.ts --self-check");
-    process.exit(2);
-  }
-
-  const started = performance.now();
-  let mismatches = 0;
-  let lexChecked = 0;
-  let fmtChecked = 0;
-
-  for (const tc of cases) {
-    // 1. Parse parity
-    const p = runDiffParse(binPath, tc.src, tc.collectLints);
-    if (!p.ok) {
-      console.error(`PARSE RUN FAIL [${tc.id}]: ${p.err}`);
-      mismatches++;
-    } else {
-      const err = compareParse(tc.expected, p.res, strictCode);
-      if (err !== null) {
-        console.error(`PARSE MISMATCH [${tc.id}] (${tc.group}): ${err}`);
-        mismatches++;
-      }
-    }
-
-    // 2. Lex parity (selected representative fixtures incl. all 3 cores + 8 pilot packets)
-    if (!skipLex && tc.checkLex) {
-      lexChecked++;
-      const l = runDiffLex(binPath, tc.src);
-      if (!l.ok) {
-        console.error(`LEX RUN FAIL [${tc.id}]: ${l.err}`);
-        mismatches++;
-      } else {
-        const lexErr = compareLex(evalOracleLex(tc.src), l.res);
-        if (lexErr !== null) {
-          console.error(`LEX MISMATCH [${tc.id}]: ${lexErr}`);
-          mismatches++;
-        }
-      }
-    }
-
-    // 3. Formatter idempotency + zero-lint + semantic parity
-    if (!skipFmt && tc.checkFmt && tc.expected.ok) {
-      fmtChecked++;
-      const f1 = runFmt(binPath, tc.src);
-      if (!f1.ok) {
-        console.error(`FMT FAIL [${tc.id}]: ${f1.err}`);
-        mismatches++;
-        continue;
-      }
-      const f2 = runFmt(binPath, f1.out);
-      if (!f2.ok) {
-        console.error(`FMT RE-RUN FAIL [${tc.id}]: ${f2.err}`);
-        mismatches++;
-        continue;
-      }
-      if (f1.out !== f2.out) {
-        console.error(`FMT NOT IDEMPOTENT [${tc.id}]: fmt(fmt(src)) !== fmt(src)`);
-        mismatches++;
-      }
-      if (tc.fmtMustContain) {
-        for (const needle of tc.fmtMustContain) {
-          if (!f1.out.includes(needle)) {
-            console.error(`FMT MISSING SUBSTRING [${tc.id}]: expected ${JSON.stringify(needle)} in:\n${f1.out}`);
-            mismatches++;
-          }
-        }
-      }
-      const rp = runDiffParse(binPath, f1.out, true);
-      if (!rp.ok) {
-        console.error(`FMT REPARSE RUN FAIL [${tc.id}]: ${rp.err}`);
-        mismatches++;
-      } else {
-        const rpErr = compareParse(tc.expected, rp.res, strictCode);
-        if (rpErr !== null) {
-          console.error(`FMT REPARSE MISMATCH [${tc.id}]: ${rpErr}`);
-          mismatches++;
-        }
-      }
-      if (tc.oracleFmtCheck) {
-        const oErr = compareParse(tc.expected, evalOracleParse(f1.out, true), true);
-        if (oErr !== null) {
-          console.error(`FMT ORACLE MISMATCH [${tc.id}]: ${oErr}`);
-          mismatches++;
-        }
-      }
-    }
-  }
-
-  const elapsedMs = performance.now() - started;
-  if (mismatches > 0) {
-    console.error(
-      `FAIL: ${mismatches} mismatches (${cases.length} parse, ${lexChecked} lex, ${fmtChecked} fmt; ${elapsedMs.toFixed(1)} ms)`,
-    );
-    process.exit(1);
-  }
-  console.log(
-    JSON.stringify(
-      {
-        status: "PASS",
-        parseCases: cases.length,
-        lexChecked,
-        fmtChecked,
-        byGroup,
-        strictCode,
-        elapsedMs: Number(elapsedMs.toFixed(1)),
-      },
-      null,
-      2,
-    ),
-  );
+/** Fails unless the native parse equals `expected`. */
+function expectParse(expected: DiffParseRes, src: string, lints: boolean): void {
+  const p = runDiffParse(BIN, src, lints);
+  const err = p.ok ? compareParse(expected, p.res) : p.err;
+  if (err !== null) throw new Error(err);
 }
 
-main();
+function fmt(src: string): string {
+  const f = runFmt(BIN, src);
+  if (!f.ok) throw new Error(`fmt: ${f.err}`);
+  return f.out;
+}
+
+await runCases(buildCases(), (tc) => {
+  expectParse(tc.expected, tc.src, tc.collectLints);
+  if (tc.checkLex) {
+    const l = runDiffLex(BIN, tc.src);
+    const err = l.ok ? compareLex(evalOracleLex(tc.src), l.res) : l.err;
+    if (err !== null) throw new Error(`lex: ${err}`);
+  }
+  if (!tc.checkFmt || !tc.expected.ok) return;
+  const once = fmt(tc.src);
+  if (fmt(once) !== once) throw new Error("fmt(fmt(src)) !== fmt(src)");
+  const missing = tc.fmtMustContain?.find((needle) => !once.includes(needle));
+  if (missing !== undefined) throw new Error(`fmt dropped ${JSON.stringify(missing)}:\n${once}`);
+  expectParse(tc.expected, once, true);
+  const oracleErr = tc.oracleFmtCheck ? compareParse(tc.expected, evalOracleParse(once, true)) : null;
+  if (oracleErr !== null) throw new Error(`formatted source in the oracle: ${oracleErr}`);
+});

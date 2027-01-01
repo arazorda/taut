@@ -10,24 +10,16 @@
  *   bun run compiler/tests/bench_phase5b.ts --bin <path-to-tautc>
  */
 
+import { flag, REPO_ROOT } from "./helpers/harness.ts";
 import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 
-const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
 const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
-function parseArg(flag: string): string | null {
-  const idx = process.argv.indexOf(flag);
-  if (idx >= 0 && idx + 1 < process.argv.length) return process.argv[idx + 1];
-  return null;
-}
-
-const BIN = parseArg("--bin") ?? process.env.TAUTC_BIN ?? "";
+const BIN = flag("--bin") ?? process.env.TAUTC_BIN ?? "";
 if (!BIN || !existsSync(BIN)) {
   console.error("Usage: bench_phase5b.ts --bin <path-to-tautc>");
   process.exit(2);

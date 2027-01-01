@@ -3,9 +3,7 @@ const memRegistry = new Map();
 function cloneVal(v) {
   if (v == null || typeof v !== "object") return v;
   if (typeof structuredClone === "function") {
-    try {
-      return structuredClone(v);
-    } catch {}
+    try { return structuredClone(v); } catch {}
   }
   return JSON.parse(JSON.stringify(v));
 }
@@ -33,20 +31,16 @@ function openIdb(name) {
   });
 }
 
-function idbReq(req) {
-  return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error("IndexedDB request failed"));
-  });
-}
+const idbReq = (req) => new Promise((resolve, reject) => {
+  req.onsuccess = () => resolve(req.result);
+  req.onerror = () => reject(req.error || new Error("IndexedDB request failed"));
+});
 
-function idbTxDone(tx) {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
-    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
-  });
-}
+const idbTxDone = (tx) => new Promise((resolve, reject) => {
+  tx.oncomplete = () => resolve();
+  tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+  tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
+});
 
 export function createVersionedStore(opts = {}) {
   const dbName = String(opts.dbName || "taut_store");
@@ -57,49 +51,40 @@ export function createVersionedStore(opts = {}) {
   const migrate = typeof opts.migrate === "function" ? opts.migrate : null;
   const hasIdb = typeof globalThis.indexedDB === "object" && globalThis.indexedDB !== null && typeof globalThis.indexedDB.open === "function";
   const reqDriver = opts.driver || "auto";
-  const driver = reqDriver === "auto" ? (hasIdb ? "indexeddb" : "memory") : reqDriver === "indexeddb" && hasIdb ? "indexeddb" : "memory";
+  const driver = (reqDriver === "auto" || reqDriver === "indexeddb") && hasIdb ? "indexeddb" : "memory";
 
   let idbPromise = null;
   let evictedFlag = false;
 
-  const getIdb = () => {
-    if (!idbPromise) idbPromise = openIdb(dbName);
-    return idbPromise;
+  const getIdb = () => (idbPromise ??= openIdb(dbName));
+  const withTx = async (stores, mode, fn) => {
+    const tx = (await getIdb()).transaction(stores, mode);
+    const result = await fn(tx);
+    await idbTxDone(tx);
+    return result;
   };
 
   const readMeta = async () => {
     if (driver === "memory") {
-      const db = getMemDb(dbName);
-      return db.snapshotRec ? cloneVal(db.snapshotRec) : null;
+      const rec = getMemDb(dbName).snapshotRec;
+      return rec ? cloneVal(rec) : null;
     }
-    const db = await getIdb();
-    const tx = db.transaction(["meta"], "readonly");
-    const rec = await idbReq(tx.objectStore("meta").get("snapshot"));
-    await idbTxDone(tx);
-    return rec || null;
+    return (await withTx(["meta"], "readonly", (tx) => idbReq(tx.objectStore("meta").get("snapshot")))) || null;
   };
 
   const writeMeta = async (rec) => {
     if (driver === "memory") {
-      const db = getMemDb(dbName);
-      db.snapshotRec = cloneVal(rec);
+      getMemDb(dbName).snapshotRec = cloneVal(rec);
       return;
     }
-    const db = await getIdb();
-    const tx = db.transaction(["meta"], "readwrite");
-    tx.objectStore("meta").put(rec);
-    await idbTxDone(tx);
+    await withTx(["meta"], "readwrite", (tx) => { tx.objectStore("meta").put(rec); });
   };
 
   const listOutbox = async () => {
     if (driver === "memory") {
-      const db = getMemDb(dbName);
-      return [...db.outbox.values()].sort((a, b) => a.seq - b.seq).map(cloneVal);
+      return [...getMemDb(dbName).outbox.values()].sort((a, b) => a.seq - b.seq).map(cloneVal);
     }
-    const db = await getIdb();
-    const tx = db.transaction(["outbox"], "readonly");
-    const items = await idbReq(tx.objectStore("outbox").getAll());
-    await idbTxDone(tx);
+    const items = await withTx(["outbox"], "readonly", (tx) => idbReq(tx.objectStore("outbox").getAll()));
     return (items || []).sort((a, b) => a.seq - b.seq);
   };
 
@@ -110,13 +95,20 @@ export function createVersionedStore(opts = {}) {
       for (const e of entries) db.outbox.set(String(e.key), cloneVal(e));
       return;
     }
-    const db = await getIdb();
-    const tx = db.transaction(["outbox"], "readwrite");
-    const st = tx.objectStore("outbox");
-    st.clear();
-    for (const e of entries) st.put(e);
-    await idbTxDone(tx);
+    await withTx(["outbox"], "readwrite", (tx) => {
+      const st = tx.objectStore("outbox");
+      st.clear();
+      for (const e of entries) st.put(e);
+    });
   };
+
+  const mismatch = (storedVersion, rawSnapshot, error) => ({
+    status: "mismatch",
+    storedVersion,
+    expectedVersion: schemaVersion,
+    rawSnapshot,
+    ...(error !== undefined ? { error } : {}),
+  });
 
   const loadSnapshot = async () => {
     try {
@@ -125,69 +117,31 @@ export function createVersionedStore(opts = {}) {
       if (rec.schemaVersion === schemaVersion) {
         return { status: "ok", schemaVersion, snapshot: rec.snapshot, migrated: false };
       }
-      if (!migrate) {
-        return {
-          status: "mismatch",
-          storedVersion: rec.schemaVersion,
-          expectedVersion: schemaVersion,
-          rawSnapshot: rec.snapshot,
-        };
-      }
+      if (!migrate) return mismatch(rec.schemaVersion, rec.snapshot);
       const outbox = await listOutbox();
-      let migrated;
+      let migrated = null;
       try {
         migrated = await migrate(rec.schemaVersion, schemaVersion, {
           schemaVersion: rec.schemaVersion,
           snapshot: rec.snapshot,
           outbox,
         });
-      } catch {
-        migrated = null;
-      }
+      } catch {}
       if (migrated == null || typeof migrated !== "object" || !("snapshot" in migrated)) {
-        return {
-          status: "mismatch",
-          storedVersion: rec.schemaVersion,
-          expectedVersion: schemaVersion,
-          rawSnapshot: rec.snapshot,
-        };
+        return mismatch(rec.schemaVersion, rec.snapshot);
       }
-      await writeMeta({
-        id: "snapshot",
-        schemaVersion,
-        snapshot: migrated.snapshot,
-        updatedAt: Date.now(),
-      });
-      if (Array.isArray(migrated.outbox)) {
-        await replaceOutbox(migrated.outbox);
-      }
-      return {
-        status: "ok",
-        schemaVersion,
-        snapshot: migrated.snapshot,
-        migrated: true,
-        fromVersion: rec.schemaVersion,
-      };
+      await writeMeta({ id: "snapshot", schemaVersion, snapshot: migrated.snapshot, updatedAt: Date.now() });
+      if (Array.isArray(migrated.outbox)) await replaceOutbox(migrated.outbox);
+      return { status: "ok", schemaVersion, snapshot: migrated.snapshot, migrated: true, fromVersion: rec.schemaVersion };
     } catch (err) {
       evictedFlag = true;
-      return {
-        status: "mismatch",
-        storedVersion: 0,
-        expectedVersion: schemaVersion,
-        rawSnapshot: null,
-        error: String(err?.message || err),
-      };
+      return mismatch(0, null, String(err?.message || err));
     }
   };
 
   const saveSnapshot = async (snapshot) => {
     try {
-      await writeMeta({
-        id: "snapshot",
-        schemaVersion,
-        snapshot,
-        updatedAt: Date.now(),
-      });
+      await writeMeta({ id: "snapshot", schemaVersion, snapshot, updatedAt: Date.now() });
       return { ok: true, schemaVersion };
     } catch (err) {
       if (err?.name === "QuotaExceededError") evictedFlag = true;
@@ -197,67 +151,50 @@ export function createVersionedStore(opts = {}) {
 
   const enqueueOutbox = async (entry) => {
     const key = String(entry.key);
+    const makeItem = (seq, payload) => ({
+      key,
+      payload,
+      attempts: Number(entry.attempts ?? 0),
+      seq,
+      createdAt: Number(entry.createdAt ?? Date.now()),
+    });
     if (driver === "memory") {
       const db = getMemDb(dbName);
       const existing = db.outbox.get(key);
       if (existing) return cloneVal(existing);
-      const item = {
-        key,
-        payload: cloneVal(entry.payload),
-        attempts: Number(entry.attempts ?? 0),
-        seq: ++db.seq,
-        createdAt: Number(entry.createdAt ?? Date.now()),
-      };
+      const item = makeItem(++db.seq, cloneVal(entry.payload));
       db.outbox.set(key, item);
       return cloneVal(item);
     }
-    const db = await getIdb();
-    const tx = db.transaction(["meta", "outbox"], "readwrite");
-    const ob = tx.objectStore("outbox");
-    const existing = await idbReq(ob.get(key));
-    if (existing) {
-      await idbTxDone(tx);
-      return existing;
-    }
-    const meta = tx.objectStore("meta");
-    const seqRec = (await idbReq(meta.get("outbox_seq"))) || { id: "outbox_seq", value: 0 };
-    const nextSeq = seqRec.value + 1;
-    meta.put({ id: "outbox_seq", value: nextSeq });
-    const item = {
-      key,
-      payload: entry.payload,
-      attempts: Number(entry.attempts ?? 0),
-      seq: nextSeq,
-      createdAt: Number(entry.createdAt ?? Date.now()),
-    };
-    ob.put(item);
-    await idbTxDone(tx);
-    return item;
+    return withTx(["meta", "outbox"], "readwrite", async (tx) => {
+      const ob = tx.objectStore("outbox");
+      const existing = await idbReq(ob.get(key));
+      if (existing) return existing;
+      const meta = tx.objectStore("meta");
+      const nextSeq = ((await idbReq(meta.get("outbox_seq")))?.value || 0) + 1;
+      meta.put({ id: "outbox_seq", value: nextSeq });
+      const item = makeItem(nextSeq, entry.payload);
+      ob.put(item);
+      return item;
+    });
   };
 
   const ackOutbox = async (key) => {
     const k = String(key);
-    if (driver === "memory") {
-      return getMemDb(dbName).outbox.delete(k);
-    }
-    const db = await getIdb();
-    const tx = db.transaction(["outbox"], "readwrite");
-    const st = tx.objectStore("outbox");
-    const existing = await idbReq(st.get(k));
-    if (existing) st.delete(k);
-    await idbTxDone(tx);
-    return !!existing;
+    if (driver === "memory") return getMemDb(dbName).outbox.delete(k);
+    return withTx(["outbox"], "readwrite", async (tx) => {
+      const st = tx.objectStore("outbox");
+      const existing = await idbReq(st.get(k));
+      if (existing) st.delete(k);
+      return !!existing;
+    });
   };
 
   const durabilityTier = async () => {
     if (evictedFlag || (driver === "memory" && getMemDb(dbName).evicted)) return "evicted";
     if (driver === "indexeddb" && typeof globalThis.navigator?.storage?.persisted === "function") {
-      try {
-        const persisted = await globalThis.navigator.storage.persisted();
-        return persisted ? "persistent" : "best-effort";
-      } catch {
-        return "best-effort";
-      }
+      try { return (await globalThis.navigator.storage.persisted()) ? "persistent" : "best-effort"; }
+      catch { return "best-effort"; }
     }
     return "best-effort";
   };
@@ -281,44 +218,29 @@ export function createVersionedStore(opts = {}) {
       db.outbox.clear();
       db.seq = 0;
       db.evicted = false;
-      evictedFlag = false;
-      return;
+    } else {
+      await withTx(["meta", "outbox"], "readwrite", (tx) => {
+        tx.objectStore("meta").clear();
+        tx.objectStore("outbox").clear();
+      });
     }
-    const db = await getIdb();
-    const tx = db.transaction(["meta", "outbox"], "readwrite");
-    tx.objectStore("meta").clear();
-    tx.objectStore("outbox").clear();
-    await idbTxDone(tx);
     evictedFlag = false;
   };
 
   const close = async () => {
-    if (idbPromise) {
-      try {
-        const db = await idbPromise;
-        db.close();
-      } catch {}
-      idbPromise = null;
-    }
+    if (!idbPromise) return;
+    try { (await idbPromise).close(); } catch {}
+    idbPromise = null;
   };
 
   return {
-    driver,
-    dbName,
-    schemaVersion,
-    loadSnapshot,
-    saveSnapshot,
-    enqueueOutbox,
-    listOutbox,
-    ackOutbox,
-    durabilityTier,
-    exportJson,
-    clear,
-    close,
+    driver, dbName, schemaVersion,
+    loadSnapshot, saveSnapshot, enqueueOutbox, listOutbox, ackOutbox,
+    durabilityTier, exportJson, clear, close,
   };
 }
 
-// Std.Storage uses a separate text store. It never touches outbox records.
+// Std.Storage uses a separate text store and never touches outbox records.
 function readTextResult(value) {
   if (value === undefined) return { ok: true, found: false, value: "" };
   if (typeof value === "string" && value.isWellFormed()) return { ok: true, found: true, value };
@@ -354,9 +276,8 @@ function indexedText(db, key, op, value) {
         if (blocked) return;
         const tx = conn.transaction("text", op === "get" ? "readonly" : "readwrite");
         const store = tx.objectStore("text");
-        const request = op === "put" ? store.put(value, key) :
-          op === "delete" ? store.delete(key) : store.get(key);
-        // Request success alone doesn't guarantee that a write committed.
+        const request = op === "put" ? store.put(value, key) : op === "delete" ? store.delete(key) : store.get(key);
+        // Request success alone does not guarantee that a write committed.
         tx.oncomplete = () => resolve(request.result);
         tx.onabort = () => reject();
       } catch (err) { reject(err); }
@@ -377,7 +298,6 @@ export async function indexedWrite(db, key, value, remove) {
   } catch { return false; }
 }
 
-// Plain text only. Let the browser enforce user activation and permissions.
 export async function clipboardReadText() {
   try {
     const value = await globalThis.navigator.clipboard.readText();

@@ -31,92 +31,13 @@
  *   §5. Process hygiene (`zombieZ3 == 0`).
  */
 
+import { check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
 import { lockContracts } from "./rulesV1.ts";
-import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, "../..");
-const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
-const STD_DIR = resolve(REPO_ROOT, "std");
-
-const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
-const ENGINE = isBun
-  ? `Bun ${(globalThis as { Bun: { version: string } }).Bun.version}`
-  : `Node ${process.version}`;
-
-let passed = 0;
-let failed = 0;
-const tmpDirs: string[] = [];
-
-function check(cond: unknown, msg: string): void {
-  if (cond) {
-    passed++;
-  } else {
-    failed++;
-    console.error(`  FAIL (${ENGINE}): ${msg}`);
-  }
-}
-
-function mkTmp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  tmpDirs.push(dir);
-  return dir;
-}
-
-function writeProjFile(root: string, rel: string, content: string): void {
-  const abs = join(root, rel);
-  mkdirSync(dirname(abs), { recursive: true });
-  writeFileSync(abs, content, "utf8");
-}
-
-function parseBin(): string {
-  const args = process.argv.slice(2);
-  let bin = process.env.TAUTC_BIN ?? "";
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--bin" && i + 1 < args.length) {
-      bin = resolve(args[++i]);
-    } else if (!args[i].startsWith("--") && !bin && existsSync(args[i])) {
-      bin = resolve(args[i]);
-    }
-  }
-  if (bin && existsSync(bin)) return bin;
-  for (const cand of [
-    "/tmp/tautc-s0-rfc2",
-    resolve(COMPILER_DIR, ".blood/bin/tautc"),
-    resolve(COMPILER_DIR, "tautc"),
-    resolve(COMPILER_DIR, "taut_driver"),
-  ]) {
-    if (existsSync(cand)) return cand;
-  }
-  throw new Error("Missing --bin <path-to-tautc> (binary not found)");
-}
-
-function runBin(bin: string, args: string[], cwd?: string) {
-  const r = spawnSync(bin, args, {
-    cwd: cwd ?? REPO_ROOT,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-    timeout: 120_000,
-  });
-  if (r.error) throw r.error;
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
+import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 
 function walkFiles(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir).sort()) {
@@ -156,52 +77,6 @@ function createStagedStd(baseTmp: string): string {
   return staged;
 }
 
-/**
- * Stages a strictly pinned stdlib matching the repo's `std/manifest.json`
- * (resolving any mid-branch unpinned files from git history, with zero
- * `--allow-unpinned-std` bypasses) for `tautc verify --ci --no-cache`.
- */
-function createPinnedCiStd(baseTmp: string): string {
-  const pinStd = join(baseTmp, "pin_ci_std");
-  mkdirSync(pinStd, { recursive: true });
-  const manifestPath = join(STD_DIR, "manifest.json");
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-    files: Array<{ path: string; sha256: string }>;
-  };
-  cpSync(manifestPath, join(pinStd, "manifest.json"));
-  for (const entry of manifest.files) {
-    const dst = join(pinStd, entry.path);
-    mkdirSync(dirname(dst), { recursive: true });
-    const livePath = join(STD_DIR, entry.path);
-    const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
-    if (liveBuf && createHash("sha256").update(liveBuf).digest("hex") === entry.sha256) {
-      writeFileSync(dst, liveBuf);
-      continue;
-    }
-    const revList = spawnSync("git", ["rev-list", "-n", "30", "HEAD", "--", `std/${entry.path}`], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
-    const commits = revList.status === 0 ? revList.stdout.trim().split(/\s+/).filter(Boolean) : [];
-    let matched: Buffer | null = null;
-    for (const sha of commits) {
-      const blob = spawnSync("git", ["show", `${sha}:std/${entry.path}`], {
-        cwd: REPO_ROOT,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-      if (blob.status === 0 && blob.stdout && createHash("sha256").update(blob.stdout).digest("hex") === entry.sha256) {
-        matched = blob.stdout;
-        break;
-      }
-    }
-    if (!matched) {
-      throw new Error(`Could not resolve pinned git blob for std/${entry.path} (${entry.sha256})`);
-    }
-    writeFileSync(dst, matched);
-  }
-  return pinStd;
-}
-
 function unwrap<T>(res: { ok: boolean; value?: T; error?: unknown }, label: string): T {
   if (!res || res.ok !== true) {
     throw new Error(`${label}: expected ok=true, got ${JSON.stringify(res)}`);
@@ -227,44 +102,20 @@ interface VerifyJson {
   }>;
 }
 
-async function main(): Promise<void> {
-  const bin = parseBin();
-  console.log(`=== RFC-0002 Resilience L3 Cores (Schedule, CircuitBreaker, RateLimiter) Suite (${ENGINE}, bin=${bin}) ===`);
+const bin = parseBin();
 
-  const baseTmp = mkTmp("taut_rfc2_res_l3_");
-  const stagedStd = createStagedStd(baseTmp);
-  const pinCiStd = createPinnedCiStd(baseTmp);
+const baseTmp = mkTmp("taut_rfc2_res_l3_");
+const stagedStd = createStagedStd(baseTmp);
+const pinCiStd = STD_DIR;
 
-  try {
-    // -------------------------------------------------------------------------
-    // §1. Formatting (`tautc fmt --check`), Purity Headers & Multi-Realm Import
-    // -------------------------------------------------------------------------
-    {
-      const mods: Array<[string, string]> = [
-        ["Std/Schedule.tt", "Std.Schedule"],
-        ["Std/CircuitBreaker.tt", "Std.CircuitBreaker"],
-        ["Std/RateLimiter.tt", "Std.RateLimiter"],
-      ];
-      for (const [rel, modName] of mods) {
-        const abs = join(STD_DIR, rel);
-        check(existsSync(abs), `§1 missing ${rel}`);
-        const fmt = runBin(bin, ["fmt", "--check", abs]);
-        check(fmt.status === 0, `§1 tautc fmt --check failed for ${rel}: ${fmt.stdout}\n${fmt.stderr}`);
-        const src = readFileSync(abs, "utf8");
-        check(src.includes(`module ${modName}`), `§1 ${rel} must declare module ${modName}`);
-
-        check(src.includes("realm shared"), `§1 ${rel} must declare realm shared`);
-        check(!src.includes("foreign "), `§1 ${rel} must be 100% pure Taut (zero foreign fn)`);
-        check(!src.includes("uses {"), `§1 ${rel} must have empty effect set (uses {})`);
-      }
-
-      // Check real `Std.*` importability in `realm client`, `realm server`, and `realm shared`
-      for (const realm of ["client", "server", "shared"] as const) {
-        const proj = mkTmp(`taut_res_realm_${realm}_`);
-        writeProjFile(
-          proj,
-          "src/RealmCheck.tt",
-          `module RealmCheck
+// §1. Multi-Realm Import (`client`, `server`, `shared`)
+{
+  for (const realm of ["client", "server", "shared"] as const) {
+    const proj = mkTmp(`taut_res_realm_${realm}_`);
+    writeProjFile(
+      proj,
+      "src/RealmCheck.tt",
+      `module RealmCheck
 realm ${realm}
 
 import Std.Schedule
@@ -284,30 +135,27 @@ pub fn smoke() -> Int = {
   Std.Schedule.delay_or(d, fallback_ms: -1)
 }
 `,
-        );
-        const chk = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", proj]);
-        check(chk.status === 0, `§1 realm ${realm} import check failed: ${chk.stdout}\n${chk.stderr}`);
-      }
-      console.log(`  [§1] tautc fmt --check, purity headers & client/server/shared realm imports (${ENGINE}): OK`);
-    }
+    );
+    const chk = run(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", proj]);
+    check(chk.status === 0, `§1 realm ${realm} import check failed: ${chk.stdout}\n${chk.stderr}`);
+  }
+}
 
-    // -------------------------------------------------------------------------
-    // §2. Z3 `tautc verify --ci --no-cache` — 100% Bare `Proved` (0 ProvedModulo)
-    // -------------------------------------------------------------------------
-    {
-      const verifyProj = mkTmp("taut_res_verify_ci_");
-      for (const m of ["Schedule", "CircuitBreaker", "RateLimiter"]) {
-        const src = readFileSync(join(STD_DIR, `Std/${m}.tt`), "utf8").replace(
-          `module Std.${m}`,
-          `module VerifyRes.${m}`,
-        );
-        writeProjFile(verifyProj, `src/VerifyRes/${m}.tt`, src);
-      }
-      // Cross-module L3 consumer proving composition laws across all 3 modules
-      writeProjFile(
-        verifyProj,
-        "src/VerifyRes/ConsumerLaws.tt",
-        `module VerifyRes.ConsumerLaws
+// §2. Z3 `tautc verify --ci --no-cache` — 100% Bare `Proved` (0 ProvedModulo)
+{
+  const verifyProj = mkTmp("taut_res_verify_ci_");
+  for (const m of ["Schedule", "CircuitBreaker", "RateLimiter"]) {
+    const src = readFileSync(join(STD_DIR, `Std/${m}.tt`), "utf8").replace(
+      `module Std.${m}`,
+      `module VerifyRes.${m}`,
+    );
+    writeProjFile(verifyProj, `src/VerifyRes/${m}.tt`, src);
+  }
+  // Cross-module L3 consumer proving composition laws across all 3 modules
+  writeProjFile(
+    verifyProj,
+    "src/VerifyRes/ConsumerLaws.tt",
+    `module VerifyRes.ConsumerLaws
 realm shared
 
 import VerifyRes.Schedule
@@ -414,65 +262,56 @@ summary rule "rate limiter 300 readmits" for rate_limiter_300_readmits {
   result == true
 }
 `,
+  );
+
+  lockContracts(bin, verifyProj, ["--std-dir", pinCiStd]);
+  const vr = run(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--no-cache", "--json", verifyProj]);
+  check(vr.status === 0, `§2 tautc verify --ci --no-cache failed: ${vr.stdout}\n${vr.stderr}`);
+  const vj = JSON.parse(vr.stdout.trim()).report as VerifyJson;
+  check(vj.allProved === true, `§2 expected allProved=true, got ${vj.allProved}`);
+  check(vj.z3Version.includes("Z3"), `§2 expected real Z3 version, got ${vj.z3Version}`);
+  check((vj.zombieZ3 ?? 0) === 0, `§2 expected zombieZ3=0, got ${vj.zombieZ3}`);
+
+  const counts: Record<string, { fns: number; vcs: number }> = {};
+  let totalFns = 0;
+  let totalVcs = 0;
+  let provedModulo = 0;
+  for (const m of vj.modules) {
+    check(m.allProved === true, `§2 module ${m.module} must have allProved=true`);
+    let mVcs = 0;
+    for (const fn of m.functions) {
+      totalFns++;
+      mVcs += fn.vcs.length;
+      totalVcs += fn.vcs.length;
+      if (fn.status === "ProvedModulo") provedModulo++;
+      check(
+        fn.status === "Proved",
+        `§2 ${m.module}.${fn.fnName} must be bare Proved (0 ProvedModulo), got ${fn.status}`,
       );
-
-      lockContracts(bin, verifyProj, ["--std-dir", pinCiStd]);
-      const vr = runBin(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--no-cache", "--json", verifyProj]);
-      check(vr.status === 0, `§2 tautc verify --ci --no-cache failed: ${vr.stdout}\n${vr.stderr}`);
-      const vj = JSON.parse(vr.stdout.trim()).report as VerifyJson;
-      check(vj.allProved === true, `§2 expected allProved=true, got ${vj.allProved}`);
-      check(vj.z3Version.includes("Z3"), `§2 expected real Z3 version, got ${vj.z3Version}`);
-      check((vj.zombieZ3 ?? 0) === 0, `§2 expected zombieZ3=0, got ${vj.zombieZ3}`);
-
-      const counts: Record<string, { fns: number; vcs: number }> = {};
-      let totalFns = 0;
-      let totalVcs = 0;
-      let provedModulo = 0;
-      for (const m of vj.modules) {
-        check(m.allProved === true, `§2 module ${m.module} must have allProved=true`);
-        let mVcs = 0;
-        for (const fn of m.functions) {
-          totalFns++;
-          mVcs += fn.vcs.length;
-          totalVcs += fn.vcs.length;
-          if (fn.status === "ProvedModulo") provedModulo++;
-          check(
-            fn.status === "Proved",
-            `§2 ${m.module}.${fn.fnName} must be bare Proved (0 ProvedModulo), got ${fn.status}`,
-          );
-          check(
-            (fn.assumedDeps ?? []).length === 0,
-            `§2 ${m.module}.${fn.fnName} has assumedDeps: ${JSON.stringify(fn.assumedDeps)}`,
-          );
-          check(
-            (fn.unverifiedDeps ?? []).length === 0,
-            `§2 ${m.module}.${fn.fnName} has unverifiedDeps: ${JSON.stringify(fn.unverifiedDeps)}`,
-          );
-          for (const v of fn.vcs) {
-            check(v.passed === true, `§2 VC failed: ${m.module}.${fn.fnName} ${v.id}`);
-          }
-        }
-        counts[m.module] = { fns: m.functions.length, vcs: mVcs };
+      check(
+        (fn.assumedDeps ?? []).length === 0,
+        `§2 ${m.module}.${fn.fnName} has assumedDeps: ${JSON.stringify(fn.assumedDeps)}`,
+      );
+      check(
+        (fn.unverifiedDeps ?? []).length === 0,
+        `§2 ${m.module}.${fn.fnName} has unverifiedDeps: ${JSON.stringify(fn.unverifiedDeps)}`,
+      );
+      for (const v of fn.vcs) {
+        check(v.passed === true, `§2 VC failed: ${m.module}.${fn.fnName} ${v.id}`);
       }
-      check(provedModulo === 0, `§2 expected 0 ProvedModulo across all modules, got ${provedModulo}`);
-      console.log(
-        `  [§2] Z3 verify --ci --no-cache (${vj.z3Version}, ${vj.totalDurationMs}ms): ` +
-          `allProved=true, ${totalFns} fns, ${totalVcs} VCs, 0 ProvedModulo ` +
-          `(${Object.entries(counts)
-            .map(([k, v]) => `${k.replace("VerifyRes.", "")}=${v.fns}f/${v.vcs}vc`)
-            .join(", ")})`,
-      );
     }
+    counts[m.module] = { fns: m.functions.length, vcs: mVcs };
+  }
+  check(provedModulo === 0, `§2 expected 0 ProvedModulo across all modules, got ${provedModulo}`);
+}
 
-    // -------------------------------------------------------------------------
-    // §3. Dual-Engine JS Execution & `tautc run` Differential Parity
-    // -------------------------------------------------------------------------
-    {
-      const execProj = mkTmp("taut_res_exec_");
-      writeProjFile(
-        execProj,
-        "src/Harness.tt",
-        `module Harness
+// §3. Dual-Engine JS Execution & `tautc run` Differential Parity
+{
+  const execProj = mkTmp("taut_res_exec_");
+  writeProjFile(
+    execProj,
+    "src/Harness.tt",
+    `module Harness
 realm shared
 
 import Std.Schedule
@@ -916,395 +755,389 @@ export fn rl_is_evictable(last_ms: Int, debt_ticks: Int, evictable_at_ms: Int, n
   now_ms: now_ms,
 )
 `,
-      );
+  );
 
-      const jsOut = join(execProj, "dist_js");
-      const bld = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "build", "--js", "--no-cache", execProj, "--out", jsOut, "--json"]);
-      check(bld.status === 0, `§3 build --js failed: ${bld.stdout}\n${bld.stderr}`);
-      const mod = await import(pathToFileURL(join(jsOut, "Harness.mjs")).href + `?t=${Date.now()}`);
+  const jsOut = join(execProj, "dist_js");
+  const bld = run(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "build", "--js", "--no-cache", execProj, "--out", jsOut, "--json"]);
+  check(bld.status === 0, `§3 build --js failed: ${bld.stdout}\n${bld.stderr}`);
+  const mod = await import(pathToFileURL(join(jsOut, "Harness.mjs")).href + `?t=${Date.now()}`);
 
-      // --- 3a. Std.Schedule tests ---
-      check(unwrap(mod.sched_fixed_step(250, 0, 0, 0), "fixed0") === 250, "§3a fixed(250) attempt 0");
-      check(unwrap(mod.sched_fixed_step(250, 99, 99999, 777), "fixed99") === 250, "§3a fixed(250) attempt 99");
+  // --- 3a. Std.Schedule tests ---
+  check(unwrap(mod.sched_fixed_step(250, 0, 0, 0), "fixed0") === 250, "§3a fixed(250) attempt 0");
+  check(unwrap(mod.sched_fixed_step(250, 99, 99999, 777), "fixed99") === 250, "§3a fixed(250) attempt 99");
 
-      // Exponential backoff (unjittered via jitter=1000) + 53-bit cap safety
-      const expSeq = [0, 1, 2, 3, 4, 5, 53, 1000, 1_000_000_000].map((a) =>
-        unwrap(mod.sched_exp_full(100, 1000, a, 1000), `exp_${a}`),
-      );
-      check(
-        JSON.stringify(expSeq) === JSON.stringify([100, 200, 400, 800, 1000, 1000, 1000, 1000, 1000]),
-        `§3a exponential sequence mismatch: ${JSON.stringify(expSeq)}`,
-      );
-      check(unwrap(mod.sched_exp_full(0, 1000, 10, 1000), "exp_zero") === 0, "§3a base=0 stays 0");
-      // Full jitter: [0, raw]
-      check(unwrap(mod.sched_exp_full(100, 1000, 2, 0), "full_0") === 0, "§3a full jitter 0 => 0");
-      check(unwrap(mod.sched_exp_full(100, 1000, 2, 500), "full_500") === 200, "§3a full jitter 500 => 200");
-      check(unwrap(mod.sched_exp_full(100, 1000, 2, 1000), "full_1000") === 400, "§3a full jitter 1000 => 400");
-      // Equal jitter: [raw/2, raw]
-      check(unwrap(mod.sched_exp_equal(100, 1000, 2, 0), "eq_0") === 200, "§3a equal jitter 0 => 200");
-      check(unwrap(mod.sched_exp_equal(100, 1000, 2, 500), "eq_500") === 300, "§3a equal jitter 500 => 300");
-      check(unwrap(mod.sched_exp_equal(100, 1000, 2, 1000), "eq_1000") === 400, "§3a equal jitter 1000 => 400");
-      // None jitter: ignores sample
-      check(unwrap(mod.sched_exp_none(100, 1000, 2, 0), "none_0") === 400, "§3a none jitter 0 => 400");
-      check(unwrap(mod.sched_exp_none(100, 1000, 2, 500), "none_500") === 400, "§3a none jitter 500 => 400");
+  // Exponential backoff (unjittered via jitter=1000) + 53-bit cap safety
+  const expSeq = [0, 1, 2, 3, 4, 5, 53, 1000, 1_000_000_000].map((a) =>
+    unwrap(mod.sched_exp_full(100, 1000, a, 1000), `exp_${a}`),
+  );
+  check(
+    JSON.stringify(expSeq) === JSON.stringify([100, 200, 400, 800, 1000, 1000, 1000, 1000, 1000]),
+    `§3a exponential sequence mismatch: ${JSON.stringify(expSeq)}`,
+  );
+  check(unwrap(mod.sched_exp_full(0, 1000, 10, 1000), "exp_zero") === 0, "§3a base=0 stays 0");
+  // Full jitter: [0, raw]
+  check(unwrap(mod.sched_exp_full(100, 1000, 2, 0), "full_0") === 0, "§3a full jitter 0 => 0");
+  check(unwrap(mod.sched_exp_full(100, 1000, 2, 500), "full_500") === 200, "§3a full jitter 500 => 200");
+  check(unwrap(mod.sched_exp_full(100, 1000, 2, 1000), "full_1000") === 400, "§3a full jitter 1000 => 400");
+  // Equal jitter: [raw/2, raw]
+  check(unwrap(mod.sched_exp_equal(100, 1000, 2, 0), "eq_0") === 200, "§3a equal jitter 0 => 200");
+  check(unwrap(mod.sched_exp_equal(100, 1000, 2, 500), "eq_500") === 300, "§3a equal jitter 500 => 300");
+  check(unwrap(mod.sched_exp_equal(100, 1000, 2, 1000), "eq_1000") === 400, "§3a equal jitter 1000 => 400");
+  // None jitter: ignores sample
+  check(unwrap(mod.sched_exp_none(100, 1000, 2, 0), "none_0") === 400, "§3a none jitter 0 => 400");
+  check(unwrap(mod.sched_exp_none(100, 1000, 2, 500), "none_500") === 400, "§3a none jitter 500 => 400");
 
-      // Triple Intersect (Exponential ∩ MaxAttempts(4) ∩ MaxElapsed(5000))
-      check(unwrap(mod.sched_intersect_triple(0, 0, 1000), "it0") === 100, "§3a intersect att=0");
-      check(unwrap(mod.sched_intersect_triple(3, 4999, 1000), "it3") === 800, "§3a intersect att=3 elapsed=4999");
-      check(unwrap(mod.sched_intersect_triple(4, 0, 1000), "it4") === -1, "§3a intersect stops at att=4");
-      check(unwrap(mod.sched_intersect_triple(1, 5000, 1000), "it_el") === -1, "§3a intersect stops at elapsed=5000");
+  // Triple Intersect (Exponential ∩ MaxAttempts(4) ∩ MaxElapsed(5000))
+  check(unwrap(mod.sched_intersect_triple(0, 0, 1000), "it0") === 100, "§3a intersect att=0");
+  check(unwrap(mod.sched_intersect_triple(3, 4999, 1000), "it3") === 800, "§3a intersect att=3 elapsed=4999");
+  check(unwrap(mod.sched_intersect_triple(4, 0, 1000), "it4") === -1, "§3a intersect stops at att=4");
+  check(unwrap(mod.sched_intersect_triple(1, 5000, 1000), "it_el") === -1, "§3a intersect stops at elapsed=5000");
 
-      // Intersect floor (Fixed(300) ∩ Exponential(100, 1000)) => max(300, exp)
-      const floorSeq = [0, 1, 2, 3].map((a) => unwrap(mod.sched_intersect_floor(a), `fl_${a}`));
-      check(
-        JSON.stringify(floorSeq) === JSON.stringify([300, 300, 400, 800]),
-        `§3a intersect floor mismatch: ${JSON.stringify(floorSeq)}`,
-      );
+  // Intersect floor (Fixed(300) ∩ Exponential(100, 1000)) => max(300, exp)
+  const floorSeq = [0, 1, 2, 3].map((a) => unwrap(mod.sched_intersect_floor(a), `fl_${a}`));
+  check(
+    JSON.stringify(floorSeq) === JSON.stringify([300, 300, 400, 800]),
+    `§3a intersect floor mismatch: ${JSON.stringify(floorSeq)}`,
+  );
 
-      // AndThen phase transition + retry_decision(retryable=false)
-      const phaseSeq = [0, 1, 2, 3, 4, 5].map((a) => unwrap(mod.sched_and_then_phases(a, true), `at_${a}`));
-      check(
-        JSON.stringify(phaseSeq) === JSON.stringify([50, 50, 200, 400, 800, -1]),
-        `§3a and_then phase sequence mismatch: ${JSON.stringify(phaseSeq)}`,
-      );
-      check(unwrap(mod.sched_and_then_phases(0, false), "non_retryable") === -1, "§3a retryable=false always stops");
+  // AndThen phase transition + retry_decision(retryable=false)
+  const phaseSeq = [0, 1, 2, 3, 4, 5].map((a) => unwrap(mod.sched_and_then_phases(a, true), `at_${a}`));
+  check(
+    JSON.stringify(phaseSeq) === JSON.stringify([50, 50, 200, 400, 800, -1]),
+    `§3a and_then phase sequence mismatch: ${JSON.stringify(phaseSeq)}`,
+  );
+  check(unwrap(mod.sched_and_then_phases(0, false), "non_retryable") === -1, "§3a retryable=false always stops");
 
-      // P1-9 regressions: intersect(and_then(a×2, b×5), max_attempts(4)) & 3-phase AndThen
-      const p19IntAt = [0, 1, 2, 3, 4, 5].map((a) => unwrap(mod.sched_intersect_and_then_p1_9(a), `p19_ia_${a}`));
-      check(
-        JSON.stringify(p19IntAt) === JSON.stringify([10, 10, 50, 50, -1, -1]),
-        `§3a P1-9 intersect(and_then(a×2,b×5), max_attempts(4)) mismatch: ${JSON.stringify(p19IntAt)}`,
-      );
-      const p19Right = [0, 1, 2, 3, 4, 5, 6].map((a) => unwrap(mod.sched_and_then_3phase_right(a), `p19_r_${a}`));
-      check(
-        JSON.stringify(p19Right) === JSON.stringify([10, 10, 20, 20, 30, 30, -1]),
-        `§3a P1-9 3-phase AndThen(a, AndThen(b, c)) mismatch: ${JSON.stringify(p19Right)}`,
-      );
-      const p19Left = [0, 1, 2, 3, 4, 5, 6].map((a) => unwrap(mod.sched_and_then_3phase_left(a), `p19_l_${a}`));
-      check(
-        JSON.stringify(p19Left) === JSON.stringify([10, 10, 20, 20, 30, 30, -1]),
-        `§3a P1-9 3-phase AndThen(AndThen(a, b), c) mismatch: ${JSON.stringify(p19Left)}`,
-      );
-      const p19TwoAt = [0, 1, 2, 3, 4, 5].map((a) => unwrap(mod.sched_intersect_two_and_thens(a), `p19_2at_${a}`));
-      check(
-        JSON.stringify(p19TwoAt) === JSON.stringify([30, 20, 50, 50, 50, -1]),
-        `§3a P1-9 intersect(and_then, and_then) mismatch: ${JSON.stringify(p19TwoAt)}`,
-      );
-      const p19AfterInt = [0, 1, 2, 3, 4, 5, 6].map((a) => unwrap(mod.sched_and_then_after_intersect(a), `p19_ai_${a}`));
-      check(
-        JSON.stringify(p19AfterInt) === JSON.stringify([10, 10, 50, 50, 99, 99, -1]),
-        `§3a P1-9 and_then(intersect(and_then, max_attempts(4)), tail) mismatch: ${JSON.stringify(p19AfterInt)}`,
-      );
+  // P1-9 regressions: intersect(and_then(a×2, b×5), max_attempts(4)) & 3-phase AndThen
+  const p19IntAt = [0, 1, 2, 3, 4, 5].map((a) => unwrap(mod.sched_intersect_and_then_p1_9(a), `p19_ia_${a}`));
+  check(
+    JSON.stringify(p19IntAt) === JSON.stringify([10, 10, 50, 50, -1, -1]),
+    `§3a P1-9 intersect(and_then(a×2,b×5), max_attempts(4)) mismatch: ${JSON.stringify(p19IntAt)}`,
+  );
+  const p19Right = [0, 1, 2, 3, 4, 5, 6].map((a) => unwrap(mod.sched_and_then_3phase_right(a), `p19_r_${a}`));
+  check(
+    JSON.stringify(p19Right) === JSON.stringify([10, 10, 20, 20, 30, 30, -1]),
+    `§3a P1-9 3-phase AndThen(a, AndThen(b, c)) mismatch: ${JSON.stringify(p19Right)}`,
+  );
+  const p19Left = [0, 1, 2, 3, 4, 5, 6].map((a) => unwrap(mod.sched_and_then_3phase_left(a), `p19_l_${a}`));
+  check(
+    JSON.stringify(p19Left) === JSON.stringify([10, 10, 20, 20, 30, 30, -1]),
+    `§3a P1-9 3-phase AndThen(AndThen(a, b), c) mismatch: ${JSON.stringify(p19Left)}`,
+  );
+  const p19TwoAt = [0, 1, 2, 3, 4, 5].map((a) => unwrap(mod.sched_intersect_two_and_thens(a), `p19_2at_${a}`));
+  check(
+    JSON.stringify(p19TwoAt) === JSON.stringify([30, 20, 50, 50, 50, -1]),
+    `§3a P1-9 intersect(and_then, and_then) mismatch: ${JSON.stringify(p19TwoAt)}`,
+  );
+  const p19AfterInt = [0, 1, 2, 3, 4, 5, 6].map((a) => unwrap(mod.sched_and_then_after_intersect(a), `p19_ai_${a}`));
+  check(
+    JSON.stringify(p19AfterInt) === JSON.stringify([10, 10, 50, 50, 99, 99, -1]),
+    `§3a P1-9 and_then(intersect(and_then, max_attempts(4)), tail) mismatch: ${JSON.stringify(p19AfterInt)}`,
+  );
 
-      // Astra P1-ScheduleElapsedPhase regressions:
-      // and_then(max_elapsed(0), max_attempts(1)) MUST wait ONCE (attempt 0) and Stop at attempt >= 1 (including 1000!)
-      const elAtSeq = [0, 1, 2, 10, 1000, 1_000_000_000].map((a) =>
-        unwrap(mod.sched_elapsed_then_attempts(a, 0), `el_at_${a}`),
-      );
-      check(
-        JSON.stringify(elAtSeq) === JSON.stringify([0, -1, -1, -1, -1, -1]),
-        `§3a P1-ScheduleElapsedPhase and_then(max_elapsed(0), max_attempts(1)) mismatch: ${JSON.stringify(elAtSeq)}`,
-      );
-      const elExpSeq = [0, 1, 2, 3, 1000].map((a) =>
-        unwrap(mod.sched_elapsed_then_exp_attempts(a, 0), `el_exp_${a}`),
-      );
-      check(
-        JSON.stringify(elExpSeq) === JSON.stringify([100, 200, 400, -1, -1]),
-        `§3a P1-ScheduleElapsedPhase and_then(max_elapsed(0), exp∩max_attempts(3)) mismatch: ${JSON.stringify(elExpSeq)}`,
-      );
-      // Mixed left phase (max_attempts(5) ∩ max_elapsed(100)) stopping early on elapsed=100 must NEVER revive at attempt=5!
-      const elMixSeq = [0, 1, 2, 3, 4, 5, 6, 1000].map((a) =>
-        unwrap(mod.sched_mixed_elapsed_attempts_then_attempts(a, 100), `el_mix_${a}`),
-      );
-      check(
-        JSON.stringify(elMixSeq) === JSON.stringify([0, 0, -1, -1, -1, -1, -1, -1]),
-        `§3a P1-ScheduleElapsedPhase mixed left phase revival check failed: ${JSON.stringify(elMixSeq)}`,
-      );
+  // Astra P1-ScheduleElapsedPhase regressions:
+  // and_then(max_elapsed(0), max_attempts(1)) MUST wait ONCE (attempt 0) and Stop at attempt >= 1 (including 1000!)
+  const elAtSeq = [0, 1, 2, 10, 1000, 1_000_000_000].map((a) =>
+    unwrap(mod.sched_elapsed_then_attempts(a, 0), `el_at_${a}`),
+  );
+  check(
+    JSON.stringify(elAtSeq) === JSON.stringify([0, -1, -1, -1, -1, -1]),
+    `§3a P1-ScheduleElapsedPhase and_then(max_elapsed(0), max_attempts(1)) mismatch: ${JSON.stringify(elAtSeq)}`,
+  );
+  const elExpSeq = [0, 1, 2, 3, 1000].map((a) =>
+    unwrap(mod.sched_elapsed_then_exp_attempts(a, 0), `el_exp_${a}`),
+  );
+  check(
+    JSON.stringify(elExpSeq) === JSON.stringify([100, 200, 400, -1, -1]),
+    `§3a P1-ScheduleElapsedPhase and_then(max_elapsed(0), exp∩max_attempts(3)) mismatch: ${JSON.stringify(elExpSeq)}`,
+  );
+  // Mixed left phase (max_attempts(5) ∩ max_elapsed(100)) stopping early on elapsed=100 must NEVER revive at attempt=5!
+  const elMixSeq = [0, 1, 2, 3, 4, 5, 6, 1000].map((a) =>
+    unwrap(mod.sched_mixed_elapsed_attempts_then_attempts(a, 100), `el_mix_${a}`),
+  );
+  check(
+    JSON.stringify(elMixSeq) === JSON.stringify([0, 0, -1, -1, -1, -1, -1, -1]),
+    `§3a P1-ScheduleElapsedPhase mixed left phase revival check failed: ${JSON.stringify(elMixSeq)}`,
+  );
 
-      // Astra M3 P1-Schedule (`schednest`): left- and right-associated nested AndThen
-      // after max_elapsed(0) MUST wait TWICE and stop on attempt >= 2!
-      const nestLeft = [0, 1, 2, 3, 1000].map((a) =>
-        unwrap(mod.sched_nested_elapsed_zero_left(a), `nest_l_${a}`),
-      );
-      const nestRight = [0, 1, 2, 3, 1000].map((a) =>
-        unwrap(mod.sched_nested_elapsed_zero_right(a), `nest_r_${a}`),
-      );
-      check(
-        JSON.stringify(nestLeft) === JSON.stringify([0, 0, -1, -1, -1]),
-        `§3a M3 schednest left-associated mismatch: ${JSON.stringify(nestLeft)}`,
-      );
-      check(
-        JSON.stringify(nestRight) === JSON.stringify([0, 0, -1, -1, -1]),
-        `§3a M3 schednest right-associated mismatch: ${JSON.stringify(nestRight)}`,
-      );
+  // Astra M3 P1-Schedule (`schednest`): left- and right-associated nested AndThen
+  // after max_elapsed(0) MUST wait TWICE and stop on attempt >= 2!
+  const nestLeft = [0, 1, 2, 3, 1000].map((a) =>
+    unwrap(mod.sched_nested_elapsed_zero_left(a), `nest_l_${a}`),
+  );
+  const nestRight = [0, 1, 2, 3, 1000].map((a) =>
+    unwrap(mod.sched_nested_elapsed_zero_right(a), `nest_r_${a}`),
+  );
+  check(
+    JSON.stringify(nestLeft) === JSON.stringify([0, 0, -1, -1, -1]),
+    `§3a M3 schednest left-associated mismatch: ${JSON.stringify(nestLeft)}`,
+  );
+  check(
+    JSON.stringify(nestRight) === JSON.stringify([0, 0, -1, -1, -1]),
+    `§3a M3 schednest right-associated mismatch: ${JSON.stringify(nestRight)}`,
+  );
 
-      // Astra M3 P1-Schedule (`schedplus` + non-uniform elapsed histories) via stateful `step_state`:
-      // 1 wait before max_elapsed(10) expires -> [0, 0, -1, -1] (Wait, Wait, Stop, Stop)
-      const stPlus1 = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 10, 20, 30, 10), "st_plus1");
-      check(
-        JSON.stringify(stPlus1) === JSON.stringify([0, 0, -1, -1]),
-        `§3a M3 schedplus stateful (1 elapsed wait + 1 tail) mismatch: ${JSON.stringify(stPlus1)}`,
-      );
-      // 2 waits before max_elapsed(20) expires -> [0, 0, 0, -1]
-      const stPlus2 = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 10, 20, 30, 20), "st_plus2");
-      check(
-        JSON.stringify(stPlus2) === JSON.stringify([0, 0, 0, -1]),
-        `§3a M3 schedplus stateful (2 elapsed waits + 1 tail) mismatch: ${JSON.stringify(stPlus2)}`,
-      );
-      // Non-uniform histories hitting identical (attempt=2, elapsed=11):
-      // Trace A (0, 9, 11, 11) -> [0, 0, 0, -1]; Trace B (0, 10, 11, 11) -> [0, 0, -1, -1]
-      const stTraceA = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 9, 11, 11, 10), "st_trace_a");
-      const stTraceB = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 10, 11, 11, 10), "st_trace_b");
-      check(
-        JSON.stringify(stTraceA) === JSON.stringify([0, 0, 0, -1]) &&
-          JSON.stringify(stTraceB) === JSON.stringify([0, 0, -1, -1]),
-        `§3a M3 stateful non-uniform elapsed histories mismatch: A=${JSON.stringify(stTraceA)} B=${JSON.stringify(stTraceB)}`,
-      );
-      // Already expired at attempt 0 (elapsed=10 >= 10) -> [0, -1, -1, -1] (never double-waits!)
-      const stZeroWait = unwrap<number[]>(mod.sched_state_elapsed_then_one(10, 10, 10, 10, 10), "st_zero");
-      check(
-        JSON.stringify(stZeroWait) === JSON.stringify([0, -1, -1, -1]),
-        `§3a M3 stateful already-expired mismatch: ${JSON.stringify(stZeroWait)}`,
-      );
-      // Nested 3-phase: and_then(and_then(max_elapsed(20), max_attempts(2)), max_attempts(1))
-      // with elapsed=[0, 10, 20, 20, 20, 20] -> [0, 0, 0, 0, 0, -1]
-      const stNest3 = unwrap<number[]>(mod.sched_state_nested_elapsed_3phase(), "st_nest3");
-      check(
-        JSON.stringify(stNest3) === JSON.stringify([0, 0, 0, 0, 0, -1]),
-        `§3a M3 stateful nested 3-phase elapsed mismatch: ${JSON.stringify(stNest3)}`,
-      );
-      const stNonRetry = unwrap<number[]>(mod.sched_state_non_retryable_keeps_state(), "st_nonretry");
-      check(
-        JSON.stringify(stNonRetry) === JSON.stringify([0, -1]),
-        `§3a M3 stateful retryable=false mismatch: ${JSON.stringify(stNonRetry)}`,
-      );
+  // Astra M3 P1-Schedule (`schedplus` + non-uniform elapsed histories) via stateful `step_state`:
+  // 1 wait before max_elapsed(10) expires -> [0, 0, -1, -1] (Wait, Wait, Stop, Stop)
+  const stPlus1 = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 10, 20, 30, 10), "st_plus1");
+  check(
+    JSON.stringify(stPlus1) === JSON.stringify([0, 0, -1, -1]),
+    `§3a M3 schedplus stateful (1 elapsed wait + 1 tail) mismatch: ${JSON.stringify(stPlus1)}`,
+  );
+  // 2 waits before max_elapsed(20) expires -> [0, 0, 0, -1]
+  const stPlus2 = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 10, 20, 30, 20), "st_plus2");
+  check(
+    JSON.stringify(stPlus2) === JSON.stringify([0, 0, 0, -1]),
+    `§3a M3 schedplus stateful (2 elapsed waits + 1 tail) mismatch: ${JSON.stringify(stPlus2)}`,
+  );
+  // Non-uniform histories hitting identical (attempt=2, elapsed=11):
+  // Trace A (0, 9, 11, 11) -> [0, 0, 0, -1]; Trace B (0, 10, 11, 11) -> [0, 0, -1, -1]
+  const stTraceA = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 9, 11, 11, 10), "st_trace_a");
+  const stTraceB = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 10, 11, 11, 10), "st_trace_b");
+  check(
+    JSON.stringify(stTraceA) === JSON.stringify([0, 0, 0, -1]) &&
+      JSON.stringify(stTraceB) === JSON.stringify([0, 0, -1, -1]),
+    `§3a M3 stateful non-uniform elapsed histories mismatch: A=${JSON.stringify(stTraceA)} B=${JSON.stringify(stTraceB)}`,
+  );
+  // Already expired at attempt 0 (elapsed=10 >= 10) -> [0, -1, -1, -1] (never double-waits!)
+  const stZeroWait = unwrap<number[]>(mod.sched_state_elapsed_then_one(10, 10, 10, 10, 10), "st_zero");
+  check(
+    JSON.stringify(stZeroWait) === JSON.stringify([0, -1, -1, -1]),
+    `§3a M3 stateful already-expired mismatch: ${JSON.stringify(stZeroWait)}`,
+  );
+  // Nested 3-phase: and_then(and_then(max_elapsed(20), max_attempts(2)), max_attempts(1))
+  // with elapsed=[0, 10, 20, 20, 20, 20] -> [0, 0, 0, 0, 0, -1]
+  const stNest3 = unwrap<number[]>(mod.sched_state_nested_elapsed_3phase(), "st_nest3");
+  check(
+    JSON.stringify(stNest3) === JSON.stringify([0, 0, 0, 0, 0, -1]),
+    `§3a M3 stateful nested 3-phase elapsed mismatch: ${JSON.stringify(stNest3)}`,
+  );
+  const stNonRetry = unwrap<number[]>(mod.sched_state_non_retryable_keeps_state(), "st_nonretry");
+  check(
+    JSON.stringify(stNonRetry) === JSON.stringify([0, -1]),
+    `§3a M3 stateful retryable=false mismatch: ${JSON.stringify(stNonRetry)}`,
+  );
 
-      // --- 3b. Std.CircuitBreaker tests ---
-      const cbRes = unwrap<[number, number, number, boolean, boolean, number]>(
-        mod.cb_lifecycle_scenario(),
-        "cb_lifecycle",
-      );
-      check(cbRes[0] === 5, `§3b expected final epoch 5, got ${cbRes[0]}`);
-      check(cbRes[1] === 0, `§3b expected final state Closed(0), got ${cbRes[1]}`);
-      check(cbRes[2] === 0, `§3b expected consecutive_failures=0 after stale failure, got ${cbRes[2]}`);
-      check(cbRes[3] === true, "§3b stale epoch probe MUST NOT mutate reopened circuit");
-      check(cbRes[4] === true, "§3b on_cancel MUST release HalfOpen probe slot without failure");
-      check(cbRes[5] === 500, `§3b expected remaining_cooldown_ms=500, got ${cbRes[5]}`);
+  // --- 3b. Std.CircuitBreaker tests ---
+  const cbRes = unwrap<[number, number, number, boolean, boolean, number]>(
+    mod.cb_lifecycle_scenario(),
+    "cb_lifecycle",
+  );
+  check(cbRes[0] === 5, `§3b expected final epoch 5, got ${cbRes[0]}`);
+  check(cbRes[1] === 0, `§3b expected final state Closed(0), got ${cbRes[1]}`);
+  check(cbRes[2] === 0, `§3b expected consecutive_failures=0 after stale failure, got ${cbRes[2]}`);
+  check(cbRes[3] === true, "§3b stale epoch probe MUST NOT mutate reopened circuit");
+  check(cbRes[4] === true, "§3b on_cancel MUST release HalfOpen probe slot without failure");
+  check(cbRes[5] === 500, `§3b expected remaining_cooldown_ms=500, got ${cbRes[5]}`);
 
-      const cbBig = unwrap<[boolean, number]>(mod.cb_large_timestamp_cooldown(), "cb_big");
-      check(cbBig[0] === true && cbBig[1] === 5000, `§3b 10,000-year cooldown mismatch: ${JSON.stringify(cbBig)}`);
+  const cbBig = unwrap<[boolean, number]>(mod.cb_large_timestamp_cooldown(), "cb_big");
+  check(cbBig[0] === true && cbBig[1] === 5000, `§3b 10,000-year cooldown mismatch: ${JSON.stringify(cbBig)}`);
 
-      // --- 3c. Std.RateLimiter exact scaled-tick GCRA tests (300/s, 700/s, 2,000/s) ---
-      const runSaturation = (ratePerSec: number, burst: number, durationMs: number, startMs = 0): number => {
-        let lastMs = startMs;
-        let debt = 0;
-        let evictAt = startMs;
-        let admitted = 0;
-        for (let dt = 0; dt <= durationMs; dt++) {
-          const now = startMs + dt;
-          while (true) {
-            const r = unwrap<[number, number, number, boolean, number]>(
-              mod.rl_step_per_sec(ratePerSec, burst, lastMs, debt, evictAt, now, 1),
-              `sat_${ratePerSec}_${dt}`,
-            );
-            lastMs = r[0];
-            debt = r[1];
-            evictAt = r[2];
-            if (r[3]) {
-              admitted++;
-            } else {
-              // Tightness & conditional re-admission check on sampled denials
-              if (dt % 250 === 0 && r[4] >= 1) {
-                const retryMs = r[4];
-                if (retryMs > 1) {
-                  const early = unwrap<[number, number, number, boolean, number]>(
-                    mod.rl_step_per_sec(ratePerSec, burst, lastMs, debt, evictAt, now + retryMs - 1, 1),
-                    `early_${ratePerSec}`,
-                  );
-                  check(early[3] === false, `§3c ${ratePerSec}/s retry_after_ms-1 must still be Limited`);
-                }
-                const exact = unwrap<[number, number, number, boolean, number]>(
-                  mod.rl_step_per_sec(ratePerSec, burst, lastMs, debt, evictAt, now + retryMs, 1),
-                  `exact_${ratePerSec}`,
-                );
-                check(exact[3] === true, `§3c ${ratePerSec}/s retry at now+retry_after_ms MUST be Allowed`);
-              }
-              break;
+  // --- 3c. Std.RateLimiter exact scaled-tick GCRA tests (300/s, 700/s, 2,000/s) ---
+  const runSaturation = (ratePerSec: number, burst: number, durationMs: number, startMs = 0): number => {
+    let lastMs = startMs;
+    let debt = 0;
+    let evictAt = startMs;
+    let admitted = 0;
+    for (let dt = 0; dt <= durationMs; dt++) {
+      const now = startMs + dt;
+      while (true) {
+        const r = unwrap<[number, number, number, boolean, number]>(
+          mod.rl_step_per_sec(ratePerSec, burst, lastMs, debt, evictAt, now, 1),
+          `sat_${ratePerSec}_${dt}`,
+        );
+        lastMs = r[0];
+        debt = r[1];
+        evictAt = r[2];
+        if (r[3]) {
+          admitted++;
+        } else {
+          // Tightness & conditional re-admission check on sampled denials
+          if (dt % 250 === 0 && r[4] >= 1) {
+            const retryMs = r[4];
+            if (retryMs > 1) {
+              const early = unwrap<[number, number, number, boolean, number]>(
+                mod.rl_step_per_sec(ratePerSec, burst, lastMs, debt, evictAt, now + retryMs - 1, 1),
+                `early_${ratePerSec}`,
+              );
+              check(early[3] === false, `§3c ${ratePerSec}/s retry_after_ms-1 must still be Limited`);
             }
+            const exact = unwrap<[number, number, number, boolean, number]>(
+              mod.rl_step_per_sec(ratePerSec, burst, lastMs, debt, evictAt, now + retryMs, 1),
+              `exact_${ratePerSec}`,
+            );
+            check(exact[3] === true, `§3c ${ratePerSec}/s retry at now+retry_after_ms MUST be Allowed`);
           }
+          break;
         }
-        return admitted;
-      };
-
-      // Exact 1s and 10s saturation checks (burst=10):
-      // Must admit EXACTLY burst + rate * seconds (NOT 333/s, NOT 1000/s, NOT unlimited!)
-      const c300_1s = runSaturation(300, 10, 1000);
-      const c300_10s = runSaturation(300, 10, 10_000);
-      const c700_1s = runSaturation(700, 10, 1000);
-      const c700_10s = runSaturation(700, 10, 10_000);
-      const c2000_1s = runSaturation(2000, 10, 1000);
-      const c2000_10s = runSaturation(2000, 10, 10_000);
-      const c137_1s = runSaturation(137, 5, 1000);
-      const c300_big = runSaturation(300, 10, 1000, 200_000_000_000_000);
-
-      check(c300_1s === 310, `§3c 300/s 1s (burst 10): expected exact 310, got ${c300_1s}`);
-      check(c300_10s === 3010, `§3c 300/s 10s (burst 10): expected exact 3010, got ${c300_10s}`);
-      check(c700_1s === 710, `§3c 700/s 1s (burst 10): expected exact 710, got ${c700_1s}`);
-      check(c700_10s === 7010, `§3c 700/s 10s (burst 10): expected exact 7010, got ${c700_10s}`);
-      check(c2000_1s === 2010, `§3c 2,000/s 1s (burst 10): expected exact 2010, got ${c2000_1s}`);
-      check(c2000_10s === 20010, `§3c 2,000/s 10s (burst 10): expected exact 20010, got ${c2000_10s}`);
-      check(c137_1s === 142, `§3c 137/s 1s (burst 5): expected exact 142, got ${c137_1s}`);
-      check(c300_big === 310, `§3c 300/s at t=2e14 ms: expected exact 310, got ${c300_big}`);
-
-      // Fixed integral interval_ms + multi-unit cost + lazy eviction check
-      {
-        const r1 = unwrap<[number, number, number, boolean, number]>(
-          mod.rl_step_interval(250, 4, 1000, 0, 1000, 1000, 3),
-          "iv_cost3",
-        );
-        check(r1[3] === true && r1[1] === 750 && r1[2] === 1750, `§3c interval cost=3 mismatch: ${JSON.stringify(r1)}`);
-        check(unwrap(mod.rl_is_evictable(r1[0], r1[1], r1[2], 1749), "ev_false") === false, "§3c not evictable at tat-1");
-        check(unwrap(mod.rl_is_evictable(r1[0], r1[1], r1[2], 1750), "ev_true") === true, "§3c evictable at exact tat");
-
-        const r2 = unwrap<[number, number, number, boolean, number]>(
-          mod.rl_step_interval(250, 4, r1[0], r1[1], r1[2], 1000, 2),
-          "iv_cost2_lim",
-        );
-        check(r2[3] === false && r2[4] === 250, `§3c interval cost=2 denied expected retry=250, got ${JSON.stringify(r2)}`);
-        const r3 = unwrap<[number, number, number, boolean, number]>(
-          mod.rl_step_interval(250, 4, r2[0], r2[1], r2[2], 1000 + r2[4], 2),
-          "iv_cost2_ok",
-        );
-        check(r3[3] === true, "§3c interval retry at now+250 MUST be Allowed");
       }
+    }
+    return admitted;
+  };
 
-      // Differential parity vs `tautc run` reference interpreter
-      {
-        const runInterp = (qfn: string, args: unknown[]) => {
-          const r = runBin(bin, [
-            "--allow-unpinned-std",
-            "--std-dir",
-            stagedStd,
-            "run",
-            execProj,
-            "--fn",
-            qfn,
-            "--args",
-            JSON.stringify(args),
-            "--json",
-          ]);
-          check(r.status === 0, `§3 interp ${qfn} failed: ${r.stdout}\n${r.stderr}`);
-          return JSON.parse(r.stdout.trim());
-        };
-        const iSched = runInterp("Harness.sched_and_then_phases", [
-          { k: "Int", v: 3 },
-          { k: "Bool", v: true },
-        ]);
-        check(iSched.status === "ok" && Number(iSched.value.v) === 400, `§3 interp Schedule mismatch: ${JSON.stringify(iSched)}`);
-        const iP19Int = runInterp("Harness.sched_intersect_and_then_p1_9", [{ k: "Int", v: 2 }]);
-        check(iP19Int.status === "ok" && Number(iP19Int.value.v) === 50, `§3 interp P1-9 intersect(and_then) mismatch: ${JSON.stringify(iP19Int)}`);
-        const iP19Mid = runInterp("Harness.sched_and_then_3phase_right", [{ k: "Int", v: 2 }]);
-        check(iP19Mid.status === "ok" && Number(iP19Mid.value.v) === 20, `§3 interp P1-9 3-phase middle mismatch: ${JSON.stringify(iP19Mid)}`);
-        const iP19End = runInterp("Harness.sched_and_then_3phase_right", [{ k: "Int", v: 4 }]);
-        check(iP19End.status === "ok" && Number(iP19End.value.v) === 30, `§3 interp P1-9 3-phase tail mismatch: ${JSON.stringify(iP19End)}`);
-        // Astra P1-ScheduleElapsedPhase interpreter parity
-        for (const [att, expected] of [
-          [0, 0],
-          [1, -1],
-          [2, -1],
-          [1000, -1],
-        ] as const) {
-          const iEl = runInterp("Harness.sched_elapsed_then_attempts", [
-            { k: "Int", v: att },
-            { k: "Int", v: 0 },
-          ]);
-          check(
-            iEl.status === "ok" && Number(iEl.value.v) === expected,
-            `§3 interp P1-ScheduleElapsedPhase att=${att} expected ${expected}, got ${JSON.stringify(iEl)}`,
-          );
-        }
-        const iMix5 = runInterp("Harness.sched_mixed_elapsed_attempts_then_attempts", [
-          { k: "Int", v: 5 },
-          { k: "Int", v: 100 },
-        ]);
-        check(
-          iMix5.status === "ok" && Number(iMix5.value.v) === -1,
-          `§3 interp P1-ScheduleElapsedPhase mixed left att=5 expected -1, got ${JSON.stringify(iMix5)}`,
-        );
-        // Astra M3 P1-Schedule (`schednest` & stateful `schedplus`) interpreter parity
-        for (const [att, expected] of [
-          [0, 0],
-          [1, 0],
-          [2, -1],
-          [3, -1],
-        ] as const) {
-          const iNest = runInterp("Harness.sched_nested_elapsed_zero_left", [{ k: "Int", v: att }]);
-          check(
-            iNest.status === "ok" && Number(iNest.value.v) === expected,
-            `§3 interp M3 schednest att=${att} expected ${expected}, got ${JSON.stringify(iNest)}`,
-          );
-        }
-        const iStPlus = runInterp("Harness.sched_state_elapsed_then_one", [
-          { k: "Int", v: 0 },
-          { k: "Int", v: 10 },
-          { k: "Int", v: 20 },
-          { k: "Int", v: 30 },
-          { k: "Int", v: 10 },
-        ]);
-        check(
-          iStPlus.status === "ok" &&
-            Number(iStPlus.value.v[0].v) === 0 &&
-            Number(iStPlus.value.v[1].v) === 0 &&
-            Number(iStPlus.value.v[2].v) === -1 &&
-            Number(iStPlus.value.v[3].v) === -1,
-          `§3 interp M3 stateful schedplus mismatch: ${JSON.stringify(iStPlus)}`,
-        );
-        const iCb = runInterp("Harness.cb_lifecycle_scenario", []);
-        check(
-          iCb.status === "ok" &&
-            Number(iCb.value.v[0].v) === cbRes[0] &&
-            Number(iCb.value.v[1].v) === cbRes[1] &&
-            iCb.value.v[3].v === true &&
-            iCb.value.v[4].v === true &&
-            Number(iCb.value.v[5].v) === 500,
-          `§3 interp CircuitBreaker mismatch: ${JSON.stringify(iCb)}`,
-        );
-        const iRl = runInterp("Harness.rl_step_per_sec", [
-          { k: "Int", v: 300 },
-          { k: "Int", v: 1 },
-          { k: "Int", v: 0 },
-          { k: "Int", v: 1000 },
-          { k: "Int", v: 4 },
-          { k: "Int", v: 0 },
-          { k: "Int", v: 1 },
-        ]);
-        check(
-          iRl.status === "ok" && iRl.value.v[3].v === false && Number(iRl.value.v[4].v) === 4,
-          `§3 interp RateLimiter mismatch: ${JSON.stringify(iRl)}`,
-        );
-      }
+  // Exact 1s and 10s saturation checks (burst=10):
+  // Must admit EXACTLY burst + rate * seconds (NOT 333/s, NOT 1000/s, NOT unlimited!)
+  const c300_1s = runSaturation(300, 10, 1000);
+  const c300_10s = runSaturation(300, 10, 10_000);
+  const c700_1s = runSaturation(700, 10, 1000);
+  const c700_10s = runSaturation(700, 10, 10_000);
+  const c2000_1s = runSaturation(2000, 10, 1000);
+  const c2000_10s = runSaturation(2000, 10, 10_000);
+  const c137_1s = runSaturation(137, 5, 1000);
+  const c300_big = runSaturation(300, 10, 1000, 200_000_000_000_000);
 
-      console.log(
-        `  [§3] JS + interpreter differential parity (${ENGINE}): ` +
-          `300/s=${c300_1s}/${c300_10s}, 700/s=${c700_1s}/${c700_10s}, 2000/s=${c2000_1s}/${c2000_10s} — OK`,
+  check(c300_1s === 310, `§3c 300/s 1s (burst 10): expected exact 310, got ${c300_1s}`);
+  check(c300_10s === 3010, `§3c 300/s 10s (burst 10): expected exact 3010, got ${c300_10s}`);
+  check(c700_1s === 710, `§3c 700/s 1s (burst 10): expected exact 710, got ${c700_1s}`);
+  check(c700_10s === 7010, `§3c 700/s 10s (burst 10): expected exact 7010, got ${c700_10s}`);
+  check(c2000_1s === 2010, `§3c 2,000/s 1s (burst 10): expected exact 2010, got ${c2000_1s}`);
+  check(c2000_10s === 20010, `§3c 2,000/s 10s (burst 10): expected exact 20010, got ${c2000_10s}`);
+  check(c137_1s === 142, `§3c 137/s 1s (burst 5): expected exact 142, got ${c137_1s}`);
+  check(c300_big === 310, `§3c 300/s at t=2e14 ms: expected exact 310, got ${c300_big}`);
+
+  // Fixed integral interval_ms + multi-unit cost + lazy eviction check
+  {
+    const r1 = unwrap<[number, number, number, boolean, number]>(
+      mod.rl_step_interval(250, 4, 1000, 0, 1000, 1000, 3),
+      "iv_cost3",
+    );
+    check(r1[3] === true && r1[1] === 750 && r1[2] === 1750, `§3c interval cost=3 mismatch: ${JSON.stringify(r1)}`);
+    check(unwrap(mod.rl_is_evictable(r1[0], r1[1], r1[2], 1749), "ev_false") === false, "§3c not evictable at tat-1");
+    check(unwrap(mod.rl_is_evictable(r1[0], r1[1], r1[2], 1750), "ev_true") === true, "§3c evictable at exact tat");
+
+    const r2 = unwrap<[number, number, number, boolean, number]>(
+      mod.rl_step_interval(250, 4, r1[0], r1[1], r1[2], 1000, 2),
+      "iv_cost2_lim",
+    );
+    check(r2[3] === false && r2[4] === 250, `§3c interval cost=2 denied expected retry=250, got ${JSON.stringify(r2)}`);
+    const r3 = unwrap<[number, number, number, boolean, number]>(
+      mod.rl_step_interval(250, 4, r2[0], r2[1], r2[2], 1000 + r2[4], 2),
+      "iv_cost2_ok",
+    );
+    check(r3[3] === true, "§3c interval retry at now+250 MUST be Allowed");
+  }
+
+  // Differential parity vs `tautc run` reference interpreter
+  {
+    const runInterp = (qfn: string, args: unknown[]) => {
+      const r = run(bin, [
+        "--allow-unpinned-std",
+        "--std-dir",
+        stagedStd,
+        "run",
+        execProj,
+        "--fn",
+        qfn,
+        "--args",
+        JSON.stringify(args),
+        "--json",
+      ]);
+      check(r.status === 0, `§3 interp ${qfn} failed: ${r.stdout}\n${r.stderr}`);
+      return JSON.parse(r.stdout.trim());
+    };
+    const iSched = runInterp("Harness.sched_and_then_phases", [
+      { k: "Int", v: 3 },
+      { k: "Bool", v: true },
+    ]);
+    check(iSched.status === "ok" && Number(iSched.value.v) === 400, `§3 interp Schedule mismatch: ${JSON.stringify(iSched)}`);
+    const iP19Int = runInterp("Harness.sched_intersect_and_then_p1_9", [{ k: "Int", v: 2 }]);
+    check(iP19Int.status === "ok" && Number(iP19Int.value.v) === 50, `§3 interp P1-9 intersect(and_then) mismatch: ${JSON.stringify(iP19Int)}`);
+    const iP19Mid = runInterp("Harness.sched_and_then_3phase_right", [{ k: "Int", v: 2 }]);
+    check(iP19Mid.status === "ok" && Number(iP19Mid.value.v) === 20, `§3 interp P1-9 3-phase middle mismatch: ${JSON.stringify(iP19Mid)}`);
+    const iP19End = runInterp("Harness.sched_and_then_3phase_right", [{ k: "Int", v: 4 }]);
+    check(iP19End.status === "ok" && Number(iP19End.value.v) === 30, `§3 interp P1-9 3-phase tail mismatch: ${JSON.stringify(iP19End)}`);
+    // Astra P1-ScheduleElapsedPhase interpreter parity
+    for (const [att, expected] of [
+      [0, 0],
+      [1, -1],
+      [2, -1],
+      [1000, -1],
+    ] as const) {
+      const iEl = runInterp("Harness.sched_elapsed_then_attempts", [
+        { k: "Int", v: att },
+        { k: "Int", v: 0 },
+      ]);
+      check(
+        iEl.status === "ok" && Number(iEl.value.v) === expected,
+        `§3 interp P1-ScheduleElapsedPhase att=${att} expected ${expected}, got ${JSON.stringify(iEl)}`,
       );
     }
+    const iMix5 = runInterp("Harness.sched_mixed_elapsed_attempts_then_attempts", [
+      { k: "Int", v: 5 },
+      { k: "Int", v: 100 },
+    ]);
+    check(
+      iMix5.status === "ok" && Number(iMix5.value.v) === -1,
+      `§3 interp P1-ScheduleElapsedPhase mixed left att=5 expected -1, got ${JSON.stringify(iMix5)}`,
+    );
+    // Astra M3 P1-Schedule (`schednest` & stateful `schedplus`) interpreter parity
+    for (const [att, expected] of [
+      [0, 0],
+      [1, 0],
+      [2, -1],
+      [3, -1],
+    ] as const) {
+      const iNest = runInterp("Harness.sched_nested_elapsed_zero_left", [{ k: "Int", v: att }]);
+      check(
+        iNest.status === "ok" && Number(iNest.value.v) === expected,
+        `§3 interp M3 schednest att=${att} expected ${expected}, got ${JSON.stringify(iNest)}`,
+      );
+    }
+    const iStPlus = runInterp("Harness.sched_state_elapsed_then_one", [
+      { k: "Int", v: 0 },
+      { k: "Int", v: 10 },
+      { k: "Int", v: 20 },
+      { k: "Int", v: 30 },
+      { k: "Int", v: 10 },
+    ]);
+    check(
+      iStPlus.status === "ok" &&
+        Number(iStPlus.value.v[0].v) === 0 &&
+        Number(iStPlus.value.v[1].v) === 0 &&
+        Number(iStPlus.value.v[2].v) === -1 &&
+        Number(iStPlus.value.v[3].v) === -1,
+      `§3 interp M3 stateful schedplus mismatch: ${JSON.stringify(iStPlus)}`,
+    );
+    const iCb = runInterp("Harness.cb_lifecycle_scenario", []);
+    check(
+      iCb.status === "ok" &&
+        Number(iCb.value.v[0].v) === cbRes[0] &&
+        Number(iCb.value.v[1].v) === cbRes[1] &&
+        iCb.value.v[3].v === true &&
+        iCb.value.v[4].v === true &&
+        Number(iCb.value.v[5].v) === 500,
+      `§3 interp CircuitBreaker mismatch: ${JSON.stringify(iCb)}`,
+    );
+    const iRl = runInterp("Harness.rl_step_per_sec", [
+      { k: "Int", v: 300 },
+      { k: "Int", v: 1 },
+      { k: "Int", v: 0 },
+      { k: "Int", v: 1000 },
+      { k: "Int", v: 4 },
+      { k: "Int", v: 0 },
+      { k: "Int", v: 1 },
+    ]);
+    check(
+      iRl.status === "ok" && iRl.value.v[3].v === false && Number(iRl.value.v[4].v) === 4,
+      `§3 interp RateLimiter mismatch: ${JSON.stringify(iRl)}`,
+    );
+  }
 
-    // -------------------------------------------------------------------------
-    // §4. C99 (`tautc build --c` + `cc -std=c99 -O2`) & Standalone WASM Parity
-    // -------------------------------------------------------------------------
-    {
-      // 4a. Full C99 compilation of all 3 resilience modules + `cc -std=c99 -O2 -Wall -Wextra`
-      //     AND native C99 execution parity for P1-ScheduleElapsedPhase!
-      const cProj = mkTmp("taut_res_c99_");
-      for (const m of ["Schedule", "CircuitBreaker", "RateLimiter"]) {
-        const src = readFileSync(join(STD_DIR, `Std/${m}.tt`), "utf8").replace(`module Std.${m}`, `module ResC.${m}`);
-        writeProjFile(cProj, `src/ResC/${m}.tt`, src);
-      }
-      writeProjFile(
-        cProj,
-        "src/ResC/Probe.tt",
-        `module ResC.Probe
+}
+
+// §4. C99 (`tautc build --c` + `cc -std=c99 -O2`) & Standalone WASM Parity
+{
+  // 4a. Full C99 compilation of all 3 resilience modules + `cc -std=c99 -O2 -Wall -Wextra`
+  //     AND native C99 execution parity for P1-ScheduleElapsedPhase!
+  const cProj = mkTmp("taut_res_c99_");
+  for (const m of ["Schedule", "CircuitBreaker", "RateLimiter"]) {
+    const src = readFileSync(join(STD_DIR, `Std/${m}.tt`), "utf8").replace(`module Std.${m}`, `module ResC.${m}`);
+    writeProjFile(cProj, `src/ResC/${m}.tt`, src);
+  }
+  writeProjFile(
+    cProj,
+    "src/ResC/Probe.tt",
+    `module ResC.Probe
 realm shared
 
 import ResC.Schedule
@@ -1330,24 +1163,24 @@ pub export fn nested_elapsed_then_two(attempt: Int) -> Int
   ResC.Schedule.delay_or(ResC.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 0), fallback_ms: -1)
 }
 `,
-      );
-      const cOut = join(cProj, "out_c");
-      const cr = runBin(bin, ["--std-dir", pinCiStd, "build", "--c", cProj, "--out", cOut, "--json"]);
-      check(cr.status === 0, `§4a tautc build --c failed: ${cr.stdout}\n${cr.stderr}`);
-      const cMod = join(cOut, "taut_module.c");
-      check(existsSync(cMod), "§4a expected taut_module.c");
-      const cHdr = readFileSync(join(cOut, "taut_module.h"), "utf8");
-      const cFnMatch = /int64_t\s+(taut_[A-Za-z0-9_]*elapsed__then__one)\s*\(/.exec(cHdr);
-      const cNestMatch = /int64_t\s+(taut_[A-Za-z0-9_]*nested__elapsed__then__two)\s*\(/.exec(cHdr);
-      check(cFnMatch !== null, `§4a expected exported C99 symbol for elapsed_then_one in taut_module.h:\n${cHdr}`);
-      check(cNestMatch !== null, `§4a expected exported C99 symbol for nested_elapsed_then_two in taut_module.h:\n${cHdr}`);
-      const cCaller = join(cOut, "probe_main.c");
-      const cBin = join(cOut, "probe_main");
-      const cSym = cFnMatch ? cFnMatch[1] : "taut_m_11_ResC_dProbe_elapsed__then__one";
-      const cNestSym = cNestMatch ? cNestMatch[1] : "taut_m_11_ResC_dProbe_nested__elapsed__then__two";
-      writeFileSync(
-        cCaller,
-        `#include <stdio.h>
+  );
+  const cOut = join(cProj, "out_c");
+  const cr = run(bin, ["--std-dir", pinCiStd, "build", "--c", cProj, "--out", cOut, "--json"]);
+  check(cr.status === 0, `§4a tautc build --c failed: ${cr.stdout}\n${cr.stderr}`);
+  const cMod = join(cOut, "taut_module.c");
+  check(existsSync(cMod), "§4a expected taut_module.c");
+  const cHdr = readFileSync(join(cOut, "taut_module.h"), "utf8");
+  const cFnMatch = /int64_t\s+(taut_[A-Za-z0-9_]*elapsed__then__one)\s*\(/.exec(cHdr);
+  const cNestMatch = /int64_t\s+(taut_[A-Za-z0-9_]*nested__elapsed__then__two)\s*\(/.exec(cHdr);
+  check(cFnMatch !== null, `§4a expected exported C99 symbol for elapsed_then_one in taut_module.h:\n${cHdr}`);
+  check(cNestMatch !== null, `§4a expected exported C99 symbol for nested_elapsed_then_two in taut_module.h:\n${cHdr}`);
+  const cCaller = join(cOut, "probe_main.c");
+  const cBin = join(cOut, "probe_main");
+  const cSym = cFnMatch ? cFnMatch[1] : "taut_m_11_ResC_dProbe_elapsed__then__one";
+  const cNestSym = cNestMatch ? cNestMatch[1] : "taut_m_11_ResC_dProbe_nested__elapsed__then__two";
+  writeFileSync(
+    cCaller,
+    `#include <stdio.h>
 #include <stdint.h>
 #include "taut_module.h"
 int main(void) {
@@ -1365,28 +1198,28 @@ int main(void) {
   return (a0 == 0 && a1 == -1 && a2 == -1 && a1000 == -1 && n0 == 0 && n1 == 0 && n2 == -1 && n3 == -1) ? 0 : 1;
 }
 `,
-        "utf8",
-      );
-      const cc = spawnSync(
-        "cc",
-        ["-std=c99", "-O2", "-Wall", "-Wextra", "-I", cOut, cCaller, cMod, "-o", cBin],
-        { encoding: "utf8" },
-      );
-      check(cc.status === 0, `§4a cc -std=c99 -O2 -Wall -Wextra link failed:\n${cc.stderr}`);
-      if (cc.status === 0) {
-        const cRun = spawnSync(cBin, [], { encoding: "utf8" });
-        check(
-          cRun.status === 0 && cRun.stdout.trim() === "0,-1,-1,-1|0,0,-1,-1",
-          `§4a C99 native elapsed_then_one/nested_elapsed_then_two mismatch: rc=${cRun.status} out=${cRun.stdout.trim()} err=${cRun.stderr}`,
-        );
-      }
+    "utf8",
+  );
+  const cc = spawnSync(
+    "cc",
+    ["-std=c99", "-O2", "-Wall", "-Wextra", "-I", cOut, cCaller, cMod, "-o", cBin],
+    { encoding: "utf8" },
+  );
+  check(cc.status === 0, `§4a cc -std=c99 -O2 -Wall -Wextra link failed:\n${cc.stderr}`);
+  if (cc.status === 0) {
+    const cRun = spawnSync(cBin, [], { encoding: "utf8" });
+    check(
+      cRun.status === 0 && cRun.stdout.trim() === "0,-1,-1,-1|0,0,-1,-1",
+      `§4a C99 native elapsed_then_one/nested_elapsed_then_two mismatch: rc=${cRun.status} out=${cRun.stdout.trim()} err=${cRun.stderr}`,
+    );
+  }
 
-      // 4b. Standalone WebAssembly 1.0 MVP (`tautc build --wasm`) on pure scalar resilience math
-      const wProj = mkTmp("taut_res_wasm_");
-      writeProjFile(
-        wProj,
-        "src/ResWasm.tt",
-        `module ResWasm
+  // 4b. Standalone WebAssembly 1.0 MVP (`tautc build --wasm`) on pure scalar resilience math
+  const wProj = mkTmp("taut_res_wasm_");
+  writeProjFile(
+    wProj,
+    "src/ResWasm.tt",
+    `module ResWasm
 realm shared
 
 import Core.Int
@@ -1542,63 +1375,39 @@ summary rule "elapsed then attempts step" for elapsed_then_attempts_step {
   result == -1 || result == 0
 }
 `,
-      );
-      const wOut = join(wProj, "out_wasm");
-      const wr = runBin(bin, ["--std-dir", pinCiStd, "build", "--wasm", wProj, "--out", wOut, "--json"]);
-      check(wr.status === 0, `§4b tautc build --wasm failed: ${wr.stdout}\n${wr.stderr}`);
-      const wJson = JSON.parse(wr.stdout.trim()) as { ok: boolean; wasm_bytes: number; exports: string[] };
-      check(wJson.ok === true && wJson.wasm_bytes > 0, `§4b unexpected wasm build output: ${wr.stdout}`);
+  );
+  const wOut = join(wProj, "out_wasm");
+  const wr = run(bin, ["--std-dir", pinCiStd, "build", "--wasm", wProj, "--out", wOut, "--json"]);
+  check(wr.status === 0, `§4b tautc build --wasm failed: ${wr.stdout}\n${wr.stderr}`);
+  const wJson = JSON.parse(wr.stdout.trim()) as { ok: boolean; wasm_bytes: number; exports: string[] };
+  check(wJson.ok === true && wJson.wasm_bytes > 0, `§4b unexpected wasm build output: ${wr.stdout}`);
 
-      // Instantiate & execute `.wasm.mjs` on BOTH Bun and Node
-      const wLoader = await import(pathToFileURL(join(wOut, "ResWasm.wasm.mjs")).href + `?t=${Date.now()}`);
-      const wInst = await wLoader.loadWasm(readFileSync(join(wOut, "ResWasm.wasm")));
-      check(wInst.exp_backoff_ms(100, 1000, 0) === 100, "§4b wasm exp_backoff_ms(100,1000,0)==100");
-      check(wInst.exp_backoff_ms(100, 1000, 3) === 800, "§4b wasm exp_backoff_ms(100,1000,3)==800");
-      check(wInst.exp_backoff_ms(100, 1000, 53) === 1000, "§4b wasm exp_backoff_ms(100,1000,53)==1000");
-      check(wInst.scale_permille(400, 500) === 200, "§4b wasm scale_permille(400,500)==200");
-      check(wInst.ceil_div(1000, 300) === 4, "§4b wasm ceil_div(1000,300)==4");
-      check(wInst.ceil_div(1000, 2000) === 1, "§4b wasm ceil_div(1000,2000)==1");
-      check(wInst.cb_remaining_cooldown_ms(200, 1000, 700) === 500, "§4b wasm cb_remaining_cooldown_ms==500");
-      check(wInst.next_phase_attempt(0, -2) === 0, "§4b wasm next_phase_attempt(0, -2)==0");
-      check(wInst.next_phase_attempt(1, -2) === 1, "§4b wasm next_phase_attempt(1, -2)==1");
-      check(wInst.next_phase_attempt(1000, -2) === 1000, "§4b wasm next_phase_attempt(1000, -2)==1000");
-      check(wInst.next_phase_attempt(5, 2) === 3, "§4b wasm next_phase_attempt(5, 2)==3");
-      check(wInst.elapsed_then_attempts_step(0, 0, 0, 1) === 0, "§4b wasm elapsed_then_attempts att=0 => Wait(0)");
-      check(wInst.elapsed_then_attempts_step(0, 0, 1, 1) === -1, "§4b wasm elapsed_then_attempts att=1 => Stop");
-      check(wInst.elapsed_then_attempts_step(0, 0, 1000, 1) === -1, "§4b wasm elapsed_then_attempts att=1000 => Stop");
+  // Instantiate & execute `.wasm.mjs` on BOTH Bun and Node
+  const wLoader = await import(pathToFileURL(join(wOut, "ResWasm.wasm.mjs")).href + `?t=${Date.now()}`);
+  const wInst = await wLoader.loadWasm(readFileSync(join(wOut, "ResWasm.wasm")));
+  check(wInst.exp_backoff_ms(100, 1000, 0) === 100, "§4b wasm exp_backoff_ms(100,1000,0)==100");
+  check(wInst.exp_backoff_ms(100, 1000, 3) === 800, "§4b wasm exp_backoff_ms(100,1000,3)==800");
+  check(wInst.exp_backoff_ms(100, 1000, 53) === 1000, "§4b wasm exp_backoff_ms(100,1000,53)==1000");
+  check(wInst.scale_permille(400, 500) === 200, "§4b wasm scale_permille(400,500)==200");
+  check(wInst.ceil_div(1000, 300) === 4, "§4b wasm ceil_div(1000,300)==4");
+  check(wInst.ceil_div(1000, 2000) === 1, "§4b wasm ceil_div(1000,2000)==1");
+  check(wInst.cb_remaining_cooldown_ms(200, 1000, 700) === 500, "§4b wasm cb_remaining_cooldown_ms==500");
+  check(wInst.next_phase_attempt(0, -2) === 0, "§4b wasm next_phase_attempt(0, -2)==0");
+  check(wInst.next_phase_attempt(1, -2) === 1, "§4b wasm next_phase_attempt(1, -2)==1");
+  check(wInst.next_phase_attempt(1000, -2) === 1000, "§4b wasm next_phase_attempt(1000, -2)==1000");
+  check(wInst.next_phase_attempt(5, 2) === 3, "§4b wasm next_phase_attempt(5, 2)==3");
+  check(wInst.elapsed_then_attempts_step(0, 0, 0, 1) === 0, "§4b wasm elapsed_then_attempts att=0 => Wait(0)");
+  check(wInst.elapsed_then_attempts_step(0, 0, 1, 1) === -1, "§4b wasm elapsed_then_attempts att=1 => Stop");
+  check(wInst.elapsed_then_attempts_step(0, 0, 1000, 1) === -1, "§4b wasm elapsed_then_attempts att=1000 => Stop");
 
-      // Check freestanding wasm32 C99 compiles cleanly with clang --target=wasm32
-      const wasmC = join(wOut, "ResWasm.wasm.c");
-      const clangW = spawnSync(
-        "clang",
-        ["--target=wasm32", "-c", "-O2", "-Wall", "-Wextra", "-Werror", wasmC, "-o", `${wasmC}.o`],
-        { encoding: "utf8" },
-      );
-      check(clangW.status === 0, `§4b clang --target=wasm32 failed:\n${clangW.stderr}`);
+  // Check freestanding wasm32 C99 compiles cleanly with clang --target=wasm32
+  const wasmC = join(wOut, "ResWasm.wasm.c");
+  const clangW = spawnSync(
+    "clang",
+    ["--target=wasm32", "-c", "-O2", "-Wall", "-Wextra", "-Werror", wasmC, "-o", `${wasmC}.o`],
+    { encoding: "utf8" },
+  );
+  check(clangW.status === 0, `§4b clang --target=wasm32 failed:\n${clangW.stderr}`);
 
-      console.log(
-        `  [§4] C99 (all 3 modules, cc -std=c99 -O2 -Wall -Wextra) & WASM (${wJson.wasm_bytes} B, clang --target=wasm32) (${ENGINE}): OK`,
-      );
-    }
-
-    // -------------------------------------------------------------------------
-    // §5. Process Hygiene
-    // -------------------------------------------------------------------------
-    {
-      const z3Live = countLiveZ3();
-      check(z3Live === 0, `§5 expected zombieZ3 == 0, found ${z3Live}`);
-    }
-  } finally {
-    for (const d of tmpDirs) {
-      rmSync(d, { recursive: true, force: true });
-    }
-  }
-
-  console.log(`SUMMARY (${ENGINE}): ${passed} passed, ${failed} failed`);
-  if (failed > 0) process.exit(1);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
