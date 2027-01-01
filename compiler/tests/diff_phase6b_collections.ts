@@ -28,7 +28,7 @@
  *   node compiler/tests/diff_phase6b_collections.ts --bin <path-to-tautc>
  */
 
-import { check, mkTmp, parseBin, STD_DIR, writeProjFile } from "./helpers/harness.ts";
+import { check, mkTmp, parseBin, SANITIZE, STD_DIR, writeProjFile } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -134,7 +134,7 @@ function compileC99(outDir: string, name: string): { w2: string; san: string } {
     "-Werror",
     "-O1",
     "-g",
-    "-fsanitize=address,undefined",
+    ...SANITIZE,
     "-DTAUT_RC_STATS",
     "-o",
     san,

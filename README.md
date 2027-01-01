@@ -4,7 +4,7 @@ Taut is a work-in-progress language and compiler. Write the implementation once.
 
 ## Build
 
-Install stock Blood and Z3. From the repository root, build the native compiler and point it at this checkout.
+Install stock Blood, and Z3 5.0.0 or newer (distribution packages are often older; `pip install z3-solver` or a [release](https://github.com/Z3Prover/z3/releases) is not). From the repository root, build the native compiler and point it at this checkout.
 
 ```sh
 mkdir -p compiler/dist
@@ -33,7 +33,7 @@ Use `tautc docs rules` for examples and `tautc docs` to search the language, sta
 
 Run `bun install` once, then `bun run typecheck:tooling` for the compiler tests and evaluation harnesses. The frozen Phase 0 sources have their own `bun run typecheck` command. The tooling check pairs the published `.mjs` modules with their adjacent `.d.ts` declarations in memory.
 
-Run `bun run compiler/tests/run_rfc2_gate.ts` for native tests, sanitizers, cold verification and the Node and Bun suites. The gate also checks that the UI rules detect nine changes to ordering, membership, status and metadata. Those four rules prove the empty case and the effect of appending one entry to any prefix with room for another entry. Each mutation must also fail an executable check on both engines.
+Run `bun run test:gate` for native tests, sanitizers, cold verification and the Node and Bun suites. The gate also checks that the UI rules detect nine changes to ordering, membership, status and metadata. Those four rules prove the empty case and the effect of appending one entry to any prefix with room for another entry. Each mutation must also fail an executable check on both engines.
 
 ## Sharing a circuit breaker
 

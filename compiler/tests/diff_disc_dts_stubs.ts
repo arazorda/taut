@@ -456,7 +456,7 @@ pub export fn smoke() -> Int uses {} = {
     "router", "storage", "ssr", "hydrate", "dom", "http",
     "http_server", "rpc", "sql", "stream", "async", "services",
   ]);
-  assert(manifest.runtime_units.length === 25, `Expected 25 runtime units, got ${manifest.runtime_units.length}`);
+  assert(manifest.runtime_units.length === 27, `Expected 27 runtime units, got ${manifest.runtime_units.length}`);
 
   const allRuntimeDts: string[] = [];
   for (const u of manifest.runtime_units) {

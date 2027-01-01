@@ -364,7 +364,7 @@ AppField      ::= ("machine" | "view" | "needs" | "load" | "perform"
     perform: perform,
     subscriptions: subscriptions,
     on_defect: handle_defect,
-    route: Route.codec,
+    route: Std.Ui.Route.app_route(codec: codec, current: current, go: go, title: title),
   }
   ```
 
@@ -381,7 +381,7 @@ Let `machine` resolve to a `MachineDecl` with `(Flags, State, UiMsg, ServerMsg, 
    - Every `Sub(ServerMsg)` carries both a logical `key: Text` and a canonical **`source_id`** derived from the source constructor kind and all source-defining parameters (e.g., route/URL + path/query params, interval ms, storage key).
    - `Sub.stream` takes an explicit pure revision extractor `revision: Option(fn(a) -> Int)` (plus `on_event: fn(a) -> ServerMsg`, `on_error: fn(StreamError) -> ServerMsg`).
    - Duplicate keys within one `subscriptions(state)` result are rejected/logged deterministically by the audited adapter.
-7. `route` (optional): `RouteCodec(Route)` with pure `parse: fn(UrlPath) -> Option(Route)` and `print: fn(Route) -> Text`, plus pure `State <-> Route` bridge mapping.
+7. `route` (optional): `Std.Ui.Route.AppRoute(State, UiMsg)`, made by `app_route(codec: RouteCodec(Route), current: fn(State) -> Route, go: fn(Route) -> UiMsg, title: fn(State) -> Text)`. `codec.parse: fn(UrlPath) -> Option(Route)` and `codec.print: fn(Route) -> UrlPath` are pure. An address that `parse` refuses is loaded from the server.
 8. `View` and `Sub` remain banned inside `State`.
 
 ### D.3 Realm & Subscription Lifecycle Rules

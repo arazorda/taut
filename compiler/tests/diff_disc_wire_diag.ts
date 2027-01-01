@@ -258,7 +258,7 @@ pub fn check_dialog() -> Bool = {
     `§4d --no-agent-files skips AGENTS.md and CLAUDE.md`,
   );
 
-  // Fullstack `check`, `test`, and `build --js` (with `[build] runtime_units = ["ssr", "hydrate", "router"]`)
+  // Fullstack `check`, `test`, and `build --js` (`diff_app_pages.ts` runs it)
   const fsCheck = run(bin, ["check", ...stdArgs, fsDir], { env: shareEnv });
   check(fsCheck.status === 0, `§4e fullstack tautc check failed: ${fsCheck.stderr}\n${fsCheck.stdout}`);
 
@@ -267,7 +267,7 @@ pub fn check_dialog() -> Bool = {
 
   const fsBuild = run(bin, ["build", "--js", "--no-verified", ...stdArgs, fsDir], { env: shareEnv });
   check(fsBuild.status === 0, `§4f fullstack tautc build --js failed: ${fsBuild.stderr}\n${fsBuild.stdout}`);
-  for (const rtFile of ["_taut_ssr.mjs", "_taut_hydrate.mjs", "_taut_router.mjs", "_taut_artifacts.json"]) {
+  for (const rtFile of ["start.mjs", "_taut_http_server.mjs", "_taut_artifacts.json"]) {
     check(existsSync(join(fsDir, "dist", rtFile)), `§4f fullstack dist/${rtFile} materialized`);
   }
   // Human output (non-`--json`) prints host surface summary when host surfaces exist!

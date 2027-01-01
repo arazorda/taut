@@ -1399,7 +1399,7 @@ try {
     `P2-7 public Rich block callbacks must dispatch public RichMsg: ${JSON.stringify(r.publicRichCallbacks)}`,
   );
 
-  // §6. Fullstack Template E2E in Real Headless Chrome (ordinary & --link-runtime, P1-1 + P1-2)
+  // §6. The fullstack template (`diff_app_pages.ts` runs it in Chrome)
   {
     const fsDir = join(root, "fsapp");
     const initR = runBin(bin, ["init", fsDir, "--name", "fsapp", "--template", "fullstack"]);
@@ -1417,141 +1417,10 @@ try {
 
     const fsBld = runBin(bin, ["build", "--js", "--no-verified", fsDir, "--out", join(fsDir, "dist")]);
     check(fsBld.status === 0, `fullstack build --js failed:\n${fsBld.stdout}\n${fsBld.stderr}`);
-    const fsLinked = runBin(bin, ["build", "--js", "--no-verified", "--link-runtime", fsDir, "--out", join(fsDir, "linked")]);
-    check(fsLinked.status === 0, `fullstack build --js --link-runtime failed:\n${fsLinked.stdout}\n${fsLinked.stderr}`);
-
-    // Ensure live updated `_taut_hydrate.mjs` is also used when running pre-pin
-    cpSync(join(RT_DIR, "_taut_hydrate.mjs"), join(fsDir, "dist/_taut_hydrate.mjs"));
-    cpSync(join(RT_DIR, "_taut_hydrate.d.ts"), join(fsDir, "dist/_taut_hydrate.d.ts"));
-    cpSync(join(RT_DIR, "_taut_hydrate.d.ts"), join(fsDir, "dist/_taut_hydrate.d.mts"));
-    cpSync(join(RT_DIR, "_taut_dom.d.ts"), join(fsDir, "dist/_taut_dom.d.ts"));
-    cpSync(join(RT_DIR, "_taut_dom.d.ts"), join(fsDir, "dist/_taut_dom.d.mts"));
-
-    const srvMod = await import(pathToFileURL(join(fsDir, "server.mjs")).href);
-    // Direct RPC probe (P1-2)
-    const rpcRes = await srvMod.handleRequest(
-      new Request("http://taut.test/_taut/rpc/Fsapp.Api/save_count", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ fn: "Fsapp.Api.save_count", args: { count: 5 } }),
-      }),
-    );
-    const rpcBody = await rpcRes.json();
-    check(
-      rpcRes.status === 200 && rpcBody.ok === true && rpcBody.value?.count === 5 && rpcBody.value?.note === "saved",
-      `fullstack direct RPC failed: status=${rpcRes.status} body=${JSON.stringify(rpcBody)}`,
-    );
-    const badRpcRes = await srvMod.handleRequest(
-      new Request("http://taut.test/_taut/rpc/Fsapp.Api/missing", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ fn: "Fsapp.Api.missing", args: {} }),
-      }),
-    );
-    check(badRpcRes.status === 404, `fullstack unknown RPC expected 404, got ${badRpcRes.status}`);
-
-    // Real Headless Chrome E2E for BOTH ordinary `dist/` and `--link-runtime` `linked/`!
-    for (const mode of ["dist", "linked"] as const) {
-      const rpcCalls: Array<{ path: string; status: number; body: string }> = [];
-      const fsSrv = await startTestServer({}, async (req, res) => {
-        const url = new URL(req.url ?? "/", "http://127.0.0.1");
-        if (url.pathname === "/" || req.method === "POST") {
-          let bodyText = "";
-          if (req.method === "POST") {
-            bodyText = await new Promise<string>((ok) => {
-              const chunks: Buffer[] = [];
-              req.on("data", (c) => chunks.push(Buffer.from(c)));
-              req.on("end", () => ok(Buffer.concat(chunks).toString("utf8")));
-            });
-          }
-          const webReq = new Request(url.href, {
-            method: req.method,
-            headers: req.headers as Record<string, string>,
-            body: req.method === "POST" ? bodyText : undefined,
-          });
-          const webRes: Response = await srvMod.handleRequest(webReq);
-          let txt = await webRes.text();
-          if (req.method === "POST") {
-            rpcCalls.push({ path: url.pathname, status: webRes.status, body: txt });
-          } else {
-            txt = txt.replace(
-              '<script type="module"',
-              '<script>window.__ssrMain=document.querySelector("main")</script><script type="module"',
-            );
-          }
-          res.writeHead(webRes.status, {
-            "content-type": webRes.headers.get("content-type") || "text/html; charset=utf-8",
-            "cache-control": "no-store",
-          });
-          res.end(txt);
-          return true;
-        }
-        const rel = mode === "linked" && url.pathname.startsWith("/dist/")
-          ? url.pathname.replace(/^\/dist\//, "linked/")
-          : url.pathname.replace(/^\//, "");
-        const filePath = join(fsDir, rel);
-        if (existsSync(filePath)) {
-          res.writeHead(200, {
-            "content-type": filePath.endsWith(".html") ? "text/html; charset=utf-8" : "text/javascript; charset=utf-8",
-            "cache-control": "no-store",
-          });
-          res.end(readFileSync(filePath));
-          return true;
-        }
-        return false;
-      });
-
-      try {
-        browser.clearErrors();
-        await browser.navigate(`${fsSrv.url}/`);
-        const fsRes = await browser.evaluate<any>(`(async () => {
-            for (let i = 0; i < 80; i++) {
-              const p = document.querySelector("main p");
-              if (p && window.__ssrMain) break;
-              await new Promise(r => setTimeout(r, 25));
-            }
-            await new Promise(r => setTimeout(r, 150));
-            const startText = document.querySelector("main p")?.textContent;
-            const btns = [...document.querySelectorAll("button")];
-            const incBtn = btns.find(b => b.textContent.trim() === "+");
-            const saveBtn = btns.find(b => b.textContent.trim() === "Save");
-            incBtn?.click();
-            await new Promise(r => setTimeout(r, 50));
-            const afterIncText = document.querySelector("main p")?.textContent;
-            const sameMainAfterInc = document.querySelector("main") === window.__ssrMain;
-            saveBtn?.click();
-            await new Promise(r => setTimeout(r, 250));
-            const afterSaveText = document.querySelector("main p")?.textContent;
-            const sameMainAfterSave = document.querySelector("main") === window.__ssrMain;
-            return { startText, afterIncText, sameMainAfterInc, afterSaveText, sameMainAfterSave, btnCount: btns.length };
-          })()`);
-        check(
-          fsRes.startText === "Count: 0" &&
-            fsRes.afterIncText === "Count: 1" &&
-            fsRes.sameMainAfterInc === true &&
-            fsRes.afterSaveText === "Count: 1" &&
-            fsRes.sameMainAfterSave === true &&
-            fsRes.btnCount === 3,
-          `fullstack Chrome E2E (${mode}) failed: ${JSON.stringify(fsRes)}`,
-        );
-        check(
-          rpcCalls.length === 1 &&
-            rpcCalls[0].path === "/_taut/rpc/Fsapp.Api/save_count" &&
-            rpcCalls[0].status === 200 &&
-            rpcCalls[0].body.includes('"count":1'),
-          `fullstack Chrome Save RPC (${mode}) failed: ${JSON.stringify(rpcCalls)}`,
-        );
-        check(browser.getErrors().length === 0, `fullstack Chrome (${mode}) page errors: ${browser.getErrors().join(" | ")}`);
-      } finally {
-        await fsSrv.close();
-      }
-    }
-
     // §7. Strict TypeScript check (`tsc --noEmit --strict --module NodeNext`) (P2-7)
     const tscCandidates = [
       resolve(REPO_ROOT, "node_modules/.bin/tsc"),
       resolve(REPO_ROOT, "phase0/0a-kernel/node_modules/.bin/tsc"),
-      "/Users/givigelashvili/Library/pnpm/tsc",
     ];
     let tscBin = tscCandidates.find((c) => existsSync(c)) ?? "";
     if (!tscBin) {
@@ -1583,13 +1452,14 @@ void [adopted, nodes, first, app1.adoptedInPlace, app2.controller];
       );
       writeFileSync(
         join(tscDir, "fs_check.mts"),
-        `import { hydrateFullstackApp, mountFullstackApp, hydrate } from ${JSON.stringify(join(fsDir, "dist/Fsapp.Client.mjs"))};
-import { hydrateDirect } from ${JSON.stringify(join(fsDir, "dist/_taut_hydrate.mjs"))};
+        `import { hydrateSite, mountSite, hydrate, renderSite } from ${JSON.stringify(join(fsDir, "dist/Fsapp.Client.mjs"))};
 declare const root: Element;
-const h1 = hydrateFullstackApp(root, { hydrateDirect });
-const h2 = hydrate(root);
-const m = mountFullstackApp(root);
-void [h1.adoptedInPlace, h2.controller, m.controller];
+const start = { count: 1 };
+const h1 = hydrateSite(root, start, { initialPatch: false });
+const h2 = hydrate(root, start);
+const m = mountSite(root, start);
+const page: { readonly html: string; readonly title: string | null } = renderSite(start, "/about");
+void [h1.adoptedInPlace, h2.controller, m.controller, page];
 `,
         "utf8",
       );

@@ -7,13 +7,13 @@ description: Author, verify, test, audit, and ship Taut applications (executable
 
 ## Cold-Start Rule (NEVER GUESS)
 Before writing helper functions, adding npm dependencies, or claiming Taut lacks a feature:
-1. Run `tautc docs "<task or keyword>"` (or `tautc docs -s "<query>"`) to search the offline catalog (134 intrinsics, 805 stdlib decls, 19 official packages, 2 JS tools, 25 runtime units).
+1. Run `tautc docs "<task or keyword>"` (or `tautc docs -s "<query>"`) to search the offline catalog (134 intrinsics, 838 stdlib decls, 19 official packages, 2 JS tools, 27 runtime units).
 2. Check your own project declarations and emitted JS symbols with `tautc query <pattern>` and `tautc query --emitted`.
 3. Only an explicit `NOT SHIPPED` result (such as `ssr.compiler_resumability`) means a capability is absent — and its entry links the exact `foreign npm` recipe.
 4. For fast offline symbol grepping, inspect sibling indexes in this skill directory:
-   - `std.sig` (939 Core/Std signatures)
-   - `pkg.sig` (632 official package signatures across 19 packages)
-   - `runtime.sig` (25 runtime units & host/compiler/sim exports)
+   - `std.sig` (972 Core/Std signatures)
+   - `pkg.sig` (650 official package signatures across 19 packages)
+   - `runtime.sig` (27 runtime units & host/compiler/sim exports)
 
 ## Choose evidence
 
@@ -71,9 +71,9 @@ Generate candidate policy with `tautc lock --contracts`. Review protected change
 - `tautc docs rules` — rule, summary rule, check rule, capture, finite worker profiles, fairness, audit --diff
 - `tautc docs verification` — Executable rules, summaries, invariants, decreases, verify --ci, mutate-spec, audit --diff
 - `tautc docs ssr` — <view>Ssr, __tautSsrMeta, _taut_ssr.mjs, _taut_hydrate.mjs, moving-model holes, resumable regions
-- `tautc docs browser` — Std.Ui.Router/_taut_router, Std.Ui.Form, Std.Ui.Storage/_taut_storage, OpKey, taut-local
+- `tautc docs browser` — app route:, Std.Ui.Route, Std.Ui.Sub, on_files, Std.Ui.Router/_taut_router, Std.Ui.Form, Std.Ui.Storage/_taut_storage, OpKey, taut-local
 - `tautc docs http` — pub remote fn, RFC 9110 methods, serve_modules, __tautHttpRoutes, SSE, Std.HttpClient SSRF
-- `tautc docs fullstack` — Layered modules (Domain/Machine/Api/Server/View/Client), init --template fullstack, runtime_units
+- `tautc docs fullstack` — Routed server-rendered app and its server without JS: init --template fullstack, GetRoute.App, dist/start.mjs, public/
 - `tautc docs packages` — All 19 Taut packages in 7 categories + 2 standalone JS tools (taut-devtools, taut-import-openapi)
 - `tautc docs testing` — test blocks, simulate --sim --dpor --shrink, SimClock/SimRandom/SimPg, taut-prop
 - `tautc docs audit` — audit --interactions/--filmstrip/--diff, tautc query, MCP devtools

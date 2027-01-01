@@ -75,6 +75,26 @@ fn extract_static_str_lit(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
     }
 }
 
+/// What an `id:` and an `html_for:` have in common when they name the same element: the same
+/// literal, or the same variable or field.
+fn id_key(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
+    if extract_static_str_lit(ast, expr_id) is .Some(id) { return if id.is_empty() { .None } else { .Some("#${id}") } }
+    let u = unwrap_paren_expr(ast, expr_id)
+    if u == taut_syntax.NO_ID || u.to_u64() >= ast.exprs.len() { return .None }
+    match ast.exprs[u.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => .Some(ast.idents[name.to_u64()].name.clone()),
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let segs = ast.paths[path.to_u64()].segs
+            .Some(std.text.join([ast.idents[(segs.start + i).to_u64()].name.clone() for i in 0..segs.len], "."))
+        },
+        taut_syntax.ExprKind.Field { target, field } => {
+            let .Some(of) = id_key(ast, target) else { return .None }
+            .Some("${of}.${ast.idents[field.to_u64()].name}")
+        },
+        _ => .None,
+    }
+}
+
 fn is_neg_int_lit(ast: taut_syntax.Ast, expr_id: u32) -> bool {
     let u = unwrap_paren_expr(ast, expr_id)
     u != taut_syntax.NO_ID && u.to_u64() < ast.exprs.len() && ast.exprs[u.to_u64()].kind is taut_syntax.ExprKind.Unary { op: taut_syntax.UnOp.Neg, .. }
@@ -90,6 +110,19 @@ fn event_payload_to_ty(kind: taut_core.EventPayloadKind) -> Option<TypeId> {
         taut_core.EventPayloadKind.Bool => Option.Some(TY_BOOL),
         _ => Option.None,
     }
+}
+
+/// `Array(Std.File.File)`, the payload of `on_files:`.
+fn std_file_array_ty(mut ctx: CheckCtx, sp: taut_syntax.NodeSpan) -> Option<TypeId> {
+    for s in ctx.env.structs {
+        if s.name == "File" && ctx.env.modules[s.mod_idx.to_u64()].name == "Std.File" {
+            let def = s.def
+            let file = ctx.env.pool.mk_struct(def, [])
+            return .Some(ctx.env.pool.mk_array(file))
+        }
+    }
+    ctx.diag("MissingImport", sp, "'on_files:' gives an 'Array(Std.File.File)'; add 'import Std.File'")
+    .None
 }
 
 fn unwrap_domain_base(env: TypeEnv, ty: TypeId) -> TypeId {
@@ -158,7 +191,7 @@ fn collect_view_refs_rec(ast: taut_syntax.Ast, expr_id: u32, depth: u32, mut out
                     let l_lo = ascii_lower(ast.idents[ca.label.to_u64()].name)
                     if l_lo == "id" && extract_static_str_lit(ast, ca.value) is Option.Some(sid) && sid.len() > 0u64 {
                         let _ = out.static_ids.insert(sid)
-                    } else if is_label && (l_lo == "html_for" || l_lo == "htmlfor") && extract_static_str_lit(ast, ca.value) is Option.Some(fid) && fid.len() > 0u64 {
+                    } else if is_label && (l_lo == "html_for" || l_lo == "htmlfor") && id_key(ast, ca.value) is Option.Some(fid) {
                         let _ = out.label_fors.insert(fid)
                     }
                 }
@@ -727,6 +760,7 @@ fn check_view_block_cm(
                     let _ = ctx.check_assign(hint, vty, st.span, "let")
                     merge_regions_into_expected(mut ctx.env.pool, hint, vty)
                 } else { vty }
+                if ctx.env.pool.kind(bind_ty) is TypeKind.View { .. } { check_view_is_visible(mut ctx, value) }
                 bind_pattern_ex(mut ctx, pat, bind_ty, true)
             },
             taut_syntax.StmtKind.Expr { expr } => {
@@ -739,6 +773,59 @@ fn check_view_block_cm(
     }
     ctx.pop_scope()
     acc_mask
+}
+
+/// Refuses view values whose views cannot be found in the source: the page makes one DOM block for each view it can see.
+/// Shared modules may hold them, for the server and for hosts that render view values; their DOM block throws instead.
+fn check_view_is_visible(mut ctx: CheckCtx, expr_id: u32) {
+    let eu = unwrap_paren_expr(ctx.ast, expr_id)
+    if eu == taut_syntax.NO_ID || ctx.mod_realm != taut_syntax.Realm.Client { return }
+    let sp = ctx.ast.exprs[eu.to_u64()].span
+    match ctx.ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.If { then_blk, else_expr, .. } => { check_view_is_visible(mut ctx, then_blk); check_view_is_visible(mut ctx, else_expr) },
+        taut_syntax.ExprKind.Match { arms, .. } => for i in 0..arms.len { check_view_is_visible(mut ctx, ctx.ast.match_arms[(arms.start + i).to_u64()].body) },
+        taut_syntax.ExprKind.Block { tail, .. } => check_view_is_visible(mut ctx, tail),
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            let Option.Some(segs) = collect_field_chain_segs(ctx.ast, unwrap_paren_expr(ctx.ast, callee)) else {
+                ctx.diag("ViewNotVisible", sp, "This call returns a view that the page cannot follow; write a 'view' and call it here")
+                return
+            }
+            let path = std.text.join(segs, ".")
+            let first = if args.len > 0u32 { unwrap_paren_expr(ctx.ast, ctx.ast.call_args[args.start.to_u64()].value) } else { taut_syntax.NO_ID }
+            if path is "View.map" | "Core.View.map" { check_view_is_visible(mut ctx, first); return }
+            if path is "View.fragment" | "Core.View.fragment" {
+                match ctx.ast.exprs[first.to_u64()].kind {
+                    taut_syntax.ExprKind.Array { elems } => for i in 0..elems.len { check_view_is_visible(mut ctx, ctx.ast.id_pool[(elems.start + i).to_u64()]) },
+                    _ => ctx.diag("ViewNotVisible", sp, "'View.fragment' needs its views written out as '[a, b]'; use 'for x in xs key x.id { ... }' to render a list"),
+                }
+                return
+            }
+            let found = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+            if segs.len() == 1u64 && taut_core.is_html_or_svg_elem(path) && found.kind != DECL_KIND_FN {
+                ctx.diag("ViewNotVisible", sp, "'${path}' is an HTML element, which needs a child position; give the view another name or wrap the element in a 'view'")
+            } else if found.found && found.kind == DECL_KIND_FN {
+                ctx.diag("ViewNotVisible", sp, "'${path}' is a function that returns a view; declare it with 'view' instead of 'fn'")
+            }
+        },
+        taut_syntax.ExprKind.Field { .. } | taut_syntax.ExprKind.Pipe { .. } => {
+            if !(collect_field_chain_segs(ctx.ast, eu) is Option.Some(segs) && std.text.join(segs, ".") is "View.empty" | "Core.View.empty") {
+                ctx.diag("ViewNotVisible", sp, "A view read from a value cannot be rendered; keep the data in the value and call the view here")
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Refuses patterns that take a view out of another value, such as `Some(body)`.
+fn check_no_views_bound(mut ctx: CheckCtx, sp: taut_syntax.NodeSpan) {
+    if ctx.mod_realm != taut_syntax.Realm.Client { return }
+    let last = ctx.scopes.len() - 1u64
+    for i in 0..ctx.scopes[last].names.len() {
+        if ctx.env.pool.kind(ctx.scopes[last].types[i]) is TypeKind.View { .. } {
+            let name = ctx.scopes[last].names[i].clone()
+            ctx.diag("ViewNotVisible", sp, "'${name}' is a view taken out of another value and cannot be rendered; keep the data in the value and call the view here")
+        }
+    }
 }
 
 /// Checks an expression in `view` child position and returns its emitted HTML5 `content_mask`.
@@ -786,6 +873,7 @@ fn check_view_child_cm(
                 let arm = ctx.ast.match_arms[(arms.start + ai).to_u64()]
                 ctx.push_scope()
                 bind_pattern(mut ctx, arm.pat, sty)
+                check_no_views_bound(mut ctx, arm.span)
                 acc_m = acc_m | check_view_child_cm(mut ctx, arm.body, expected_msg, permits, active_forbids, parent_model, vrefs)
                 ctx.pop_scope()
             }
@@ -807,6 +895,7 @@ fn check_view_child_cm(
             }
             ctx.push_scope()
             bind_pattern(mut ctx, pat, elem_ty)
+            check_no_views_bound(mut ctx, sp)
             if key != taut_syntax.NO_ID {
                 let kty = check_expr(mut ctx, key, NO_TY)
                 if !(ctx.env.pool.kind(kty) is TypeKind.Never | TypeKind.ErrorTy)
@@ -820,12 +909,13 @@ fn check_view_child_cm(
             bm
         },
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            check_view_call_child(mut ctx, callee, args, trailing_block, expected_msg, permits, active_forbids, parent_model, vrefs, sp)
+            check_view_call_child(mut ctx, expr_id, callee, args, trailing_block, expected_msg, permits, active_forbids, parent_model, vrefs, sp)
         },
         taut_syntax.ExprKind.Await { .. } => { ctx.diag("ViewPurityViolation", sp, "'.await' is forbidden inside a pure 'view'"); VIEW_CONTENT_EMPTY },
         taut_syntax.ExprKind.Fail { .. } => { ctx.diag("ViewPurityViolation", sp, "'fail' is forbidden inside a pure 'view'"); VIEW_CONTENT_EMPTY },
         _ => {
             let ty = check_expr(mut ctx, expr_id, NO_TY)
+            if ctx.env.pool.kind(ty) is TypeKind.View { .. } { check_view_is_visible(mut ctx, expr_id) }
             check_view_value_slot(mut ctx, ty, expected_msg, permits, active_forbids, parent_model, sp)
         },
     }
@@ -862,7 +952,7 @@ fn check_view_value_slot(
 }
 
 fn check_view_call_child(
-    mut ctx: CheckCtx, callee: u32, args: taut_syntax.SliceRange, trailing_block: u32,
+    mut ctx: CheckCtx, call_id: u32, callee: u32, args: taut_syntax.SliceRange, trailing_block: u32,
     expected_msg: TypeId, permits: u16, active_forbids: u16, parent_model: taut_core.ChildModel,
     vrefs: ViewStaticRefs, sp: taut_syntax.NodeSpan,
 ) -> u16 {
@@ -925,6 +1015,7 @@ fn check_view_call_child(
         check_view_child_cm(mut ctx, trailing_block, expected_msg, permits, active_forbids, parent_model, vrefs)
     } else { VIEW_CONTENT_EMPTY }
     let ty = check_call_expr(mut ctx, callee, args, sp, ctx.env.pool.mk_view(expected_msg, permits))
+    if ctx.env.pool.kind(ty) is TypeKind.View { .. } { check_view_is_visible(mut ctx, call_id) }
     let vm = check_view_value_slot(mut ctx, ty, expected_msg, permits, active_forbids, parent_model, sp)
     vm | (tb_mask & (VIEW_CONTENT_INTERACTIVE | VIEW_CONTENT_FORM | VIEW_CONTENT_LABEL))
 }
@@ -1037,7 +1128,7 @@ fn check_html_event_attr(
                 },
                 _ => {},
             }
-            event_payload_to_ty(ev_spec.payload)
+            if ev_spec.payload == taut_core.EventPayloadKind.Files { std_file_array_ty(mut ctx, a.span) } else { event_payload_to_ty(ev_spec.payload) }
         },
     }
     if try_match_1arg_msg_ctor(ctx, a.value, expected_msg) is Option.Some((vname, v_pty)) {
@@ -1049,7 +1140,13 @@ fn check_html_event_attr(
         return
     }
     let is_lam = ctx.ast.exprs[val_u.to_u64()].kind is taut_syntax.ExprKind.Lambda { .. }
-    let hty = check_expr(mut ctx, a.value, if is_lam { NO_TY } else { expected_msg })
+    // The payload gives the type of a parameter without annotation.
+    let takes_payload = ctx.ast.exprs[val_u.to_u64()].kind is taut_syntax.ExprKind.Lambda { params, .. } && params.len == 1
+    let hint = match want_payload_opt {
+        .Some(wt) if takes_payload => ctx.env.pool.mk_fn([wt], expected_msg, [], [], NO_REGIONS),
+        _ => if is_lam { NO_TY } else { expected_msg },
+    }
+    let hty = check_expr(mut ctx, a.value, hint)
     check_html_attr_value_safety(mut ctx, enm, lbl, hty, true, a.span)
     match ctx.env.pool.kind(hty) {
         TypeKind.Fn { params, ret, fails, uses, .. } => {
@@ -1094,7 +1191,7 @@ fn check_html_elem_call(
     }
 
     let (has_kind, has_alt, is_hidden_input, has_a11y_label) = (false, false, false, false)
-    let elem_static_id: Option<str> = Option.None
+    let elem_id_key: Option<str> = .None
     let seen_attrs: std.Set<str> = std.Set.new()
     for i in 0..args.len {
         let a = ctx.ast.call_args[(args.start + i).to_u64()]
@@ -1127,7 +1224,7 @@ fn check_html_elem_call(
         }
         if lbl_l == "aria_label" { if !is_empty_str_lit(ctx.ast, a.value) { has_a11y_label = true } }
         else if lbl_l == "aria_labelledby" || lbl_l == "title" { has_a11y_label = true }
-        else if lbl_l == "id" { elem_static_id = extract_static_str_lit(ctx.ast, a.value) }
+        else if lbl_l == "id" { elem_id_key = id_key(ctx.ast, a.value) }
         else if enm == "input" && (lbl_l == "kind" || lbl_l == "input_type") && extract_static_str_lit(ctx.ast, a.value) is Option.Some(kv) && ascii_lower(kv) == "hidden" {
             is_hidden_input = true
         }
@@ -1192,7 +1289,7 @@ fn check_html_elem_call(
     if enm == "img" && !has_alt { ctx.diag("MissingImgAlt", sp, "Element '<img>' requires explicit 'alt:' (Decorative | Description(Text))") }
     let inside_label = (active_forbids & VIEW_CONTENT_LABEL) != 0u16
     let inside_form = (active_forbids & VIEW_CONTENT_FORM) != 0u16
-    let has_matching_label_for = match elem_static_id { Option.Some(sid) => vrefs.label_fors.contains(sid), Option.None => false }
+    let has_matching_label_for = match elem_id_key { Option.Some(key) => vrefs.label_fors.contains(key), Option.None => false }
     let needs_label = (enm == "select") || ((enm == "input" || enm == "textarea") && inside_form && !is_hidden_input)
     if needs_label && !has_a11y_label && !inside_label && !has_matching_label_for {
         ctx.diag("MissingInputLabel", sp, "Form control '<${enm}>' requires an accessible label (aria_label:, aria_labelledby:, title:, ancestor <label>, or matching <label html_for: \"...\">)")
@@ -1251,7 +1348,10 @@ pub fn check_view_or_fc_call(mut ctx: CheckCtx, is_view_decl: bool, idx: u32, ar
             seen_params[i.to_u64()] = true; matched = true; mty = ptys[i.to_u64()]
         }
         let has_inf = mty.raw != NO_TYPE && contains_infer_var(ctx.env.pool, mty)
-        let aty = check_expr(mut ctx, a.value, if has_inf { NO_TY } else { mty })
+        // A lambda takes the types of its parameters from the view, even while the message type is open.
+        let hint = if !has_inf { mty } else if ctx.is_lambda(a.value) { substitute_ty(mut ctx.env.pool, mty, subst) } else { NO_TY }
+        let aty = check_expr(mut ctx, a.value, hint)
+        if is_view_decl && ctx.in_view && ctx.env.pool.kind(aty) is TypeKind.View { .. } { check_view_is_visible(mut ctx, a.value) }
         if matched && mty.raw != NO_TYPE {
             if has_inf {
                 if !unify_with(mut ctx.env.pool, mty, aty, mut subst, DomainMode.Strict, false) {

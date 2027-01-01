@@ -424,6 +424,11 @@ function _bytesDataOf(v) {
   return null;
 }
 
+// Two values of one type are the same variant when their tags are. Each module that does not import `Core.Option` has its
+// own `Option` classes, so the prototypes alone do not tell.
+function _sameShape(x, y) {
+  return Object.getPrototypeOf(x) === Object.getPrototypeOf(y) || (typeof x._tag === "number" && x._tag === y._tag);
+}
 export function _tautEq(a, b) {
   const stk = [a, b];
   while (stk.length > 0) {
@@ -441,7 +446,7 @@ export function _tautEq(a, b) {
       for (let i = 0; i < x.length; i++) stk.push(x[i], y[i]);
       continue;
     }
-    if (Object.getPrototypeOf(x) !== Object.getPrototypeOf(y)) return false;
+    if (!_sameShape(x, y)) return false;
     const kx = Object.keys(x), ky = Object.keys(y);
     if (kx.length !== ky.length) return false;
     for (let i = 0; i < kx.length; i++) {
@@ -523,7 +528,7 @@ export function _cEq(a, b, compareOperands) {
       for (let i = x.length - 1; i >= 0; i--) stk.push(x[i], y[i]);
       continue;
     }
-    if (Object.getPrototypeOf(x) !== Object.getPrototypeOf(y)) return false;
+    if (!_sameShape(x, y)) return false;
     const kx = Object.keys(x);
     if (kx.length !== Object.keys(y).length) return false;
     for (const k of kx) {

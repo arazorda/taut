@@ -124,7 +124,7 @@ check(
 const bmCheck = run(process.execPath, [BUILD_MANIFEST_SCRIPT, "--check"]);
 check(bmCheck.status === 0, `§1 build_manifest.ts --check failed on ${engine}: ${bmCheck.stdout}\n${bmCheck.stderr}`);
 
-// Verify every file in `std/manifest.json` (14 Core/*.tt + 44 Std/**/*.tt + 50 runtime/* = 108 files)
+// Verify every file in `std/manifest.json` (14 Core, 48 Std and 52 runtime files)
 const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
   format_version: number;
   taut_spec_version: string;
@@ -132,10 +132,10 @@ const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
   runtime_units?: Array<{ id: string; path: string; specifier: string; is_sim: boolean; deps: string[]; exports: string[] }>;
 };
 check(manifest.format_version === 1, `§1 unexpected manifest format_version: ${manifest.format_version}`);
-check(manifest.files.length === 108, `§1 expected 108 files in manifest.json, got ${manifest.files.length}`);
+check(manifest.files.length === 118, `§1 expected 118 files in manifest.json, got ${manifest.files.length}`);
 check(
-  Array.isArray(manifest.runtime_units) && manifest.runtime_units.length === 25,
-  `§1 expected 25 runtime_units in manifest.json, got ${manifest.runtime_units?.length}`,
+  Array.isArray(manifest.runtime_units) && manifest.runtime_units.length === 27,
+  `§1 expected 27 runtime_units in manifest.json, got ${manifest.runtime_units?.length}`,
 );
 const expectedRuntimePaths = [
   "runtime/_taut_async.d.ts",

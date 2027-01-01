@@ -285,3 +285,12 @@ export declare function serve_modules_raw(
   opts: ServeModulesOptions,
 ): Promise<RawServeModulesResult>;
 export declare function close_running_server_raw(handleId: number): Promise<void>;
+
+/** What `Std.Host.ServerFile` gets: `err_code` 0, or 1 for a file that is gone, 2 for one over the limit, 3 when it cannot be saved. */
+export interface RawFileResult {
+  readonly err_code: number;
+  readonly bytes: Uint8Array;
+  readonly message: string;
+}
+export declare function file_read_raw(id: string, maxBytes: number): Promise<RawFileResult>;
+export declare function file_save_raw(id: string, path: string): Promise<RawFileResult>;

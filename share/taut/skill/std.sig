@@ -365,6 +365,8 @@ Std.Durable.tracked_edge_count :: pub fn tracked_edge_count(_ edges: TrackedEdge
 Std.Durable.transition_metric_name :: pub fn transition_metric_name() -> StaticText
 Std.Durable.transition_static_labels :: pub fn transition_static_labels(_ tm: TransitionMetric) -> Array(Std.Metrics.StaticLabel)
 Std.Durable.validate_schema_version :: pub fn validate_schema_version(expected_version: Int, expected_hash: Text, persisted_version: Int, persisted_hash: Text) -> Unit fails DurableError
+Std.File.File :: pub struct File { id: Text, name: Text, media_type: Text, size: Int, }
+Std.File.sample :: pub fn sample(name: Text, media_type: Text, size: Int) -> File
 Std.Host.Client.LiveClock :: pub layer LiveClock provides { Std.Clock.Clock } uses { Host } = provide { Std.Clock.Clock: { now: fn() => Core.Time.instant_from_ms(epoch_ms: Services.live_clock_now()), monotonic: fn() => Core.Time.mono_from_ms(mono...
 Std.Host.Client.LiveCrypto :: pub layer LiveCrypto provides { Std.Crypto.Crypto } uses { Host } = provide { Std.Crypto.Crypto: { sha256: live_sha256_op, hmac_sha256: live_hmac_sha256_op, jwt_sign_hs256: live_jwt_sign_hs256_op, jwt_verify_hs256: li...
 Std.Host.Client.LiveLog :: pub layer LiveLog provides { Std.Log.Log } uses { Host } = provide { Std.Log.Log: { debug: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "debug", message: message, fields: f...
@@ -372,13 +374,22 @@ Std.Host.Client.LiveMetrics :: pub layer LiveMetrics provides { Std.Metrics.Metr
 Std.Host.Client.LiveRandom :: pub layer LiveRandom provides { Std.Random.Random } uses { Host } = provide { Std.Random.Random: { bytes: fn(n: Int) => unwrap_random_bytes(r: Services.live_random_bytes_raw(n: n))?, int_range: fn(lo: Int, hi: Int) =>...
 Std.Host.Client.LiveTrace :: pub layer LiveTrace provides { Std.Trace.Trace } uses { Host } =
 Std.Host.ClientHttp.LiveHttp :: pub layer LiveHttp provides { Std.Http.HttpClient } uses { Host } = provide { Std.Http.HttpClient: { request: live_http_request_op } }
+Std.Host.Password.hash :: pub fn hash(_ password: Secret(Text)) -> Text uses { Host, Async }
+Std.Host.Password.is_outdated :: pub fn is_outdated(_ stored: Text) -> Bool
+Std.Host.Password.verify :: pub fn verify(_ password: Secret(Text), stored: Option(Text)) -> Bool uses { Async }
 Std.Host.Server.LiveClock :: pub layer LiveClock provides { Std.Clock.Clock } uses { Host } = provide { Std.Clock.Clock: { now: fn() => Core.Time.instant_from_ms(epoch_ms: Services.live_clock_now()), monotonic: fn() => Core.Time.mono_from_ms(mono...
 Std.Host.Server.LiveCrypto :: pub layer LiveCrypto provides { Std.Crypto.Crypto } uses { Host } = provide { Std.Crypto.Crypto: { sha256: live_sha256_op, hmac_sha256: live_hmac_sha256_op, jwt_sign_hs256: live_jwt_sign_hs256_op, jwt_verify_hs256: li...
 Std.Host.Server.LiveLog :: pub layer LiveLog provides { Std.Log.Log } uses { Host } = provide { Std.Log.Log: { debug: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "debug", message: message, fields: f...
 Std.Host.Server.LiveMetrics :: pub layer LiveMetrics provides { Std.Metrics.Metrics } uses { Host } = provide { Std.Metrics.Metrics: { counter_inc: fn(name: StaticText, delta: Int, labels: Array(Std.Metrics.MetricLabel)) => Services.live_metrics_co...
 Std.Host.Server.LiveRandom :: pub layer LiveRandom provides { Std.Random.Random } uses { Host } = provide { Std.Random.Random: { bytes: fn(n: Int) => unwrap_random_bytes(r: Services.live_random_bytes_raw(n: n))?, int_range: fn(lo: Int, hi: Int) =>...
 Std.Host.Server.LiveTrace :: pub layer LiveTrace provides { Std.Trace.Trace } uses { Host } =
+Std.Host.ServerFile.FileError :: pub type FileError =
+Std.Host.ServerFile.read :: pub fn read(_ file: Std.File.File, max_bytes: Int) -> Outcome(Core.Bytes.Bytes, FileError) uses { Host, Async }
+Std.Host.ServerFile.save :: pub fn save(_ file: Std.File.File, path: Text) -> Outcome(Unit, FileError) uses { Host, Write, Async }
 Std.Host.ServerHttp.LiveHttp :: pub layer LiveHttp provides { Std.Http.HttpClient } uses { Host } = provide { Std.Http.HttpClient: { request: live_http_request_op } }
+Std.Host.Session.clear :: pub fn clear() -> Unit uses { Host, Write }
+Std.Host.Session.current :: pub fn current() -> Option(Text) uses { Host }
+Std.Host.Session.start :: pub fn start(max_age_seconds: Int) -> Text uses { Host, Write }
 Std.Http.HttpClient :: pub cap HttpClient in realm shared
 Std.Http.HttpError :: pub type HttpError(e) = | Transport(Text) | Timeout | Status { code: Int, err: e } | UnexpectedStatus(Int) | MalformedJson(Text) | SchemaMismatch(Text)
 Std.Http.HttpMethod :: pub type HttpMethod = | Get | Post | Put | Patch | Delete
@@ -436,11 +447,12 @@ Std.HttpClient.should_propagate_trace :: pub fn should_propagate_trace(policy: T
 Std.HttpClient.traced_get :: pub fn traced_get(url: Text, config: ClientConfig) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Std.Trace.Trace, Async }
 Std.HttpClient.traced_request :: pub fn traced_request(req: ClientRequest) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Std.Trace.Trace, Async, Write, NonIdempotent }
 Std.HttpClient.validate_url :: pub fn validate_url(url: Text, allow_private_ips: Bool, allowed_hosts: Array(Text)) -> Outcome(Text, ClientError)
+Std.HttpServer.AppPage :: pub type AppPage(flags) = | Show(flags) | Missing(flags) | Redirect(Text)
 Std.HttpServer.CsrfVerdict :: pub type CsrfVerdict = | Allowed | RejectedOriginMismatch | RejectedOriginNull | RejectedMissingOrigin | RejectedNoAllowedOrigin
 Std.HttpServer.Field :: pub struct Field { name: Text, value: Text, }
-Std.HttpServer.GetRoute :: pub type GetRoute = | Raw { path: Text, handler: Text } | Page { path: Text, handler: Text, view_name: Text }
+Std.HttpServer.GetRoute :: pub type GetRoute = | Raw { path: Text, handler: Text } | Page { path: Text, handler: Text, view_name: Text } | App { path: Text, handler: Text, app: Text }
 Std.HttpServer.MultipartLimits :: pub struct MultipartLimits { max_file_bytes: Int, max_files: Int, max_field_bytes: Int, }
-Std.HttpServer.PageRequest :: pub struct PageRequest { path: Text, params: Array(Field), query: Array(Field), }
+Std.HttpServer.PageRequest :: pub struct PageRequest { path: Text, params: Array(Field), query: Array(Field), cookies: Array(Field), }
 Std.HttpServer.RunningServer :: pub struct RunningServer { handle_id: Int, port: Int, url: Text, }
 Std.HttpServer.ServeOptions :: pub struct ServeOptions { hostname: Text, port: Int, allowed_origin: Text, max_body_bytes: Int, keep_alive_ms: Int, static_dir: Core.Option.Option(Text), spa_fallback: Core.Option.Option(Text), health_path: Core.Optio...
 Std.HttpServer.ServerConfig :: pub struct ServerConfig { hostname: Text, port: Int, allowed_origin: Text, max_body_bytes: Int, keep_alive_ms: Int, }
@@ -681,8 +693,9 @@ Std.SqlAsync.CommitOutcome :: pub type CommitOutcome(a, e) = | Committed(a) | Ro
 Std.SqlAsync.RawAsyncCommit :: pub struct RawAsyncCommit { status: Int, err_code: Int, message: Text, }
 Std.SqlAsync.RawAsyncCount :: pub struct RawAsyncCount { err_code: Int, message: Text, changes: Int, }
 Std.SqlAsync.RawAsyncCursor :: pub struct RawAsyncCursor { err_code: Int, message: Text, cursor_id: Int, }
-Std.SqlAsync.RawAsyncCursorNext :: pub struct RawAsyncCursorNext { err_code: Int, message: Text, done: Bool, row_json: Text, row_bytes: Int, }
-Std.SqlAsync.RawAsyncRows :: pub struct RawAsyncRows { err_code: Int, message: Text, detail_int: Int, rows_json: Array(Text), }
+Std.SqlAsync.RawAsyncCursorNext :: pub struct RawAsyncCursorNext { err_code: Int, message: Text, done: Bool, row: RawAsyncRow, row_bytes: Int, }
+Std.SqlAsync.RawAsyncRow :: pub opaque type RawAsyncRow = Text
+Std.SqlAsync.RawAsyncRows :: pub struct RawAsyncRows { err_code: Int, message: Text, detail_int: Int, rows: Array(RawAsyncRow), }
 Std.SqlAsync.RawAsyncStatus :: pub struct RawAsyncStatus { err_code: Int, message: Text, detail_int: Int, }
 Std.SqlAsync.RawAsyncTxBegin :: pub struct RawAsyncTxBegin { err_code: Int, message: Text, conn_id: Int, tx_id: Int, }
 Std.SqlAsync.all :: pub fn all(q: AsyncSql(Std.Sql.SqlRead), row: Schema(a, rd, re)) -> Array(a) fails Std.Sql.SqlError uses { AsyncDb, Async }
@@ -856,6 +869,13 @@ Std.Ui.Resource.map :: pub fn map(_ r: Resource(a, e), _ f: fn(a) -> b fails x u
 Std.Ui.Resource.start_refresh :: pub fn start_refresh(_ r: Resource(a, e)) -> Resource(a, e)
 Std.Ui.Resource.unavailable :: pub fn unavailable(_ err: e) -> Resource(a, e)
 Std.Ui.Resource.value_or :: pub fn value_or(_ r: Resource(a, e), _ fallback: a) -> a
+Std.Ui.Route.AppRoute :: pub struct AppRoute(s, m) { enter: fn(Text) -> Array(m), address: fn(s) -> Text, title: fn(s) -> Text, }
+Std.Ui.Route.app_route :: pub fn app_route(codec: Std.Ui.Router.RouteCodec(r), current: fn(s) -> r, go: fn(r) -> m, title: fn(s) -> Text) -> AppRoute(s, m)
+Std.Ui.Route.decode :: pub fn decode(_ raw: Text) -> Text
+Std.Ui.Route.encode :: pub fn encode(_ raw: Text, keep: Text) -> Text
+Std.Ui.Route.href :: pub fn href(_ url: Std.Ui.Router.UrlPath) -> Url
+Std.Ui.Route.parse_url :: pub fn parse_url(_ address: Text) -> Std.Ui.Router.UrlPath
+Std.Ui.Route.print_url :: pub fn print_url(_ url: Std.Ui.Router.UrlPath) -> Text
 Std.Ui.Router.NavOutcome :: pub type NavOutcome(r, e) = | Succeeded(r) | Denied(e) | Missing | Failed(e) | TimedOut
 Std.Ui.Router.NavState :: pub struct NavState(r) { displayed: r, requested: Core.Option.Option(r), gen: Int, }
 Std.Ui.Router.RouteCodec :: pub struct RouteCodec(r) { parse: fn(UrlPath) -> Core.Option.Option(r), print: fn(r) -> UrlPath, }
@@ -914,6 +934,19 @@ Std.Ui.Storage.mark_durability :: pub fn mark_durability(_ state: LocalState(a, 
 Std.Ui.Storage.migrate_check :: pub fn migrate_check(stored_version: Int, current_version: Int) -> MigrationCheck
 Std.Ui.Storage.outbox_len :: pub fn outbox_len(_ state: LocalState(a, op)) -> Int
 Std.Ui.Storage.update_snapshot :: pub fn update_snapshot(_ state: LocalState(a, op), snapshot: VersionedEnvelope(a)) -> LocalState(a, op)
+Std.Ui.Sub.IntervalMs :: pub domain IntervalMs = Int in 1..=2_147_483_647
+Std.Ui.Sub.KeyPress :: pub struct KeyPress { key: Text, ctrl: Bool, meta: Bool, shift: Bool, alt: Bool, typing: Bool, }
+Std.Ui.Sub.Signal :: pub struct Signal { text: Text, flag: Bool, number: Int, press: KeyPress, }
+Std.Ui.Sub.Sub :: pub struct Sub(m) { key: Text, kind: Text, arg: Text, on_signal: fn(Signal) -> m, }
+Std.Ui.Sub.every :: pub fn every(_ key: Text, ms: IntervalMs, msg: fn(Int) -> m) -> Sub(m)
+Std.Ui.Sub.history :: pub fn history(_ key: Text, msg: fn(Text) -> m) -> Sub(m)
+Std.Ui.Sub.key_down :: pub fn key_down(_ key: Text, msg: fn(KeyPress) -> m) -> Sub(m)
+Std.Ui.Sub.media :: pub fn media(_ key: Text, query: Text, msg: fn(Bool) -> m) -> Sub(m)
+Std.Ui.Sub.online :: pub fn online(_ key: Text, msg: fn(Bool) -> m) -> Sub(m)
+Std.Ui.Sub.server_events :: pub fn server_events(_ key: Text, url: Text, msg: fn(Text) -> m) -> Sub(m)
+Std.Ui.Sub.shortcut :: pub fn shortcut(_ key: Text, combo: Text, msg: m) -> Sub(m)
+Std.Ui.Sub.storage :: pub fn storage(_ key: Text, name: Text, msg: fn(Text) -> m) -> Sub(m)
+Std.Ui.Sub.visible :: pub fn visible(_ key: Text, msg: fn(Bool) -> m) -> Sub(m)
 Std.Ui.Surface.FrameMetrics :: pub struct FrameMetrics { width: Int, height: Int, dpr_x100: Int, }
 Std.Ui.Surface.SurfaceSpec :: pub struct SurfaceSpec { id: StaticText, metrics: FrameMetrics, pointer_capture: Bool, coalesced_input: Bool, }
 Std.Ui.Surface.frame_metrics :: pub fn frame_metrics(width: Int, height: Int, dpr_x100: Int) -> FrameMetrics

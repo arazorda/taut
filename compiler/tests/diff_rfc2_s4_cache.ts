@@ -7,7 +7,7 @@
  *   node compiler/tests/diff_rfc2_s4_cache.ts --bin <path-to-tautc>
  */
 
-import { assert, check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
+import { assert, check, mkTmp, parseBin, run, STD_DIR, TSC, writeProjFile } from "./helpers/harness.ts";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -74,7 +74,7 @@ const stdDir = createStage4StdSidecar(baseTmp);
   const fmt = run(bin, ["fmt", "--check", cacheTt]);
   check(fmt.status === 0, `§0 tautc fmt --check failed on std/Std/Cache.tt: ${fmt.stdout}\n${fmt.stderr}`);
 
-  const tsc = run("tsc", ["--noEmit", "--strict", cacheDts]);
+  const tsc = run(TSC, ["--noEmit", "--strict", cacheDts]);
   check(tsc.status === 0, `§0 tsc --noEmit --strict failed on _taut_cache.d.ts: ${tsc.stdout}\n${tsc.stderr}`);
 
   const cacheBytes = readFileSync(cacheMjs);

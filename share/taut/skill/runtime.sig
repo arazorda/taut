@@ -1,6 +1,13 @@
 # Taut Runtime Units & Exports Grep Index (auto-generated from std/manifest.json + std/runtime/*.d.ts)
 # Format: [<class:host|compiler|sim>] <unit_id> (<specifier>) :: <export_signature>
 
+[compiler] app (_taut_app.mjs) :: appNeeds
+[compiler] app (_taut_app.mjs) :: appRoute
+[compiler] app (_taut_app.mjs) :: appSubs
+[compiler] app (_taut_app.mjs) :: patchActive
+[compiler] app (_taut_app.mjs) :: patchModal
+[compiler] app (_taut_app.mjs) :: pickedFiles
+[compiler] app (_taut_app.mjs) :: pressedKey
 [compiler] async (_taut_async.mjs) :: FiberContext
 [compiler] async (_taut_async.mjs) :: TautDefect
 [compiler] async (_taut_async.mjs) :: TautInterruptError
@@ -10,6 +17,12 @@
 [compiler] async (_taut_async.mjs) :: function _tautBox<T>(val: T): TautBox<T>
 [compiler] async (_taut_async.mjs) :: function _tautUnbox<T>(val: T | TautBox<T>): T
 [compiler] async (_taut_async.mjs) :: function runAsync<T>(body: (ctx: FiberContext) => T | Promise<T>, opts?: RunAsyncOptions): Promise<T>
+[compiler] auth (_taut_auth.mjs) :: password_hash_raw
+[compiler] auth (_taut_auth.mjs) :: password_is_outdated
+[compiler] auth (_taut_auth.mjs) :: password_verify_raw
+[compiler] auth (_taut_auth.mjs) :: session_clear
+[compiler] auth (_taut_auth.mjs) :: session_key
+[compiler] auth (_taut_auth.mjs) :: session_start
 [compiler] batch (_taut_batch.mjs) :: function closed(id: number): boolean
 [compiler] batch (_taut_batch.mjs) :: function cls(id: number): void
 [compiler] batch (_taut_batch.mjs) :: function mk<K, V, E>(scope: unknown, maxBatchSize: number, flushDelayMs: number, resolveBatch: (ctx: unknown, keys: readonly K[]) => Promise<readonly unknown[]>): number
@@ -278,6 +291,8 @@
 [host] http_server (_taut_http_server.mjs) :: function createHttpHandler(opts: CreateHttpHandlerOptions): FetchHttpHandler
 [host] http_server (_taut_http_server.mjs) :: function createSseResponse<T = unknown>(source: SseSource<T>, opts?: SseResponseOptions): Response
 [host] http_server (_taut_http_server.mjs) :: function createTautHttpServer(opts?: CreateTautHttpServerOptions): TautHttpServerHandler
+[host] http_server (_taut_http_server.mjs) :: function file_read_raw(id: string, maxBytes: number): Promise<RawFileResult>
+[host] http_server (_taut_http_server.mjs) :: function file_save_raw(id: string, path: string): Promise<RawFileResult>
 [host] http_server (_taut_http_server.mjs) :: function parseMultipartStream(req: Request, limits?: MultipartLimits): AsyncGenerator<MultipartPart, void, void>
 [host] http_server (_taut_http_server.mjs) :: function serveHttp(handler: FetchHttpHandler, opts?: ServeHttpOptions): Promise<RunningHttpServer>
 [host] http_server (_taut_http_server.mjs) :: function serveModules(baseDir: string, routeModules?: readonly string[], opts?: ServeModulesOptions): Promise<RunningHttpServer>
@@ -291,8 +306,8 @@
 [host] hydrate (_taut_hydrate.mjs) :: function restorePreHydrationInputs(rootEl: Element, captured: readonly CapturedInputEdit[]): CapturedInputEdit[]
 [host] hydrate (_taut_hydrate.mjs) :: function resumeRegions(rootEl: Document | Element, opts: ResumeRegionsOptions): RegionResumerHandle
 [host] hydrate (_taut_hydrate.mjs) :: function swapHoleHtml(rootEl: Element | null, holeId: string, html: string): boolean
-[compiler] outbox (_taut_outbox.mjs) :: decode_one_row_json
-[compiler] outbox (_taut_outbox.mjs) :: decode_rows_json
+[compiler] outbox (_taut_outbox.mjs) :: decode_row
+[compiler] outbox (_taut_outbox.mjs) :: decode_rows
 [compiler] pool (_taut_pool.mjs) :: pool_acq
 [compiler] pool (_taut_pool.mjs) :: pool_close
 [compiler] pool (_taut_pool.mjs) :: pool_is_closed

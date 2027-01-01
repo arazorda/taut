@@ -1833,7 +1833,8 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     for ah_i in 0..ctx.ast.decls.len() {
         if ctx.ast.decls[ah_i] is taut_syntax.TopDecl.App(_) { mod_has_app = true; break }
     }
-    if !mod_has_app {
+    // Names of app roles. A server module has no app, so its 'load' may read a database and fail.
+    if !mod_has_app && ctx.mod_realm != taut_syntax.Realm.Server {
         if fname == "load" {
             for u in finfo.uses_names {
                 if u == "Write" || u == "NonIdempotent" {
@@ -2967,6 +2968,37 @@ fn check_router_auth_bindings(
     }
 }
 
+/// Whether a value of type `ty` can hold a `Std.File.File`.
+pub fn ty_holds_file(env: TypeEnv, ty: TypeId, mut seen: std.Set<u32>) -> bool {
+    if ty.raw == NO_TYPE || !seen.insert(ty.raw) { return false }
+    let inner: Vec<TypeId> = env.pool.parts_in(ty, Inside.Data)
+    match env.pool.kind(ty) {
+        TypeKind.Struct { def, .. } => {
+            if env.pool.def_name(def) == "Std.File.File" { return true }
+            if env.struct_by_def.get_view(def.raw) is .Some(i) { inner.append_cloned(env.structs[i.to_u64()].field_types) }
+        },
+        TypeKind.Adt { def, .. } => {
+            if env.adt_by_def.get_view(def.raw) is .Some(i) {
+                for v in env.adts[i.to_u64()].variants {
+                    inner.append_cloned(v.tuple_types)
+                    inner.append_cloned(v.field_types)
+                }
+            }
+        },
+        TypeKind.Opaque { def, .. } => {
+            if env.opaque_by_def.get_view(def.raw) is .Some(i) { inner.push(env.opaques[i.to_u64()].base_ty) }
+        },
+        _ => {},
+    }
+    inner.any { t => ty_holds_file(env, t, mut seen) }
+}
+
+/// Whether a `remote fn` takes files. They arrive with the call itself, which an `http` route has no form for.
+pub fn fn_takes_files(env: TypeEnv, f: view FnInfo) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    f.param_types.any { t => ty_holds_file(env, t, mut seen) }
+}
+
 fn check_remote_wire_ty_dispatch(mut env: TypeEnv, is_v34: bool, ty: TypeId, mpath: view str, sp: taut_syntax.NodeSpan, lbl: view str) {
     if is_v34 { check_v34_remote_wire_ty(mut env, ty, mpath, sp, lbl) }
     else { let _ = check_wire_serializable_ty(mut env, ty, mpath, sp, lbl) }
@@ -3070,6 +3102,9 @@ pub fn check_all_remote_contracts_v34(mut env: TypeEnv, asts: [taut_syntax.Ast],
 
         if is_v34 && !env.fns[fi].has_remote_auth {
             env.push_diag("MissingRemoteAuth", mpath, sp.line, sp.col, "remote fn '${fname}' must declare 'auth Policy' or 'auth public'")
+        }
+        if env.fns[fi].has_remote_http && fn_takes_files(env, env.fns[fi]) {
+            env.push_diag("RemoteFileForbidden", mpath, sp.line, sp.col, "remote fn '${fname}' takes a 'Std.File.File', so it cannot declare an 'http' route")
         }
         let principal_skip_idx = -1i32
         if fn_has_non_public_auth(env, fi) {

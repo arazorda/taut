@@ -42,7 +42,7 @@ try {
     const hFile = join(tmp, `h_${name}.c`);
     const exe = join(tmp, `h_${name}`);
     writeFileSync(hFile, harnessCode, "utf8");
-    const cc = spawnSync("cc", ["-std=c99", "-O2", "-I", outDir, "-o", exe, hFile, join(outDir, "taut_module.c")], { encoding: "utf8" });
+    const cc = spawnSync("cc", ["-std=c99", "-D_POSIX_C_SOURCE=199309L", "-O2", "-I", outDir, "-o", exe, hFile, join(outDir, "taut_module.c")], { encoding: "utf8" });
     if (cc.status !== 0) throw new Error(`cc harness(${name}) failed:\n${cc.stderr}`);
     const run = spawnSync(exe, [], { encoding: "utf8" });
     if (run.status !== 0) throw new Error(`run harness(${name}) failed:\n${run.stderr}`);

@@ -4,5 +4,5 @@ export interface RawDecoded<A> {
   err_msg: string;
 }
 
-export function decode_one_row_json<A>(rowJson: string, schema: unknown): RawDecoded<A>;
-export function decode_rows_json<A>(rowsJson: string[], schema: unknown): RawDecoded<A[]>;
+export function decode_row<A>(raw: unknown, schema: unknown): RawDecoded<A>;
+export function decode_rows<A>(rows: unknown[], schema: unknown): RawDecoded<A[]>;

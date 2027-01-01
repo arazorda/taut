@@ -31,7 +31,7 @@
  *   §5. Process hygiene (`zombieZ3 == 0`).
  */
 
-import { check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
+import { check, mkTmp, parseBin, run, STD_DIR, writeProjFile, WASM_CLANG } from "./helpers/harness.ts";
 import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -1403,7 +1403,7 @@ summary rule "elapsed then attempts step" for elapsed_then_attempts_step {
   // Check freestanding wasm32 C99 compiles cleanly with clang --target=wasm32
   const wasmC = join(wOut, "ResWasm.wasm.c");
   const clangW = spawnSync(
-    "clang",
+    WASM_CLANG,
     ["--target=wasm32", "-c", "-O2", "-Wall", "-Wextra", "-Werror", wasmC, "-o", `${wasmC}.o`],
     { encoding: "utf8" },
   );

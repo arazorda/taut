@@ -569,6 +569,19 @@
 [taut-sql-pg] TautPg.Validator.RewriteResult :: pub struct RewriteResult { sql: Text, param_count: Int, }
 [taut-sql-pg] TautPg.Validator.rewrite_pg_placeholders :: pub fn rewrite_pg_placeholders(sql: Text) -> Outcome(RewriteResult, Text)
 [taut-sql-pg] TautPg.Validator.validate_pg_read_sql :: pub fn validate_pg_read_sql(sql: Text, require_leading_read_kw: Bool) -> Outcome(Unit, Text)
+[taut-ui-kit] UiKit.Checkbox.checkbox :: pub view checkbox(field_id: Text, label_text: Text, checked: Bool, disabled: Bool, on_toggle: fn(Bool) -> m) -> View(m) content { Flow, Phrasing, Interactive, Label }
+[taut-ui-kit] UiKit.Checkbox.checkbox_group :: pub view checkbox_group(group_id: Text, legend_text: Text, choices: Array(UiKit.Select.Choice), picked: Array(Text), on_toggle: fn(Text, Bool) -> m) -> View(m) content { Flow, Phrasing, Interactive, Label }
+[taut-ui-kit] UiKit.Checkbox.toggle :: pub fn toggle(_ values: Array(Text), value: Text, on: Bool) -> Array(Text)
+[taut-ui-kit] UiKit.Combobox.ComboMsg :: pub type ComboMsg = | Entered | Typed(Text) | Key(Text) | Held | Released | Picked(UiKit.Select.Choice) | Left
+[taut-ui-kit] UiKit.Combobox.ComboPhase :: pub type ComboPhase = | Closed
+[taut-ui-kit] UiKit.Combobox.ComboState :: pub struct ComboState { chosen: Option(UiKit.Select.Choice), text: Text, phase: ComboPhase, }
+[taut-ui-kit] UiKit.Combobox.combobox :: pub view combobox(field_id: Text, label_text: Text, placeholder: Text, empty_text: Text, state: ComboState, choices: Array(UiKit.Select.Choice), on_msg: fn(ComboMsg) -> m) -> View(m) content { Flow, Phrasing, Interact...
+[taut-ui-kit] UiKit.Combobox.init :: pub fn init(chosen: Option(UiKit.Select.Choice)) -> ComboState
+[taut-ui-kit] UiKit.Combobox.is_open :: pub fn is_open(_ state: ComboState) -> Bool
+[taut-ui-kit] UiKit.Combobox.matching :: pub fn matching(_ choices: Array(UiKit.Select.Choice), search: Text) -> Array(UiKit.Select.Choice)
+[taut-ui-kit] UiKit.Combobox.search_text :: pub fn search_text(_ state: ComboState) -> Text
+[taut-ui-kit] UiKit.Combobox.transition :: pub fn transition(_ state: ComboState, choices: Array(UiKit.Select.Choice), _ msg: ComboMsg) -> ComboState
+[taut-ui-kit] UiKit.Combobox.value_of :: pub fn value_of(_ state: ComboState) -> Text
 [taut-ui-kit] UiKit.Dialog.DialogMsg :: pub type DialogMsg = | OpenFrom(Text) | RequestClose | Dismissed
 [taut-ui-kit] UiKit.Dialog.DialogState :: pub type DialogState = | Closed | Open { trigger_id: Text }
 [taut-ui-kit] UiKit.Dialog.close :: pub fn close(_ state: DialogState) -> DialogState
@@ -578,6 +591,8 @@
 [taut-ui-kit] UiKit.Dialog.open :: pub fn open(_ state: DialogState, trigger_id: Text) -> DialogState
 [taut-ui-kit] UiKit.Dialog.transition :: pub fn transition(_ state: DialogState, _ msg: DialogMsg) -> DialogState
 [taut-ui-kit] UiKit.Dialog.trigger_of :: pub fn trigger_of(_ state: DialogState) -> Option(Text)
+[taut-ui-kit] UiKit.Drawer.Side :: pub type Side = | Left | Right | Bottom
+[taut-ui-kit] UiKit.Drawer.drawer :: pub view drawer(drawer_id: Text, title_text: Text, close_label: Text, side: Side, open: Bool, on_close: m, body: View(m)) -> View(m) content { Flow, Heading, Phrasing, Interactive, Form, Label }
 [taut-ui-kit] UiKit.Menu.MenuItem :: pub struct MenuItem(m) { index: Int, label: Text, on_pick: m, }
 [taut-ui-kit] UiKit.Menu.MenuPhase :: pub type MenuPhase = | Closed | Open { highlighted: Int }
 [taut-ui-kit] UiKit.Menu.MenuSelection :: pub type MenuSelection = | NoSelection | Selected(Int)
@@ -594,6 +609,9 @@
 [taut-ui-kit] UiKit.Menu.open_menu :: pub fn open_menu(_ state: MenuState) -> MenuState
 [taut-ui-kit] UiKit.Menu.select_highlighted :: pub fn select_highlighted(_ state: MenuState) -> MenuState
 [taut-ui-kit] UiKit.Popover.anchored_popover :: pub view anchored_popover(popover_id: Text, trigger_label: Text, content_text: Text) -> View(m) content { Flow, Phrasing, Interactive }
+[taut-ui-kit] UiKit.Select.Choice :: pub struct Choice { value: Text, label: Text, }
+[taut-ui-kit] UiKit.Select.find :: pub fn find(_ choices: Array(Choice), value: Text) -> Option(Choice)
+[taut-ui-kit] UiKit.Select.select_field :: pub view select_field(field_id: Text, label_text: Text, choices: Array(Choice), value: Text, placeholder: Text, error_text: Text, on_pick: fn(Text) -> m) -> View(m) content { Flow, Phrasing, Interactive, Label }
 [taut-ui-kit] UiKit.Tabs.TabItem :: pub struct TabItem(m) { index: Int, label: Text, on_select: m, }
 [taut-ui-kit] UiKit.Tabs.TabState :: pub struct TabState { active: Int, count: Int, }
 [taut-ui-kit] UiKit.Tabs.first_tab :: pub fn first_tab(_ state: TabState) -> TabState

@@ -808,9 +808,16 @@ fn resolve_fn_idx_from_expr(ctx: view CheckCtx, eid: u32) -> u32 {
     taut_syntax.NO_ID
 }
 
-fn is_pure_infallible_fn_ty(pool: TypePool, ty: TypeId) -> bool {
+/// Whether `ty` is the std struct `name` with exactly the type arguments `args`.
+fn is_std_struct_of(pool: TypePool, ty: TypeId, name: view str, args: [TypeId]) -> bool {
     match pool.kind(ty) {
-        TypeKind.Fn { uses, fails, .. } => uses.len == 0u32 && fails.len == 0u32,
+        TypeKind.Struct { def, args: held } => {
+            if pool.def_name(def) != name || held.len.to_u64() != args.len() { return false }
+            for i in 0..args.len() {
+                if !type_eq_strict(pool, pool.id_at(held, i.to_u32()), args[i]) { return false }
+            }
+            true
+        },
         _ => false,
     }
 }
@@ -981,13 +988,7 @@ fn check_app_decl(mut ctx: CheckCtx, a: taut_syntax.AppDecl) {
             TypeKind.Fn { params, ret, fails, uses, .. } => {
                 if uses.len > 0u32 || fails.len > 0u32 { ctx.diag("InvalidAppDecl", s_sp, "App '${aname}' subscriptions must be pure (uses {}) and infallible (fails {})") }
                 let arr_sub_ok = match ctx.env.pool.kind(ret) {
-                    TypeKind.Array { elem } => match ctx.env.pool.kind(elem) {
-                        TypeKind.Struct { def, args } | TypeKind.Adt { def, args, .. } | TypeKind.Opaque { def, args } => {
-                            short_def_name(ctx.env.pool.def_name(def)) == "Sub"
-                                && (args.len == 0u32 || (args.len == 1u32 && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(args, 0u32), server_msg_ty)))
-                        },
-                        _ => false,
-                    },
+                    TypeKind.Array { elem } => is_std_struct_of(ctx.env.pool, elem, "Std.Ui.Sub.Sub", [server_msg_ty]),
                     _ => false,
                 }
                 params.len == 1u32 && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), state_ty) && arr_sub_ok
@@ -997,7 +998,7 @@ fn check_app_decl(mut ctx: CheckCtx, a: taut_syntax.AppDecl) {
         if !s_ok && sty.raw != TY_ERROR.raw && sty.raw != TY_NEVER.raw {
             let ss = format_type(ctx.env.pool, ctx.env.interner, state_ty)
             let sms = format_type(ctx.env.pool, ctx.env.interner, server_msg_ty)
-            ctx.diag("InvalidAppDecl", s_sp, "App '${aname}' subscriptions must have type 'fn(${ss}) -> Array(Sub(${sms}))' (uses {} fails {}), got '${format_type(ctx.env.pool, ctx.env.interner, sty)}'")
+            ctx.diag("InvalidAppDecl", s_sp, "App '${aname}' subscriptions must have type 'fn(${ss}) -> Array(Std.Ui.Sub.Sub(${sms}))' (uses {} fails {}), got '${format_type(ctx.env.pool, ctx.env.interner, sty)}'")
         }
     }
 
@@ -1009,36 +1010,10 @@ fn check_app_decl(mut ctx: CheckCtx, a: taut_syntax.AppDecl) {
         let prev_fd = std.mem.replace(mut ctx.current_fails_defs, Vec.new())
         let rty = check_expr(mut ctx, a.route_expr, NO_TY)
         ctx.current_uses = prev_u; ctx.current_fails = prev_f; ctx.current_fails_defs = prev_fd
-        if rty.raw != TY_ERROR.raw && rty.raw != TY_NEVER.raw {
-            let (has_parse, has_print, ok_f) = (false, false, true)
-            match ctx.env.pool.kind(rty) {
-                TypeKind.Struct { def, .. } => {
-                    if ctx.env.struct_by_def.get_view(def.raw) is Option.Some(si) {
-                        let st = ctx.env.structs[si.to_u64()]
-                        for fi in 0..st.field_names.len() {
-                            let fnm = st.field_names[fi]
-                            if fnm == "parse" || fnm == "print" {
-                                if fnm == "parse" { has_parse = true } else { has_print = true }
-                                if !is_pure_infallible_fn_ty(ctx.env.pool, st.field_types[fi]) { ok_f = false }
-                            }
-                        }
-                    } else { ok_f = false }
-                },
-                TypeKind.Record { fields } => {
-                    for fi in 0..fields.len {
-                        let f = ctx.env.pool.field_at(fields, fi)
-                        let fnm = ctx.env.interner.resolve(f.name)
-                        if fnm == "parse" || fnm == "print" {
-                            if fnm == "parse" { has_parse = true } else { has_print = true }
-                            if !is_pure_infallible_fn_ty(ctx.env.pool, f.ty) { ok_f = false }
-                        }
-                    }
-                },
-                _ => { ok_f = false },
-            }
-            if !(ok_f && has_parse && has_print) {
-                ctx.diag("InvalidAppDecl", r_sp, "App '${aname}' route must be a RouteCodec with pure 'parse' and 'print' functions, got '${format_type(ctx.env.pool, ctx.env.interner, rty)}'")
-            }
+        if rty.raw != TY_ERROR.raw && rty.raw != TY_NEVER.raw && !is_std_struct_of(ctx.env.pool, rty, "Std.Ui.Route.AppRoute", [state_ty, ui_msg_ty]) {
+            let ss = format_type(ctx.env.pool, ctx.env.interner, state_ty)
+            let ums = format_type(ctx.env.pool, ctx.env.interner, ui_msg_ty)
+            ctx.diag("InvalidAppDecl", r_sp, "App '${aname}' route must be a 'Std.Ui.Route.AppRoute(${ss}, ${ums})' (see 'Std.Ui.Route.app_route'), got '${format_type(ctx.env.pool, ctx.env.interner, rty)}'")
         }
     }
 

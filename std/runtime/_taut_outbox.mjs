@@ -1,7 +1,5 @@
-// Taut Standard Library — Stateless Async Row Decoder & Outbox Runtime (`_taut_outbox.mjs`)
-// 100% STATELESS: ZERO module-global row stash (`_lastDecodedRows` does not exist!).
-// Every call decodes per-request JSON row payloads directly and returns a fresh
-// `Outcome` (`{ ok: true, value }` | `{ ok: false, error }`) in a single call.
+// Row decoding for `Std.SqlAsync`. It keeps no state between calls, so requests that run at the same time cannot see
+// each other's rows.
 
 function formatErrors(errors) {
   if (!Array.isArray(errors) || errors.length === 0) return "Row decode failed";
@@ -73,34 +71,17 @@ function decodeOneObject(rawRow, schema) {
   return { ok: false, value: null, err_msg: formatErrors(errs) };
 }
 
-/**
- * Stateless single-call JSON row decoder for `Std.SqlAsync`.
- * Parses `rowJson` and decodes via `schema._decode` without touching any global state.
- */
-export function decode_one_row_json(rowJson, schema) {
-  let parsed;
-  try {
-    parsed = JSON.parse(rowJson);
-  } catch (e) {
-    return { ok: false, value: null, err_msg: `Invalid row JSON: ${String(e?.message ?? e)}` };
-  }
-  return decodeOneObject(parsed, schema);
+/** Decodes one row, an object of column values from the driver, with the row type's schema. */
+export function decode_row(raw, schema) {
+  return decodeOneObject(raw, schema);
 }
 
-/**
- * Stateless single-call JSON rows array decoder for `Std.SqlAsync`.
- * Decodes every JSON string in `rowsJson` directly into a fresh array.
- */
-export function decode_rows_json(rowsJson, schema) {
-  if (!Array.isArray(rowsJson)) {
-    return { ok: false, value: [], err_msg: "Expected rowsJson array" };
-  }
-  const out = new Array(rowsJson.length);
-  for (let i = 0; i < rowsJson.length; i++) {
-    const r = decode_one_row_json(rowsJson[i], schema);
-    if (!r.ok) {
-      return { ok: false, value: [], err_msg: `Row ${i}: ${r.err_msg}` };
-    }
+/** Decodes every row, or reports the first row that does not fit. */
+export function decode_rows(rows, schema) {
+  const out = new Array(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const r = decodeOneObject(rows[i], schema);
+    if (!r.ok) return { ok: false, value: [], err_msg: `Row ${i}: ${r.err_msg}` };
     out[i] = r.value;
   }
   return { ok: true, value: out, err_msg: "" };

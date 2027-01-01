@@ -1,7 +1,8 @@
 /**
  * Release gate. Runs on Bun and starts every suite on both Bun and Node.
- *   bun compiler/tests/gate.ts [suite-regex] [--bin <tautc>] [--json-out <file>]
+ *   bun compiler/tests/gate.ts [suite-regex] [--bin <tautc>] [--no-bench] [--json-out <file>]
  * `--bin` skips the native tests and release builds and tests that compiler.
+ * `--no-bench` skips the suites that only compare timings, for machines that run other work.
  */
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -120,7 +121,7 @@ const runSuite = ({ path, engine }: typeof suites[number]) => step(`${engine} ${
 
 const isTimed = (suite: typeof suites[number]): boolean => suite.path.includes("/bench_");
 await each(suites.filter((suite) => !isTimed(suite)), runSuite);
-for (const suite of suites.filter(isTimed)) await runSuite(suite); // Alone on the machine, so that timings are comparable.
+if (!process.argv.includes("--no-bench")) for (const suite of suites.filter(isTimed)) await runSuite(suite); // Alone on the machine, so that timings are comparable.
 
 await step("no leaked processes", async () => {
   const leaks = { z3: countTestZ3(), chromium: countOrphanTestChromium() };

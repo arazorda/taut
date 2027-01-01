@@ -80,6 +80,8 @@ export type ValidationResult<A> =
 export interface RemoteHandlerSpec<A = unknown, R = unknown, Ctx = Record<string, unknown>> {
   readonly name?: string;
   readonly aliases?: readonly string[];
+  /** The arguments hold a `Std.File.File`, so the call can be a multipart form. */
+  readonly acceptsFiles?: boolean;
   readonly validateArgs?: (raw: unknown) => ValidationResult<A>;
   readonly checkAuth?: (ctx: Ctx, args: A) => boolean | { readonly ok: boolean } | Promise<boolean | { readonly ok: boolean }>;
   readonly impl: (args: A, ctx: Ctx) => R | Promise<R>;

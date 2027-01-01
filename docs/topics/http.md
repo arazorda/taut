@@ -43,7 +43,9 @@ pub remote fn create_item(user: Api.UserPrincipal, input: Api.CreateItem) -> Api
 - **Hand-Written JS SSE Convention (`__tautSseRoutes`):** Not emitted by `tautc`; `_taut_http_server.mjs` (`serveModules`) ALSO mounts optional hand-written `export const __tautSseRoutes = [...]` from JS modules (setting `sse: true, isStream: true`).
 
 ## Server Runner (`Std.HttpServer` / `_taut_http_server.mjs`)
-- `Std.HttpServer.serve_modules` mounts HTTP/SSE with path containment, static files, SPA fallback, health, protected metrics and graceful drain. Export `taut_get_routes() -> Array(Std.HttpServer.GetRoute)` for public GET pages or text downloads with custom headers. See `tautc docs recipe.ssr`.
+- `Std.HttpServer.serve_modules` mounts HTTP/SSE with path containment, static files, SPA fallback, health, protected metrics and graceful drain. Export `taut_get_routes() -> Array(Std.HttpServer.GetRoute)` for server-rendered apps (`App`), public pages (`Page`) and text downloads (`Raw`). See `tautc docs recipe.ssr`.
+- **Uploads:** a `remote fn` without an `http` route may take `Std.File.File` values. `Std.Host.ServerFile.read(file, max_bytes:)` and `save(file, path:)` get the contents during the call. `ServeOptions.upload_limits` bounds count and size.
+- **Signing in:** `Std.Host.Password` (scrypt) and `Std.Host.Session` (cookie, key in your table) work in a `remote fn`, a page handler and an `@auth_verifier`. See `tautc docs recipe.auth`.
 - **JS Host:** `serveModules`, `createTautHttpServer`, `createHttpHandler`, `createSseResponse`, `serveHttp`, `parseMultipartStream`.
 
 ## Outbound HTTP (`Std.HttpClient`, `realm server`)

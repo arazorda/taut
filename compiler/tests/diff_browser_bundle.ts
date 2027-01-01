@@ -2,7 +2,7 @@
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
@@ -172,8 +172,8 @@ try {
     assert.equal(await (await get("gzip")).text(), "changed");
   }
 
-  // A retained public view can still hydrate. App.mjs and the generated
-  // app.mjs must not overwrite each other on a case-insensitive volume.
+  // A retained public view can still hydrate. No other file may be named like
+  // app.mjs up to case, so the entry also exports what App.mjs would.
   const exposed = join(tmp, "exposed");
   cpSync(join(fixture, "counter"), exposed, { recursive: true });
   const file = join(exposed, "src/App.tt");
@@ -191,7 +191,8 @@ try {
     exposed,
   ]);
   const entry = await import(join(out, "app.mjs"));
-  const api = await import(join(out, "App.mjs"));
+  const api = entry;
+  assert.deepEqual(readdirSync(out).filter((name) => name.toLowerCase() === "app.mjs"), ["app.mjs"]);
   assert.equal(typeof entry.mountSpa, "function");
   assert.equal(entry.appSpec, api.CounterApp);
   assert.equal(typeof api.screenBlock({ n: 1 }).hydrate, "function");

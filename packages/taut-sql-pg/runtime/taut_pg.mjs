@@ -249,7 +249,7 @@ export function rewritePgPlaceholders(sql) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Parameter Binding & Lossless Row -> JSON Serialization
+// 2. Parameter Binding & Lossless Row Values
 // ---------------------------------------------------------------------------
 const SQL_PARAM_TAGS = ["Null", "Int", "Float", "Text", "Bool", "Bytes", "JsonArray"];
 
@@ -303,7 +303,8 @@ function checkSafeBigInt(bi, colName, rawText) {
   return Number(bi);
 }
 
-function normalizeForJson(v, colName = "", isInt8 = false, int8StringFallback = false) {
+// A column value as `<Type>.schema` reads it. NaN and infinity stay as they are, so the schema refuses them.
+function columnValue(v, colName = "", isInt8 = false, int8StringFallback = false) {
   if (v === null || v === undefined) return null;
   if (isInt8) {
     if (typeof v === "number") {
@@ -319,12 +320,19 @@ function normalizeForJson(v, colName = "", isInt8 = false, int8StringFallback = 
     if (bi >= PG_INT64_MIN_BIG && bi <= PG_INT64_MAX_BIG) return checkSafeBigInt(bi, colName, v);
   }
   if (typeof v === "bigint") return checkSafeBigInt(v, colName, v.toString(10));
+  return plainValue(v);
+}
+
+function plainValue(v) {
+  if (v === null || v === undefined) return null;
   if (typeof v === "number") return v === 0 ? 0 : v;
   if (typeof v === "string" || typeof v === "boolean") return v;
   if (v instanceof Uint8Array) return { data: Array.from(v) };
   if (ArrayBuffer.isView(v)) return { data: Array.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) };
   if (v instanceof Date) return v.toISOString();
-  return v;
+  if (Array.isArray(v)) return v.map(plainValue);
+  // The driver has parsed `json` and `jsonb` columns. Its own classes, such as an interval, are read by their JSON form.
+  return Object.getPrototypeOf(v) === Object.prototype ? v : JSON.parse(JSON.stringify(v));
 }
 
 function extractInt8FieldSet(fields) {
@@ -338,22 +346,27 @@ function extractInt8FieldSet(fields) {
   return set;
 }
 
-function rowToJson(rawRow, int8Cols = null, int8StringFallback = false) {
-  if (rawRow === null || typeof rawRow !== "object") return JSON.stringify(rawRow);
+const UNSAFE_COLUMNS = new Set(["__proto__", "constructor", "prototype"]);
+
+function plainRow(rawRow, int8Cols = null, int8StringFallback = false) {
+  if (rawRow === null || typeof rawRow !== "object") return rawRow;
   const plain = {};
   for (const k of Object.keys(rawRow)) {
-    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-    plain[k] = normalizeForJson(rawRow[k], k, Boolean(int8Cols?.has(k)), int8StringFallback);
+    if (!UNSAFE_COLUMNS.has(k)) plain[k] = columnValue(rawRow[k], k, int8Cols !== null && int8Cols.has(k), int8StringFallback);
   }
-  return JSON.stringify(plain);
+  return plain;
 }
 
-function mapResultRows(r) {
+function resultRows(r) {
   const rows = Array.isArray(r?.rows) ? r.rows : [];
   const int8Cols = extractInt8FieldSet(r?.fields);
   const int8Fallback = Boolean(r?.int8StringFallback);
-  return rows.map((row) => rowToJson(row, int8Cols, int8Fallback));
+  return rows.map((row) => plainRow(row, int8Cols, int8Fallback));
 }
+
+const rowsOk = (rows) => ({ err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows });
+// `SqlAsync.stream` counts `max_bytes` in bytes of the row's JSON text.
+const streamRow = (row) => ({ err_code: PG_ERR.Ok, message: "", done: false, row, row_bytes: TEXT_ENCODER.encode(JSON.stringify(row)).byteLength });
 
 const _PG_ABORT_ERR = Symbol("taut_pg_abort");
 
@@ -604,7 +617,7 @@ function validateReadFragmentsAndQuery(sql, fragments) {
   return validatePgReadLiteral(sql, true);
 }
 
-const rowsErr = (err_code, message) => ({ err_code, message, detail_int: 0, rows_json: [] });
+const rowsErr = (err_code, message) => ({ err_code, message, detail_int: 0, rows: [] });
 const execErr = (err_code, message) => ({ err_code, message, changes: 0 });
 
 function simExecRead(inst, targetDb, sql, fragments, params) {
@@ -622,8 +635,7 @@ function simExecRead(inst, targetDb, sql, fragments, params) {
   try {
     targetDb.exec("PRAGMA query_only = ON");
     prevReadOnly = true;
-    const rows_json = targetDb.all(pgDollarsToSqliteQ(rw.sql), bound).map((row) => rowToJson(row));
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows_json.length, rows_json };
+    return rowsOk(targetDb.all(pgDollarsToSqliteQ(rw.sql), bound).map((row) => plainRow(row)));
   } catch (e) {
     const mapped = classifyPgError(e);
     return rowsErr(mapped.err_code, mapped.message);
@@ -645,9 +657,9 @@ function simExecWrite(inst, targetDb, sql, params, returningRows, txRecordOps = 
   const localSql = pgDollarsToSqliteQ(rw.sql);
   try {
     if (returningRows) {
-      const rows_json = targetDb.all(localSql, bound).map((row) => rowToJson(row));
-      txRecordOps?.push({ localSql, bound, returningRows: true, expectedRowCount: rows_json.length, expectedRowsJson: rows_json });
-      return { err_code: PG_ERR.Ok, message: "", detail_int: rows_json.length, rows_json };
+      const rows = targetDb.all(localSql, bound).map((row) => plainRow(row));
+      txRecordOps?.push({ localSql, bound, returningRows: true, expectedRowCount: rows.length, expectedRowsJson: rows.map((row) => JSON.stringify(row)) });
+      return rowsOk(rows);
     }
     const changes = targetDb.run(localSql, bound);
     txRecordOps?.push({ localSql, bound, returningRows: false, expectedChanges: changes });
@@ -671,7 +683,7 @@ function simApplyTxWriteOps(baseDb, writeOps) {
         }
         if (Array.isArray(op.expectedRowsJson)) {
           for (let j = 0; j < replayed.length; j++) {
-            if (rowToJson(replayed[j]) !== op.expectedRowsJson[j]) {
+            if (JSON.stringify(plainRow(replayed[j])) !== op.expectedRowsJson[j]) {
               throw serErr(`could not serialize access due to concurrent update (RETURNING row ${j} diverged during commit replay)`);
             }
           }
@@ -978,8 +990,7 @@ async function runAutocommit(signal, handleId, sql, fragments, params, mode) {
       const r = await raceWithSignal(signal, client.query(rw.sql, bound), onAbort);
       if (mode === "read") await raceWithSignal(signal, client.query("COMMIT", []), onAbort);
       if (isExec) return { err_code: PG_ERR.Ok, message: "", changes: Number(r?.rowCount ?? 0) };
-      const rows_json = mapResultRows(r);
-      return { err_code: PG_ERR.Ok, message: "", detail_int: rows_json.length, rows_json };
+      return rowsOk(resultRows(r));
     },
   );
 }
@@ -1171,8 +1182,7 @@ async function runTxQuery(signal, handleId, txId, sql, fragments, params, mode) 
   try {
     const r = await raceWithSignal(signal, tx.client.query(rw.sql, bindParams(params, false)), onAbort);
     if (isExec) return { err_code: PG_ERR.Ok, message: "", changes: Number(r?.rowCount ?? 0) };
-    const rows_json = mapResultRows(r);
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows_json.length, rows_json };
+    return rowsOk(resultRows(r));
   } catch (e) {
     tx.failed = true;
     if (e?.[_PG_ABORT_ERR]) return mkErr(PG_ERR.DriverError, "Query aborted");
@@ -1213,7 +1223,7 @@ export async function pg_open_stream(signal, handleId, sql, fragments, params, m
     const res = await pg_query_read(signal, handleId, sql, fragments, params);
     if (res.err_code !== PG_ERR.Ok) return mkErr(res.err_code, res.message);
     const cid = h.inst.nextCursorId++;
-    h.inst.cursors.set(cid, { id: cid, kind: "sim", handleId, rows: res.rows_json, idx: 0, idleTimeoutMs, lastActivityAt: Date.now(), closed: false });
+    h.inst.cursors.set(cid, { id: cid, kind: "sim", handleId, rows: res.rows, idx: 0, idleTimeoutMs, lastActivityAt: Date.now(), closed: false });
     return { err_code: PG_ERR.Ok, message: "", cursor_id: cid };
   }
 
@@ -1257,7 +1267,7 @@ export async function pg_open_stream(signal, handleId, sql, fragments, params, m
 }
 
 export async function pg_stream_next(signal, handleId, cursorId) {
-  const doneResp = (err_code = PG_ERR.Ok, message = "") => ({ err_code, message, done: true, row_json: "", row_bytes: 0 });
+  const doneResp = (err_code = PG_ERR.Ok, message = "") => ({ err_code, message, done: true, row: null, row_bytes: 0 });
   if (signal?.aborted) return doneResp(PG_ERR.DriverError, "Stream aborted");
   const h = _handles.get(handleId);
   if (!h) return doneResp(PG_ERR.DriverError, "Closed Postgres handle");
@@ -1276,8 +1286,7 @@ export async function pg_stream_next(signal, handleId, cursorId) {
 
   if (cur.kind === "sim") {
     if (cur.idx >= cur.rows.length) { cur.closed = true; map.delete(cursorId); return doneResp(); }
-    const row_json = cur.rows[cur.idx++];
-    return { err_code: PG_ERR.Ok, message: "", done: false, row_json, row_bytes: TEXT_ENCODER.encode(row_json).byteLength };
+    return streamRow(cur.rows[cur.idx++]);
   }
 
   try {
@@ -1293,12 +1302,12 @@ export async function pg_stream_next(signal, handleId, cursorId) {
       const r = await raceWithSignal(signal, cur.client.query(`FETCH ${fetchN} FROM ${cur.cursorName}`, []), onAbort);
       const rows = Array.isArray(r?.rows) ? r.rows : [];
       if (rows.length === 0) cur.exhausted = true;
-      else { cur.buffer = mapResultRows(r); cur.idx = 0; }
+      else { cur.buffer = resultRows(r); cur.idx = 0; }
     }
     if (cur.idx >= cur.buffer.length) { map.delete(cursorId); await closeLiveCursor(cur, false); return doneResp(); }
-    const row_json = cur.buffer[cur.idx++];
+    const next = streamRow(cur.buffer[cur.idx++]);
     cur.deliveredRows++;
-    return { err_code: PG_ERR.Ok, message: "", done: false, row_json, row_bytes: TEXT_ENCODER.encode(row_json).byteLength };
+    return next;
   } catch (e) {
     map.delete(cursorId);
     if (e?.[_PG_ABORT_ERR]) return doneResp(PG_ERR.DriverError, "Stream aborted");

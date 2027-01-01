@@ -165,13 +165,8 @@ export function resolveTscBin(explicitTsc?: string): string {
   if (process.env.TSC_BIN && existsSync(process.env.TSC_BIN)) {
     return resolve(process.env.TSC_BIN);
   }
-  const candidates = [
-    resolve(REPO_ROOT, "node_modules/.bin/tsc"),
-    "/Users/givigelashvili/Library/pnpm/tsc",
-  ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
+  const local = resolve(REPO_ROOT, "node_modules/.bin/tsc");
+  if (existsSync(local)) return local;
   const w = spawnSync("which", ["tsc"], { encoding: "utf8" });
   if (w.status === 0 && w.stdout.trim()) return w.stdout.trim();
   throw new Error("Unable to locate `tsc` executable");

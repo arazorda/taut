@@ -27,11 +27,13 @@ export async function boundaries({ tmp, run, packageDir }: Suite) {
   }
   const outbox = await decoder(pg, "TautPg.Outbox", "OutboxRow");
   const presenter = await decoder(join(root, "examples/workshop"), "Workshop.RoomStore", "PresenterTokenRow");
-  const { decode_rows_json } = await load(join(outbox.out, "_taut_outbox.mjs"));
+  const { decode_rows } = await load(join(outbox.out, "_taut_outbox.mjs"));
   const row = { id: 0, tenant: "t", op_key: "op", event_type: "test", event_seq: 0, payload_json: "{}",
     trace_ctx: null, status_code: 1, attempts: 1, max_retries: 4, fencing_token: 1, lease_until_ms: 0, available_at_ms: 0,
     worker_id: "A", last_error: "" };
-  const token = { id: 0, secret_hash: "", created_at: 0, expires_at: 0, revoked_at: 0 };
+  const token = { id: 0, secret_hash: "", created_at: 0, expires_at: 0, revoked_at: 1 };
+  // `revoked_at` may be NULL, so it is an `Option`.
+  const plain = (value: unknown) => (value as { _0?: number })?._0 ?? value;
   let decoderChecks = 0;
   for (const [schema, sample] of [[outbox.schema, row], [presenter.schema, token]] as const) {
     for (const [key, value] of Object.entries(sample)) {
@@ -42,10 +44,10 @@ export async function boundaries({ tmp, run, packageDir }: Suite) {
         const expected = Number.isSafeInteger(n);
         const decoded = schema._decode(data);
         assert.equal(decoded.ok, expected, schema._tautSchema + "." + key + "=" + n);
-        if (expected) assert.equal(decoded.value[key], n);
+        if (expected) assert.equal(plain(decoded.value[key]), n);
         decoderChecks++;
         if (schema === outbox.schema) {
-          const batch = decode_rows_json([JSON.stringify(data)], schema);
+          const batch = decode_rows([data], schema);
           assert.equal(batch.ok, expected);
           if (expected) assert.equal(batch.value[0][key], n);
           decoderChecks++;

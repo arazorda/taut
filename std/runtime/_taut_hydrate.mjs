@@ -61,7 +61,7 @@ export function capturePreHydrationInputs(rootEl) {
       if (base.wasFocused) {
         try { selectionStart = el.selectionStart; selectionEnd = el.selectionEnd; } catch {}
       }
-      captured.push({ ...base, edited: el.value !== el.defaultValue, value: el.value, selectionStart, selectionEnd });
+      captured.push({ ...base, edited: type !== "file" && el.value !== el.defaultValue, value: el.value, selectionStart, selectionEnd });
     }
   }
   return captured;

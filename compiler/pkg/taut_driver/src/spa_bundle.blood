@@ -1,14 +1,20 @@
 namespace taut_driver
 
 // `build --spa`: writes the emitted modules, the std runtime files they import, `app.mjs`,
-// `index.html` and `spa_manifest.json`.
+// `index.html`, a copy of the project's `public/` directory and `spa_manifest.json`.
 
 pub struct SpaRefusal { code: str, message: str }
 
 /// What `app.mjs` starts: an exported app, else the first exported machine, else nothing.
 struct SpaEntry { module: str, name: str, is_app: bool }
 
-struct SpaSources { paths: Vec<str>, contents: Vec<str>, entry: SpaEntry }
+struct SpaSources {
+    paths: Vec<str>,
+    contents: Vec<str>,
+    entry: SpaEntry,
+    /// A server module has a `GetRoute.App`, so the browser finds a rendered page.
+    hydrates: bool,
+}
 
 /// The client and shared modules of a project. Refuses UI in a server module and client code
 /// that imports one.
@@ -17,6 +23,7 @@ fn spa_client_sources(paths: view Vec<str>, contents: view Vec<str>) -> SpaSourc
     let entry = SpaEntry { module: "", name: "", is_app: false }
     let modules: Vec<(str, Vec<str>)> = Vec.new()
     let server: std.Set<str> = std.Set.new()
+    let hydrates = false
     for i in 0..contents.len() {
         let ast = try { taut_syntax.parse_module(contents[i], false)? } catch {
             taut_syntax.SyntaxDiag { message, .. } => {
@@ -25,7 +32,10 @@ fn spa_client_sources(paths: view Vec<str>, contents: view Vec<str>) -> SpaSourc
         }
         let name = taut_syntax.Ast.path_str(ast, ast.header.name)
         let on_server = taut_core.effective_realm_of(ast.header) == .Server
-        if on_server { let _ = server.insert(name.clone()) }
+        if on_server {
+            let _ = server.insert(name.clone())
+            hydrates = hydrates || contents[i].contains("GetRoute.App")
+        }
         for decl in ast.decls {
             let ui = match decl {
                 .App(_) => "an app",
@@ -51,7 +61,7 @@ fn spa_client_sources(paths: view Vec<str>, contents: view Vec<str>) -> SpaSourc
         }
         modules.push((name, [taut_syntax.Ast.path_str(ast, imported.path) for imported in ast.imports]))
     }
-    let sources = SpaSources { paths: Vec.new(), contents: Vec.new(), entry }
+    let sources = SpaSources { paths: Vec.new(), contents: Vec.new(), entry, hydrates }
     for i in 0..paths.len() {
         if server.contains_str(modules[i].0) { continue }
         for imported in modules[i].1 {
@@ -83,7 +93,7 @@ fn spa_lines_start_with(src: str, prefix: view str) -> Vec<str> {
 /// Whether a facade exposes more to JS callers than its app.
 @inline(never)
 fn spa_has_extra_exports(facade: str, app: view str) -> bool {
-    js_contains_any(facade, ["_dom_defineWidget(", "valid flags"])
+    js_contains_any(facade, ["_dom_defineWidget("])
         || spa_lines_start_with(facade, "export async function ").len() > 0
         || spa_lines_start_with(facade, "export function ").any({ line =>
             !line.starts_with("export function create${app}Controller(") && !line.starts_with("export function mount${app}(")
@@ -103,23 +113,61 @@ fn spa_direct_app_symbol(internal: str, app: view str) -> Option<str> {
 const DIRECT_APP: str = r#"let _C=f=>{let S=_A(f),st=S.initState,sb=new Set,q=[],dp=0,dd=0,go=m=>{let n=S.onUi(st,m)[0];if(n!==st){st=n;for(let x of[...sb])if(sb.has(x))try{x()}catch{}}},en=m=>{if(dd)return;if(dp)return q.push(m);dp=1;try{go(m);while(q.length&&!dd)go(q.shift())}finally{dp=q.length=0}},sub=f=>dd?()=>{}:(sb.add(f),()=>sb.delete(f)),des=()=>{dd=1;sb.clear();q.length=0};return{c:{getState:()=>st,getSnapshot:()=>({state:st}),dispatch:en,subscribe:sub,start:()=>{},destroy:des},S}};
 export let mountSpa=(el,f)=>{let b=_C(f),d=el?.appendChild?_M(el,b.c,()=>b.S.domView()):0;return{controller:b.c,unmount(){(d?.unmount||d?.destroy)?.();b.c.destroy()}}},appSpec={mount:mountSpa,createController:f=>_C(f).c};
 "#
-const DIRECT_APP_WITH_COMMANDS: str = r#"let _C=f=>{let S=_A(f),st=S.initState,sb=new Set,q=[],dp=0,dd=0,rn=0,ac=new AbortController,df=e=>{!dd&&S.onDefect&&en(1,S.onDefect(String(e?.message||e)))},rc=c=>{if(dd||!S.perform)return;try{let p=S.performHasCtx?_R(x=>S.perform(x,c),{signal:ac.signal}):S.perform(c);p?.then?p.then(m=>en(1,m),df):en(1,p)}catch(e){df(e)}},go=(k,m)=>{let h=k?S.onServer:S.onUi;if(!h)return;let[ns,cs]=h(st,m);if(ns!==st){st=ns;for(let x of[...sb])if(sb.has(x))try{x()}catch{}}if(rn&&cs)for(let c of cs)rc(c)},en=(k,m)=>{if(dd)return;if(dp)return q.push([k,m]);dp=1;try{go(k,m);while(q.length&&!dd){let x=q.shift();go(x[0],x[1])}}finally{dp=q.length=0}},sub=f=>dd?()=>{}:(sb.add(f),()=>sb.delete(f)),start=()=>{if(!rn&&!dd){rn=1;for(let c of S.initCmds||[])rc(c)}},des=()=>{dd=1;sb.clear();q.length=0;ac.abort()};return{c:{getState:()=>st,getSnapshot:()=>({state:st}),dispatch:m=>en(0,m),subscribe:sub,start,destroy:des},S}};
+const DIRECT_APP_WITH_COMMANDS: str = r#"let _C=f=>{let S=_A(f),st=S.initState,sb=new Set,q=[],dp=0,dd=0,rn=0,rl=[],ac=new AbortController,df=e=>{!dd&&S.onDefect&&en(1,S.onDefect(String(e?.message||e)))},rc=c=>{if(dd||!S.perform)return;try{let p=S.performHasCtx?_R(x=>S.perform(x,c),{signal:ac.signal}):S.perform(c);p?.then?p.then(m=>en(1,m),df):en(1,p)}catch(e){df(e)}},go=(k,m)=>{let h=k?S.onServer:S.onUi;if(!h)return;let[ns,cs]=h(st,m);if(ns!==st){st=ns;/*sync*/for(let x of[...sb])if(sb.has(x))try{x()}catch{}}if(rn&&cs)for(let c of cs)rc(c)},en=(k,m)=>{if(dd)return;if(dp)return q.push([k,m]);dp=1;try{go(k,m);while(q.length&&!dd){let x=q.shift();go(x[0],x[1])}}finally{dp=q.length=0}},sub=f=>dd?()=>{}:(sb.add(f),()=>sb.delete(f)),start=()=>{if(!rn&&!dd){rn=1;for(let c of S.initCmds||[])rc(c);/*start*/}},des=()=>{dd=1;/*stop*/sb.clear();q.length=0;ac.abort()};return{c:{getState:()=>st,getSnapshot:()=>({state:st}),dispatch:m=>en(0,m),subscribe:sub,start,destroy:des},S}};
 export let mountSpa=(el,f)=>{let b=_C(f),d=el?.appendChild?_M(el,b.c,()=>b.S.domView()):(b.c.start(),0);return{controller:b.c,unmount(){(d?.unmount||d?.destroy)?.();b.c.destroy()}}},appSpec={mount:mountSpa,createController:f=>_C(f).c};
 "#
 
 /// An `app.mjs` that mounts the internal module without its public facade.
-fn spa_direct_app(module: view str, symbol: view str, has_commands: bool) -> str {
-    let run = if has_commands { "import { runAsync as _R } from \"./_taut_async.mjs\";\n" } else { "" }
-    let body = if has_commands { DIRECT_APP_WITH_COMMANDS } else { DIRECT_APP }
+fn spa_direct_app(module: view str, symbol: view str, has_commands: bool, has_roles: bool) -> str {
+    let run = if has_commands || has_roles { "import { runAsync as _R } from \"./_taut_async.mjs\";\n" } else { "" }
+    let (sync, start, stop): (str, str, str) = if has_roles {
+        (
+            "rl.map(r=>{try{r.sync()}catch(e){df(e)}});",
+            "rl=S.attach({state:()=>st,ui:m=>en(0,m),server:m=>en(1,m),defect:df,run:(f,s)=>_R(f,{signal:s})});rl.map(r=>{try{r.sync()}catch(e){df(e)}});",
+            "rl.map(r=>r.stop());",
+        )
+    } else {
+        ("", "", "")
+    }
+    let body = if has_commands || has_roles {
+        DIRECT_APP_WITH_COMMANDS.replace("/*sync*/", sync).replace("/*start*/", start).replace("/*stop*/", stop)
+    } else {
+        DIRECT_APP
+    }
     "import { mountDirect as _M } from \"./_taut_dom.mjs\";\n${run}import { ${symbol} as _A } from \"./_internal/${module}.mjs\";\n${body}let _e=globalThis.document?.getElementById(\"app\");_e&&mountSpa(_e);\n"
 }
 
+/// Takes over a page that the server rendered, with the start values that the server left in it. What the user
+/// typed before the script ran is typed again, so that the app hears of it.
+const HYDRATED_APP: str = r#"export const appSpec = APP;
+export function mountSpa(root, flags) {
+  if (!root.firstElementChild) return APP.mount(rootCOMMAFLAGS);
+  const fieldOf = (el) => ({ checkbox: "checked", radio: "checked", file: "files" })[el.type] ?? "value";
+  const defaults = { checked: "defaultChecked", value: "defaultValue" };
+  const typed = Array.from(root.querySelectorAll("input,textarea"), (el) => [el, el[fieldOf(el)]])
+    .filter(([el, is]) => (el.type === "file" ? is.length : is !== el[defaults[fieldOf(el)]]));
+  const app = APP.hydrate(rootCOMMAFLAGS);
+  for (const [el, is] of typed) {
+    if (!el.isConnected) continue;
+    el[fieldOf(el)] = is;
+    for (const type of ["input", "change"]) el.dispatchEvent(new Event(type, { bubbles: true }));
+  }
+  return app;
+}
+const el = globalThis.document?.getElementById("app");
+if (el) mountSpa(el, JSON.parse(document.getElementById("taut-flags")?.textContent ?? "null") ?? undefined);
+"#
+
 /// An `app.mjs` that goes through the public facade.
-fn spa_facade_app(facade: view str, entry: view SpaEntry) -> str {
+fn spa_facade_app(facade: view str, entry: view SpaEntry, hydrates: bool, has_flags: bool) -> str {
     let name = entry.name
     if name.is_empty() { return "// Taut zero-React SPA entry\nexport const entry = null;\n" }
     if !entry.is_app {
         return "import * as _Mod from \"./${facade}.mjs\";\nexport const entry = _Mod.${name};\nexport function mountSpa(root) { return { entry, root }; }\n"
+    }
+    if hydrates {
+        let start = HYDRATED_APP.replace("APP", name).replace("FLAGS", if has_flags { "flags" } else { "" }).replace("COMMA", if has_flags { ", " } else { "" })
+        return "import { ${name} } from \"./${facade}.mjs\";\n${start}"
     }
     "import { ${name} } from \"./${facade}.mjs\";\nexport const appSpec = ${name};\nexport function mountSpa(root, flags) { return ${name}.mount(root, flags); }\nif (typeof document !== \"undefined\") {\n  const _el = document.getElementById(\"app\");\n  if (_el) mountSpa(_el);\n}\n"
 }
@@ -165,7 +213,8 @@ fn js_imports_file(src: view str, file: view str) -> bool {
 
 fn spa_text(js: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(js.clone()) }
 
-struct SpaFile { path: str, kind: str, text: str }
+/// A file of the bundle: `text`, or for an asset the bytes of `source`.
+struct SpaFile { path: str, kind: str, text: str, source: str = "" }
 
 struct SpaOptions {
     root: str,
@@ -174,11 +223,12 @@ struct SpaOptions {
     optimize: bool,
     sourcemap: bool,
     check_specs: bool,
+    hydrates: bool,
 }
 
 /// Std runtime files an SPA can import, in link order.
-const SPA_RUNTIMES: [str; 20] = [
-    "_runtime.mjs", "_taut_dom.mjs", "_taut_ui.mjs", "_taut_http.mjs", "_taut_router.mjs", "_taut_storage.mjs",
+const SPA_RUNTIMES: [str; 21] = [
+    "_runtime.mjs", "_taut_dom.mjs", "_taut_ui.mjs", "_taut_app.mjs", "_taut_http.mjs", "_taut_router.mjs", "_taut_storage.mjs",
     "_taut_sse_client.mjs", "_taut_async.mjs", "_taut_rpc.mjs", "_taut_services.mjs", "_taut_stream.mjs", "_taut_sql.mjs",
     "_taut_bytes.mjs", "_taut_coord.mjs", "_taut_cache.mjs", "_taut_pool.mjs", "_taut_outbox.mjs", "_taut_batch.mjs",
     "_taut_http_client.mjs", "_taut_server.mjs",
@@ -201,7 +251,7 @@ fn spa_write_bundle(
     entry: view SpaEntry,
     options: view SpaOptions,
     std_snap: view Option<taut_core.StdSnapshot>,
-) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+) -> str needs { std.sys.Fs, std.sys.Env } fails { SpaRefusal, std.sys.IoError } {
     let out_dir: view str = options.out_dir
     std.sys.Fs.make_dir_all("${out_dir}/_internal")?
     // Rewrites that cannot keep a source map valid.
@@ -212,6 +262,8 @@ fn spa_write_bundle(
     let internals: Vec<str> = Vec.new()
     let kept: Vec<bool> = Vec.new()
     let direct = ""
+    // The entry facade takes flags, or serves JS callers beside the app.
+    let (has_flags, has_js_callers, has_route) = (false, false, false)
     for f in res.files {
         let facade = spa_text(f.js)
         let internal = spa_text(f.internal_js)
@@ -222,11 +274,16 @@ fn spa_write_bundle(
         let is_entry = f.module_name == entry.module
         let keep = !options.optimize || entry.module.is_empty() || is_entry
             || js_contains_any(facade, ["_dom_mountDirect(", "_dom_defineWidget("])
-        if full && entry.is_app && is_entry && !spa_has_extra_exports(facade, entry.name)
+        if entry.is_app && is_entry {
+            has_flags = facade.contains("export const hydrate${entry.name}=(e,f,o)")
+            has_js_callers = spa_has_extra_exports(facade, entry.name)
+            has_route = internal.contains("_appRoute(h, ")
+        }
+        if full && entry.is_app && is_entry && !has_js_callers && !has_flags && !options.hydrates
             && spa_direct_app_symbol(internal, entry.name) is .Some(symbol)
         {
             let has_commands = internal.contains("perform: ") && !internal.contains("perform: null")
-            direct = spa_direct_app(entry.module, symbol, has_commands)
+            direct = spa_direct_app(entry.module, symbol, has_commands, internal.contains("    attach: (h) => ["))
             keep = false
         }
         names.push(f.module_name.clone())
@@ -259,9 +316,9 @@ fn spa_write_bundle(
         direct = spa_minify_js(modules[names.len() * 2])
     }
 
-    // On case-folding volumes `App.mjs` is the entry file `app.mjs`, so that facade gets another
-    // name. The directory made above tells which kind of volume this is.
-    let folds_case = std.sys.Fs.exists("${out_dir}/_INTERNAL")?
+    // `App.mjs` and the entry file `app.mjs` are one file on a case-folding volume, and some module
+    // loaders mix them up elsewhere. So that facade always gets another name, and the entry exports
+    // it again.
     let renamed_facade = ""
     let files: Vec<SpaFile> = Vec.new()
     files.push(SpaFile { path: "app.mjs", kind: "entry_js", text: direct })
@@ -269,7 +326,7 @@ fn spa_write_bundle(
         let f: view taut_js.EmittedJsFile = res.files[i]
         if kept[i] {
             let path = f.file_name.clone()
-            if folds_case && std.text.ascii_lower_str(path) == "app.mjs" {
+            if std.text.ascii_lower_str(path) == "app.mjs" {
                 renamed_facade = names[i].clone()
                 path = "_taut_app_facade.mjs"
             }
@@ -310,24 +367,27 @@ fn spa_write_bundle(
         included.push(file.clone())
     }
 
-    // A kept facade can be imported on its own. Without one, everything fits in `app.mjs`.
-    if !files[0].text.is_empty() && !kept.any({ keep => keep }) {
+    if files[0].text.is_empty() {
+        let facade: view str = if !renamed_facade.is_empty() && renamed_facade == entry.module { "_taut_app_facade" } else { entry.module }
+        let app = spa_facade_app(facade, entry, options.hydrates, has_flags)
+        files[0].text = if full { spa_minify_js(app) } else if options.optimize { spa_trim_lines(app, false) } else { app }
+    }
+    // A kept facade can be imported on its own. Without one, everything fits in `app.mjs`. So does the facade of an
+    // app that only ever takes over a page of its server.
+    let facades_kept = [1u64 for keep in kept if keep].len()
+    if full && entry.is_app && (facades_kept == 0 || (options.hydrates && facades_kept == 1 && !has_js_callers)) {
         let linked = try { spa_link(files)? } catch { NotLinkable { .. } => "" }
         if !linked.is_empty() {
             for file in files { if file.path != "app.mjs" { spa_remove_stale("${out_dir}/${file.path}")? } }
             files.truncate(1)
             files[0].text = linked
+            renamed_facade = ""
         }
-    }
-    if files[0].text.is_empty() {
-        let facade: view str = if !renamed_facade.is_empty() && renamed_facade == entry.module { "_taut_app_facade" } else { entry.module }
-        let app = spa_facade_app(facade, entry)
-        files[0].text = if options.optimize { spa_trim_lines(app, false) } else { app }
     }
     if !renamed_facade.is_empty() { files[0].text.push("\nexport * from \"./_taut_app_facade.mjs\";\n") }
 
     let title: view str = if options.package.is_empty() { "Taut SPA" } else { options.package }
-    files.push(SpaFile { path: "index.html", kind: "html", text: spa_index_html(options.root, title)? })
+    files.push(SpaFile { path: "index.html", kind: "html", text: spa_index_html(options.root, title, has_route || options.hydrates)? })
     if options.sourcemap {
         for i in 0..names.len() {
             let f: view taut_js.EmittedJsFile = res.files[i]
@@ -339,20 +399,54 @@ fn spa_write_bundle(
     } else {
         taut_cache.prune_stale_tautc_sourcemaps(out_dir)
     }
+    for path in spa_public_files(options.root)? {
+        if path == "spa_manifest.json" || files.any({ file => std.text.ascii_lower_str(file.path) == std.text.ascii_lower_str(path) }) {
+            fail SpaRefusal {
+                code: "SpaAssetCollision",
+                message: "'public/${path}' has the name of a generated file${if path == "index.html" { " (the page belongs in the project root, beside 'public/')" } else { "" }}",
+            }
+        }
+        files.push(SpaFile { source: "${options.root}/public/${path}", path: path.clone(), kind: "asset", text: "" })
+    }
     files.sort_by { (a: SpaFile, b: SpaFile) -> std.Ordering => a.path.cmp(b.path) }
     spa_write_files(files, entry, options, title, included, unused)?
 }
 
-/// The project's own `index.html`, pointed at the bundle beside it, or a default page.
-fn spa_index_html(root: view str, title: view str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = "${root}/index.html"
-    if !std.sys.Fs.exists(path)? { return spa_default_index_html(title, "./app.mjs") }
-    let html = try { std.sys.Fs.read_text(path)? } catch {
-        std.Malformed { .. } => return spa_default_index_html(title, "./app.mjs"),
-        std.sys.IoError { .. } => return spa_default_index_html(title, "./app.mjs"),
+/// The files below the project's `public/`, as paths from there. They are published as they are.
+fn spa_public_files(root: view str) -> Vec<str> needs { std.sys.Fs } fails { SpaRefusal, std.sys.IoError } {
+    let found: Vec<str> = Vec.new()
+    if !std.sys.Fs.exists("${root}/public")? { return found }
+    let dirs = [""].to_vec()
+    let at: u64 = 0
+    while at < dirs.len() {
+        let dir = dirs[at].clone()
+        at = at + 1
+        for entry in std.sys.Fs.list("${root}/public/${dir}")? {
+            match entry.kind {
+                .Dir => dirs.push("${dir}${entry.name}/"),
+                .File => found.push("${dir}${entry.name}"),
+                _ => fail SpaRefusal {
+                    code: "SpaAssetKind",
+                    message: "'public/${dir}${entry.name}' is not a regular file (a link could publish a file from outside the project)",
+                },
+            }
+        }
     }
-    let .Some(at) = js_find(html, "./dist/app.mjs") else { return html }
-    "${html[0..at]}./app.mjs${html[at + 14..html.len()]}"
+    found.sort()
+    found
+}
+
+/// The project's own `index.html`, pointed at the bundle beside it, or a default page. An app that is opened
+/// at other addresses than `/` needs the bundle's absolute address.
+fn spa_index_html(root: view str, title: view str, has_addresses: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script: view str = if has_addresses { "/app.mjs" } else { "./app.mjs" }
+    let path = "${root}/index.html"
+    if !std.sys.Fs.exists(path)? { return spa_default_index_html(title, script) }
+    let html = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => return spa_default_index_html(title, script),
+        std.sys.IoError { .. } => return spa_default_index_html(title, script),
+    }
+    html.replace("\"./dist/app.mjs\"", "\"./app.mjs\"").replace("\"./app.mjs\"", "\"${script}\"")
 }
 
 @inline(never)
@@ -371,7 +465,9 @@ fn spa_write_files(
     let js_gzip: u64 = 0
     let rows: Vec<str> = Vec.new()
     for file in files {
-        let data = std.bytes.of_str(file.text)
+        let data = if file.source.is_empty() { std.bytes.of_str(file.text) } else { std.sys.Fs.read(file.source)? }
+        let slash = file.path.rfind("/") ?? 0
+        if slash > 0 { std.sys.Fs.make_dir_all("${out_dir}/${file.path[0..slash]}")? }
         std.sys.Fs.write_atomic("${out_dir}/${file.path}", data.view_of())?
         let size = data.len()
         let packed = taut_audit.estimate_gzip_bytes(data.view_of())

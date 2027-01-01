@@ -1,0 +1,277 @@
+-- Taut Standard Library — Std.Ui.Route (RFC-0001 §5.1, SPEC v3.4 §D.2)
+-- The `route:` role of an `app`: page addresses, links, the back button and the
+-- document title, from a pure `Std.Ui.Router.RouteCodec`. Also the percent coding
+-- between an address and a `Std.Ui.Router.UrlPath`.
+module Std.Ui.Route
+realm shared
+
+import Core.Array
+import Core.Int
+import Core.Option
+import Core.Text
+import Std.Ui.Router
+
+-- The `route:` role of an `app`, for a state `s` and a user message `m`.
+-- Build one with `app_route`.
+pub struct AppRoute(s, m) {
+  enter: fn(Text) -> Array(m),
+  address: fn(s) -> Text,
+  title: fn(s) -> Text,
+}
+
+-- Connects a route codec to an app. `current` is the route that the state shows
+-- or is going to, `go` the message for a clicked link, the back button or the
+-- first address, and `title` the document title. When `codec.parse` returns
+-- `None`, the browser loads that address from the server.
+pub fn app_route(
+  codec: Std.Ui.Router.RouteCodec(r),
+  current: fn(s) -> r,
+  go: fn(r) -> m,
+  title: fn(s) -> Text,
+) -> AppRoute(s, m)
+= {
+  let parse = codec.parse
+  let print = codec.print
+  AppRoute {
+    enter: fn(address) => match parse(parse_url(address)) {
+      Core.Option.Option.Some(route) => [go(route)],
+      Core.Option.Option.None => [],
+    },
+    address: fn(state) => print_url(print(current(state))),
+    title: title,
+  }
+}
+
+fn quot(
+  _ n: Int,
+  by: Int,
+) -> Int
+  requires by > 0
+= Int.div_euclid(lhs: n, rhs: by)
+
+fn utf8_of(
+  _ c: Int,
+) -> Array(Int)
+= if c < 128 {
+  [c]
+} else if c < 2048 {
+  [192 + quot(c, by: 64), 128 + c % 64]
+} else if c < 65536 {
+  [224 + quot(c, by: 4096), 128 + quot(c, by: 64) % 64, 128 + c % 64]
+} else {
+  [240 + quot(c, by: 262144), 128 + quot(c, by: 4096) % 64, 128 + quot(c, by: 64) % 64, 128 + c % 64]
+}
+
+fn hex_digit(
+  _ value: Int,
+) -> Int
+= if value < 10 {
+  48 + value
+} else {
+  55 + value
+}
+
+fn is_alphanumeric(
+  _ c: Int,
+) -> Bool
+= 48 <= c && c <= 57 || 65 <= c && c <= 90 || 97 <= c && c <= 122
+
+-- Percent-encodes everything except ASCII letters, digits and the characters of `keep`.
+pub fn encode(
+  _ raw: Text,
+  keep: Text,
+) -> Text
+= {
+  let kept = Text.scalars(keep)
+  Text.from_scalars(
+    Array.flat_map(
+      Text.scalars(raw),
+      fn(c) => if is_alphanumeric(c) || Array.contains(kept, c) {
+        [c]
+      } else {
+        Array.flat_map(utf8_of(c), fn(b) => [37, hex_digit(quot(b, by: 16)), hex_digit(b % 16)])
+      },
+    ),
+  )
+}
+
+fn hex_value(
+  _ c: Int,
+) -> Int
+= if 48 <= c && c <= 57 {
+  c - 48
+} else if 65 <= c && c <= 70 {
+  c - 55
+} else if 97 <= c && c <= 102 {
+  c - 87
+} else {
+  -1
+}
+
+-- A character that is still missing `need` bytes. `least` refuses an overlong form.
+struct Partial {
+  out: Array(Int),
+  need: Int,
+  value: Int,
+  least: Int,
+}
+
+fn finished(
+  _ p: Partial,
+) -> Array(Int)
+= if p.need > 0 {
+  Array.push(p.out, value: 65533)
+} else {
+  p.out
+}
+
+fn add_scalar(
+  _ p: Partial,
+  _ c: Int,
+) -> Partial
+= Partial { out: Array.push(finished(p), value: c), need: 0, value: 0, least: 0 }
+
+fn add_byte(
+  _ p: Partial,
+  _ b: Int,
+) -> Partial
+= if p.need > 0 && b >= 128 && b < 192 {
+  let value = p.value * 64 + b - 128
+  if p.need > 1 {
+    Partial { out: p.out, need: p.need - 1, value: value, least: p.least }
+  } else {
+    let is_valid = value >= p.least && value <= 1114111 && !(value >= 55296 && value <= 57343)
+    Partial {
+      out: Array.push(
+        p.out,
+        value: if is_valid {
+          value
+        } else {
+          65533
+        },
+      ),
+      need: 0,
+      value: 0,
+      least: 0,
+    }
+  }
+} else if b >= 194 && b < 224 {
+  Partial { out: finished(p), need: 1, value: b - 192, least: 128 }
+} else if b >= 224 && b < 240 {
+  Partial { out: finished(p), need: 2, value: b - 224, least: 2048 }
+} else if b >= 240 && b < 245 {
+  Partial { out: finished(p), need: 3, value: b - 240, least: 65536 }
+} else {
+  add_scalar(
+    p,
+    if b < 128 {
+      b
+    } else {
+      65533
+    },
+  )
+}
+
+fn add_scalars(
+  _ p: Partial,
+  _ scalars: Array(Int),
+) -> Partial
+= Array.fold(scalars, init: p, step: fn(acc, c) => add_scalar(acc, c))
+
+-- Decodes percent escapes as UTF-8. A stray `%` stays, and bytes that are not UTF-8 become U+FFFD.
+pub fn decode(
+  _ raw: Text,
+) -> Text
+= if !Text.contains(raw, "%") {
+  raw
+} else {
+  let parts = Text.split(raw, "%")
+  let head = Partial { out: Text.scalars(Array.get(parts, 0)), need: 0, value: 0, least: 0 }
+  let whole = Array.fold(
+    Array.drop(parts, 1),
+    init: head,
+    step: fn(acc, part) => {
+      let scalars = Text.scalars(part)
+      let hi = if Array.len(scalars) >= 2 {
+        hex_value(Array.get(scalars, 0))
+      } else {
+        -1
+      }
+      let lo = if Array.len(scalars) >= 2 {
+        hex_value(Array.get(scalars, 1))
+      } else {
+        -1
+      }
+      if hi < 0 || lo < 0 {
+        add_scalars(add_scalar(acc, 37), scalars)
+      } else {
+        add_scalars(add_byte(acc, hi * 16 + lo), Array.drop(scalars, 2))
+      }
+    },
+  )
+  Text.from_scalars(finished(whole))
+}
+
+fn cut(
+  _ text: Text,
+  at: Text,
+) -> (Text, Text)
+= match Text.split_once(text, at) {
+  Core.Option.Option.Some(halves) => halves,
+  Core.Option.Option.None => (text, ""),
+}
+
+-- Splits an address such as `/items/3?sort=name#top`. Every part is decoded, and an
+-- encoded `/` in the path stays encoded so that it does not split a segment.
+pub fn parse_url(
+  _ address: Text,
+) -> Std.Ui.Router.UrlPath
+= {
+  let (before_hash, hash) = cut(address, at: "#")
+  let (path, query) = cut(before_hash, at: "?")
+  let fields = Array.filter(Text.split(query, "&"), fn(field) => !Text.is_empty(field))
+  Std.Ui.Router.UrlPath {
+    path: Text.join(Array.map(Text.split(path, "/"), fn(segment) => Text.replace_all(decode(segment), "/", "%2F")), "/"),
+    query: Array.map(
+      fields,
+      fn(field) => {
+        let (name, value) = cut(field, at: "=")
+        (decode(Text.replace_all(name, "+", " ")), decode(Text.replace_all(value, "+", " ")))
+      },
+    ),
+    hash: decode(hash),
+  }
+}
+
+-- The address of `url`, ready for a link or the address bar.
+pub fn print_url(
+  _ url: Std.Ui.Router.UrlPath,
+) -> Text
+= {
+  let path = Text.replace_all(encode(url.path, keep: "/-._~!$&'()*+,;=:@"), "%252F", "%2F")
+  let fields = Array.map(url.query, fn(field) => encode(field.0, keep: "-._~") ++ "=" ++ encode(field.1, keep: "-._~"))
+  let query = if Array.len(fields) == 0 {
+    ""
+  } else {
+    "?" ++ Text.join(fields, "&")
+  }
+  let hash = if Text.is_empty(url.hash) {
+    ""
+  } else {
+    "#" ++ encode(url.hash, keep: "/-._~!$&'()*+,;=:@?")
+  }
+  path ++ query ++ hash
+}
+
+-- `url` as the `href` of a link. An address outside the site, such as `//host`, becomes `/`.
+pub fn href(
+  _ url: Std.Ui.Router.UrlPath,
+) -> Url
+= {
+  let address = print_url(url)
+  if Text.starts_with(address, "/") && !Text.starts_with(address, "//") {
+    Url.parse(address)
+  } else {
+    Url.parse_literal("/")
+  }
+}

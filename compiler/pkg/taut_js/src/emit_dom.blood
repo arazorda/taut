@@ -120,13 +120,14 @@ fn dom_emit_arm_cond_chain(mut out: std.bytes.Bytes, bidx_var: view str, arm_con
 fn dom_emit_ev_dispatch_cases(mut out: std.bytes.Bytes, events: [DomEventBinding], ev_nm: view str, use_ev_helper: bool) {
     for evb in events {
         if evb.ev_name != ev_nm { continue }
-        jw3(mut out, "if(_t===", evb.el_var, "){")
+        // `close` comes late: a dialog that is open again by then has not closed.
+        jw3(mut out, "if(_t===", evb.el_var, if ev_nm == "close" { "&&!_t.open){" } else { "){" })
         if evb.prevent_default { jw(mut out, "_e?.preventDefault?.();") }
         if evb.handler_var.starts_with("#") {
             jw3(mut out, "_d(", evb.handler_var[1u64..], ");return}")
         } else {
             let arg_s: view str = match evb.payload_kind {
-                1u8 => "_t.value??\"\"", 2u8 => "!!_t.checked", 3u8 => "_e?.key??\"\"", 4u8 => "_e", _ => "",
+                1u8 => "_t.value??\"\"", 2u8 => "!!_t.checked", 3u8 => "_e?.key??\"\"", 4u8 => "_e", 5u8 => "_pickedFiles(_t)", 6u8 => "_pressedKey(_e,_t)", _ => "",
             }
             if use_ev_helper {
                 if !arg_s.is_empty() { jw5(mut out, "return _ev(", evb.handler_var, ",", arg_s, ")}") }
@@ -287,9 +288,10 @@ fn dom_is_void_html_tag(tag: view str) -> bool {
     match taut_core.lookup_html_elem(tag) { .Some(spec) => spec.is_void, .None => false }
 }
 
-const DOM_EVENT_MAP: [(str, str, bool, u8); 19] = [
+const DOM_EVENT_MAP: [(str, str, bool, u8); 20] = [
     ("on_click", "click", false, 0u8), ("on_press", "click", false, 0u8), ("on_submit", "submit", true, 0u8),
     ("on_input", "input", false, 1u8), ("on_change", "change", false, 1u8), ("on_checked_change", "change", false, 2u8),
+    ("on_files", "change", false, 5u8),
     ("on_key_down", "keydown", false, 3u8), ("on_keydown", "keydown", false, 3u8),
     ("on_key_up", "keyup", false, 3u8), ("on_keyup", "keyup", false, 3u8),
     ("on_focus", "focus", false, 0u8), ("on_blur", "blur", false, 0u8), ("on_toggle", "toggle", false, 0u8),
@@ -300,7 +302,7 @@ const DOM_EVENT_MAP: [(str, str, bool, u8); 19] = [
 
 @inline(never)
 fn dom_event_dom_name(attr_nm: view str) -> (str, bool, u8) {
-    for i in 0..19u64 {
+    for i in 0..20u64 {
         if DOM_EVENT_MAP[i].0 == attr_nm { return (DOM_EVENT_MAP[i].1.clone(), DOM_EVENT_MAP[i].2, DOM_EVENT_MAP[i].3) }
     }
     let s: view str = if attr_nm.starts_with("on_") { attr_nm[3u64..] } else { attr_nm }
@@ -349,7 +351,7 @@ fn dom_capture_event_handler_expr(mut ctx: JsEmitCtx, expr_id: u32, payload_kind
     let saved_iv = std.mem.replace(mut ctx.in_view_emit, false)
     let saved_p = std.mem.replace(mut ctx.pending_stmts, std.bytes.Bytes.new())
     let saved_out = std.mem.replace(mut ctx.out, std.bytes.Bytes.new())
-    if (payload_kind == 1u8 || payload_kind == 2u8 || payload_kind == 3u8) && emit_event_ctor_ref_js(mut ctx, expr_id) {
+    if payload_kind is 1u8 | 2u8 | 3u8 | 5u8 | 6u8 && emit_event_ctor_ref_js(mut ctx, expr_id) {
     } else { emit_expr_js(mut ctx, expr_id) }
     let js = bytes_to_str_lossy(ctx.out)
     let pend = bytes_to_str_lossy(ctx.pending_stmts)
@@ -813,6 +815,14 @@ fn dom_emit_let_stmts_into(
     let saved_iv = std.mem.replace(mut ctx.in_view_emit, false)
     let saved_ind = std.mem.replace(mut ctx.indent, 0u32)
     for sid in let_stmts {
+        if ctx.ast.stmts[sid.to_u64()].kind is .Let { pat, value, .. } && dom_ty_is_view(ctx, ctx.expr_ty(value)) && ctx.ast.pats[pat.to_u64()].kind is .Var { name } {
+            let (vm, vu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, value, 0u32)
+            let mk = dom_view_value_js(mut ctx, mut st, mut decls_out, value)
+            let nm = ctx.ast.idents[name.to_u64()].name
+            ctx.bind_local(nm, mk, ctx.expr_ty(value), false)
+            st.local_masks.insert(nm.clone(), dom_pack_mask(vm, vu))
+            continue
+        }
         let (rmask, runk) = if ctx.ast.stmts[sid.to_u64()].kind is .Let { value, .. } {
             dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, value, 0u32)
         } else { (0u32, true) }
@@ -941,6 +951,7 @@ fn dom_emit_html_attrs(
     let is_input_ctrl = elem_name == "input" || elem_name == "textarea" || elem_name == "select"
     let has_default_value = false; let default_val_expr = taut_syntax.NO_ID; let reset_rev_expr = taut_syntax.NO_ID
     let has_model_value = false; let model_val_expr = taut_syntax.NO_ID
+    let prevents_keys = false
     let has_explicit_type = false; let has_explicit_inputmode = false; let touches_decimal = false
     let allowed = std.bytes.Bytes.new()
 
@@ -951,6 +962,7 @@ fn dom_emit_html_attrs(
         if is_input_ctrl && (lnm == "default_value" || lnm == "defaultValue") { has_default_value = true; default_val_expr = ca.value }
         else if is_input_ctrl && lnm == "value" { has_model_value = true; model_val_expr = ca.value }
         else if is_input_ctrl && (lnm == "data_reset_rev" || lnm == "reset_rev") { reset_rev_expr = ca.value }
+        else if lnm == "data_prevent_keys" { prevents_keys = true }
         else if elem_name == "input" && (lnm == "kind" || lnm == "input_type") { has_explicit_type = true }
         else if lnm == "input_mode" || lnm == "inputmode" { has_explicit_inputmode = true }
         if elem_name == "input" && (lnm is "value" | "default_value" | "defaultValue" | "on_input" | "on_change")
@@ -973,6 +985,11 @@ fn dom_emit_html_attrs(
         if taut_core.is_html_event_attr(lnm) {
             if !st.is_never_msg {
                 let (ev_dom, prev_def, pkind) = dom_event_dom_name(lnm)
+                if pkind == 5u8 { ctx.app_fns.push("pickedFiles") }
+                if pkind == 3u8 && prevents_keys {
+                    ctx.app_fns.push("pressedKey")
+                    pkind = 6u8
+                }
                 let hexpr = dom_capture_event_handler_expr(mut ctx, ca.value, pkind)
                 if pkind == 0u8 && dom_is_pure_int_lit(hexpr) {
                     blk.events.push(DomEventBinding { ev_name: ev_dom, el_var: el_var.to_owned(), handler_var: "#${hexpr}", prevent_default: prev_def, payload_kind: 0u8 })
@@ -1006,6 +1023,13 @@ fn dom_emit_html_attrs(
                 }
                 .None => dom_emit_dyn_attr_patch(mut ctx, mut st, mut blk, ca.value, DOM_USE_PATCH_CLASS, "_dom_patchClass(${el_var},", ");\n"),
             }
+            continue
+        }
+        if elem_name == "dialog" && lnm == "modal_open" {
+            // Its invoker can have opened it before the script ran.
+            jw(mut allowed, "\"open\",")
+            ctx.app_fns.push("patchModal")
+            dom_emit_dyn_attr_patch(mut ctx, mut st, mut blk, ca.value, 0u32, "_patchModal(${el_var},", ");\n")
             continue
         }
         if elem_name == "button" && lnm == "kind" {
@@ -1043,7 +1067,25 @@ fn dom_emit_html_attrs(
         }
         match dom_capture_static_str(ctx.ast, ca.value) {
             .Some(sv) => dom_emit_static_attr(mut st, mut blk, mut html, in_svg, el_var, dom_nm, sv, sv, true, false),
-            .None => dom_emit_dyn_attr_patch(mut ctx, mut st, mut blk, ca.value, DOM_USE_PATCH_ATTR, "_dom_patchAttr(${el_var},\"${dom_nm}\",", ");\n"),
+            .None => {
+                // Here `false` is a value, not the absence of the attribute.
+                if dom_nm.starts_with("aria-") || dom_nm.starts_with("data-") {
+                    if dom_capture_static_bool(ctx.ast, ca.value) is .Some(on) {
+                        let word: view str = if on { "true" } else { "false" }
+                        dom_emit_static_attr(mut st, mut blk, mut html, in_svg, el_var, dom_nm, word, word, true, false)
+                        continue
+                    }
+                    if ssr_ty_is_bool(ctx.type_env, ctx.expr_ty(ca.value)) {
+                        dom_emit_dyn_attr_patch(mut ctx, mut st, mut blk, ca.value, DOM_USE_PATCH_ATTR, "_dom_patchAttr(${el_var},\"${dom_nm}\",String(", "));\n")
+                        continue
+                    }
+                }
+                // The browser does not scroll to the active option by itself.
+                let is_active = dom_nm == "aria-activedescendant"
+                if is_active { ctx.app_fns.push("patchActive") }
+                let patch: view str = if is_active { "_patchActive" } else { "_dom_patchAttr" }
+                dom_emit_dyn_attr_patch(mut ctx, mut st, mut blk, ca.value, if is_active { 0u32 } else { DOM_USE_PATCH_ATTR }, "${patch}(${el_var},\"${dom_nm}\",", ");\n")
+            },
         }
     }
 
@@ -1181,6 +1223,12 @@ fn dom_emit_subblock_factory_js(
     std.bytes.Bytes.into_str(move out) ?? "null"
 }
 
+/// Where the search for a handler goes after the event target: to its parent, or nowhere for events that are about one
+/// element only. A dialog does not close because a dialog inside it did.
+fn dom_ev_next(ev_name: view str) -> view str {
+    if ev_name is "close" | "cancel" | "toggle" { "0" } else { "_t.parentNode" }
+}
+
 @inline(never)
 fn dom_emit_delegated_events_setup(
     mut st: DomEmitState, events: [DomEventBinding], root_vars: [str], fallback_root: view str, mut out: std.bytes.Bytes,
@@ -1205,7 +1253,7 @@ fn dom_emit_delegated_events_setup(
     for ev in events {
         if seen_ev.insert(ev.ev_name.clone()) {
             jw5(mut out, "if(_d&&", target_root, ")_u.push(_dom_delegate(", target_root, ",\"")
-            jw2(mut out, ev.ev_name, "\",_e=>{for(let _t=_e?.target;_t;_t=_t.parentNode){")
+            jw4(mut out, ev.ev_name, "\",_e=>{for(let _t=_e?.target;_t;_t=", dom_ev_next(ev.ev_name), "){")
             dom_emit_ev_dispatch_cases(mut out, events, ev.ev_name, use_ev_helper)
             jw3(mut out, "if(_t===", target_root, ")break}}));\n")
         }
@@ -1415,7 +1463,7 @@ fn dom_emit_for_slot(
         let use_ev_h = non_lit_r > 1u64
         if use_ev_h { jw(mut hoist_reg_b, "const _ev=(h,a)=>{const m=typeof h==\"function\"?h(a):h;m!==void 0&&_d(m)};\n") }
         for hei in 0..hoist_ev_names.len() {
-            jw4(mut hoist_reg_b, hoist_em_vars[hei], ".set(", r_el, ",_e=>{for(let _t=_e?.target;_t;_t=_t.parentNode){")
+            jw5(mut hoist_reg_b, hoist_em_vars[hei], ".set(", r_el, ",_e=>{for(let _t=_e?.target;_t;_t=", dom_ev_next(hoist_ev_names[hei])); jw(mut hoist_reg_b, "){")
             dom_emit_ev_dispatch_cases(mut hoist_reg_b, row_blk.events.view_of(), hoist_ev_names[hei], use_ev_h)
             jw3(mut hoist_reg_b, "if(_t===", r_el, ")break}});\n")
         }
@@ -1511,6 +1559,63 @@ fn dom_emit_for_slot(
     if collect_top { dom_ensure_hpush_helper(mut st); jw3(mut blk.collect_nodes, "for(const _rb of ", map_var, ".values())_hPush(_n,_rb);\n") }
 }
 
+/// The arguments of `View.<name>(...)` when `expr_id` is such a call to the built-in.
+fn dom_view_builtin_args(ctx: JsEmitCtx, expr_id: u32, name: view str) -> Option<taut_syntax.SliceRange> {
+    let eu = unwrap_paren_expr(ctx.ast, expr_id)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ctx.ast.exprs.len() { return .None }
+    let .Call { callee, args, .. } = ctx.ast.exprs[eu.to_u64()].kind else { return .None }
+    let .Some((pre, nm)) = dom_lookup_callee_parts(ctx.ast, callee) else { return .None }
+    if nm == name && (pre == "View" || pre == "Core.View") && !is_user_mod_sym_js(ctx, pre, nm) { .Some(args) } else { .None }
+}
+
+/// The views listed in `View.fragment([...])`.
+fn dom_fragment_elems(ctx: JsEmitCtx, expr_id: u32) -> Option<Vec<u32>> {
+    let .Some(args) = dom_view_builtin_args(ctx, expr_id, "fragment") else { return .None }
+    if args.len != 1u32 { return .None }
+    let list = unwrap_paren_expr(ctx.ast, ctx.ast.call_args[args.start.to_u64()].value)
+    let .Array { elems } = ctx.ast.exprs[list.to_u64()].kind else { return .None }
+    .Some([ctx.ast.id_pool[(elems.start + ei).to_u64()] for ei in 0..elems.len])
+}
+
+fn dom_ty_is_view(ctx: JsEmitCtx, ty: taut_typecheck.TypeId) -> bool {
+    ty.raw != taut_typecheck.NO_TYPE && ctx.type_env.pool.kind(ty) is .View { .. }
+}
+
+/// JS that makes the DOM block of the view `expr_id`. `View.map` passes the messages of its view through the function.
+@inline(never)
+fn dom_view_block_js(mut ctx: JsEmitCtx, mut st: DomEmitState, expr_id: u32, parent_allow_cmt: bool, emit_nodes: bool) -> str {
+    let .Some(args) = dom_view_builtin_args(ctx, expr_id, "map") else {
+        return dom_emit_subblock_factory_js(mut ctx, mut st, expr_id, "", parent_allow_cmt, emit_nodes)
+    }
+    if args.len != 2u32 { return "null" }
+    let was_never = std.mem.replace(mut st.is_never_msg, false)
+    let inner = dom_view_block_js(mut ctx, mut st, ctx.ast.call_args[args.start.to_u64()].value, parent_allow_cmt, true)
+    st.is_never_msg = was_never
+    let f = dom_capture_event_handler_expr(mut ctx, ctx.ast.call_args[(args.start + 1u32).to_u64()].value, 1u8)
+    "(()=>{const _b=${inner},_w=_d=>_d&&(_m=>_d((${f})(_m)));return{get nodes(){return _b.nodes},create(_p,_anc,_d){return _b.create(_p,_anc,_w(_d))},hydrate(_p,_hc,_d){return _b.hydrate(_p,_hc,_w(_d))},_ru(){_b._ru?.()},patch(){_b.patch()},destroy(){_b.destroy()}}})()"
+}
+
+/// JS for a view given to another view: a function that makes its DOM block. The function keeps its identity, so the
+/// receiver keeps the block and only patches it. A variable already holds such a function.
+@inline(never)
+fn dom_view_value_js(mut ctx: JsEmitCtx, mut st: DomEmitState, mut decls: std.bytes.Bytes, expr_id: u32) -> str {
+    let eu = unwrap_paren_expr(ctx.ast, expr_id)
+    if ctx.ast.exprs[eu.to_u64()].kind is .Var { .. } { return dom_capture_expr_clean(mut ctx, eu) }
+    let mk = dom_fresh_var(mut st, "_vf")
+    let block = dom_view_block_js(mut ctx, mut st, eu, false, true)
+    jw5(mut decls, "const ", mk, "=()=>", block, ";\n")
+    mk
+}
+
+fn dom_view_args_js(mut ctx: JsEmitCtx, mut st: DomEmitState, mut decls: std.bytes.Bytes, ids: [u32], tys: [taut_typecheck.TypeId]) -> str {
+    let out: Vec<str> = Vec.new()
+    for i in 0..ids.len() {
+        out.push(if i < tys.len() && dom_ty_is_view(ctx, tys[i]) { dom_view_value_js(mut ctx, mut st, mut decls, ids[i]) }
+            else { dom_capture_expr_clean(mut ctx, ids[i]) })
+    }
+    std.text.join(out, ",")
+}
+
 @inline(never)
 fn dom_emit_dynamic_slot_at(
     mut ctx: JsEmitCtx, mut st: DomEmitState, mut blk: DomBlockBuf, expr_id: u32,
@@ -1519,11 +1624,12 @@ fn dom_emit_dynamic_slot_at(
 ) {
     let eu = unwrap_paren_expr(ctx.ast, expr_id)
     if eu == taut_syntax.NO_ID || eu.to_u64() >= ctx.ast.exprs.len() { return }
+    let is_group = ctx.ast.exprs[eu.to_u64()].kind is .Block { .. } || dom_view_builtin_args(ctx, eu, "map") is .Some(_) || dom_fragment_elems(ctx, eu) is .Some(_)
     match ctx.ast.exprs[eu.to_u64()].kind {
-        .Block { .. } => {
+        _ if is_group => {
             let (bm, bu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
             let b_var = dom_fresh_var(mut st, "_fb"); let bf_var = dom_fresh_var(mut st, "_fbf")
-            let b_fac = dom_emit_subblock_factory_js(mut ctx, mut st, eu, "", parent_allow_cmt, collect_top)
+            let b_fac = dom_view_block_js(mut ctx, mut st, eu, parent_allow_cmt, collect_top)
             blk.let_vars.push(b_var.clone())
             jw5(mut blk.decls, "const ", bf_var, "=()=>", b_fac, ";\n")
             jw(mut blk.create, "${b_var}=${bf_var}();\n${b_var}.create(${create_parent},${anchor_var},_d);\n")
@@ -1626,19 +1732,44 @@ fn dom_emit_dynamic_slot_at(
                 let ordered = collect_ordered_arg_ids(ctx.ast, args, taut_syntax.NO_ID, vinfo.param_names.view_of())
                 let cv = dom_fresh_var(mut st, "_vb"); blk.let_vars.push(cv.clone())
                 jw(mut blk.create, "${cv}=${dsym}();\n${cv}.create(${create_parent},_d,${anchor_var});\n")
-                let hyd_args = std.text.join([dom_capture_expr_clean(mut ctx, oid) for oid in ordered], ",")
-                jw(mut blk.hydrate, "${cv}=${dsym}();\nif(!${cv}.hydrate(${hyd_parent},_d,void 0,${hyd_cur_var},[${hyd_args}]))return false;\n${anchor_var}=_hA(${hyd_parent},${hyd_cur_var},0);\n")
+                let view_args = dom_view_args_js(mut ctx, mut st, mut blk.decls, ordered.view_of(), vinfo.param_types.view_of())
+                jw(mut blk.hydrate, "${cv}=${dsym}();\nif(!${cv}.hydrate(${hyd_parent},_d,void 0,${hyd_cur_var},[${view_args}]))return false;\n${anchor_var}=_hA(${hyd_parent},${hyd_cur_var},0);\n")
                 jw4(mut blk.reset, cv, "?._ru?.();", cv, "=void 0;\n")
                 let nvg = dom_begin_guard(mut blk.patch, mut st, nv_m, nv_u)
-                let patch_args = std.text.join([dom_capture_expr_clean(mut ctx, oid) for oid in ordered], ",")
-                jw(mut blk.patch, "${cv}.patch(${patch_args});\n")
+                jw(mut blk.patch, "${cv}.patch(${view_args});\n")
                 dom_end_guard(mut blk.patch, nvg)
                 jw4(mut blk.destroy, cv, "?.destroy?.();", cv, "=void 0;\n")
                 if collect_top { dom_ensure_hpush_helper(mut st); jw3(mut blk.collect_nodes, "_hPush(_n,", cv, ");\n") }
+                return
             }
+            if lookup_foreign_comp_info(ctx, pre, nm) is .None { dom_emit_unseen_view(mut ctx, mut blk, eu) }
         }
-        _ => {}
+        .Var { .. } if dom_ty_is_view(ctx, ctx.expr_ty(eu)) => {
+            st.used_mask = st.used_mask | DOM_USE_PATCH_COND
+            let (vm, vu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
+            let slot_var = dom_fresh_var(mut st, "_vs"); let mk_js = dom_capture_expr_clean(mut ctx, eu)
+            jw3(mut blk.decls, "let ", slot_var, "={};\n")
+            let g = dom_begin_guard(mut blk.patch, mut st, vm, vu)
+            jw(mut blk.patch, "{const _mk=${mk_js},_nb=(_p,_anc)=>{const _b=_mk();_b.create(_p,_anc,_d);return _b};if(${slot_var}.f!==_mk){${slot_var}.f=_mk;${slot_var}.k=${slot_var}.k?0:1}_dom_patchCond(${patch_parent},${anchor_var},${slot_var},${slot_var}.k,[_nb,_nb])?.patch?.();}\n")
+            dom_end_guard(mut blk.patch, g)
+            jw(mut blk.hydrate, "{const _mk=${mk_js},_cb=_mk(),_cr=_cb.hydrate(${hyd_parent},${hyd_cur_var},_d);if(_cr===false)return false;${anchor_var}=_hA(${hyd_parent},${hyd_cur_var},0);${slot_var}.f=_mk;${slot_var}.k=${slot_var}.i=1;${slot_var}.b=_cb;${slot_var}.n=Array.isArray(_cr)?_cr:(_cr?[_cr]:[]);}\n")
+            jw4(mut blk.reset, slot_var, ".b?._ru?.();", slot_var, "={};\n")
+            jw4(mut blk.destroy, slot_var, ".b?.destroy?.();", slot_var, "={};\n")
+            if collect_top { dom_ensure_hpush_helper(mut st); jw5(mut blk.collect_nodes, "_hPush(_n,", slot_var, ".b||", slot_var, ".n);\n") }
+        }
+        _ => if !dom_is_view_empty(ctx, eu) { dom_emit_unseen_view(mut ctx, mut blk, eu) },
     }
+}
+
+fn dom_is_view_empty(ctx: JsEmitCtx, expr_id: u32) -> bool {
+    dom_lookup_callee_parts(ctx.ast, expr_id) is .Some((pre, nm)) && nm == "empty" && (pre == "View" || pre == "Core.View")
+}
+
+/// A view value that does not say which view it is, such as one from a list: the block throws rather than render nothing.
+fn dom_emit_unseen_view(mut ctx: JsEmitCtx, mut blk: DomBlockBuf, expr_id: u32) {
+    if !dom_ty_is_view(ctx, ctx.expr_ty(expr_id)) { return }
+    let fail = "throw new TypeError(\"The page cannot render a view that comes from a list, a field or a function; call the view itself.\");\n"
+    jw(mut blk.create, fail); jw(mut blk.hydrate, fail)
 }
 
 @inline(never)
@@ -1856,6 +1987,7 @@ fn dom_emit_top_children(
     hyd_parent: view str, hyd_cur_var: view str, parent_allow_cmt: bool, emit_nodes: bool,
 ) {
     let (l_stmts, kids) = dom_extract_children_ids(ctx.ast, body_expr)
+    if dom_fragment_elems(ctx, body_expr) is .Some(elems) { kids = elems }
     let has_ls = !l_stmts.is_empty()
     let saved_lm = if has_ls { st.local_masks.clone() } else { std.Map.new() }
     if has_ls { ctx.push_scope(); dom_emit_let_stmts_into(mut ctx, mut st, l_stmts.view_of(), mut blk.decls, mut blk.patch, mut blk.hydrate) }
@@ -1930,7 +2062,7 @@ pub fn emit_dom_view_decl_js(mut me: ModuleEmit, vinfo: taut_typecheck.ViewInfo,
         jw(mut hyd_assigns_b, if pi == 0u64 { "${mnm}=_args?_args[0]:_va0;\n" } else { "${mnm}=_args?_args[${pi}]:void 0;\n" })
         me.ctx.bind_local(vinfo.param_names[pi], mnm, vinfo.param_types[pi], false)
     }
-    let has_single_param = vinfo.param_names.len() == 1u64
+    let has_single_param = vinfo.param_names.len() == 1u64 && !dom_ty_is_view(me.ctx, vinfo.param_types[0])
     if me.dom.layout_active { params_v.push("_wm") }
     let params_s = std.text.join(params_v, ",")
 

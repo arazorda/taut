@@ -12,6 +12,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { SANITIZE } from "../../../compiler/tests/helpers/harness.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKSHOP_DIR = resolve(__dirname, "..");
@@ -837,7 +838,7 @@ test("native C99 Workshop.Tally compiles with -Wall -Wextra -Werror and runs und
   assert(ccO2.status === 0, `cc -O2 failed:\n${ccO2.stderr}`);
   const ccSan = runCmd("cc", [
     "-std=c99", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-    "-fsanitize=address,undefined", "-DTAUT_RC_STATS",
+    ...SANITIZE, "-DTAUT_RC_STATS",
     "-o", binSan, cSrc,
   ]);
   assert(ccSan.status === 0, `cc ASan/UBSan failed:\n${ccSan.stderr}`);

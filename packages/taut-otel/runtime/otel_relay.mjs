@@ -1,11 +1,12 @@
 // taut-otel/relay — hardened server-only browser OTLP relay (disabled by default)
 // Pass explicit `o.key(req)` or `o.trustProxy: true` behind a trusted proxy; otherwise
-// ignores `x-forwarded-for` and buckets on `o.peerIp` / `req.socket?.remoteAddress` / `"__default"`.
+// ignores `x-forwarded-for` and buckets on `o.peerIp` / `req.socket?.remoteAddress`. Without any of these, all
+// requests share one bucket.
 export const createOtlpRelay = (o = {}) => {
   let S = (v) => (v === "" + v ? v.slice(0, 1024) : ""),
     H = (s, n) => { if ((s = S(s)).length == n && !/[^0-9a-f]|^0+$/.test(s)) return s; },
     D = (s) => (/^\d+$/.test(S(s)) ? s : "0"),
-    N = (n, m) => (n > 0 && n <= m ? n | 0 : 0),
+    N = (n, m) => ((n > 0 && n <= m && n) | 0),
     j = (status, b = {}) => Response.json(b, { status, headers: { "cache-control": "no-store" } }),
     up = S(o.upstream), bk = new Map(), h = { "content-type": "application/json" },
     day, used, exp, acc, inf,
@@ -26,7 +27,7 @@ export const createOtlpRelay = (o = {}) => {
       }
       if (!o.origins?.includes(req.headers.get("origin"))) return j(403);
       if (req.headers.get("content-encoding") || !/^application\/json/i.test(req.headers.get("content-type"))) return j(415);
-      let ck = o.key?.(req) ?? (o.trustProxy === true && req.headers.get("x-forwarded-for") || o.peerIp || req.socket?.remoteAddress || "__default"), burst = o.burst ?? 30, b = bk.get(ck);
+      let ck = o.key?.(req) ?? (o.trustProxy === true && req.headers.get("x-forwarded-for") || o.peerIp || req.socket?.remoteAddress), burst = o.burst ?? 30, b = bk.get(ck);
       if (!b) bk.size > 4095 && bk.delete(bk.keys().next().value), bk.set(ck, b = { n: burst, t });
       if (t > b.t && (b.n += (t - b.t) / 1e3 * (o.rps ?? 5)) > burst) b.n = burst;
       if (b.t = t, b.n < 1) return j(429);

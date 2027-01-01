@@ -1,53 +1,35 @@
 # Full-Stack Architecture
 
-Scaffold a complete full-stack Taut project with zero compiler-checkout paths:
+A routed app that the server renders and the browser takes over, with its API, and no JavaScript of your own:
 ```sh
-tautc init my-app --template fullstack
-```
-
-## Template layout
-
-| Layer | File | Realm | Responsibility |
-|---|---|---|---|
-| **Domain** | `src/App/Domain.tt` | `shared` | Nominal `domain`s, `opaque` types, invariants, pure calculations |
-| **Machine** | `src/App/Machine.tt` | `shared` | Split-channel `machine` (`state`, `ui_msg`, `server_msg`, `cmd`, `init`, `on_ui`, `on_server`) |
-| **Api** | `src/App/Api.tt` | `shared` | `pub auth`, `pub remote fn` HTTP/SSE contracts & wire error ADTs |
-| **Server** | `src/App/Server.tt` | `server` | `@auth_verifier`, `remote fn` handlers, `Std.Sql`/`taut-sql-pg`, `Std.HttpClient` |
-| **View** | `src/App/View.tt` | `shared` | Pure `pub view` functions -> emits `<view>Ssr`, `<view>Block`, `__tautSsrMeta` |
-| **Client** | `src/App/Client.tt` | `client` | `pub export app` binding `machine` + `view` + command performer (`Api` stubs) |
-
-**Realm Firewall (compile-time enforced):**
-- `realm shared` imports ONLY `Core.*`, `Std.*` (`shared`), and other `shared` modules.
-- `realm client` NEVER imports `realm server` (secrets, SQL, sourcemaps, server keys cannot leak to browsers).
-- `realm server` can import `shared` (including `Domain`, `Machine`, `Api`, `View`).
-
-## Project Manifest (`taut.toml`) & Explicit `runtime_units`
-Declare public host runtime units your thin JS entrypoints import so `tautc build --js` copies each `.mjs` + `.d.ts` into `dist/` and records them in `dist/_taut_artifacts.json`:
-```toml
-[package]
-name = "my-app"
-version = "0.1.0"
-edition = "2026"
-
-[build]
-src_dir = "src"
-out_dir = "dist"
-sourcemap = true
-opt = true
-runtime_units = ["ssr", "dom", "hydrate", "router", "http_server"]
-```
-- Inspect emitted JS exports after build: read `dist/_taut_artifacts.json` or run `tautc query --emitted`.
-- Keep `--link-runtime` safe: explicitly requested host units remain importable at `./dist/_taut_<unit>.mjs`.
-
-## Thin Host Entrypoints (`server.mjs` & `client.mjs`)
-- For public pages use `Std.HttpServer.serve_modules` with `taut_get_routes()` in a server module. The fullstack template uses `createTautHttpServer` and `createSsrResponse` for streaming and document assembly.
-- **`client.mjs`:** Hydrate SSR HTML in-place via `hydrateDirect(rootEl, controller, pageBlock)` (`_taut_hydrate.mjs`) — preserves exact SSR DOM node identity and pre-hydration `<input>`/`<textarea>` edits with clean zero-duplication fallback on mismatch (or `mountDirect` / `mount<App>` on empty roots). Wire `createRouter` (`_taut_router.mjs`) as needed.
-
-## Build, Verify & Ship Loop
-```sh
+tautc init my-app --template fullstack && cd my-app
 tautc check && tautc test && tautc lock && tautc verify --ci
-tautc build --js --verified --opt --out dist
-node server.mjs   # or: bun server.mjs
+tautc build --js --verified --opt                          # server -> dist/
+tautc build --spa --no-sourcemap --out dist/client         # browser files -> dist/client/
+PORT=3000 ORIGIN=https://example.com node dist/start.mjs   # or bun; both variables are optional
 ```
-- Pure static client-only SPA? Use `tautc init --template spa` and `tautc build --spa`.
-- Full vertical slice: `tautc docs recipe.fullstack`.
+
+## Modules
+
+| File | Realm | Holds |
+|---|---|---|
+| `Domain.tt` | `shared` | Domains, types, pure rules, wire errors |
+| `Routes.tt` | `shared` | The `Route` type and its `parse` and `print` |
+| `Machine.tt` | `shared` | `State`, `UiMsg`, `ServerMsg`, `Cmd`, `Start` flags, `init`, `on_ui`, `on_server` |
+| `Api.tt` | `shared` | `pub remote fn` contracts |
+| `View.tt` | `shared` | Pure `view` functions |
+| `Client.tt` | `client` | `pub export app Site`: machine, view, `perform`, `on_defect`, `route` |
+| `Server.tt` | `server` | `remote fn` bodies and `taut_get_routes()` |
+| `Main.tt` | `server` | `main()`, which starts the server |
+
+`shared` imports only `shared`. `client` cannot import `server`, so secrets and SQL never reach a browser.
+
+## How the parts connect
+
+- **Start:** `[build] main = "App.Main"` in `taut.toml` makes `build --js` write `dist/start.mjs`. It runs `main()`, prints the address, and drains on SIGTERM.
+- **Pages:** `GetRoute.App { path: "/*", handler: "site_page", app: "App.Client.Site" }` renders the app. The handler gets a `PageRequest` and returns `AppPage.Show(flags)`, `Missing(flags)` (status 404) or `Redirect(address)`. The flags are in the page, so they must not hold secrets.
+- **Document:** your `index.html`. The server fills `<div id="app">`, the title and the flags. The browser keeps the rendered elements and what a person already typed.
+- **Files:** `public/` is copied next to the browser build. Link it as `/styles.css`. `static_dir: Some("client")` serves it with its `.br` and `.gz` copies.
+- **Calls:** `perform` calls a `remote fn` from `Api.tt` like a function. `build` writes the client and the server side.
+
+Pages without a server: `tautc init --template spa`. Loading data, cookies and uploads: `tautc docs recipe.ssr`. Routes, links, keys and timers: `tautc docs recipe.router`. Own JS hosts: `tautc docs recipe.fullstack`.

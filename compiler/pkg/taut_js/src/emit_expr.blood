@@ -82,6 +82,8 @@ pub struct JsEmitCtx {
     pub uses_async_runtime: bool = false,
     pub uses_ui_runtime: bool = false,
     pub uses_rpc_runtime: bool = false,
+    /// Functions of `_taut_app.mjs` that the emitted apps use.
+    pub app_fns: Vec<str>,
     pub in_view_emit: bool = false,
     pub sim_runtime_import: bool = false,
     pub opt: JsOptConfig,
@@ -264,6 +266,7 @@ pub fn JsEmitCtx.new(
         cur_expected_ty: js_no_type(),
         opt: JsOptConfig.none(),
         cur_layer_provides: Vec.new(),
+        app_fns: Vec.new(),
     }
 }
 
@@ -1790,6 +1793,8 @@ fn lookup_variant_of_err_ty(ctx: JsEmitCtx, err_ty: taut_typecheck.TypeId, var_n
 /// The constructor `var_name` that `owner_hint` (a module, a type, or both) or the scope names.
 @inline(never)
 fn lookup_variant(ctx: JsEmitCtx, owner_hint: view str, var_name: view str) -> Option<VariantHit> {
+    // A type of this module hides an imported module with the same last name.
+    if !owner_hint.is_empty() && lookup_variant_in_mod(ctx, ctx.mod_idx, owner_hint, var_name) is .Some(h) { return .Some(h) }
     if resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, owner_hint) is .Some(mi) { return lookup_variant_in_mod(ctx, mi, "", var_name) }
     if split_last_dot(owner_hint) is .Some((mod_pre, type_nm)) && resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, mod_pre) is .Some(mi) {
         return lookup_variant_in_mod(ctx, mi, type_nm, var_name)
@@ -4118,6 +4123,13 @@ fn emit_binary_js(mut ctx: JsEmitCtx, op: taut_syntax.BinOp, left: u32, right: u
         return
     }
     let infix = match op { .Add => " + ", .Sub => " - ", .Mul => " * ", .Div => " / ", _ => " % " }
+    // Neither operand can take the result outside the safe integers, so it needs no overflow check.
+    if ty.raw != taut_typecheck.NO_TYPE && kind is .Int | .Decimal53 { .. } && !rhs_has_try && op is .Add | .Sub
+        && expr_i64_bounds(ctx, left) is .Some((alo, ahi)) && expr_i64_bounds(ctx, right) is .Some((blo, bhi))
+        && alo >= -4503599627370495i64 && ahi <= 4503599627370495i64 && blo >= -4503599627370495i64 && bhi <= 4503599627370495i64 {
+        jw(mut ctx.out, "(${ljs}${infix}${rjs})")
+        return
+    }
     if ty.raw != taut_typecheck.NO_TYPE {
         match kind {
             .Int32 | .WrapInt32 | .Decimal53 { .. } | .DecimalBig { .. } => {
@@ -4141,12 +4153,6 @@ fn emit_binary_js(mut ctx: JsEmitCtx, op: taut_syntax.BinOp, left: u32, right: u
                     jw(mut ctx.out, "_finiteFloat(${ljs}${infix}${rjs})")
                 }
                 return
-            }
-            .Int if !rhs_has_try && (op is .Add | .Sub) => {
-                if expr_i64_bounds(ctx, left) is .Some((alo, ahi)) && expr_i64_bounds(ctx, right) is .Some((blo, bhi))
-                    && alo >= -4503599627370495i64 && ahi <= 4503599627370495i64 && blo >= -4503599627370495i64 && bhi <= 4503599627370495i64 {
-                    jw(mut ctx.out, "(${ljs}${infix}${rjs})"); return
-                }
             }
             _ => {}
         }
@@ -5968,7 +5974,7 @@ fn emit_call_js(
             if lookup_variant(ctx, pre, fn_name) is .Some(h) {
                 let cls = ctor_cls_js(ctx, h)
                 let v_ttys = ctor_tuple_tys(ctx, h, call_expr_id)
-                let is_type_qual = !pre.is_empty() && resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, pre) is .None
+                let is_type_qual = pre == h.owner_name || (!pre.is_empty() && resolve_mod_idx_js(ctx.type_env, ctx.mod_idx, pre) is .None)
                 let dmask: Vec<bool> = if !h.is_error { [ctx.expr_is_hint_only(id) for id in arg_ids] } else { [] }
                 emit_generic_call_cbv_mask(mut ctx, "new ${cls}(", arg_ids.view_of(), v_ttys.view_of(), ")", cur_defer_call && !is_type_qual, dmask.view_of())
                 return

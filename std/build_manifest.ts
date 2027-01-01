@@ -11,9 +11,11 @@
  * Options:
  *   --dir <path>   Sidecar directory (defaults to this script's directory)
  *   --pin          Also updates `PINNED_STD_SHA256` in `compiler/pkg/taut_core/src/std_sidecar.blood`
+ *                  and, in this repository's `taut.contracts.lock` files, every copy of the previous pin
  *   --check        Exits non-zero if `manifest.json` or `PINNED_STD_SHA256` is out of date
  */
 
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -267,6 +269,14 @@ async function main(): Promise<void> {
       throw new Error(`Failed to update PINNED_STD_SHA256 in ${SIDECAR_BLOOD}`);
     }
     writeFileSync(SIDECAR_BLOOD, updated, "utf8");
+    const previous = /PINNED_STD_SHA256: str = "([0-9a-f]{64})"/.exec(bloodSrc)?.[1];
+    if (previous && previous !== sha256) {
+      const locks = execFileSync("git", ["ls-files", "-z", "*taut.contracts.lock"], { cwd: REPO_ROOT, encoding: "utf8" });
+      for (const path of locks.split("\0").filter(Boolean).map((name) => join(REPO_ROOT, name))) {
+        const text = readFileSync(path, "utf8");
+        if (text.includes(previous)) writeFileSync(path, text.replaceAll(previous, sha256), "utf8");
+      }
+    }
   }
 
   console.log(

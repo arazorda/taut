@@ -1,7 +1,7 @@
 // Fetch-standard HTTP and SSE server behind `Std.HttpServer` (SPEC v3.4 §C.4, RFC-0001 §8.3). Handlers are
 // `(req: Request) => Promise<Response>`, so they also run on Workers: `node:*` is imported only when it is used.
 
-import { TautDefect, parseBoundedJson, rpcJsonStringify } from "./_taut_rpc.mjs";
+import { TautDefect, escapeScriptText, parseBoundedJson, rpcJsonStringify } from "./_taut_rpc.mjs";
 
 const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -123,6 +123,9 @@ function splitPath(path) {
   const inner = path.replace(/^\/|\/$/g, "");
   return inner === "" ? [] : inner.split("/");
 }
+
+// A last segment `*` stands for any number of segments.
+const isRest = (segs) => segs.at(-1)?.text === "*";
 
 function parseRoutePath(path) {
   const names = new Set();
@@ -383,7 +386,9 @@ function createDispatcher({
     }
   }
 
-  async function respond(route, req, url, scope, traceId) {
+  const isSecure = [allowedOrigin ?? []].flat().some((origin) => canonicalOrigin(origin)?.startsWith("https:"));
+
+  async function respond(route, req, url, scope, traceId, cookies) {
     const csrf = checkCsrf(req, { allowedOrigin, cookieAuth: route.cookieAuth });
     if (!csrf.ok) throw new HttpReject(403, { error: "Forbidden", code: "CsrfRejected", reason: csrf.reason });
     const principal = await authenticate(route, authVerifiers[route.policy], req, scope);
@@ -391,7 +396,6 @@ function createDispatcher({
     const query = decodeInput(route.decodeQuery, parseQuery(url.searchParams));
     const body = await readRequestBody(req, route);
     const { signal } = scope;
-    const cookies = parsePairs((req.headers.get("cookie") ?? "").split(";"), "=");
     return route.respond(route, { req, url, params, query, body, principal, signal, scope, headers: req.headers, cookies, traceId }, onDefect);
   }
 
@@ -399,8 +403,11 @@ function createDispatcher({
     const url = URL.parse(req.url, "http://localhost");
     if (!url) return jsonResponse(400, { error: "BadRequest", message: "Invalid URL" });
     const segs = splitPath(url.pathname);
-    const matches = prepared.filter((route) =>
-      route.segs.length === segs.length && route.segs.every((seg, i) => seg.dynamic || seg.text === segs[i]));
+    const matches = prepared.filter((route) => {
+      const wanted = isRest(route.segs) ? route.segs.slice(0, -1) : route.segs;
+      return (wanted === route.segs ? segs.length === wanted.length : segs.length >= wanted.length) &&
+        wanted.every((seg, i) => seg.dynamic || seg.text === segs[i]);
+    });
     if (matches.length === 0) return null;
 
     const method = req.method.toUpperCase();
@@ -413,15 +420,17 @@ function createDispatcher({
 
     const traceId = crypto.randomUUID();
     const scope = createRequestScope(req.signal);
+    const cookies = parsePairs((req.headers.get("cookie") ?? "").split(";"), "=");
+    const request = { cookies, isSecure, session: undefined, setCookie: undefined, isPersonal: false, isAnswered: false };
     let response;
     try {
-      response = await respond(route, req, url, scope, traceId);
+      response = withSession(await inRequest(request, () => respond(route, req, url, scope, traceId, cookies)), request);
       // An event stream closes the scope itself when it ends.
       if (!route.isSse || !isEventStream(response)) await scope.close(false);
     } catch (err) {
       await scope.close(true);
       if (err instanceof HttpReject) {
-        response = err.response;
+        response = withSession(err.response, request);
       } else {
         reportDefect(onDefect, { traceId, error: err, req, route: route.source });
         response = jsonResponse(500, { error: "InternalError", traceId }, { "x-taut-trace-id": traceId });
@@ -429,6 +438,20 @@ function createDispatcher({
     }
     return method === "HEAD" ? withoutBody(response) : response;
   };
+}
+
+// `_taut_auth.mjs` creates this store when the program uses `Std.Host.Session`.
+const inRequest = (request, answer) => (globalThis.__tautRequests ? globalThis.__tautRequests.run(request, answer) : answer());
+
+/** Puts the session cookie that the request has started or cleared on its answer, and keeps personal answers out of caches. */
+function withSession(response, request) {
+  request.isAnswered = true;
+  const mustNotCache = request.setCookie || (request.isPersonal && !response.headers.has("cache-control"));
+  if (!mustNotCache) return response;
+  const out = new Response(response.body, response);
+  if (request.setCookie) out.headers.append("set-cookie", request.setCookie);
+  out.headers.set("cache-control", "no-store");
+  return out;
 }
 
 const isEventStream = (response) => response.headers.get("content-type")?.startsWith("text/event-stream");
@@ -703,6 +726,95 @@ export async function* parseMultipartStream(req, {
   } finally {
     await reader.cancel().catch(() => {}); // a broken connection is already reported by `fill`
     reader.releaseLock();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Files sent with a `remote fn` call (`Std.File`)
+// ---------------------------------------------------------------------------
+
+// Id of each received file to its temporary path. Global, since a linked program can contain this module twice.
+const receivedFiles = () => (globalThis.__tautReceivedFiles ??= new Map());
+
+const FILE_KEYS = "id,media_type,name,size";
+const isFileValue = (value) => Object.keys(value).sort().join() === FILE_KEYS;
+
+/** Replaces each `Std.File.File` in `value` by what the server received under its id. A file without contents is refused. */
+function withReceivedFiles(value, received) {
+  if (Array.isArray(value)) return value.map((item) => withReceivedFiles(item, received));
+  if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  if (isFileValue(value)) {
+    const file = received.get(value.id);
+    if (!file) throw new HttpReject(400, { error: "BadRequest", message: "A file of the call has no contents" });
+    return { ...file, name: value.name };
+  }
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withReceivedFiles(item, received)]));
+}
+
+const MULTIPART_STATUS = { PayloadTooLarge: 413, TooManyFiles: 413, UnsupportedMediaType: 415, InvalidMultipart: 400 };
+
+/** Reads the multipart form of a call: the field `call` with its JSON, and each file under its id. */
+async function receiveCall(req, limits, scope) {
+  const { fs, path } = await loadFs();
+  const { tmpdir } = await import("node:os");
+  const dir = await fs.mkdtemp(path.join(tmpdir(), "taut-files-"));
+  const received = new Map();
+  scope.onExit(async () => {
+    for (const { id } of received.values()) receivedFiles().delete(id);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  let call;
+  try {
+    for await (const part of parseMultipartStream(req, limits)) {
+      if (!part.isFile) {
+        if (part.name !== "call" || call !== undefined) throw new TautDefect("InvalidMultipart", "Unexpected field");
+        call = parseBoundedJson(await part.bytes(), { maxBytes: limits.maxFieldBytes });
+        continue;
+      }
+      if (received.has(part.name)) throw new TautDefect("InvalidMultipart", "Duplicate file");
+      const id = crypto.randomUUID();
+      const file = path.join(dir, id);
+      const out = await fs.open(file, "wx", 0o600);
+      let size = 0;
+      try {
+        for await (const chunk of part.stream) {
+          await out.writeFile(chunk);
+          size += chunk.byteLength;
+        }
+      } finally {
+        await out.close();
+      }
+      receivedFiles().set(id, { file, size });
+      received.set(part.name, { id, media_type: part.contentType, size });
+    }
+  } catch (err) {
+    const status = MULTIPART_STATUS[err?.tag];
+    if (status) throw new HttpReject(status, { error: err.tag, message: err.message });
+    if (err?._tautDefect) throw decodeReject([thrownIssue(err, "InvalidJson", "Invalid JSON body")]);
+    throw err;
+  }
+  return withReceivedFiles(call, received);
+}
+
+const EMPTY_FILE = { bytes: new Uint8Array(0), message: "" };
+
+export async function file_read_raw(id, maxBytes) {
+  const found = receivedFiles().get(id);
+  if (!found) return { ...EMPTY_FILE, err_code: 1 };
+  if (found.size > maxBytes) return { ...EMPTY_FILE, err_code: 2 };
+  const { fs } = await loadFs();
+  return { err_code: 0, bytes: new Uint8Array(await fs.readFile(found.file)), message: "" };
+}
+
+export async function file_save_raw(id, path) {
+  const found = receivedFiles().get(id);
+  if (!found) return { ...EMPTY_FILE, err_code: 1 };
+  const { fs } = await loadFs();
+  try {
+    await fs.copyFile(found.file, path);
+    return { ...EMPTY_FILE, err_code: 0 };
+  } catch (err) {
+    return { ...EMPTY_FILE, err_code: 3, message: String(err?.code ?? err) };
   }
 }
 
@@ -1068,7 +1180,10 @@ export function createTautHttpServer({
   gracefulShutdownMs = 5000,
   ...dispatcherOptions
 } = {}) {
-  const dispatch = createDispatcher(dispatcherOptions);
+  const isCatchAll = (route) => route.path.endsWith("/*");
+  const routes = Object.groupBy(dispatcherOptions.routes ?? [], (route) => (isCatchAll(route) ? "catchAll" : "exact"));
+  const dispatch = createDispatcher({ ...dispatcherOptions, routes: routes.exact ?? [] });
+  const dispatchCatchAll = createDispatcher({ ...dispatcherOptions, routes: routes.catchAll ?? [] });
   const metricsToken = secretText(metricsBearerToken);
   const dir = staticDir?.trim();
   const fallbackFile = spaFallback?.trim();
@@ -1084,14 +1199,16 @@ export function createTautHttpServer({
   async function answer(req, url) {
     const routed = await dispatch(req);
     if (routed) return routed;
-    if (dir && (req.method === "GET" || req.method === "HEAD")) {
-      const serve = await (serveFile ??= openStaticFiles());
-      const isApiPath = url.pathname === "/api" || url.pathname.startsWith("/api/");
-      const file = (await serve(decodeURIComponent(url.pathname), req)) ??
-        (fallbackFile && !isApiPath ? await serve(fallbackFile, req) : null);
-      if (file) return file;
-    }
-    return notFound();
+    if (req.method !== "GET" && req.method !== "HEAD") return notFound();
+    const serve = dir ? await (serveFile ??= openStaticFiles()) : async () => null;
+    // A page of an app stands in for the empty `index.html` that it is rendered into.
+    const isPage = routes.catchAll && /(?:^|\/)(?:index\.html)?$/.test(url.pathname);
+    const file = isPage ? null : await serve(decodeURIComponent(url.pathname), req);
+    if (file) return file;
+    const page = await dispatchCatchAll(req);
+    if (page) return page;
+    const isApiPath = url.pathname === "/api" || url.pathname.startsWith("/api/");
+    return (fallbackFile && !isApiPath ? await serve(fallbackFile, req) : null) ?? notFound();
   }
 
   async function tautServerFetch(req) {
@@ -1178,26 +1295,104 @@ function textResponse({ status, headers, body }) {
   return new Response(isBodyless ? null : body, { status, headers: out });
 }
 
+const publicFields = (entries) => Array.from(entries, ([name, value]) => ({ name, value }));
+
+const pageRequest = ({ url, params, cookies }) => ({
+  path: url.pathname,
+  params: publicFields(Object.entries(params)),
+  query: publicFields(url.searchParams),
+  cookies: publicFields(Object.entries(cookies)),
+});
+
+/** Start values have to survive JSON, because the browser starts the app again from them. */
+const assertJson = (value, path) => {
+  const isPlain = value === null || ["string", "boolean"].includes(typeof value) || Number.isFinite(value);
+  const isTree = typeof value === "object" && !(value instanceof Map || value instanceof Set || ArrayBuffer.isView(value));
+  if (!isPlain && !isTree) throw new Error(`The start value '${path}' of an app page does not fit in JSON`);
+  if (!isPlain) for (const [key, item] of Object.entries(value)) assertJson(item, `${path}.${key}`);
+};
+
+const escapeHtml = (text) => text.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+
+/** Renders `<Module>.<App>` into the `index.html` of its browser build, which adopts the page and starts from `flags`. */
+async function appGetRoute(mods, root, staticDir, mod, { path, handler, app }) {
+  const run = Object.hasOwn(mod, handler) ? mod[handler] : undefined;
+  const dot = app.lastIndexOf(".");
+  const isPath = path.startsWith("/") && !/[?#\\\s]/.test(path) && !path.slice(0, -1).includes("*");
+  if (!isPath || typeof run !== "function" || handler.startsWith("_") || handler === "taut_get_routes" || dot < 1) {
+    throw new Error("Invalid Std.HttpServer.GetRoute");
+  }
+  const appModule = await importRouteModule(mods, root, app.slice(0, dot));
+  const render = appModule[`render${app.slice(dot + 1)}`];
+  if (!Object.hasOwn(appModule, `render${app.slice(dot + 1)}`)) throw new Error(`'${app}' is not an exported app with a view`);
+  if (!staticDir) throw new Error(`GetRoute.App needs 'static_dir': the directory of the browser build of '${app}'`);
+  const shellFile = mods.path.resolve(root, staticDir, "index.html");
+  const readShell = async () => {
+    const html = await mods.fs.readFile(shellFile, "utf8").catch(() => {
+      throw new Error(`GetRoute.App needs the browser build of '${app}', but there is no '${shellFile}'`);
+    });
+    const at = /(<([a-z]+)\b[^>]*\sid="app"[^>]*>)\s*(<\/\2>)/i.exec(html);
+    if (!at) throw new Error(`'${shellFile}' has no empty element with id="app"`);
+    const before = html.slice(0, at.index) + at[1];
+    return { before, after: at[3], rest: html.slice(at.index + at[0].length) };
+  };
+  await readShell();
+  return {
+    method: "GET",
+    path,
+    async handler(request) {
+      const result = await run(pageRequest(request));
+      if (result?.ok !== true) throw new Error("GET handler failed");
+      const { tag, value } = result.value;
+      if (tag === "Redirect") return new Response(null, { status: 303, headers: { location: value.replace(/[^\x21-\x7e]/gu, encodeURIComponent) } });
+      if (tag !== "Show" && tag !== "Missing") throw new Error("An app page handler returns Std.HttpServer.AppPage");
+      if (value !== undefined) assertJson(value, "flags");
+      const { html, title } = render(value, request.url.pathname + request.url.search);
+      const { before, after, rest } = await readShell();
+      const head = title === null ? before : before.replace(/<title>[^<]*<\/title>/i, () => `<title>${escapeHtml(title)}</title>`);
+      const flags = value === undefined ? "" : escapeScriptText(JSON.stringify(value));
+      const script = flags && `\n<script type="application/json" id="taut-flags">${flags}</script>`;
+      return new Response(head + html + after + script + rest, {
+        status: tag === "Show" ? 200 : 404,
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    },
+  };
+}
+
+/** Serves the `remote fn`s of a module at the address that their generated clients call. */
+function remoteRoutes(handlers, uploadLimits) {
+  const limits = serverOptions(uploadLimits ?? {});
+  return Object.entries(handlers ?? {}).map(([name, call]) => ({
+    method: "POST",
+    path: "/_taut/rpc/" + name.replace(/\.(?=[^.]*$)/, "/"),
+    decodeBody: (json) => json,
+    allowMultipart: call.acceptsFiles,
+    async handler({ req, body, signal, scope }) {
+      const sent = !call.acceptsFiles ? body : body === undefined ? await receiveCall(req, limits, scope) : withReceivedFiles(body, new Map());
+      const unit = await loadAsyncUnit();
+      const result = await (unit ? unit.runAsync((ctx) => call(sent, { signal, ctx }), { signal }) : call(sent, { signal }));
+      if (result.cause) throw result.cause; // logged as a defect, and the client learns only its trace id
+      return jsonResponse(result.status ?? 200, result);
+    },
+  }));
+}
+
 function publicGetRoute(mod, { path, handler, tag, view_name }) {
   const ownFunction = (name) => (Object.hasOwn(mod, name) && typeof mod[name] === "function" ? mod[name] : undefined);
   const run = ownFunction(handler);
-  if (!path.startsWith("/") || /[?#\\\s]/.test(path) || !["Page", "Raw"].includes(tag) ||
+  if (!path.startsWith("/") || /[?#\\\s*]/.test(path) || !["Page", "Raw"].includes(tag) ||
       !run || handler.startsWith("_") || handler === "taut_get_routes") {
     throw new Error("Invalid Std.HttpServer.GetRoute");
   }
   const views = mod.__tautSsrMeta?.views ?? {};
   const render = tag === "Page" && Object.hasOwn(views, view_name) ? ownFunction(views[view_name].ssrFn) : undefined;
   if (tag === "Page" && !render) throw new Error("Missing SSR view for " + path);
-  const field = ([name, value]) => ({ name, value });
   return {
     method: "GET",
     path,
-    async handler({ url, params }) {
-      const result = await run({
-        path: url.pathname,
-        params: Object.entries(params).map(field),
-        query: Array.from(url.searchParams, field),
-      });
+    async handler(request) {
+      const result = await run(pageRequest(request));
       if (result?.ok !== true) throw new Error("GET handler failed");
       if (!render) return textResponse(result.value);
       return new Response(render(result.value), { headers: { "content-type": "text/html; charset=utf-8" } });
@@ -1210,7 +1405,7 @@ function assertNoOverlap(publicRoute, routes) {
   const segs = parseRoutePath(publicRoute.path);
   for (const { method, path } of routes) {
     const others = parseRoutePath(path);
-    if (method === "GET" && segs.length === others.length &&
+    if (method === "GET" && segs.length === others.length && isRest(segs) === isRest(others) &&
         segs.every((seg, i) => seg.dynamic || others[i].dynamic || seg.text === others[i].text)) {
       throw new Error("Overlapping GET routes: " + publicRoute.path + " and " + path);
     }
@@ -1246,12 +1441,13 @@ function serverOptions(opts) {
 }
 
 /**
- * Serves compiled route modules from `baseDir`: their `__tautHttpRoutes`, `taut_get_routes()` and `__tautAuthVerifiers`,
- * and `__tautSseRoutes` of hand-written modules. `close` drains, stops listening and flushes telemetry.
+ * Serves compiled route modules from `baseDir`, by default the directory of this file: their `__tautHttpRoutes`, `remote fn`s,
+ * `taut_get_routes()` and `__tautAuthVerifiers`, and `__tautSseRoutes` of hand-written modules. `close` drains, stops listening and flushes telemetry.
  */
 export async function serveModules(baseDir, routeModules = [], opts = {}) {
   const mods = await loadFs();
-  const root = await mods.fs.realpath(baseDir);
+  const root = await mods.fs.realpath(baseDir || import.meta.dirname);
+  const { port, hostname, installSignalHandlers, gracefulShutdownMs = 5000, ...rest } = serverOptions(opts);
   const routes = [];
   const publicRoutes = [];
   const authVerifiers = {};
@@ -1260,9 +1456,11 @@ export async function serveModules(baseDir, routeModules = [], opts = {}) {
     if (Object.hasOwn(mod, "taut_get_routes")) {
       const declared = await mod.taut_get_routes();
       if (declared?.ok !== true) throw new Error("Expected taut_get_routes() to return Array(Std.HttpServer.GetRoute)");
-      publicRoutes.push(...declared.value.map((route) => publicGetRoute(mod, route)));
+      for (const route of declared.value) {
+        publicRoutes.push(route.tag === "App" ? await appGetRoute(mods, root, rest.staticDir?.trim(), mod, route) : publicGetRoute(mod, route));
+      }
     }
-    routes.push(...(mod.__tautHttpRoutes ?? []), ...(mod.__tautSseRoutes ?? []).map((route) => ({ ...route, isStream: true })));
+    routes.push(...remoteRoutes(mod.__tautRemoteHandlers, rest.uploadLimits), ...(mod.__tautHttpRoutes ?? []), ...(mod.__tautSseRoutes ?? []).map((route) => ({ ...route, isStream: true })));
     for (const [name, verify] of Object.entries(mod.__tautAuthVerifiers ?? {})) authVerifiers[name] = requestVerifier(verify);
   }
   for (const route of publicRoutes) {
@@ -1270,8 +1468,8 @@ export async function serveModules(baseDir, routeModules = [], opts = {}) {
     routes.push(route);
   }
 
-  const { port, hostname, installSignalHandlers, gracefulShutdownMs = 5000, ...rest } = serverOptions(opts);
-  const options = { healthPath: null, ...rest, gracefulShutdownMs, baseDir: root, routes, authVerifiers };
+  const onDefect = ({ traceId, error }) => console.error(`Defect ${traceId}:`, error);
+  const options = { healthPath: null, onDefect, ...rest, gracefulShutdownMs, baseDir: root, routes, authVerifiers };
   const handler = createTautHttpServer(options);
   // `Bun.serve` hides the raw request target, which the path traversal check of static files needs.
   const server = await serveHttp(handler, { port, hostname, preferNodeHttp: Boolean(options.staticDir) });

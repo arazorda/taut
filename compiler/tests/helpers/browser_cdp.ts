@@ -12,8 +12,9 @@ import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 
 const CHROME_CANDIDATES = [
-  "/Users/givigelashvili/Library/Caches/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell",
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ...["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+    .flatMap((name) => ["/usr/local/bin", "/usr/bin", "/snap/bin"].map((dir) => join(dir, name))),
 ];
 
 export function findChromiumBinary(): string {
@@ -214,7 +215,8 @@ export class CdpBrowser {
       "about:blank",
     ];
 
-    const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    // Without a UTF-8 locale Chrome on Linux cannot open files with other letters in their names.
+    const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, LC_ALL: "C.UTF-8" } });
     let stderrBuf = "";
 
     const wsBrowserUrl = await new Promise<string>((resolveUrl, rejectUrl) => {

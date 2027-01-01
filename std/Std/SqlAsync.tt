@@ -1,8 +1,9 @@
 -- Taut Standard Library — Std.SqlAsync (RFC-0002 Stage 3 / Phase 7A)
 -- Asynchronous SQL capability (`cap AsyncDb in realm server`) leaving synchronous
 -- SQLite `Std.Sql` untouched. Features:
---   - Single-call direct row return via `RawAsyncRows.rows_json` (ZERO module-global
---     `_lastDecodedRows` stash; 100% safe across 1,000+ interleaved async requests).
+--   - Single-call direct row return via `RawAsyncRows.rows` (no module-global stash, so
+--     interleaved async requests cannot see each other's rows). Rows go from the driver to
+--     `<Type>.schema` as they are, without being written to JSON text and parsed again.
 --   - Canonical `?` placeholders in `.tt` source with space-inserting `concat` and
 --     conditional `when` (numbered `$1, $2, ...` by Postgres drivers).
 --   - Explicit 3-way transaction commit outcome (`Committed(a) | RolledBack(e) | CommitUnknown`)
@@ -29,11 +30,15 @@ pub type CommitOutcome(a, e) =
   | RolledBack(e)
   | CommitUnknown
 
+-- One row exactly as the driver's JavaScript returns it: an object of column values. Taut code only passes it on to
+-- `decode_row`/`decode_rows`; the representation below is never read.
+pub opaque type RawAsyncRow = Text
+
 pub struct RawAsyncRows {
   err_code: Int,
   message: Text,
   detail_int: Int,
-  rows_json: Array(Text),
+  rows: Array(RawAsyncRow),
 }
 
 pub struct RawAsyncCount {
@@ -66,7 +71,7 @@ pub struct RawAsyncCursorNext {
   err_code: Int,
   message: Text,
   done: Bool,
-  row_json: Text,
+  row: RawAsyncRow,
   row_bytes: Int,
 }
 
@@ -329,26 +334,26 @@ fn invoke_pool_acq(
   uses { AsyncDb, Async, ..u }
 = PoolRt.pool_acq(scope: scope, acq_fn: acq_fn, rel_fn: rel_fn, use_fn: use_fn).await
 
-foreign fn OutboxRt.decode_one_row_json(
-  row_json: Text,
+foreign fn OutboxRt.decode_row(
+  raw: RawAsyncRow,
   schema: Schema(a, rd, re),
 ) -> RawDecodedOne(a)
   access read
   idempotent true
 
-foreign fn OutboxRt.decode_rows_json(
-  rows_json: Array(Text),
+foreign fn OutboxRt.decode_rows(
+  rows: Array(RawAsyncRow),
   schema: Schema(a, rd, re),
 ) -> RawDecodedRows(a)
   access read
   idempotent true
 
 fn decode_single_row(
-  row_json: Text,
+  raw: RawAsyncRow,
   row: Schema(a, rd, re),
 ) -> Outcome(a, Std.Sql.SqlError)
 = {
-  let r = OutboxRt.decode_one_row_json(row_json: row_json, schema: row)
+  let r = OutboxRt.decode_row(raw: raw, schema: row)
   if r.ok {
     Ok(r.value)
   } else {
@@ -357,12 +362,12 @@ fn decode_single_row(
 }
 
 fn decode_rows_array(
-  rows_json: Array(Text),
+  rows: Array(RawAsyncRow),
   row: Schema(a, rd, re),
 ) -> Array(a)
   fails Std.Sql.SqlError
 = {
-  let r = OutboxRt.decode_rows_json(rows_json: rows_json, schema: row)
+  let r = OutboxRt.decode_rows(rows: rows, schema: row)
   if r.ok {
     r.value
   } else {
@@ -385,7 +390,7 @@ pub fn all(
   if raw.err_code != 0 {
     fail map_sql_error(code: raw.err_code, message: raw.message, detail_int: raw.detail_int)
   } else {
-    decode_rows_array(rows_json: raw.rows_json, row: row)?
+    decode_rows_array(rows: raw.rows, row: row)?
   }
 }
 
@@ -445,7 +450,7 @@ pub fn all_writing(
   if raw.err_code != 0 {
     fail map_sql_error(code: raw.err_code, message: raw.message, detail_int: raw.detail_int)
   } else {
-    decode_rows_array(rows_json: raw.rows_json, row: row)?
+    decode_rows_array(rows: raw.rows, row: row)?
   }
 }
 
@@ -466,7 +471,7 @@ pub fn tx_all(
   if raw.err_code != 0 {
     fail map_sql_error(code: raw.err_code, message: raw.message, detail_int: raw.detail_int)
   } else {
-    decode_rows_array(rows_json: raw.rows_json, row: row)?
+    decode_rows_array(rows: raw.rows, row: row)?
   }
 }
 
@@ -539,7 +544,7 @@ pub fn tx_all_writing(
     if raw.err_code != 0 {
       fail map_sql_error(code: raw.err_code, message: raw.message, detail_int: raw.detail_int)
     } else {
-      decode_rows_array(rows_json: raw.rows_json, row: row)?
+      decode_rows_array(rows: raw.rows, row: row)?
     }
   }
 }
@@ -548,8 +553,8 @@ fn empty_tx_rows_err(
   msg: Text,
 ) -> RawAsyncRows
 = {
-  let empty: Array(Text) = []
-  RawAsyncRows { err_code: 7, message: msg, detail_int: 0, rows_json: empty }
+  let empty: Array(RawAsyncRow) = []
+  RawAsyncRows { err_code: 7, message: msg, detail_int: 0, rows: empty }
 }
 
 -- Internal guard layer preventing nested `transaction` / `read_transaction`
@@ -730,7 +735,7 @@ fn pump_cursor(
     } else {
       let next_rows = seen_rows + 1
       let next_bytes = seen_bytes + nxt.row_bytes
-      let decoded = decode_single_row(row_json: nxt.row_json, row: row)
+      let decoded = decode_single_row(raw: nxt.row, row: row)
       let keep_going = try {
         Std.Channel.send(ch: ch, item: decoded).await?
         true

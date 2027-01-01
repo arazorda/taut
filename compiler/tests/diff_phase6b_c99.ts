@@ -22,7 +22,7 @@
  *   node compiler/tests/diff_phase6b_c99.ts --bin <path-to-tautc>
  */
 
-import { check, flag, mkTmp, writeProjFile } from "./helpers/harness.ts";
+import { check, flag, mkTmp, SANITIZE, writeProjFile } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -56,7 +56,7 @@ function compileSan(outDir: string, name: string): { w2: string; san: string } {
   check(rW2.status === 0, `${name}: cc -std=c99 -Wall -Wextra -Werror -O2 failed:\n${rW2.stderr}`);
   const rSan = spawnSync(
     "cc",
-    ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fsanitize=address,undefined", "-DTAUT_RC_STATS", "-o", san, cPath],
+    ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-g", ...SANITIZE, "-DTAUT_RC_STATS", "-o", san, cPath],
     { encoding: "utf8" },
   );
   check(rSan.status === 0, `${name}: cc ASan/UBSan failed:\n${rSan.stderr}`);

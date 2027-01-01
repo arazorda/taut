@@ -58,15 +58,26 @@ export class Page {
     return await this.browser.evaluate<R>(`(${fn})(...${JSON.stringify(args)})`);
   }
 
-  /** Waits until `expression` holds in the page. */
+  /** Picks files in the file input at `selector`, as a person would. */
+  async pick(selector: string, files: string[]): Promise<void> {
+    const { root } = await this.browser.send<{ root: { nodeId: number } }>("DOM.getDocument", {});
+    const { nodeId } = await this.browser.send<{ nodeId: number }>("DOM.querySelector", { nodeId: root.nodeId, selector });
+    await this.browser.send("DOM.setFileInputFiles", { nodeId, files });
+  }
+
+  /** Waits until `expression` holds in the page, also when a new page replaces it meanwhile. */
   async until(expression: string): Promise<void> {
-    const done = await this.browser.evaluate<boolean>(`(async () => {
+    const wait = (): Promise<boolean> => this.browser.evaluate<boolean>(`(async () => {
       for (let i = 0; i < 400; i++) {
         if (${expression}) return true;
         await new Promise((r) => setTimeout(r, 10));
       }
       return false;
     })()`);
+    const done = await wait().catch((err: unknown) => {
+      if (!String(err).includes("Inspected target navigated")) throw err;
+      return wait();
+    });
     assert(done, `the page never reached: ${expression}`);
   }
 }

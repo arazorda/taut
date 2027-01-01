@@ -7,16 +7,16 @@
 - **Backends:** Reference interpreter (`run`), ES Modules + `.d.mts` + VLQ sourcemaps (`--js`), zero-React static SPA (`--spa`), C99 (`--c`), standalone libc-only binary (`--native`), WebAssembly 1.0 MVP (`--wasm`).
 - **Executable rules** — `tautc init demo` starts a package with rules. Express one property over actual inputs, returns or machine runs. Generate a candidate with `tautc lock` and enforce it with `tautc verify --ci`.
 - **Verification & Audit:** executable rules, Z3 SMT (`verify --ci`) with local proof reuse, spec mutation (`mutate-spec`), deterministic DPOR + shrinking (`test --sim --dpor --shrink --faults`), UI witnesses/interactions/filmstrips & separated semantic+wire diffs (`audit --ci --diff`), LSP 3.17 (`lsp`), OpenAPI 3.1 export (`openapi`), JSX migration (`import-jsx`).
-- **Compiled View & HTTP Exports:** `<view>Ssr`, `<view>Block` (with in-place SSR `.hydrate()` via `hydrateDirect`), `__tautSsrMeta`, `__tautHttpRoutes` (`isStream: true` for SSE), `__tautAuthVerifiers` (plus hand-written JS `__tautSseRoutes` host convention in `serveModules`). Closed HTML5/SVG view registry: 64 HTML elements, 10 SVG elements, 19 typed events.
+- **Compiled View & HTTP Exports:** `<view>Ssr`, `<view>Block` (with in-place SSR `.hydrate()` via `hydrateDirect`), `__tautSsrMeta`, `__tautHttpRoutes` (`isStream: true` for SSE), `__tautAuthVerifiers` (plus hand-written JS `__tautSseRoutes` host convention in `serveModules`). Closed HTML5/SVG view registry: 64 HTML elements, 10 SVG elements, 20 typed events.
 
-## 2. Standard Library & Intrinsics (134 Intrinsics · 805 Public Decls)
+## 2. Standard Library & Intrinsics (134 Intrinsics · 838 Public Decls)
 - **`Core.*` (9):** ArrayBuilder, Bytes, Float64, Int32, Map, Option, Outcome, Set, Time
-- **`Std.Ui.*` (11):** Form, Gesture, OpKey, Pending, Resource, Router, Sim, Ssr, Storage, Surface, VirtualList
-- **`Std.*` (33):** Batch, Cache, Channel, CircuitBreaker, Clipboard, Clock, Config, Crypto, Durable, Host.Client, Host.ClientHttp, Host.Server, Host.ServerHttp, Http, HttpClient, HttpServer, KeyedFeed, Log, Metrics, Outbox, Pool, PubSub, Random, RateLimiter, Router, Schedule, Server, Sql, SqlAsync, Storage, Stream, Sync, Trace
+- **`Std.Ui.*` (13):** Form, Gesture, OpKey, Pending, Resource, Route, Router, Sim, Ssr, Storage, Sub, Surface, VirtualList
+- **`Std.*` (37):** Batch, Cache, Channel, CircuitBreaker, Clipboard, Clock, Config, Crypto, Durable, File, Host.Client, Host.ClientHttp, Host.Password, Host.Server, Host.ServerFile, Host.ServerHttp, Host.Session, Http, HttpClient, HttpServer, KeyedFeed, Log, Metrics, Outbox, Pool, PubSub, Random, RateLimiter, Router, Schedule, Server, Sql, SqlAsync, Storage, Stream, Sync, Trace
 
-## 3. Runtime Units (25 Total — Materialize Host Units via `[build] runtime_units`)
+## 3. Runtime Units (27 Total — Materialize Host Units via `[build] runtime_units`)
 - **Public Host (12):** `dom`, `http`, `http_client`, `http_server`, `hydrate`, `router`, `rpc`, `server`, `sse_client`, `ssr`, `storage`, `ui`
-- **Compiler-Backing (11):** `async`, `batch`, `bytes`, `cache`, `coord`, `core`, `outbox`, `pool`, `services`, `sql`, `stream`
+- **Compiler-Backing (13):** `app`, `async`, `auth`, `batch`, `bytes`, `cache`, `coord`, `core`, `outbox`, `pool`, `services`, `sql`, `stream`
 - **Simulation-Only (2):** `sim`, `sim_e2e`
 
 ## 4. Official Packages & Tools (19 Taut Packages + 2 JS Tools — `tautc add <pkg>`)

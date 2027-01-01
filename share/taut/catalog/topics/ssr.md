@@ -1,5 +1,7 @@
 # Streaming SSR, Client Boot & Resumability Helpers
 
+**An `app` needs none of this:** `Std.HttpServer.GetRoute.App` renders it, and the browser build hydrates it (`tautc docs fullstack`, `tautc docs recipe.ssr`). The rest of this page is for JS hosts.
+
 Every `pub view` compiles to Direct-Bytes HTML SSR (`<view>Ssr`), Direct Block-DOM (`<view>Block`), and region metadata (`__tautSsrMeta`).
 
 ## Compiler-Emitted View Symbols (`<Mod>.mjs` & `.d.mts`)

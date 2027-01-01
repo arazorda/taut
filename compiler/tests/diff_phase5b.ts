@@ -27,7 +27,7 @@
  *   node compiler/tests/diff_phase5b.ts --bin <path-to-tautc>
  */
 
-import { check, flag, mkTmp, REPO_ROOT, writeProjFile } from "./helpers/harness.ts";
+import { check, flag, mkTmp, REPO_ROOT, SANITIZE, writeProjFile } from "./helpers/harness.ts";
 import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -60,11 +60,11 @@ function compileSan(outDir: string, name: string): { w2: string; san: string } {
   const cPath = join(outDir, "taut_module.c");
   const w2 = join(outDir, `${name}_w2`);
   const san = join(outDir, `${name}_san`);
-  const rW2 = spawnSync("cc", ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-o", w2, cPath], { encoding: "utf8" });
+  const rW2 = spawnSync("cc", ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-o", w2, cPath, "-lm"], { encoding: "utf8" });
   check(rW2.status === 0, `${name}: cc -std=c99 -Wall -Wextra -Werror -O2 failed:\n${rW2.stderr}`);
   const rSan = spawnSync(
     "cc",
-    ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fsanitize=address,undefined", "-DTAUT_RC_STATS", "-o", san, cPath],
+    ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-g", ...SANITIZE, "-DTAUT_RC_STATS", "-o", san, cPath, "-lm"],
     { encoding: "utf8" },
   );
   check(rSan.status === 0, `${name}: cc ASan/UBSan failed:\n${rSan.stderr}`);
@@ -317,7 +317,7 @@ writeFileSync(
   "utf8",
 );
 const callerBin = join(tmp, "caller_bin");
-const lc = spawnSync("cc", ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-I", libOut, "-o", callerBin, callerC, join(libOut, "taut_module.c")], { encoding: "utf8" });
+const lc = spawnSync("cc", ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-I", libOut, "-o", callerBin, callerC, join(libOut, "taut_module.c"), "-lm"], { encoding: "utf8" });
 check(lc.status === 0, `§5 custom C caller link failed:\n${lc.stderr}`);
 const lr = runBin(callerBin, []);
 check(lr.status === 0 && lr.stdout.includes("LIB_LINK_OK"), `§5 custom C caller run failed: ${lr.stdout}`);

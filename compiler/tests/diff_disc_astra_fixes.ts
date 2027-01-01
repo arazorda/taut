@@ -148,10 +148,8 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
     `§1 pre-build predicts full pub view exports`,
   );
   check(
-    preSyms.includes("Fsapp.Client.createFullstackAppController") &&
-      preSyms.includes("Fsapp.Client.mountFullstackApp") &&
-      preSyms.includes("Fsapp.Client.hydrateFullstackApp"),
-    `§1 pre-build predicts pub export app controller/mount/hydrate`,
+    ["createSiteController", "mountSite", "hydrateSite", "renderSite"].every((name) => preSyms.includes(`Fsapp.Client.${name}`)),
+    `§1 pre-build predicts pub export app controller/mount/hydrate/render`,
   );
 
   // Build ordinary & --link-runtime and compare _taut_artifacts.json exports to actual ES module imports!
@@ -328,144 +326,187 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
   check(rVerify.status === 0, `§3 recipe tautc verify --ci ok: ${rVerify.stderr}\n${rVerify.stdout}`);
   const rTest = run(bin, [...stdExtraArgs, "test", recipeDir], { env: shareEnv });
   check(rTest.status === 0, `§3 recipe tautc test ok: ${rTest.stderr}\n${rTest.stdout}`);
-  const rBuild = run(bin, [...stdExtraArgs, "build", "--js", "--verified", "--opt", recipeDir, "--out", join(recipeDir, "dist")], {
-    env: shareEnv,
-  });
-  check(rBuild.status === 0, `§3 recipe tautc build --js --verified --opt ok: ${rBuild.stderr}\n${rBuild.stdout}`);
-
-  // Ensure live runtime sidecars are exercised even pre-repin
-  cpSync(join(STD_DIR, "runtime/_taut_hydrate.mjs"), join(recipeDir, "dist/_taut_hydrate.mjs"));
-  cpSync(join(STD_DIR, "runtime/_taut_http_server.mjs"), join(recipeDir, "dist/_taut_http_server.mjs"));
-
-  // Verify post-build `App.Api.mjs` actual exports match pre-build `query --emitted`!
-  const apiImported = await import(pathToFileURL(join(recipeDir, "dist/App.Api.mjs")).href);
-  check(
-    typeof apiImported.list_items === "function" &&
-      typeof apiImported.list_items_http === "object" &&
-      !("list_items_endpoint" in apiImported),
-    `§3 P2-8 actual App.Api.mjs exports match list_items + list_items_http: ${JSON.stringify(Object.keys(apiImported))}`,
-  );
-
-  // Verify dist/client.mjs imports cleanly on both Node & Bun!
-  const clientMod = await import(pathToFileURL(join(recipeDir, "dist/client.mjs")).href);
-  check(typeof clientMod.bootClient === "function", `§3 dist/client.mjs loaded cleanly and exports bootClient`);
-
-  // Boot server.mjs on ephemeral port 0 and test SSR + API + healthz + ALL browser ESM assets + Real Headless Chrome!
-  const srvProc = spawn(process.execPath, [join(recipeDir, "server.mjs")], {
-    cwd: recipeDir,
-    env: { ...process.env, PORT: "0" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  try {
-    const srvUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
-      let stdout = "";
-      let stderr = "";
-      const timer = setTimeout(() => {
-        rejectUrl(new Error(`recipe server.mjs timed out. stdout=${stdout} stderr=${stderr}`));
-      }, 15_000);
-      srvProc.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-        const m = stdout.match(/Listening on (http:\/\/[^\s]+)/);
-        if (m) {
-          clearTimeout(timer);
-          resolveUrl(m[1]);
-        }
-      });
-      srvProc.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-      });
-      srvProc.once("exit", (code) => {
-        clearTimeout(timer);
-        rejectUrl(new Error(`recipe server.mjs exited early (${code}). stdout=${stdout} stderr=${stderr}`));
-      });
+for (const link of [[], ["--link-runtime"]]) {
+    const rBuild = run(bin, [...stdExtraArgs, "build", "--js", "--verified", "--opt", ...link, recipeDir, "--out", join(recipeDir, "dist")], {
+      env: shareEnv,
     });
+    check(rBuild.status === 0, `§3 recipe tautc build --js --verified --opt ok: ${rBuild.stderr}\n${rBuild.stdout}`);
 
-    const ssrRes = await fetch(srvUrl);
-    const ssrHtml = await ssrRes.text();
-    check(
-      ssrRes.status === 200 && ssrHtml.includes('<div id="app">') && ssrHtml.includes("Items"),
-      `§3 recipe GET / returned 200 SSR HTML (status=${ssrRes.status})`,
-    );
-
-    for (const assetPath of ["/client.mjs", "/_taut_hydrate.mjs", "/App.Client.mjs"]) {
-      const aRes = await fetch(`${srvUrl}${assetPath}`);
-      const aBody = await aRes.text();
-      check(
-        aRes.status === 200 && aBody.length > 0,
-        `§3 recipe GET ${assetPath} returned 200 OK (status=${aRes.status})`,
-      );
+    // Ensure live runtime sidecars are exercised even pre-repin
+    if (link.length === 0) {
+      cpSync(join(STD_DIR, "runtime/_taut_hydrate.mjs"), join(recipeDir, "dist/_taut_hydrate.mjs"));
+      cpSync(join(STD_DIR, "runtime/_taut_http_server.mjs"), join(recipeDir, "dist/_taut_http_server.mjs"));
     }
 
-    const apiRes = await fetch(`${srvUrl}/api/items`);
-    const apiJson = await apiRes.text();
+    // Verify post-build `App.Api.mjs` actual exports match pre-build `query --emitted`!
+    const apiImported = await import(pathToFileURL(join(recipeDir, "dist/App.Api.mjs")).href);
     check(
-      apiRes.status === 200 && apiJson.includes("Verified full-stack item"),
-      `§3 recipe GET /api/items returned 200 JSON (status=${apiRes.status}, body=${apiJson})`,
+      typeof apiImported.list_items === "function" &&
+        typeof apiImported.list_items_http === "object" &&
+        !("list_items_endpoint" in apiImported),
+      `§3 P2-8 actual App.Api.mjs exports match list_items + list_items_http: ${JSON.stringify(Object.keys(apiImported))}`,
     );
 
-    const hzRes = await fetch(`${srvUrl}/healthz`);
-    check(hzRes.status === 200, `§3 recipe GET /healthz returned 200 (status=${hzRes.status})`);
+    // Verify dist/client.mjs imports cleanly on both Node & Bun!
+    const clientMod = await import(pathToFileURL(join(recipeDir, "dist/client.mjs")).href);
+    check(typeof clientMod.bootClient === "function", `§3 dist/client.mjs loaded cleanly and exports bootClient`);
 
-    // Real Headless Chrome check: load `/`, verify 0 404s & 0 pageerrors, click Refresh -> live GET /api/items!
-    const browser = await CdpBrowser.launch();
+    // Boot server.mjs on ephemeral port 0 and test SSR + API + healthz + ALL browser ESM assets + Real Headless Chrome!
+    const srvProc = spawn(process.execPath, [join(recipeDir, "server.mjs")], {
+      cwd: recipeDir,
+      env: { ...process.env, PORT: "0" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     try {
-      browser.clearErrors();
-      await browser.navigate(`${srvUrl}/`);
-      const chromeRes = await browser.evaluate<any>(`(async () => {
-            const seen = [];
-            const origFetch = window.fetch.bind(window);
-            window.fetch = async (input, init) => {
-              const res = await origFetch(input, init);
-              seen.push({ url: typeof input === "string" ? input : input?.url, status: res.status });
-              return res;
-            };
-            for (let i = 0; i < 60 && !document.querySelector("button"); i++) {
-              await new Promise((r) => setTimeout(r, 25));
-            }
-            await new Promise((r) => setTimeout(r, 250));
-            const perf = performance.getEntriesByType("resource").map((e) => ({
-              name: new URL(e.name).pathname,
-              status: e.responseStatus ?? 200,
-            }));
-            const btn = document.querySelector("button");
-            btn?.click();
-            await new Promise((r) => setTimeout(r, 300));
-            return {
-              hasBtn: Boolean(btn),
-              btnText: btn?.textContent?.trim(),
-              perf,
-              seen,
-            };
-          })()`);
-      const badAssets = (chromeRes.perf ?? []).filter((e: any) => e.status !== 200);
-      const loadedClient = (chromeRes.perf ?? []).some((e: any) => e.name === "/client.mjs");
-      const clickedItems = (chromeRes.seen ?? []).some(
-        (e: any) => String(e.url).includes("/api/items") && e.status === 200,
-      );
+      const srvUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+          rejectUrl(new Error(`recipe server.mjs timed out. stdout=${stdout} stderr=${stderr}`));
+        }, 15_000);
+        srvProc.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+          const m = stdout.match(/Listening on (http:\/\/[^\s]+)/);
+          if (m) {
+            clearTimeout(timer);
+            resolveUrl(m[1]);
+          }
+        });
+        srvProc.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        srvProc.once("exit", (code) => {
+          clearTimeout(timer);
+          rejectUrl(new Error(`recipe server.mjs exited early (${code}). stdout=${stdout} stderr=${stderr}`));
+        });
+      });
+
+      const ssrRes = await fetch(srvUrl);
+      const ssrHtml = await ssrRes.text();
       check(
-        loadedClient && badAssets.length === 0,
-        `§3 Chrome loaded /client.mjs with 0 non-200 assets: perf=${JSON.stringify(chromeRes.perf)}`,
+        ssrRes.status === 200 && ssrHtml.includes('<div id="app">') && ssrHtml.includes("Items"),
+        `§3 recipe GET / returned 200 SSR HTML (status=${ssrRes.status})`,
       );
+
+      for (const assetPath of ["/client.mjs", "/_taut_hydrate.mjs", "/App.Client.mjs"]) {
+        const aRes = await fetch(`${srvUrl}${assetPath}`);
+        const aBody = await aRes.text();
+        check(
+          aRes.status === 200 && aBody.length > 0,
+          `§3 recipe GET ${assetPath} returned 200 OK (status=${aRes.status})`,
+        );
+      }
+
+      const apiRes = await fetch(`${srvUrl}/api/items`);
+      const apiJson = await apiRes.text();
       check(
-        chromeRes.hasBtn && chromeRes.btnText === "Refresh" && clickedItems,
-        `§3 Chrome clicking Refresh triggered live 200 GET /api/items: ${JSON.stringify(chromeRes)}`,
+        apiRes.status === 200 && apiJson.includes("Verified full-stack item"),
+        `§3 recipe GET /api/items returned 200 JSON (status=${apiRes.status}, body=${apiJson})`,
       );
-      check(browser.getErrors().length === 0, `§3 Chrome page errors: ${browser.getErrors().join(" | ")}`);
-    } finally {
-      await browser.close();
-    }
-  } finally {
-    try {
-      srvProc.kill("SIGTERM");
-    } catch {}
-    await new Promise((r) => setTimeout(r, 100));
-    if (srvProc.exitCode === null) {
+
+      const hzRes = await fetch(`${srvUrl}/healthz`);
+      check(hzRes.status === 200, `§3 recipe GET /healthz returned 200 (status=${hzRes.status})`);
+
+      // Real Headless Chrome check: load `/`, verify 0 404s & 0 pageerrors, click Refresh -> live GET /api/items!
+      const browser = await CdpBrowser.launch();
       try {
-        srvProc.kill("SIGKILL");
+        browser.clearErrors();
+        await browser.navigate(`${srvUrl}/`);
+        const chromeRes = await browser.evaluate<any>(`(async () => {
+              const seen = [];
+              const origFetch = window.fetch.bind(window);
+              window.fetch = async (input, init) => {
+                const res = await origFetch(input, init);
+                seen.push({ url: typeof input === "string" ? input : input?.url, status: res.status });
+                return res;
+              };
+              for (let i = 0; i < 60 && !document.querySelector("button"); i++) {
+                await new Promise((r) => setTimeout(r, 25));
+              }
+              await new Promise((r) => setTimeout(r, 250));
+              const perf = performance.getEntriesByType("resource").map((e) => ({
+                name: new URL(e.name).pathname,
+                status: e.responseStatus ?? 200,
+              }));
+              const btn = document.querySelector("button");
+              btn?.click();
+              await new Promise((r) => setTimeout(r, 300));
+              return {
+                hasBtn: Boolean(btn),
+                btnText: btn?.textContent?.trim(),
+                perf,
+                seen,
+              };
+            })()`);
+        const badAssets = (chromeRes.perf ?? []).filter((e: any) => e.status !== 200);
+        const loadedClient = (chromeRes.perf ?? []).some((e: any) => e.name === "/client.mjs");
+        const clickedItems = (chromeRes.seen ?? []).some(
+          (e: any) => String(e.url).includes("/api/items") && e.status === 200,
+        );
+        check(
+          loadedClient && badAssets.length === 0,
+          `§3 Chrome loaded /client.mjs with 0 non-200 assets: perf=${JSON.stringify(chromeRes.perf)}`,
+        );
+        check(
+          chromeRes.hasBtn && chromeRes.btnText === "Refresh" && clickedItems,
+          `§3 Chrome clicking Refresh triggered live 200 GET /api/items: ${JSON.stringify(chromeRes)}`,
+        );
+        check(browser.getErrors().length === 0, `§3 Chrome page errors: ${browser.getErrors().join(" | ")}`);
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      try {
+        srvProc.kill("SIGTERM");
       } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+      if (srvProc.exitCode === null) {
+        try {
+          srvProc.kill("SIGKILL");
+        } catch {}
+      }
     }
   }
+}
 
+// §3b. The recipes that need no JavaScript build as written.
+{
+  const project = (recipe: string, own: Record<string, string>) => {
+    const dir = mkTmp("taut_recipe_");
+    const files: Record<string, string> = { "taut.toml": '[package]\nname = "recipe"\nversion = "0.1.0"\n', ...own };
+    for (const { lang, body } of extractFencedBlocks(readFileSync(join(REPO_ROOT, "docs/recipes", recipe), "utf8"))) {
+      const name = lang === "taut" ? /^module (App\.\w+)/.exec(body)?.[1] : undefined;
+      if (name) files[`src/${name.replace(".", "/")}.tt`] = body;
+    }
+    writeFiles(dir, files);
+    return dir;
+  };
+  const builds = (what: string, dir: string, ...args: string[]) => {
+    const r = run(bin, [...stdExtraArgs, "build", ...args, "--out", join(dir, "dist"), dir], { env: shareEnv });
+    check(r.status === 0, `§3b ${what}: ${r.stdout}${r.stderr}`);
+  };
+  builds("router.md", project("router.md", {}), "--spa");
+  builds("ssr.md", project("ssr.md", {
+    "src/App/Api.tt": `module App.Api
+realm shared
+import Std.File
+pub struct Start { name: Text }
+pub error PhotoError = | TooLarge | NotSaved
+pub remote fn send_photo(photo: Std.File.File) -> Text
+  fails PhotoError
+  uses { Async, Write }
+`,
+    "src/App/Client.tt": `module App.Client
+realm client
+import App.Api
+fn init(start: App.Api.Start) -> (Text, Array(Never)) = (start.name, [])
+fn on_ui(s: Text, _m: Int) -> (Text, Array(Never)) = (s, [])
+machine M { state: Text, flags: App.Api.Start, ui_msg: Int, server_msg: Never, cmd: Never, init: init, on_ui: on_ui }
+view page(s: Text) -> View(Int) content { Flow, Phrasing } = { p() { text(s) } }
+fn on_defect(_i: Text) -> Unit = ()
+pub export app Site { machine: M, view: page, on_defect: on_defect }
+`,
+  }), "--js");
 }
 
 // §4. P2-11: `Array.append` hint suggests compilable `Array.push(xs, value: x)`

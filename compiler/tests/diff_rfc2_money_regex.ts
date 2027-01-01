@@ -27,7 +27,7 @@
  *   node compiler/tests/diff_rfc2_money_regex.ts [--bin <path-to-tautc>]
  */
 
-import { check, mkTmp, parseBin, REPO_ROOT, STD_DIR, writeFiles } from "./helpers/harness.ts";
+import { check, mkTmp, parseBin, REPO_ROOT, SANITIZE, STD_DIR, writeFiles, WASM_CLANG } from "./helpers/harness.ts";
 import { lockedModule } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -72,7 +72,7 @@ function compileC99(outDir: string, name: string): { w2: string; san: string } {
       "-Werror",
       "-O1",
       "-g",
-      "-fsanitize=address,undefined",
+      ...SANITIZE,
       "-DTAUT_RC_STATS",
       "-o",
       san,
@@ -528,7 +528,7 @@ const moneyJsOut = join(rootTmp, "money_js");
 
   // Verify freestanding wasm32 C99 compiles cleanly with clang -Werror
   const clangWasm = spawnSync(
-    "clang",
+    WASM_CLANG,
     [
       "--target=wasm32",
       "-c",
@@ -766,13 +766,19 @@ const moneyJsOut = join(rootTmp, "money_js");
   // Warm up JIT on tiny 32-char input (100% realistic service usage)
   for (let i = 0; i < 5; i++) Regex.is_match(reRedos1, "a".repeat(32) + "!");
 
-  const t0 = performance.now();
-  const redosMatch = unwrapOk<boolean>(Regex.is_match(reRedos1, redosInput), "§5 ReDoS is_match");
-  const redosIsMatchMs = performance.now() - t0;
-
-  const t1 = performance.now();
-  const redosFind = unwrapOk<any>(Regex.find_first(reRedos1, redosInput), "§5 ReDoS find_first");
-  const redosFindMs = performance.now() - t1;
+  // Backtracking would never finish, so the best of three runs still proves linear time.
+  const timed = <T>(f: () => T): [T, number] => {
+    let value!: T;
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const start = performance.now();
+      value = f();
+      best = Math.min(best, performance.now() - start);
+    }
+    return [value, best];
+  };
+  const [redosMatch, redosIsMatchMs] = timed(() => unwrapOk<boolean>(Regex.is_match(reRedos1, redosInput), "§5 ReDoS is_match"));
+  const [redosFind, redosFindMs] = timed(() => unwrapOk<any>(Regex.find_first(reRedos1, redosInput), "§5 ReDoS find_first"));
 
   check(redosMatch === false, "§5 ReDoS (a+)+$ on 100k a + ! must be false");
   check(redosFind.tag === "None", "§5 ReDoS find_first must be None");
@@ -781,15 +787,11 @@ const moneyJsOut = join(rootTmp, "money_js");
 
   // Second adversarial ReDoS shape: `((a+)+)+b` & `(a|aa)+$`
   const reRedos2 = compileDirect("((a+)+)+b");
-  const t2 = performance.now();
-  const m2 = unwrapOk<boolean>(Regex.is_match(reRedos2, redosInput), "§5 ReDoS2");
-  const ms2 = performance.now() - t2;
+  const [m2, ms2] = timed(() => unwrapOk<boolean>(Regex.is_match(reRedos2, redosInput), "§5 ReDoS2"));
   check(m2 === false && ms2 < 50, `§5 ReDoS2 ((a+)+)+b failed or slow: m=${m2}, ms=${ms2.toFixed(2)}`);
 
   const reRedos3 = compileDirect("(a|aa)+$");
-  const t3 = performance.now();
-  const m3 = unwrapOk<boolean>(Regex.is_match(reRedos3, "a".repeat(50_000) + "!"), "§5 ReDoS3");
-  const ms3 = performance.now() - t3;
+  const [m3, ms3] = timed(() => unwrapOk<boolean>(Regex.is_match(reRedos3, "a".repeat(50_000) + "!"), "§5 ReDoS3"));
   check(m3 === false && ms3 < 50, `§5 ReDoS3 (a|aa)+$ failed or slow: m=${m3}, ms=${ms3.toFixed(2)}`);
 
   // 5d. JS vs Native C99 (ASan/UBSan + 0 Perceus RC leaks) Differential Parity

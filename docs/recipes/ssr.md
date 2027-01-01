@@ -1,4 +1,45 @@
-# Recipe: Two-Phase Streaming SSR, In-Place Hydration & Manual Resumability Helpers
+# Recipe: Server Rendering, Cookies, Uploads and Streaming
+
+## A server-rendered app, without JavaScript
+
+`build --js` and `build --spa` of a project with an `app` are enough; see `tautc docs fullstack` for the commands.
+The handler runs for every page request and returns the start values of the app.
+
+```taut
+module App.Server
+realm server
+
+import App.Api
+import Core.Array
+import Core.Option
+import Std.File
+import Std.Host.ServerFile
+import Std.HttpServer
+
+pub export fn taut_get_routes() -> Array(Std.HttpServer.GetRoute)
+= [Std.HttpServer.GetRoute.App { path: "/*", handler: "page", app: "App.Client.Site" }]
+
+pub export fn page(request: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(App.Api.Start)
+= match Array.find(request.cookies, fn(c) => c.name == "name") {
+  Some(cookie) => Std.HttpServer.AppPage.Show(App.Api.Start { name: cookie.value }),
+  None => Std.HttpServer.AppPage.Show(App.Api.Start { name: "guest" }),
+}
+
+pub remote fn send_photo(photo: Std.File.File) -> Text
+  fails App.Api.PhotoError
+  uses { Async, Write, Host }
+= match Std.Host.ServerFile.save(photo, path: "photos/" ++ photo.id).await {
+  Ok(_saved) => photo.name,
+  Fail(Std.Host.ServerFile.FileError.TooLarge) => fail App.Api.PhotoError.TooLarge,
+  Fail(Std.Host.ServerFile.FileError.Gone | Std.Host.ServerFile.FileError.NotSaved(_)) => fail App.Api.PhotoError.NotSaved,
+}
+```
+
+- `path` may hold parameters (`/groups/{id}`, in `request.params`) or end in `/*`. The handler may be async: load data there.
+- `name`, `media_type` and `size` of a file come from the browser. Do not build a path from `name`.
+- A received file is deleted when the call ends, so `read` or `save` it before that.
+
+# JS hosts: Two-Phase Streaming SSR, In-Place Hydration & Manual Resumability Helpers
 
 Materialize the runtime units in `taut.toml`:
 ```toml

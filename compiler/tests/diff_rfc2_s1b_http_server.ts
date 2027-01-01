@@ -8,7 +8,7 @@
  *   node compiler/tests/diff_rfc2_s1b_http_server.ts --bin <path-to-tautc>
  */
 
-import { assert, check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
+import { assert, check, mkTmp, parseBin, run, STD_DIR, TSC, writeProjFile } from "./helpers/harness.ts";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -174,7 +174,7 @@ const stdDir = createStage1bStdSidecar(baseTmp);
   const fmtSv = run(bin, ["fmt", "--check", svTt]);
   check(fmtSv.status === 0, `§0 tautc fmt --check failed on Std/Server.tt: ${fmtSv.stdout}\n${fmtSv.stderr}`);
 
-  const tsc = run("tsc", ["--noEmit", "--strict", hcDts, svDts]);
+  const tsc = run(TSC, ["--noEmit", "--strict", hcDts, svDts]);
   check(tsc.status === 0, `§0 tsc --noEmit --strict failed: ${tsc.stdout}\n${tsc.stderr}`);
 
   const hcBytes = readFileSync(hcMjs);

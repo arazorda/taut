@@ -63,7 +63,7 @@ Use a rule for a general property that can catch a missed case or replace repeat
 - `ssr`: `<view>Ssr`, `__tautSsrMeta`, streaming SSR & JS host glue
 - `browser`: `Std.Ui.Router`, `Form`, `Storage` & JS host adapters
 - `http`: `pub remote fn`, `Std.HttpServer`, SSE, `Std.HttpClient`
-- `fullstack`: layered `Domain/Machine/Api/Server/View/Client` slice
+- `fullstack`: routed, server-rendered app and its server, no JS
 - `packages`: 19 official packages + 2 tools & `tautc add <pkg>` vendoring
 - `testing`: `test`, `simulate`, `SimClock`/`SimRandom`/`SimPg`
 - `audit`: `--interactions`, `--filmstrip`, `--diff`, `query`
@@ -94,8 +94,8 @@ const TEMPLATES: [str; 6] = ["core", "rules", "async", "ui", "spa", "fullstack"]
 
 fn render_taut_toml(name: view str, template: view str) -> str {
     let tuned = "cache_dir = \".taut-cache\"\nsourcemap = true\nemit_package_json = true\nopt = true\n"
-    let units: view str = if template == "fullstack" { "runtime_units = [\"ssr\", \"hydrate\", \"router\"]\n" } else { "" }
-    let options = if template == "rules" { "" } else { "${tuned}${units}\n[test]\nruntime = \"bun\"\n" }
+    let main = if template == "fullstack" { "main = \"${module_prefix(name)}.Main\"\n" } else { "" }
+    let options = if template == "rules" { "" } else { "${main}${tuned}\n[test]\nruntime = \"bun\"\n" }
     "[package]\nname = \"${name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[build]\nsrc_dir = \"src\"\nout_dir = \"dist\"\n${options}"
 }
 
@@ -291,50 +291,434 @@ fn template_spa_app_tt(prefix: view str) -> str {
     "module ${prefix}.App\nrealm client\n\nimport ${prefix}.Machine\nimport ${prefix}.View\n\npub fn on_defect(\n  info: Text,\n) -> Unit\n= ()\n\npub export app SpaApp {\n  machine: ${prefix}.Machine.Counter,\n  view: ${prefix}.View.app_view,\n  on_defect: on_defect,\n}\n"
 }
 
-// =============================================================================
-// `--template fullstack`: Layered vertical slice (Domain/Machine/Api/Server/View/Client
-// + SSR/hydrate/router host glue, zero compiler-checkout paths)
-// =============================================================================
+// ---- `--template fullstack`: a routed app that its server renders, without hand-written JS ----
 
 @inline(never)
 fn template_fullstack_domain_tt(prefix: view str) -> str {
-    "module ${prefix}.Domain\nrealm shared\n\npub domain Count = Int in 0..=1_000_000\n\npub error AppError =\n  | OutOfBounds\n\npub struct CounterSnapshot {\n  count: Count,\n  note: Text,\n}\n\npub export fn step_count(\n  cur: Count,\n  inc: Bool,\n) -> Count\n  fails AppError\n  uses {}\n= {\n  if inc && cur == Count.max {\n    fail AppError.OutOfBounds\n  }\n  if !inc && cur == 0 {\n    fail AppError.OutOfBounds\n  }\n  if inc {\n    cur + 1\n  } else {\n    cur - 1\n  }\n}\n\nsummary rule \"step count\" for step_count {\n  match outcome {\n    Ok(next) => if inc {\n      next == cur + 1\n    } else {\n      next == cur - 1\n    },\n    Fail(_) => (inc && cur == Count.max) || (!inc && cur == 0),\n  }\n}\n"
+    """
+        module ${prefix}.Domain
+        realm shared
+
+        pub domain Count = Int in 0..=1_000_000
+
+        pub error SaveError =
+          | TooLarge
+
+        pub struct Saved {
+          count: Count,
+          note: Text,
+        }
+
+        """
+}
+
+@inline(never)
+fn template_fullstack_routes_tt(prefix: view str) -> str {
+    """
+        module ${prefix}.Routes
+        realm shared
+
+        import Core.Option
+        import Std.Ui.Router
+
+        pub type Route =
+          | Counter
+          | About
+          | Missing(Text)
+
+        pub fn parse(
+          url: Std.Ui.Router.UrlPath,
+        ) -> Option(Route)
+        = Some(
+          if url.path == "/" {
+            Route.Counter
+          } else if url.path == "/about" {
+            Route.About
+          } else {
+            Route.Missing(url.path)
+          },
+        )
+
+        pub fn print(
+          route: Route,
+        ) -> Std.Ui.Router.UrlPath
+        = match route {
+          Route.Counter => Std.Ui.Router.simple_url("/"),
+          Route.About => Std.Ui.Router.simple_url("/about"),
+          Route.Missing(path) => Std.Ui.Router.simple_url(path),
+        }
+
+        pub fn title(
+          _ route: Route,
+        ) -> Text
+        = match route {
+          Route.Counter => "Counter",
+          Route.About => "About",
+          Route.Missing(_path) => "Not found",
+        }
+
+        """
 }
 
 @inline(never)
 fn template_fullstack_machine_tt(prefix: view str) -> str {
-    "module ${prefix}.Machine\nrealm shared\n\nimport Core.Array\nimport ${prefix}.Domain\n\npub type UiMsg =\n  | Inc\n  | Dec\n  | Save\n\npub type ServerMsg =\n  | Saved(${prefix}.Domain.CounterSnapshot)\n\npub type Cmd =\n  | Persist(${prefix}.Domain.Count)\n\npub fn init() -> (${prefix}.Domain.Count, Array(Cmd))\n= (0, [])\n\npub fn on_ui(\n  state: ${prefix}.Domain.Count,\n  msg: UiMsg,\n) -> (${prefix}.Domain.Count, Array(Cmd))\n= match msg {\n  Inc => (\n    if state < ${prefix}.Domain.Count.max {\n      state + 1\n    } else {\n      state\n    },\n    [],\n  ),\n  Dec => (\n    if state > 0 {\n      state - 1\n    } else {\n      state\n    },\n    [],\n  ),\n  Save => (state, [Cmd.Persist(state)]),\n}\n\npub fn on_server(\n  _state: ${prefix}.Domain.Count,\n  msg: ServerMsg,\n) -> (${prefix}.Domain.Count, Array(Cmd))\n= match msg {\n  Saved(snap) => (snap.count, []),\n}\n\npub machine CounterMachine {\n  state: ${prefix}.Domain.Count,\n  ui_msg: UiMsg,\n  server_msg: ServerMsg,\n  cmd: Cmd,\n  init: init,\n  on_ui: on_ui,\n  on_server: on_server,\n}\n\nsummary rule \"counter transitions\" for on_ui {\n  match msg {\n      Inc => Array.len(result.1) == 0,\n      Dec => Array.len(result.1) == 0,\n      Save => result.0 == state && Array.len(result.1) == 1,\n    }\n}\n"
+    """
+        module ${prefix}.Machine
+        realm shared
+
+        import Core.Array
+        import ${prefix}.Domain
+        import ${prefix}.Routes
+
+        -- What the server puts into the page for the app to start from.
+        pub struct Start {
+          count: ${prefix}.Domain.Count,
+        }
+
+        pub struct State {
+          route: ${prefix}.Routes.Route,
+          count: ${prefix}.Domain.Count,
+          note: Text,
+        }
+
+        pub type UiMsg =
+          | Go(${prefix}.Routes.Route)
+          | Inc
+          | Dec
+          | Save
+
+        pub type ServerMsg =
+          | Saved(${prefix}.Domain.Saved)
+          | Failed(Text)
+
+        pub type Cmd =
+          | Persist(${prefix}.Domain.Count)
+
+        pub fn init(
+          start: Start,
+        ) -> (State, Array(Cmd))
+        = (State { route: ${prefix}.Routes.Route.Counter, count: start.count, note: "" }, [])
+
+        pub fn on_ui(
+          state: State,
+          msg: UiMsg,
+        ) -> (State, Array(Cmd))
+        = match msg {
+          UiMsg.Go(route) => (State { ..state, route: route }, []),
+          UiMsg.Inc => (
+            if state.count < ${prefix}.Domain.Count.max {
+              State { ..state, count: state.count + 1 }
+            } else {
+              state
+            },
+            [],
+          ),
+          UiMsg.Dec => (
+            if state.count > 0 {
+              State { ..state, count: state.count - 1 }
+            } else {
+              state
+            },
+            [],
+          ),
+          UiMsg.Save => (State { ..state, note: "saving" }, [Cmd.Persist(state.count)]),
+        }
+
+        pub fn on_server(
+          state: State,
+          msg: ServerMsg,
+        ) -> (State, Array(Cmd))
+        = match msg {
+          ServerMsg.Saved(saved) => (State { ..state, note: saved.note }, []),
+          ServerMsg.Failed(reason) => (State { ..state, note: reason }, []),
+        }
+
+        pub machine Counter {
+          state: State,
+          flags: Start,
+          ui_msg: UiMsg,
+          server_msg: ServerMsg,
+          cmd: Cmd,
+          init: init,
+          on_ui: on_ui,
+          on_server: on_server,
+        }
+
+        summary rule "only saving leaves the browser" for on_ui {
+          match msg {
+            UiMsg.Save => Array.len(result.1) == 1,
+            UiMsg.Go(_route) => Array.len(result.1) == 0,
+            UiMsg.Inc | UiMsg.Dec => Array.len(result.1) == 0,
+          }
+        }
+
+        """
 }
 
 @inline(never)
 fn template_fullstack_api_tt(prefix: view str) -> str {
-    "module ${prefix}.Api\nrealm shared\n\nimport ${prefix}.Domain\n\npub remote fn save_count(\n  count: ${prefix}.Domain.Count,\n) -> ${prefix}.Domain.CounterSnapshot\n  fails ${prefix}.Domain.AppError\n  uses { Async, Write }\n"
-}
+    """
+        module ${prefix}.Api
+        realm shared
 
-@inline(never)
-fn template_fullstack_server_tt(prefix: view str) -> str {
-    "module ${prefix}.Server\nrealm server\n\nimport ${prefix}.Domain\nimport ${prefix}.Api\n\npub remote fn save_count(\n  count: ${prefix}.Domain.Count,\n) -> ${prefix}.Domain.CounterSnapshot\n  fails ${prefix}.Domain.AppError\n  uses { Async, Write }\n= ${prefix}.Domain.CounterSnapshot { count: count, note: \"saved\" }\n"
+        import ${prefix}.Domain
+
+        -- The browser calls this over HTTP. `${prefix}.Server` has its body.
+        pub remote fn save_count(
+          count: ${prefix}.Domain.Count,
+        ) -> ${prefix}.Domain.Saved
+          fails ${prefix}.Domain.SaveError
+          uses { Async, Write }
+
+        """
 }
 
 @inline(never)
 fn template_fullstack_view_tt(prefix: view str) -> str {
-    "module ${prefix}.View\nrealm shared\n\nimport ${prefix}.Domain\nimport ${prefix}.Machine\n\npub view app_view(\n  count: ${prefix}.Domain.Count,\n) -> View(${prefix}.Machine.UiMsg) content { Flow, Sectioning, Heading, Phrasing, Interactive } = {\n  main(id: \"fullstack-app\") {\n    header() {\n      h1() {\n        \"${prefix}\"\n      }\n      p() {\n        text(\"Count: \" ++ Debug.show(count))\n      }\n    }\n    div(class: ClassList.of(\"controls\")) {\n      button(kind: Button, disabled: count == 0, on_click: ${prefix}.Machine.UiMsg.Dec) {\n        \"-\"\n      }\n      button(kind: Button, disabled: count == ${prefix}.Domain.Count.max, on_click: ${prefix}.Machine.UiMsg.Inc) {\n        \"+\"\n      }\n      button(kind: Button, on_click: ${prefix}.Machine.UiMsg.Save) {\n        \"Save\"\n      }\n    }\n  }\n}\n"
+    """
+        module ${prefix}.View
+        realm shared
+
+        import ${prefix}.Domain
+        import ${prefix}.Machine
+        import ${prefix}.Routes
+        import Std.Ui.Route
+
+        view nav_link(
+          label: Text,
+          to: ${prefix}.Routes.Route,
+          current: ${prefix}.Routes.Route,
+        ) -> View(Never) content { Flow, Phrasing, Interactive } = {
+          let address = Std.Ui.Route.href(${prefix}.Routes.print(route: to))
+          if to == current {
+            a(href: address, aria_current: "page") {
+              text(label)
+            }
+          } else {
+            a(href: address) {
+              text(label)
+            }
+          }
+        }
+
+        view counter_page(
+          count: ${prefix}.Domain.Count,
+          note: Text,
+        ) -> View(${prefix}.Machine.UiMsg) content { Flow, Sectioning, Heading, Phrasing, Interactive } = {
+          section() {
+            h1() {
+              text("Count: " ++ Debug.show(count))
+            }
+            div(class: ClassList.of("controls")) {
+              button(kind: Button, disabled: count == 0, on_click: ${prefix}.Machine.UiMsg.Dec) {
+                "-"
+              }
+              button(kind: Button, disabled: count == ${prefix}.Domain.Count.max, on_click: ${prefix}.Machine.UiMsg.Inc) {
+                "+"
+              }
+              button(kind: Button, on_click: ${prefix}.Machine.UiMsg.Save) {
+                "Save"
+              }
+            }
+            p(role: "status") {
+              text(note)
+            }
+          }
+        }
+
+        pub view app_view(
+          state: ${prefix}.Machine.State,
+        ) -> View(${prefix}.Machine.UiMsg) content { Flow, Sectioning, Heading, Phrasing, Interactive } = {
+          main() {
+            nav() {
+              nav_link(label: "Counter", to: ${prefix}.Routes.Route.Counter, current: state.route)
+              nav_link(label: "About", to: ${prefix}.Routes.Route.About, current: state.route)
+            }
+            match state.route {
+              ${prefix}.Routes.Route.Counter => {
+                counter_page(count: state.count, note: state.note)
+              },
+              ${prefix}.Routes.Route.About => {
+                h1() {
+                  "About"
+                }
+                p() {
+                  "Rendered on the server, then live in the browser."
+                }
+              },
+              ${prefix}.Routes.Route.Missing(_path) => {
+                h1() {
+                  "Not found"
+                }
+              },
+            }
+          }
+        }
+
+        """
 }
 
 @inline(never)
 fn template_fullstack_client_tt(prefix: view str) -> str {
-    "module ${prefix}.Client\nrealm client\n\nimport ${prefix}.Domain\nimport ${prefix}.Machine\nimport ${prefix}.Api\nimport ${prefix}.View\n\nfn perform_cmd(\n  cmd: ${prefix}.Machine.Cmd,\n) -> ${prefix}.Machine.ServerMsg\n  uses { Async, Write }\n= match cmd {\n  ${prefix}.Machine.Cmd.Persist(c) => try {\n    let snap = ${prefix}.Api.save_count(count: c).await?\n    ${prefix}.Machine.ServerMsg.Saved(snap)\n  } catch {\n    ${prefix}.Domain.AppError.OutOfBounds => ${prefix}.Machine.ServerMsg.Saved(${prefix}.Domain.CounterSnapshot { count: c, note: \"clamped\" }),\n  },\n}\n\nfn on_defect(\n  _info: Text,\n) -> ${prefix}.Machine.ServerMsg\n= ${prefix}.Machine.ServerMsg.Saved(${prefix}.Domain.CounterSnapshot { count: 0, note: \"recovered\" })\n\npub export app FullstackApp {\n  machine: ${prefix}.Machine.CounterMachine,\n  view: ${prefix}.View.app_view,\n  perform: perform_cmd,\n  on_defect: on_defect,\n}\n"
+    """
+        module ${prefix}.Client
+        realm client
+
+        import ${prefix}.Api
+        import ${prefix}.Domain
+        import ${prefix}.Machine
+        import ${prefix}.Routes
+        import ${prefix}.View
+        import Std.Ui.Route
+        import Std.Ui.Router
+
+        fn perform(
+          cmd: ${prefix}.Machine.Cmd,
+        ) -> ${prefix}.Machine.ServerMsg
+          uses { Async, Write }
+        = match cmd {
+          ${prefix}.Machine.Cmd.Persist(count) => try {
+            ${prefix}.Machine.ServerMsg.Saved(${prefix}.Api.save_count(count: count).await?)
+          } catch {
+            ${prefix}.Domain.SaveError.TooLarge => ${prefix}.Machine.ServerMsg.Failed("too large to save"),
+          },
+        }
+
+        fn on_defect(
+          _info: Text,
+        ) -> ${prefix}.Machine.ServerMsg
+        = ${prefix}.Machine.ServerMsg.Failed("something went wrong, try again")
+
+        pub export app Site {
+          machine: ${prefix}.Machine.Counter,
+          view: ${prefix}.View.app_view,
+          perform: perform,
+          on_defect: on_defect,
+          route: Std.Ui.Route.app_route(codec: Std.Ui.Router.RouteCodec { parse: fn(url) => ${prefix}.Routes.parse(url: url), print: fn(route: ${prefix}.Routes.Route) => ${prefix}.Routes.print(route: route) }, current: fn(state: ${prefix}.Machine.State) => state.route, go: fn(route) => ${prefix}.Machine.UiMsg.Go(route), title: fn(state) => ${prefix}.Routes.title(state.route)),
+        }
+
+        """
 }
 
 @inline(never)
-fn template_fullstack_server_mjs(prefix: view str) -> str {
-    "// Fullstack SSR + RPC server entrypoint (run after `tautc build --js`)\nimport { createSsrResponse } from \"./dist/_taut_ssr.mjs\";\nimport { app_viewSsr } from \"./dist/${prefix}.View.mjs\";\nimport { __tautRemoteHandlers } from \"./dist/${prefix}.Server.mjs\";\n\nexport async function handleRequest(request) {\n  const url = new URL(request.url);\n  if (url.pathname.startsWith(\"/_taut/rpc/\") && request.method === \"POST\") {\n    let body;\n    try {\n      body = await request.json();\n    } catch {\n      return Response.json({ ok: false, status: 400, error: \"InvalidJson\" }, { status: 400 });\n    }\n    const fnName = typeof body?.fn === \"string\"\n      ? body.fn\n      : url.pathname.slice(\"/_taut/rpc/\".length).replace(/\\//g, \".\");\n    const handler = Object.hasOwn(__tautRemoteHandlers, fnName) ? __tautRemoteHandlers[fnName] : null;\n    if (typeof handler !== \"function\") {\n      return Response.json({ ok: false, status: 404, error: \"UnknownRemoteFn\" }, { status: 404 });\n    }\n    const res = await handler(body);\n    return Response.json(res, { status: res.status ?? 200 });\n  }\n  const initialState = 0;\n  return createSsrResponse({\n    request,\n    resolveShell() {\n      return {\n        kind: \"ok\",\n        title: \"${prefix}\",\n        bodyHtml: '<div id=\"app\">' + app_viewSsr(initialState) + '</div>',\n        clientScriptSrc: \"./client.mjs\",\n        initialState,\n      };\n    },\n  });\n}\n"
+fn template_fullstack_server_tt(prefix: view str) -> str {
+    """
+        module ${prefix}.Server
+        realm server
+
+        import Core.Array
+        import Core.Option
+        import ${prefix}.Api
+        import ${prefix}.Domain
+        import ${prefix}.Machine
+        import ${prefix}.Routes
+        import Std.HttpServer
+        import Std.Ui.Router
+
+        -- Write to a database here.
+        pub remote fn save_count(
+          count: ${prefix}.Domain.Count,
+        ) -> ${prefix}.Domain.Saved
+          fails ${prefix}.Domain.SaveError
+          uses { Async, Write }
+        = {
+          if count > 1000 {
+            fail ${prefix}.Domain.SaveError.TooLarge
+          }
+          ${prefix}.Domain.Saved { count: count, note: "saved " ++ Debug.show(count) }
+        }
+
+        -- The server renders every page of the app, and the browser takes it over.
+        pub export fn taut_get_routes() -> Array(Std.HttpServer.GetRoute)
+        = [Std.HttpServer.GetRoute.App { path: "/*", handler: "site_page", app: "${prefix}.Client.Site" }]
+
+        pub export fn site_page(
+          request: Std.HttpServer.PageRequest,
+        ) -> Std.HttpServer.AppPage(${prefix}.Machine.Start)
+        = {
+          -- Load what the first page shows here.
+          let start = ${prefix}.Machine.Start { count: 3 }
+          match ${prefix}.Routes.parse(url: Std.Ui.Router.simple_url(request.path)) {
+            Some(${prefix}.Routes.Route.Counter | ${prefix}.Routes.Route.About) => Std.HttpServer.AppPage.Show(start),
+            Some(${prefix}.Routes.Route.Missing(_path)) => Std.HttpServer.AppPage.Missing(start),
+            None => Std.HttpServer.AppPage.Missing(start),
+          }
+        }
+
+        """
 }
 
 @inline(never)
-fn template_fullstack_client_mjs(prefix: view str) -> str {
-    "// Fullstack client hydration + router entrypoint (served alongside `dist/`)\nimport { createRouter } from \"./dist/_taut_router.mjs\";\nimport { hydrateDirect } from \"./dist/_taut_hydrate.mjs\";\nimport { hydrateFullstackApp, mountFullstackApp } from \"./dist/${prefix}.Client.mjs\";\n\nexport function bootClient(rootEl = document.getElementById(\"app\")) {\n  if (!rootEl) return null;\n  const router = createRouter({ mode: \"auto\" });\n  // Hydrate server-rendered markup in-place (preserving DOM node identity & pre-hydration edits),\n  // or mount cleanly when booting into an empty root.\n  const app = rootEl.childNodes.length > 0\n    ? hydrateFullstackApp(rootEl, { hydrateDirect })\n    : mountFullstackApp(rootEl);\n  return { app, router };\n}\n\nif (typeof document !== \"undefined\") {\n  bootClient();\n}\n"
+fn template_fullstack_main_tt(prefix: view str) -> str {
+    """
+        module ${prefix}.Main
+        realm server
+
+        import Core.Int
+        import Core.Option
+        import Std.Config
+        import Std.HttpServer
+
+        -- PORT and ORIGIN in the environment.
+        @derive(ConfigSchema)
+        pub struct Env {
+          port: Core.Option.Option(Int),
+          origin: Core.Option.Option(Text),
+        }
+
+        fn options(
+          port: Int,
+          origin: Text,
+        ) -> Std.HttpServer.ServeOptions
+          requires 0 <= port && port <= 65535
+        = Std.HttpServer.ServeOptions { ..Std.HttpServer.default_serve_options(allowed_origin: origin), port: port, static_dir: Some("client"), install_signal_handlers: true }
+
+        -- `node dist/start.mjs` runs this.
+        pub export fn main() -> Outcome(Std.HttpServer.RunningServer, Text)
+          uses { Host, Async }
+        = match with_layer(Std.Config.LiveConfig, fn() => Std.Config.load(schema: Env.config_schema)) {
+          Ok(env) => {
+            let port = Option.with_default(env.port, default: 3000)
+            let origin = Option.with_default(env.origin, default: "http://localhost:" ++ Int.to_text(port))
+            if port < 0 || port > 65535 {
+              Fail("PORT is out of range")
+            } else {
+              Std.HttpServer.serve_modules(base_dir: "", route_modules: ["${prefix}.Server"], opts: options(port: port, origin: origin)).await
+            }
+          },
+          Fail(Std.Config.ConfigError.ValidationFailed(_) | Std.Config.ConfigError.InvalidSchema | Std.Config.ConfigError.InvalidSource) => Fail("PORT is not a number"),
+        }
+
+        """
 }
+
+fn template_fullstack_index_html(name: view str) -> str {
+    """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>${name}</title>
+          <link rel="stylesheet" href="/styles.css">
+        </head>
+        <body>
+          <div id="app"></div>
+          <script type="module" src="/app.mjs"></script>
+        </body>
+        </html>
+
+        """
+}
+
+const TEMPLATE_FULLSTACK_CSS: str = r#":root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+body { margin: 0; }
+main { max-width: 36rem; margin: 3rem auto; padding: 0 1rem; }
+nav { display: flex; gap: 1rem; }
+nav a[aria-current="page"] { font-weight: 600; text-decoration: none; }
+.controls { display: flex; gap: 0.5rem; }
+button { padding: 0.5rem 1rem; font: inherit; }
+"#
 
 /// The files of a new project, as (path, text).
 fn template_files(template: view str, name: view str) -> Vec<(str, str)> {
@@ -348,15 +732,16 @@ fn template_files(template: view str, name: view str) -> Vec<(str, str)> {
             ("src/${prefix}/App.tt", template_spa_app_tt(prefix)),
         ],
         "fullstack" => [
-            ("index.html", spa_default_index_html(name, "./client.mjs")),
-            ("server.mjs", template_fullstack_server_mjs(prefix)),
-            ("client.mjs", template_fullstack_client_mjs(prefix)),
+            ("index.html", template_fullstack_index_html(name)),
+            ("public/styles.css", TEMPLATE_FULLSTACK_CSS.clone()),
             ("src/${prefix}/Domain.tt", template_fullstack_domain_tt(prefix)),
+            ("src/${prefix}/Routes.tt", template_fullstack_routes_tt(prefix)),
             ("src/${prefix}/Machine.tt", template_fullstack_machine_tt(prefix)),
             ("src/${prefix}/Api.tt", template_fullstack_api_tt(prefix)),
-            ("src/${prefix}/Server.tt", template_fullstack_server_tt(prefix)),
             ("src/${prefix}/View.tt", template_fullstack_view_tt(prefix)),
             ("src/${prefix}/Client.tt", template_fullstack_client_tt(prefix)),
+            ("src/${prefix}/Server.tt", template_fullstack_server_tt(prefix)),
+            ("src/${prefix}/Main.tt", template_fullstack_main_tt(prefix)),
         ],
         "core" => [("src/App/Ledger.tt", template_core_tt())],
         "async" => [("src/App/Service.tt", template_async_tt())],
@@ -441,6 +826,7 @@ fn run_init(raw: view Vec<str>) -> u8 needs { std.sys.Host } fails { CliExit, st
         let next: Vec<str> = ["tautc check", "tautc test", "tautc lock", "tautc verify --ci", "tautc build ${if template == "spa" { "--spa" } else { "--js" }} --verified"]
         let steps: Vec<str> = if dir == "." { Vec.new() } else { ["cd ${dir}"] }
         steps.append_move(next)
+        if template == "fullstack" { steps.push("tautc build --spa --no-sourcemap --out dist/client"); steps.push("node dist/start.mjs") }
         let fields = "${place},${json_fields([("name", name), ("template", template)])}"
         std.sys.Stdio.write_out(init_report(fields, written, agent_files, steps, ["tautc", "bun or node", "z3"]))?
         return 0
@@ -470,42 +856,24 @@ test "init validates package names and parses all 6 templates" {
     let s_m = try { taut_syntax.parse_module(template_spa_machine_tt("MySpa"), false)? } catch { _ => { assert false; return } }
     let s_v = try { taut_syntax.parse_module(template_spa_view_tt("MySpa"), false)? } catch { _ => { assert false; return } }
     let s_a = try { taut_syntax.parse_module(template_spa_app_tt("MySpa"), false)? } catch { _ => { assert false; return } }
-    let f_d = try { taut_syntax.parse_module(template_fullstack_domain_tt("Demo"), false)? } catch { _ => { assert false; return } }
-    let f_m = try { taut_syntax.parse_module(template_fullstack_machine_tt("Demo"), false)? } catch { _ => { assert false; return } }
-    let f_api = try { taut_syntax.parse_module(template_fullstack_api_tt("Demo"), false)? } catch { _ => { assert false; return } }
-    let f_srv = try { taut_syntax.parse_module(template_fullstack_server_tt("Demo"), false)? } catch { _ => { assert false; return } }
-    let f_v = try { taut_syntax.parse_module(template_fullstack_view_tt("Demo"), false)? } catch { _ => { assert false; return } }
-    let f_c = try { taut_syntax.parse_module(template_fullstack_client_tt("Demo"), false)? } catch { _ => { assert false; return } }
+    for (path, text) in template_files("fullstack", "demo") {
+        if !path.ends_with(".tt") { continue }
+        let parsed = try { taut_syntax.parse_module(text.clone(), false)? } catch { _ => { assert false; return } }
+        assert parsed.decls.len() > 0u64
+    }
     assert a1.decls.len() > 0u64
     assert a2.decls.len() > 0u64
     assert a3.decls.len() > 0u64
     assert s_m.decls.len() > 0u64
     assert s_v.decls.len() > 0u64
     assert s_a.decls.len() > 0u64
-    assert f_d.decls.len() > 0u64
-    assert f_m.decls.len() > 0u64
-    assert f_api.decls.len() > 0u64
-    assert f_srv.decls.len() > 0u64
-    assert f_v.decls.len() > 0u64
-    assert f_c.decls.len() > 0u64
     let html_s = spa_default_index_html("my-spa", "./dist/app.mjs")
     assert html_s.contains("<div id=\"app\"></div>")
     assert html_s.contains("./dist/app.mjs")
     assert !html_s.contains("react")
 
-    let fs_toml: str = render_taut_toml("demo", "fullstack")
-    assert fs_toml.contains("runtime_units = [\"ssr\", \"hydrate\", \"router\"]")
-    let fs_srv_js: str = template_fullstack_server_mjs("Demo")
-    let fs_cli_js: str = template_fullstack_client_mjs("Demo")
-    assert fs_srv_js.contains("./dist/_taut_ssr.mjs")
-    assert fs_srv_js.contains("/_taut/rpc/")
-    assert fs_srv_js.contains("__tautRemoteHandlers")
-    assert fs_cli_js.contains("./dist/_taut_router.mjs")
-    assert fs_cli_js.contains("./dist/_taut_hydrate.mjs")
-    assert fs_cli_js.contains("mountFullstackApp")
-    assert fs_cli_js.contains("hydrateFullstackApp(")
-    assert !fs_srv_js.contains("../std/")
-    assert !fs_cli_js.contains("../std/")
+    assert render_taut_toml("demo", "fullstack").contains("main = \"Demo.Main\"")
+    assert !template_files("fullstack", "demo").any({ file => file.0.ends_with(".mjs") })
 
     let m = parse_taut_manifest(render_taut_toml("demo", "spa")) ?? TautManifest.defaults()
     assert m.name == "demo"
@@ -568,8 +936,7 @@ test "init AGENTS.md budget, marker merge, CLAUDE.md preservation, and --agents 
         assert (std.sys.Fs.read_text("${d_fs}/CLAUDE.md") ?? "") == "@AGENTS.md\n"
         assert (std.sys.Fs.exists("${d_fs}/src/FsApp/Domain.tt") ?? false)
         assert (std.sys.Fs.exists("${d_fs}/src/FsApp/Client.tt") ?? false)
-        assert (std.sys.Fs.exists("${d_fs}/server.mjs") ?? false)
-        assert (std.sys.Fs.exists("${d_fs}/client.mjs") ?? false)
+        assert (std.sys.Fs.exists("${d_fs}/public/styles.css") ?? false)
 
         let _ = try { std.sys.Fs.remove_tree(base)? } catch { _ => {} }
     }

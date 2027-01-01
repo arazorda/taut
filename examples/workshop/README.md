@@ -43,12 +43,6 @@ Milestones 1 (pure domain + `<Type>.schema` wire codecs + native C99 ASan/UBSan 
   - [`src/Workshop/UiApp.tt`](src/Workshop/UiApp.tt) — `realm client` `pub export app WorkshopApp` wiring `WorkshopUi` + `workshop_view` + exhaustive `Std.Http` (`Std.Host.ClientHttp.LiveHttp`) with `OpKey` `Idempotency-Key` headers.
   - [`test/WorkshopE2E.test.ts`](test/WorkshopE2E.test.ts) — Dual-runtime Bun & Node + Real Headless Chromium CDP E2E suite driving Facilitator + Participant flows over a real HTTP + SSE (`text/event-stream`) server backed by compiled `Workshop.RoomStore` (real SQLite): create room -> `<dialog>` create poll -> open poll -> cast votes -> receive real-time SSE tally updates -> verify SVG bar chart & keyed DOM updates -> close poll with zero console errors and zero orphan Chromium.
 
-### Honest Engineering Notes (Surfaced to Compiler Team)
-
-Two `taut_js` `<Type>.schema` wire-vs-internal representation gaps were discovered by this harness and tracked upstream (not worked around by weakening specs):
-1. Structs carrying `match self.<adt_field>` invariants (`Poll`, `ResultsProjection`, `RoomState`) decode ADT fields into wire tags inside `_scDec` before invoking `_checkStruct` (which currently expects internal enum ints / ADT instances). `Workshop.Wire` exposes schema-clean Wire DTOs (`PollWireDto`, `ResultsWireDto`, `RoomRosterWireDto`) exercising every opaque, ADT, `Map`, and `Set` wire codec while `Workshop.Polling` / `Workshop.Room` retain their full `match`-invariants on JS facades and Z3 proofs.
-2. `Std.Sql` row structs with `Core.Option.Option(T)` fields currently return wire `{ tag: "None" } / { tag: "Some", value }` from `_scDec` rather than internal `Core.Option` ADT instances; `RoomStore.tt` projects SQLite's nullable `revoked_at INTEGER` column via `COALESCE(revoked_at, 0) AS revoked_at` until `taut_js` aligns `Option` decoding for SQL rows.
-
 ---
 
 ## Verification & Test Commands

@@ -10,7 +10,7 @@
  * Extracts ground-truth data directly from:
  *   - compiler/pkg/taut_core/src/intrinsics.blood (all 134 intrinsics)
  *   - compiler/pkg/taut_core/src/html_registry.blood (HTML5/SVG element counts)
- *   - std/manifest.json (std_sha256 + all 25 runtime units & exports)
+ *   - std/manifest.json (std_sha256 + all 26 runtime units & exports)
  *   - std/Core/*.tt, std/Std/*.tt (recursive), std/runtime/*.d.ts
  *   - packages/* (all 19 Taut packages + 2 standalone JS tools)
  *   - docs/topics.tsv, docs/topics/*.md, docs/aliases.tsv, docs/recipes/*.md
@@ -329,8 +329,8 @@ const PACKAGE_META: Record<string, PackageMetadata> = {
     kind: "package",
     category: "UI, Browser & Local-First",
     realm: "shared",
-    summary: "2026 Baseline <dialog closedby=any>, popover, commandfor, and Z3-proved Dialog/Menu/Tabs/Toast statecharts (0 B React)",
-    keywords: "ui,modal,dialog,dropdown,menu,popover,tabs,toast,radix,overlay,a11y",
+    summary: "Select, combobox, checkboxes, drawer, dialog, popover, menu, tabs and toasts on native elements, with Z3-proved state (0 B React)",
+    keywords: "ui,modal,dialog,drawer,select,combobox,autocomplete,checkbox,dropdown,menu,popover,tabs,toast,radix,overlay,a11y",
     related: "topic.browser,topic.packages,recipe.packages",
   },
   "taut-local": {
@@ -1270,8 +1270,8 @@ function main(): void {
   const stdSha256 = sha256Hex(stdManifestRaw);
   const stdManifest = JSON.parse(stdManifestRaw.toString("utf8")) as StdManifest;
   const runtimeUnits = [...stdManifest.runtime_units].sort((a, b) => utf8LexCompare(a.id, b.id));
-  if (runtimeUnits.length !== 25) {
-    throw new Error(`Expected 25 runtime units in std/manifest.json, found ${runtimeUnits.length}`);
+  if (runtimeUnits.length !== 27) {
+    throw new Error(`Expected 27 runtime units in std/manifest.json, found ${runtimeUnits.length}`);
   }
 
   // Load authored topics, aliases, recipes

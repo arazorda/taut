@@ -32,7 +32,7 @@
  *   node compiler/tests/diff_rfc2_batch_cron_intl_dts.ts [--bin <path-to-tautc>]
  */
 
-import { check, mkTmp, parseBin, REPO_ROOT, STD_DIR, writeFiles } from "./helpers/harness.ts";
+import { check, mkTmp, parseBin, REPO_ROOT, STD_DIR, TSC, writeFiles } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -1535,7 +1535,7 @@ export { verifyTypes };
   );
 
   const tscCheck = spawnSync(
-    "tsc",
+    TSC,
     [
       "--noEmit",
       "--strict",

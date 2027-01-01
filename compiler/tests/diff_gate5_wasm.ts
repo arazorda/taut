@@ -16,7 +16,7 @@
  *   node compiler/tests/diff_gate5_wasm.ts --bin <path-to-tautc>
  */
 
-import { check, flag, mkTmp, writeProjFile } from "./helpers/harness.ts";
+import { check, flag, mkTmp, writeProjFile, WASM_CLANG } from "./helpers/harness.ts";
 import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -48,7 +48,7 @@ function checkClangWasm32(cPath: string, label: string): void {
   check(cSrc.includes("export_name"), `${label}: freestanding wasm.c must use __attribute__((export_name(...)))`);
   const objPath = `${cPath}.o`;
   const r = spawnSync(
-    "clang",
+    WASM_CLANG,
     ["--target=wasm32", "-c", "-O2", "-Wall", "-Wextra", "-Werror", cPath, "-o", objPath],
     { encoding: "utf8" },
   );

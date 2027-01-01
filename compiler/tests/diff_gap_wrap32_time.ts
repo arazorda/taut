@@ -7,7 +7,7 @@
  *   node compiler/tests/diff_gap_wrap32_time.ts --bin <path-to-tautc>
  */
 
-import { check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
+import { check, mkTmp, parseBin, run, SANITIZE, STD_DIR, writeProjFile } from "./helpers/harness.ts";
 import { lockContracts } from "./rulesV1.ts";
 import { cpSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -196,7 +196,7 @@ summary rule "fnv1a 32 contract check" for fnv1a_32_contract_check {
   const cPath = join(outC, "taut_module.c");
   check(existsSync(cPath), `§2 expected emitted C99 file ${cPath}`);
   const cBin = join(outC, "wrap_hash_san");
-  const ccCheck = run("cc", ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fsanitize=address,undefined", "-o", cBin, cPath]);
+  const ccCheck = run("cc", ["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-g", ...SANITIZE, "-o", cBin, cPath]);
   check(ccCheck.status === 0, `§2 C99 ASan/UBSan compile failed: ${ccCheck.stderr}`);
 
   const runC99 = (fnName: string, args: unknown[]): unknown => {

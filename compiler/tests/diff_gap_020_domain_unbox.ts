@@ -28,7 +28,7 @@
  *   node compiler/tests/diff_gap_020_domain_unbox.ts --bin <path-to-tautc>
  */
 
-import { check, mkTmp, parseBin, run, STD_DIR, writeProjFile } from "./helpers/harness.ts";
+import { check, mkTmp, parseBin, run, SANITIZE, STD_DIR, writeProjFile } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -332,7 +332,7 @@ pub export fn c_rate_unwrap(r: Rate) -> Decimal53(2) = r |> Rate.unwrap
     "-Werror",
     "-O1",
     "-g",
-    "-fsanitize=address,undefined",
+    ...SANITIZE,
     "-o",
     cBin,
     cPath,

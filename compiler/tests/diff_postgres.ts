@@ -24,6 +24,7 @@ const pg = await load("App.Pg.mjs") as {
   migrate: Op<[], void>;
   insert: Op<[ids: number[]], void>;
   items: Op<[], Item[]>;
+  wide: Op<[], object[]>;
   lookup: Op<[ids: number[]], Item[]>;
   read_raw: Op<[sql: string], number[]>;
   update: Op<[id: number, to: string, holdMs: number, refuse: boolean], Commit<number>>;
@@ -240,6 +241,30 @@ const UNSAFE = "9007199254740992";
   same(outcome(await pg.insert_returning(unsafe.target, 1)), "Decode", "a BIGINT outside the safe range");
   check(unsafe.log.includes("ROLLBACK") && !unsafe.log.includes("COMMIT"), `an undecodable row rolls back: ${unsafe.log}`);
 }
+// Rows reach the schema as the driver made them, without JSON text in between.
+const AT = "2026-01-02T03:04:05.000Z";
+const filled = { id: 1, note: "n", score: 1.5, done: true, big: 7, raw: { data: [0, 255] }, tags: ["a", "b"], at: AT, doc: { status: { tag: "Closed", value: 2 }, count: 2, note: "d" } };
+const empty = { ...filled, id: 2, note: null, score: null, done: null, big: null, raw: { data: [] }, tags: [], doc: { status: { tag: "Open" }, count: 0, note: null } };
+const option = (value: unknown) => value === null ? { tag: "None" } : { tag: "Some", value };
+/** `row` as an exported function returns it to JavaScript. */
+const shown = (row: typeof filled | typeof empty) => ({
+  ...row, note: option(row.note), score: option(row.score), done: option(row.done), big: option(row.big), doc: { ...row.doc, note: option(row.doc.note) },
+});
+{
+  const fields = [{ name: "id", dataTypeID: 20 }, { name: "big", dataTypeID: 20 }];
+  const stored = { ...filled, id: "1", big: "7", raw: Buffer.from([0, 255]), at: new Date(AT) };
+  const answer = (row: object) => fakeServer(sql => sql.startsWith("SELECT") ? { rows: [row], fields } : {});
+  same(outcome(await pg.wide(answer(stored).target)), [shown(filled)], "a row with every column set");
+  same(outcome(await pg.wide(answer({ ...stored, ...empty, id: "2", raw: Buffer.alloc(0) }).target)), [shown(empty)], "a row with every nullable column NULL");
+  const refused: Array<[string, object]> = [
+    ["NaN in a nullable column", { score: NaN }],
+    ["infinity in a nullable column", { score: Infinity }],
+    ["NULL in a required column", { at: null }],
+    ["a document that breaks its invariant", { doc: { ...filled.doc, count: 3 } }],
+    ["a nullable BIGINT outside the safe range", { big: UNSAFE }],
+  ];
+  for (const [id, change] of refused) same(outcome(await pg.wide(answer({ ...stored, ...change }).target)), "Decode", id);
+}
 // The wait for BEGIN cannot be cut short, but its transaction must not stay open.
 for (const { slow, ms, destroyed } of [{ slow: "BEGIN", ms: 60, destroyed: false }, { slow: "UPDATE", ms: 1500, destroyed: true }]) {
   const server = fakeServer(sql => sql.startsWith(slow) ? new Promise(resolve => setTimeout(resolve, ms, {})) : {});
@@ -394,6 +419,12 @@ else if (ENGINE === "bun") {
       same(outcome(await pg.items("live_server")), [{ id, label: `item_${id}` }], "largest safe BIGINT");
       await sql.unsafe(`INSERT INTO items VALUES (${UNSAFE}, 'unsafe')`);
       same(outcome(await pg.items("live_server")), "Decode", "BIGINT outside the safe range");
+      await sql.unsafe("CREATE TABLE wide (id BIGINT, note TEXT, score FLOAT8, done BOOL, big BIGINT, raw BYTEA, tags TEXT[], at TIMESTAMPTZ, doc JSONB)");
+      const values = (row: typeof filled | typeof empty) => [row.id, row.note, row.score, row.done, row.big, Buffer.from(row.raw.data), `{${row.tags}}`, row.at, JSON.stringify(row.doc)];
+      for (const row of [filled, empty]) await sql.unsafe("INSERT INTO wide VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, ($9::text)::jsonb)", values(row));
+      same(outcome(await pg.wide("live_server")), [shown(filled), shown(empty)], "columns of every kind");
+      await sql.unsafe("UPDATE wide SET score = 'NaN'");
+      same(outcome(await pg.wide("live_server")), "Decode", "a stored NaN");
     } finally {
       await sql.close();
     }

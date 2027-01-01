@@ -33,6 +33,11 @@ export function run(cmd: string, args: readonly string[], options: RunOptions = 
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
+/** With UBSan, GCC 15.2 drops stores to fresh objects unless dead store elimination is off. Clang refuses that flag. */
+/** Apple's clang has no wasm32 target, so macOS names another one here. */
+export const WASM_CLANG = process.env.WASM_CLANG ?? "clang";
+export const SANITIZE = ["-fsanitize=address,undefined", ...(run("cc", ["--version"]).stdout.includes("clang") ? [] : ["-fno-tree-dse"])];
+
 let passed = 0;
 let failed = 0;
 let reporting = false;

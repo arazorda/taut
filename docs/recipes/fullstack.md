@@ -1,6 +1,7 @@
 # Recipe: Full-Stack Vertical Slice (Taut + Thin Host Glue)
 
-Scaffold directly with `tautc init my-app --template fullstack`, or wire the 6 layers below.
+For a new app use `tautc init my-app --template fullstack`. It needs no JavaScript (`tautc docs fullstack`).
+This recipe is for a JS host of your own around the same layers.
 
 ## 1. `taut.toml` (Explicit Host Runtime Units)
 ```toml
