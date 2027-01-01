@@ -27,7 +27,7 @@
  *   node compiler/tests/diff_rfc2_money_regex.ts [--bin <path-to-tautc>]
  */
 
-import { check, mkTmp, parseBin, REPO_ROOT, SANITIZE, STD_DIR, writeFiles, WASM_CLANG } from "./helpers/harness.ts";
+import { assert, check, checkLinear, mkTmp, parseBin, REPO_ROOT, SANITIZE, STD_DIR, writeFiles, WASM_CLANG } from "./helpers/harness.ts";
 import { lockedModule } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -759,40 +759,16 @@ const moneyJsOut = join(rootTmp, "money_js");
     );
   }
 
-  // 5c. Adversarial ReDoS Linear-Time Proof (`< 50 ms` on 100,000 chars on BOTH Bun & Node!)
+  // 5c. Patterns on which a backtracking matcher takes exponential time.
   const reRedos1 = compileDirect("(a+)+$");
   check(unwrapOk<number>(Regex.state_count(reRedos1), "§5 state_count") === 5, "§5 (a+)+$ should compile to 5 states");
-  const redosInput = "a".repeat(100_000) + "!";
-  // Warm up JIT on tiny 32-char input (100% realistic service usage)
-  for (let i = 0; i < 5; i++) Regex.is_match(reRedos1, "a".repeat(32) + "!");
-
-  // Backtracking would never finish, so the best of three runs still proves linear time.
-  const timed = <T>(f: () => T): [T, number] => {
-    let value!: T;
-    let best = Infinity;
-    for (let i = 0; i < 3; i++) {
-      const start = performance.now();
-      value = f();
-      best = Math.min(best, performance.now() - start);
-    }
-    return [value, best];
-  };
-  const [redosMatch, redosIsMatchMs] = timed(() => unwrapOk<boolean>(Regex.is_match(reRedos1, redosInput), "§5 ReDoS is_match"));
-  const [redosFind, redosFindMs] = timed(() => unwrapOk<any>(Regex.find_first(reRedos1, redosInput), "§5 ReDoS find_first"));
-
-  check(redosMatch === false, "§5 ReDoS (a+)+$ on 100k a + ! must be false");
-  check(redosFind.tag === "None", "§5 ReDoS find_first must be None");
-  check(redosIsMatchMs < 50, `§5 ReDoS is_match took ${redosIsMatchMs.toFixed(2)} ms (>= 50 ms budget!)`);
-  check(redosFindMs < 50, `§5 ReDoS find_first took ${redosFindMs.toFixed(2)} ms (>= 50 ms budget!)`);
-
-  // Second adversarial ReDoS shape: `((a+)+)+b` & `(a|aa)+$`
-  const reRedos2 = compileDirect("((a+)+)+b");
-  const [m2, ms2] = timed(() => unwrapOk<boolean>(Regex.is_match(reRedos2, redosInput), "§5 ReDoS2"));
-  check(m2 === false && ms2 < 50, `§5 ReDoS2 ((a+)+)+b failed or slow: m=${m2}, ms=${ms2.toFixed(2)}`);
-
-  const reRedos3 = compileDirect("(a|aa)+$");
-  const [m3, ms3] = timed(() => unwrapOk<boolean>(Regex.is_match(reRedos3, "a".repeat(50_000) + "!"), "§5 ReDoS3"));
-  check(m3 === false && ms3 < 50, `§5 ReDoS3 (a|aa)+$ failed or slow: m=${m3}, ms=${ms3.toFixed(2)}`);
+  for (const [pattern, n] of [["(a+)+$", 25_000], ["((a+)+)+b", 25_000], ["(a|aa)+$", 12_500]] as const) {
+    const re = compileDirect(pattern);
+    checkLinear(`§5 is_match ${pattern}`, n, (size) =>
+      assert(unwrapOk<boolean>(Regex.is_match(re, "a".repeat(size) + "!"), "§5 ReDoS is_match") === false, `§5 ${pattern} must not match`));
+  }
+  checkLinear("§5 find_first (a+)+$", 25_000, (size) =>
+    assert(unwrapOk<any>(Regex.find_first(reRedos1, "a".repeat(size) + "!"), "§5 ReDoS find_first").tag === "None", "§5 ReDoS find_first must be None"));
 
   // 5d. JS vs Native C99 (ASan/UBSan + 0 Perceus RC leaks) Differential Parity
   const c99MatchCases: Array<[string, string]> = [

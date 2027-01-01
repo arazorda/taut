@@ -2,7 +2,8 @@
  * Release gate. Runs on Bun and starts every suite on both Bun and Node.
  *   bun compiler/tests/gate.ts [suite-regex] [--bin <tautc>] [--no-bench] [--json-out <file>]
  * `--bin` skips the native tests and release builds and tests that compiler.
- * `--no-bench` skips the suites that only compare timings, for machines that run other work.
+ * `--no-bench` skips the suites that only compare timings, and the limits in milliseconds of `TIMES_COUNT`, for machines
+ * that run other work.
  */
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -16,6 +17,8 @@ import { verificationErrors, type VerifyRun } from "./helpers/verification_cover
 const BLOOD = process.env.BLOOD_BIN ?? join(homedir(), ".blood/bin/blood");
 const MIB = 1 << 20;
 const JOBS = 4;
+const NO_BENCH = process.argv.includes("--no-bench");
+if (NO_BENCH) process.env.TAUT_NO_BENCH = "1"; // The suites inherit it.
 
 interface Output { code: number | null; stdout: string; stderr: string }
 const steps: Array<{ name: string; ms: number; problems: string[] }> = [];
@@ -121,7 +124,7 @@ const runSuite = ({ path, engine }: typeof suites[number]) => step(`${engine} ${
 
 const isTimed = (suite: typeof suites[number]): boolean => suite.path.includes("/bench_");
 await each(suites.filter((suite) => !isTimed(suite)), runSuite);
-if (!process.argv.includes("--no-bench")) for (const suite of suites.filter(isTimed)) await runSuite(suite); // Alone on the machine, so that timings are comparable.
+if (!NO_BENCH) for (const suite of suites.filter(isTimed)) await runSuite(suite); // Alone on the machine, so that timings are comparable.
 
 await step("no leaked processes", async () => {
   const leaks = { z3: countTestZ3(), chromium: countOrphanTestChromium() };

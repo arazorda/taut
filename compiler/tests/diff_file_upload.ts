@@ -5,7 +5,6 @@
 import { assert, check, mkTmp, parseBin, run, writeFiles } from "./helpers/harness.ts";
 import { inChrome, serving } from "./helpers/app_server.ts";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const bin = parseBin();
@@ -139,8 +138,8 @@ writeFiles(dir, files(dir));
 writeFileSync(join(dir, name), photo);
 writeFileSync(join(dir, "b.txt"), "hi!\r\n");
 tautc("test", dir);
-const leftovers = () => readdirSync(tmpdir()).filter((entry) => entry.startsWith("taut-files-"));
-const before = new Set(leftovers());
+// A folder of its own: the same suite may run on the other engine at the same time.
+const temp = mkTmp("taut_upload_tmp_");
 
 for (const link of [[], ["--link-runtime"]]) {
   tautc("build", "--js", "--no-cache", ...link, "--opt", dir);
@@ -195,9 +194,9 @@ for (const link of [[], ["--link-runtime"]]) {
     ];
     for (const [what, answer, expected] of cases) check(expected.test(await answer), `${what}: ${await answer}`);
     check(!log().includes("Defect"), `server log: ${log()}`);
-  });
+  }, { TMPDIR: temp });
 }
-check(leftovers().every((entry) => before.has(entry)), `temporary files are gone: ${leftovers()}`);
+check(readdirSync(temp).length === 0, `temporary files are gone: ${readdirSync(temp)}`);
 check(existsSync(join(dir, "photo")), "a saved file stays");
 
 // ---- Refused programs ----

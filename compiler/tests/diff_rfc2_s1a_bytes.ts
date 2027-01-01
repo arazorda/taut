@@ -609,6 +609,11 @@ const svc = await import(pathToFileURL(join(outDir, "_taut_services.mjs")).href)
   const tCopy: number[] = [];
   const tEqSame: number[] = [];
   const tEqDiff: number[] = [];
+  const tEqBytes: number[] = [];
+
+  // Views that start at an odd address are compared byte by byte.
+  const oddA = bytesRt.byte_slice(bA, 1, N);
+  const oddB = bytesRt.byte_slice(bB, 1, N);
 
   const RUNS = 9;
   for (let r = 0; r < RUNS; r++) {
@@ -654,6 +659,12 @@ const svc = await import(pathToFileURL(join(outDir, "_taut_services.mjs")).href)
     t1 = performance.now();
     tEqDiff.push(t1 - t0);
     check(eq2 === false, "§4 16 MiB equal_constant_time last-byte diff");
+
+    t0 = performance.now();
+    const eq3 = bytesRt.equal_constant_time(oddA, oddB);
+    t1 = performance.now();
+    tEqBytes.push(t1 - t0);
+    check(eq3 === true, "§4 16 MiB equal_constant_time unaligned");
   }
 
   const medTransfer = medianMs(tTransfer);
@@ -661,8 +672,8 @@ const svc = await import(pathToFileURL(join(outDir, "_taut_services.mjs")).href)
   // A copy into fresh pages takes three times as long as one into recycled pages, so the best run counts.
   const bestSlice = Math.min(...tSlice);
   const bestConcat = Math.min(...tConcat);
-  const medEqSame = medianMs(tEqSame);
-  const medEqDiff = medianMs(tEqDiff);
+  const bestEqSame = Math.min(...tEqSame);
+  const bestEqDiff = Math.min(...tEqDiff);
 
   // 16 MiB hex, base64url, and UTF-8 round-trip timings + exactness
   let th0 = performance.now();
@@ -694,8 +705,10 @@ const svc = await import(pathToFileURL(join(outDir, "_taut_services.mjs")).href)
   const copyGate = Math.max(5, 2 * Math.min(...tCopy));
   check(bestSlice <= copyGate, `§4 16 MiB slice must be <= ${copyGate.toFixed(3)} ms (got ${bestSlice.toFixed(3)} ms)`);
   check(bestConcat <= copyGate, `§4 16 MiB concat must be <= ${copyGate.toFixed(3)} ms (got ${bestConcat.toFixed(3)} ms)`);
-  check(medEqSame <= 5.0, `§4 16 MiB equal_constant_time(same) must be <= 5 ms (got ${medEqSame.toFixed(3)} ms)`);
-  check(medEqDiff <= 5.0, `§4 16 MiB equal_constant_time(diff) must be <= 5 ms (got ${medEqDiff.toFixed(3)} ms)`);
+  // Aligned views are compared four bytes at a time, which must be much faster on any machine.
+  const eqGate = Math.min(...tEqBytes) / 2;
+  check(bestEqSame <= eqGate, `§4 16 MiB equal_constant_time(same) must be <= ${eqGate.toFixed(3)} ms (got ${bestEqSame.toFixed(3)} ms)`);
+  check(bestEqDiff <= eqGate, `§4 16 MiB equal_constant_time(diff) must be <= ${eqGate.toFixed(3)} ms (got ${bestEqDiff.toFixed(3)} ms)`);
   check(heapDeltaMb < 8, `§4 16 MiB zero-copy round-trip must avoid 134 MB JS-heap spike (delta=${heapDeltaMb.toFixed(2)} MB)`);
 
 }

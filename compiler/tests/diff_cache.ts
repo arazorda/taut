@@ -26,7 +26,7 @@
  *   node compiler/tests/diff_cache.ts <path-to-tautc>
  */
 
-import { assert, REPO_ROOT, writeFiles } from "./helpers/harness.ts";
+import { assert, REPO_ROOT, TIMES_COUNT, writeFiles } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import {
   cpSync,
@@ -330,7 +330,7 @@ try {
   const warmMedMs = median(warmElapsed);
   const warmWallMedMs = median(warmWall);
   assert(
-    warmMedMs < WARM_NOOP_GATE_MS,
+    !TIMES_COUNT || warmMedMs < WARM_NOOP_GATE_MS,
     `warm no-op median elapsed_ms ${warmMedMs.toFixed(2)} ms >= ${WARM_NOOP_GATE_MS} ms (wall ${warmWallMedMs.toFixed(2)} ms)`,
   );
 
@@ -380,7 +380,7 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + ${
   const bodyMedMs = median(bodyElapsed);
   const bodyWallMedMs = median(bodyWall);
   assert(
-    bodyMedMs < BODY_EDIT_GATE_MS,
+    !TIMES_COUNT || bodyMedMs < BODY_EDIT_GATE_MS,
     `body-only median elapsed_ms ${bodyMedMs.toFixed(2)} ms >= ${BODY_EDIT_GATE_MS} ms (wall ${bodyWallMedMs.toFixed(2)} ms)`,
   );
 

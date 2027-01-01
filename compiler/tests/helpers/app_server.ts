@@ -6,8 +6,8 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 
 /** Runs `dist/start.mjs` while `use` runs. Its output is part of every failure. */
-export async function serving(dir: string, use: (url: string, log: () => string) => Promise<void>): Promise<void> {
-  const child = spawn(process.execPath, [join(dir, "dist/start.mjs")], { env: { ...process.env, PORT: "0" } });
+export async function serving(dir: string, use: (url: string, log: () => string) => Promise<void>, env: NodeJS.ProcessEnv = {}): Promise<void> {
+  const child = spawn(process.execPath, [join(dir, "dist/start.mjs")], { env: { ...process.env, PORT: "0", ...env } });
   let output = "";
   let ended = false;
   const exit = new Promise<number | null>((done) => child.on("exit", (code) => { ended = true; done(code); }));

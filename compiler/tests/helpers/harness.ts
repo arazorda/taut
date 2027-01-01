@@ -33,10 +33,29 @@ export function run(cmd: string, args: readonly string[], options: RunOptions = 
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
-/** With UBSan, GCC 15.2 drops stores to fresh objects unless dead store elimination is off. Clang refuses that flag. */
 /** Apple's clang has no wasm32 target, so macOS names another one here. */
 export const WASM_CLANG = process.env.WASM_CLANG ?? "clang";
+/** With UBSan, GCC 15.2 drops stores to fresh objects unless dead store elimination is off. Clang refuses that flag. */
 export const SANITIZE = ["-fsanitize=address,undefined", ...(run("cc", ["--version"]).stdout.includes("clang") ? [] : ["-fno-tree-dse"])];
+
+/** False when the machine runs other work (`gate.ts --no-bench`), so that a limit in milliseconds says nothing about Taut. */
+export const TIMES_COUNT = process.env.TAUT_NO_BENCH !== "1";
+
+/** Checks that `work(4 * n)` takes about 4 times as long as `work(n)`. Quadratic work takes 16 times as long, on any machine. */
+export function checkLinear(name: string, n: number, work: (n: number) => void): void {
+  let small = Infinity, large = Infinity;
+  const time = (size: number): number => {
+    const start = performance.now();
+    work(size);
+    return performance.now() - start;
+  };
+  time(4 * n); // Compile first: a slow first run of the small size would hide growth.
+  for (let i = 0; i < 5; i++) {
+    small = Math.min(small, time(n));
+    large = Math.min(large, time(4 * n));
+  }
+  check(large < 8 * small, `${name} must be linear: ${small.toFixed(2)} ms for ${n}, ${large.toFixed(2)} ms for ${4 * n}`);
+}
 
 let passed = 0;
 let failed = 0;

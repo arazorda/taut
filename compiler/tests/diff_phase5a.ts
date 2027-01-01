@@ -9,7 +9,7 @@
  *   TAUTC_BIN=<path> bun run compiler/tests/diff_phase5a.ts [--runtime bun|node]
  */
 
-import { assert, check, mkTmp, TESTS_DIR, writeProjFile } from "./helpers/harness.ts";
+import { assert, check, checkLinear, mkTmp, TESTS_DIR, writeProjFile } from "./helpers/harness.ts";
 import { scenarioReport } from "./rulesV1.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -2074,13 +2074,12 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
     c162Lsp.kill();
   }
 
-  // O(N) perf check: 16,384-element commented tuple must format in < 30 ms! (use single-line? multiline 16384 items)
-  const tupItems = Array.from({ length: 16384 }, (_, i) => `  ${i}, -- c${i}`).join("\n");
-  const bigTupSrc = `module BigTup\nrealm shared\npub fn t() -> Int = {\n  let x = (\n${tupItems}\n  )\n  0\n}\n`;
-  const tb0 = performance.now();
-  const bigTupRes = runBin(bin, ["fmt"], { input: bigTupSrc });
-  const bigTupMs = performance.now() - tb0;
-  check(bigTupRes.status === 0 && bigTupMs < 30, `§4 c162 16,384-elem commented tuple took ${bigTupMs.toFixed(1)} ms (status=${bigTupRes.status})`);
+  const formatTuple = (items: number): void => {
+    const lines = Array.from({ length: items }, (_, i) => `  ${i}, -- c${i}`).join("\n");
+    const r = runBin(bin, ["fmt"], { input: `module BigTup\nrealm shared\npub fn t() -> Int = {\n  let x = (\n${lines}\n  )\n  0\n}\n` });
+    assert(r.status === 0, `§4 c162 fmt of ${items} commented items: ${r.stderr}`);
+  };
+  checkLinear("§4 c162 fmt of a commented tuple", 16_384, formatTuple);
 
   // Commit 163: universal O(N) `last_cmt_on_line` monotonicity & no-merge guard (Astra stripped-paren + Opus folded `uses {}` on multi-param/0-param `fn` & `opaque type`)
   const c163Src = [

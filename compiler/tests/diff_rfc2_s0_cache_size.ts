@@ -31,7 +31,7 @@
  *   5. Release binary hygiene: `--bin` is strictly libc-only (`otool -L` / `ldd`) and `<= 12.00 MiB`.
  */
 
-import { assert, parseBin, REPO_ROOT, STD_DIR } from "./helpers/harness.ts";
+import { assert, parseBin, REPO_ROOT, STD_DIR, TIMES_COUNT } from "./helpers/harness.ts";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -259,7 +259,7 @@ pub export fn run_step(x: Int) -> Int = with_layer(Std.Clock.SimClock, fn() => {
     );
     assert(bEdit.json.cache_misses === 1, `§2 body-only edit must have 1 miss, got ${bEdit.json.cache_misses}`);
     assert(
-      mod50EditMs <= EDIT_COMPILE_GATE_MS,
+      !TIMES_COUNT || mod50EditMs <= EDIT_COMPILE_GATE_MS,
       `§2 50-mod 1-file edit elapsed_ms=${mod50EditMs}ms exceeded <= ${EDIT_COMPILE_GATE_MS}ms gate`,
     );
 
