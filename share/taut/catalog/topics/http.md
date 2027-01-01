@@ -2,6 +2,8 @@
 
 Declare shared HTTP/SSE APIs once with `pub remote fn` in `realm shared` and implement in `realm server`. `tautc` enforces RFC 9110 method effects, auth policies, status maps, and emits server routes + typed client stubs.
 
+The `uses` of the shared contract leaves out `Host`. Only the implementation in `realm server` names it.
+
 ## Shared Contract (`realm shared`, `Api.tt`)
 ```taut
 pub auth Session -> UserPrincipal fails Unauthorized

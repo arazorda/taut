@@ -65,6 +65,7 @@ const early = (html: string, script: string) => html.replace('<script type="modu
         await button("+");
         check((await text(page, "h1")) === "Count: 4", `${name}: the app is live: ${await text(page, "h1")}`);
         check(await isSame(), `${name}: the served elements stay`);
+        check(await page.run(() => document.getElementById("taut-flags") === null), `${name}: the start values leave the page once the app has read them`);
         await button("Save");
         await page.until(`document.querySelector("[role=status]").textContent === "saved 4"`);
         await page.run(() => document.querySelector<HTMLElement>('nav a[href="/about"]')?.click());

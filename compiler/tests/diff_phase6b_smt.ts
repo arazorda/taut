@@ -390,15 +390,15 @@ summary rule "arr sort sum len" for arr_sort_sum_len {
   for (const op of ["filter", "any", "find", "all", "count", "sort"]) {
     checkRefuted(findFn(j, "App.P1", `arr_${op}_unsafe_div`), "DivByZero");
   }
-  for (const unkFn of [
-    "text_uninterp_split",
-    "text_uninterp_contains",
-    "text_uninterp_replace",
-    "text_uninterp_lower",
-    "text_uninterp_parse",
-  ]) {
+  for (const unkFn of ["text_uninterp_split", "text_uninterp_replace"]) {
     const f = findFn(j, "App.P1", unkFn);
     check(f.status === "Unknown", `§2 ${unkFn} must be Unknown (got ${f.status})`);
+  }
+  // These return for every argument, so nothing about them is open. The solver knows nothing about the
+  // result: `diff_agent_findings.ts` has claims about it that must be refused.
+  for (const totalFn of ["text_uninterp_contains", "text_uninterp_lower", "text_uninterp_parse"]) {
+    const f = findFn(j, "App.P1", totalFn);
+    check(f.status === "Proved", `§2 ${totalFn} must be Proved (got ${f.status})`);
   }
 }
 

@@ -1,5 +1,5 @@
 /** What agents tripped over when they built apps with Taut: each case was a false error, a wrong hint or a silent failure. */
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { check, mkTmp, parseBin, run, writeFiles } from "./helpers/harness.ts";
 
@@ -373,3 +373,128 @@ check(call('[{"n":4}, true, []]').includes("needs a kind 'k'"), "run with an obj
 // `fmt` on a directory needs `--check` or `--write`.
 const unformatted = run(bin, ["fmt", parsed]);
 check(unformatted.status !== 0 && /--check|--write/.test(unformatted.stderr), `fmt: ${unformatted.stderr}`);
+
+// A function that calls itself last keeps every argument at its own parameter, named or not.
+const LOOPS = `module App.T
+realm shared
+import Core.Array
+fn upto(n: Int, _ done: Array(Int)) -> Array(Int)
+  requires 0 <= Array.len(done) && Array.len(done) <= n && n <= 100
+  decreases n - Array.len(done)
+= if Array.len(done) == n { done } else { upto(n: n, Array.push(done, value: Array.len(done))) }
+fn mixed(_ left: Int, tag: Int, _ seen: Array(Int), by: Int) -> Array(Int)
+  requires 0 <= left && left <= 100
+  decreases left
+= if left == 0 { [tag, Array.len(seen), by] } else { mixed(left - 1, tag: tag, Array.push(seen, value: left), by: by + 1) }
+fn piped(_ left: Int, tag: Int, _ seen: Array(Int)) -> Array(Int)
+  requires 0 <= left && left <= 100
+  decreases left
+= if left == 0 { [tag, Array.len(seen)] } else { left - 1 |> piped(tag: tag, Array.push(seen, value: left)) }
+test "upto counts" = upto(n: 3, []) == [0, 1, 2]
+test "mixed counts" = mixed(3, tag: 7, [], by: 5) == [7, 3, 8]
+test "piped counts" = piped(3, tag: 7, []) == [7, 3]
+rule "samples" for n: Int when 0 <= n && n <= 3 { mixed(n, tag: 7, [], by: 5) == [7, n, 5 + n] && Array.len(upto(n: n, [])) == n }
+`;
+const loops = project({ "App/T.tt": LOOPS });
+for (const runtime of ["bun", "node"]) {
+  const r = run(bin, ["test", "--runtime", runtime, loops], { timeout: 20_000 });
+  check(r.status === 0 && r.stdout.includes("PASS"), `arguments of a self call, ${runtime}: ${r.stdout}${r.stderr}`);
+}
+const sampled = taut(["verify"], loops);
+check(!sampled.out.includes("Refuted"), `arguments of a self call, sampled: ${sampled.out}`);
+
+// What a rule claims about lists is decided by their elements: true claims are proved, false ones are refused.
+const LISTS = `module App.R
+realm shared
+import Core.Array
+import Core.Option
+pub type C = | A | B(Int) | L(Array(Int))
+pub struct S { items: Array(Int), n: Int, tag: Option(Int) }
+pub type Msg = | Set(Int) | Clear | Busy(Int)
+pub fn risky(n: Int) -> Int = 100 / n
+pub fn step(s: S, msg: Msg) -> (S, Array(C)) = match msg {
+  Msg.Set(n) => (S { ..s, n: n }, []),
+  Msg.Clear => (S { ..s, items: [], tag: None }, [C.B(s.n), C.A]),
+  Msg.Busy(n) => (S { ..s, n: risky(n: n) }, [C.B(n)]),
+}
+fn first(a: Int, b: Int) -> Array(Int) = Array.take([a, b], 1)
+rule "yes ints" for n: Int { [n, 1] == [n, 1] }
+rule "yes take" for a: Int { first(a: a, b: 2) == [a] }
+rule "yes take element" for a: Int, b: Int { Array.get(first(a: a, b: b), 0) == a }
+rule "yes nested" for n: Int { C.L([n]) == C.L([n]) && [[n], []] != [[n]] && [[n], []] == [[n], []] }
+rule "yes order" for n: Int when n != 2 { [n, 2] != [2, n] }
+rule "yes set" for s: S, n: Int { step(s: s, msg: Msg.Set(n)) == (S { ..s, n: n }, []) }
+rule "yes clear" for s: S { step(s: s, msg: Msg.Clear).1 == [C.B(s.n), C.A] && step(s: s, msg: Msg.Clear).0.items == [] }
+rule "yes conditional" for a: Int, c: Bool { (if c { [a] } else { [a, a] }) != [] }
+rule "no take" for a: Int { first(a: a, b: 2) != first(a: a, b: 3) }
+rule "no slice" for a: Int { Array.slice([a, 2], start: 0, end: 1) != Array.slice([a, 3], start: 0, end: 1) }
+rule "no struct" for a: Int { S { items: first(a: a, b: 2), n: 1, tag: None } != S { items: first(a: a, b: 3), n: 1, tag: None } }
+rule "no nested" for a: Int { [first(a: a, b: 2)] != [first(a: a, b: 3)] }
+rule "no clear" for s: S { step(s: s, msg: Msg.Clear).1 == [C.B(s.n)] }
+rule "no set" for s: S { step(s: s, msg: Msg.Set(1)).1 == [C.A] }
+rule "no busy" for s: S, n: Int { Array.len(step(s: s, msg: Msg.Busy(n)).1) == 1 }
+`;
+const lists = taut(["verify"], project({ "App/R.tt": LISTS }));
+for (const [, name] of LISTS.matchAll(/^rule "([^"]+)"/gm)) {
+  const verdict = lists.out.match(new RegExp(`^ *(\\w+) App\\.R:\\d+ rule: ${name} \\(`, "m"))?.[1];
+  check(name.startsWith("yes") ? verdict === "Proved" : verdict === "Refuted", `rule ${name}: ${verdict}: ${lists.out}`);
+}
+
+// A helper that returns an `Outcome` of its own types can be used in a summary rule.
+const OUTCOME = `module App.O
+realm shared
+pub struct A { x: Int }
+pub struct P { a: Text }
+pub fn check(x: Int) -> Outcome(A, P) = if x > 0 { Ok(A { x: x }) } else { Fail(P { a: "no" }) }
+pub fn send(x: Int, p: P) -> (P, Int) = match check(x: x) { Ok(_a) => (p, 1), Fail(q) => (q, 0) }
+summary rule "ok" for send { match check(x: x) { Ok(_a) => result.1 == 1, Fail(_p) => true } }
+`;
+const outcome = taut(["verify"], project({ "App/O.tt": OUTCOME }));
+check(outcome.ok && /Proved App\.O:7 rule: ok/.test(outcome.out), `outcome of a helper: ${outcome.out}`);
+
+// A defect in a function passed to another one is found as in a direct call, and a library call has no invented result.
+const CALLBACKS = `module App.H
+realm shared
+import Core.Array
+import Core.Text
+import Core.Int
+import Core.Option
+fn twice(n: Int, f: fn(Int) -> Int) -> Int = f(f(n))
+pub fn bad_lambda(n: Int) -> Int = twice(n: 3, f: fn(x) => 100 / (x - n))
+pub fn bad_from(n: Int) -> Text = Array.get(["a"], twice(n: n, f: fn(_x) => 5))
+fn needs(_ n: Int) -> Int requires n > 5 = n
+pub fn breaks(n: Int) -> Int = twice(n: n, f: fn(x) => needs(x))
+pub fn good(n: Int) -> Int = twice(n: n, f: fn(_x) => 5)
+rule "no positive" for a: Text { match Int.parse(a) { Some(n) => n >= 0, None => true } }
+rule "no contains" for a: Text { !Text.contains(a, "x") }
+rule "no lower" for a: Text { Text.to_lower_ascii(a) == a }
+rule "no same" for a: Text, b: Text { Int.parse(a) == Int.parse(b) }
+`;
+const callbacks = taut(["verify"], project({ "App/H.tt": CALLBACKS }));
+const unaccepted = callbacks.out.match(/^Not accepted: .*$/m)?.[0] ?? "";
+for (const name of ["App.H.breaks (Refuted)", "no positive", "no contains", "no lower", "no same"]) check(!callbacks.ok && unaccepted.includes(name), `callback defect ${name}: ${callbacks.out}`);
+check(/App\.H\.bad_lambda\n +IntOverflow \[/.test(callbacks.out) && /App\.H\.bad_from\n +ArrayBounds \[/.test(callbacks.out), `callback traps: ${callbacks.out}`);
+check(!unaccepted.includes("App.H.good"), `sound callback: ${callbacks.out}`);
+
+// One mistake gives one message, and the message says what to write.
+const HINTS = `module App.X
+realm server
+import Core.Array
+import Core.Option
+pub error E1 = | A
+pub type Shape = | Dot(Int) | Line(Int, Int) | Gap
+fn wait(n: Int) -> Int fails E1 uses { Async } = if n == 0 { fail E1.A } else { n }
+fn later() -> Bool uses { Async } = match Outcome.attempt(fn() => wait(n: 1).await?) { Ok(_x) => true, Fail(_e) => false }
+fn ok(o: Outcome(Int, E1)) -> Bool = Outcome.is_ok(o)
+fn names(s: Shape) -> Int = match s { Dot(n) | Line(n, _m) => n, Gap => 0 }
+fn ghost(s: Shape) -> Int = match missing(s) { Blob(total) => total, _ => 0 }
+fn typo(s: Shape) -> Int = match s { Dto(total) => total + 1, Dot(n) => n, Line(n, m) => n + m, Gap => 0 }
+`;
+const hints = taut(["check"], project({ "App/X.tt": HINTS })).out;
+for (const part of ["use 'try { ... } catch { ... }'", "add 'import Core.Outcome'", "must bind the same names", "Unknown identifier 'missing'", "Unknown constructor 'Dto'"]) check(hints.includes(part), `hint ${part}: ${hints}`);
+check(!hints.includes("'total'") && !hints.includes("'Blob'"), `follow-on errors: ${hints}`);
+
+// `init .` names the project after its folder.
+const shop = join(root, "my-shop");
+mkdirSync(shop);
+check(run(bin, ["init", "."], { cwd: shop }).status === 0 && readFileSync(join(shop, "taut.toml"), "utf8").includes('name = "my-shop"'), "init names the project after its folder");

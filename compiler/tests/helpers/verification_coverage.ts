@@ -77,7 +77,9 @@ export function verificationErrors(runs: VerifyRun[]): string[] {
   }
   for (const f of functions.filter((f) => f.run !== "std")) {
     if (f.status === "Refuted" || f.module === "Regex.Nfa") {
-      need(!f.open.some((vc) => vc.kind === "ArrayBounds" || vc.kind === "DivByZero"), `${f.name} has an open bounds or division condition`);
+      const open = f.open.filter((vc) => vc.kind === "ArrayBounds" || vc.kind === "DivByZero").map((vc) => vc.kind).join();
+      // The debug callback of `biz_cast_vote` divides by `zero_guard` to show that a filtered log never runs it.
+      need(open === (f.name === "WorkshopOtel.App.biz_cast_vote" ? "DivByZero" : ""), `${f.name} has open bounds or division conditions: ${open}`);
     }
     need(f.name !== "TautOs.Fs.sim_write_node_op" || !f.open.some((vc) => vc.kind === "IntOverflow"), `${f.name} lost the type of its filtered entries`);
   }

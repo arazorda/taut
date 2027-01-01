@@ -651,6 +651,8 @@ fn sym_unknown(mut ctx: VcCtx, ty: taut_typecheck.TypeId, label: view str) -> Sy
         "unmodeled op: ${label[14u64..]}"
     } else if label.starts_with("call_") {
         "unmodeled call: ${label[5u64..]}"
+    } else if label.starts_with("callback_") {
+        "unmodeled callback: ${label[9u64..]}"
     } else if label.starts_with("pipe_call_") {
         "unmodeled pipe call: ${label[10u64..]}"
     } else if label.len() > 0u64 {
@@ -2337,7 +2339,9 @@ fn sym_exec_pat_match(
             let ci_opt = if info.is_struct && info.ctors.len() > 0u64 { Option.Some(0u64) } else { pattern_ctor(ctx, info, path, tail) }
             let Option.Some(ci) = ci_opt else { record_unknown_reason(mut ctx, "Missing pattern constructor ${tail}"); return Vec.new() }
             let c = info.ctors[ci]
-            let root_cond = if info.is_struct { smt_bool(ctx.enc.pool, true) } else { smt_is_ctor(mut ctx.enc.pool, c.smt_name, scrut) }
+            let root_cond = if info.is_struct { smt_bool(ctx.enc.pool, true) }
+                else if built_variant(ctx, info, scrut) is .Some(built) { smt_bool(ctx.enc.pool, built == ci) }
+                else { smt_is_ctor(mut ctx.enc.pool, c.smt_name, scrut) }
             let cur: Vec<(SmtExpr, Vec<VcLocal>)> = [(root_cond, Vec.new())]
             if is_record {
                 for i in 0..fields.len {
@@ -2360,6 +2364,17 @@ fn sym_exec_pat_match(
             cur
         },
     }
+}
+
+/// The variant that `value` was just built with.
+fn built_variant(ctx: VcCtx, info: EncodedTypeInfo, value: SmtExpr) -> Option<u64> {
+    let name = match ctx.enc.pool.nodes[value.raw.to_u64()] {
+        .App { op, .. } => op,
+        .Sym { name } => name,
+        _ => return .None,
+    }
+    for i in 0..info.ctors.len() { if info.ctors[i].smt_name == name { return .Some(i) } }
+    .None
 }
 
 /// The variant that a pattern names. Different errors can have a variant of the same name.
@@ -2565,7 +2580,7 @@ fn sym_raising_library_call(mut ctx: VcCtx, id: u32, suppress_vcs: bool) -> Opti
     let ty = expr_ty_subst(mut ctx, id)
     if sym_exec_foreign_fn_call(mut ctx, id, name, args, has_lhs, lhs, suppress_vcs).is_some() { return .Some(any_outcome(mut ctx, ty)) }
     eval_unmodelled_args(mut ctx, args, has_lhs, lhs, suppress_vcs)
-    record_unknown_reason(mut ctx, if is_core_call(ctx, name) { "unmodeled op: ${name}" } else if has_lhs { "unmodeled pipe call: ${name}" } else { "unmodeled call: ${name}" })
+    record_unknown_reason(mut ctx, if lookup_local(ctx, name).is_some() { "unmodeled callback: ${name}" } else if is_core_call(ctx, name) { "unmodeled op: ${name}" } else if has_lhs { "unmodeled pipe call: ${name}" } else { "unmodeled call: ${name}" })
     .Some(any_outcome(mut ctx, ty))
 }
 
@@ -2961,6 +2976,107 @@ fn assume_array_elem_invariants(
         let conj = smt_and(mut ctx.enc.pool, el_invs.view_of())
         ctx.extra_axioms.push(smt_implies(mut ctx.enc.pool, in_bounds, conj))
     }
+}
+
+/// The elements of `xs` from `lo` up to `hi`. Nothing is known about the storage behind them: `==`
+/// compares it too, so an element that was cut off must not show there.
+fn array_range(mut ctx: VcCtx, ty: taut_typecheck.TypeId, xs: SmtExpr, lo: SmtExpr, hi: SmtExpr) -> SmtExpr {
+    let idx = ctx.enc.info_idx(ctx.tenv, ty)
+    let info = ctx.enc.infos[idx.to_u64()].clone()
+    let int_sort = ctx.enc.pool.int_sort
+    let name = "taut_arr_drop_range_${idx}"
+    ensure_uf_3(mut ctx, name, info.sort, int_sort, int_sort, info.sort)
+    let data = smt_app1(mut ctx.enc.pool, info.arr_data_acc, smt_app3(mut ctx.enc.pool, name, xs, lo, hi))
+    let res = smt_app2(mut ctx.enc.pool, info.arr_ctor, smt_sub(mut ctx.enc.pool, hi, lo), data)
+    ctx.drop_origins.push((res, xs, lo))
+    res
+}
+
+/// Whether `a == b` holds for values of type `ty`. A list in the solver also has storage behind its
+/// last element, which `=` compares. When one side is a list literal, its elements are compared.
+fn sym_equal(mut ctx: VcCtx, ty: taut_typecheck.TypeId, a: SmtExpr, b: SmtExpr, depth: u32) -> SmtExpr {
+    let whole = smt_eq(mut ctx.enc.pool, a, b)
+    if depth > 8u32 || a.raw == b.raw || !holds_list(mut ctx, ty, 0u32) { return whole }
+    if smt_as_ite(ctx.enc.pool, a) is .Some((c, t, e)) {
+        let (then_eq, else_eq) = (sym_equal(mut ctx, ty, t, b, depth + 1u32), sym_equal(mut ctx, ty, e, b, depth + 1u32))
+        return smt_ite(mut ctx.enc.pool, c, then_eq, else_eq)
+    }
+    if smt_as_ite(ctx.enc.pool, b) is .Some(_) { return sym_equal(mut ctx, ty, b, a, depth + 1u32) }
+    let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, ty).to_u64()].clone()
+    let parts: Vec<SmtExpr> = Vec.new()
+    if info.is_array {
+        let n = list_literal_len(ctx, info, a) ?? list_literal_len(ctx, info, b) ?? return whole
+        let (len_a, len_b) = (array_part(mut ctx, info, a, 0u64), array_part(mut ctx, info, b, 0u64))
+        let (data_a, data_b) = (array_part(mut ctx, info, a, 1u64), array_part(mut ctx, info, b, 1u64))
+        parts.push(smt_eq(mut ctx.enc.pool, len_a, len_b))
+        for i in 0..n {
+            let (x, y) = (stored_at(mut ctx, data_a, i.to_i64()), stored_at(mut ctx, data_b, i.to_i64()))
+            let index = smt_int(mut ctx.enc.pool, i.to_i64())
+            assume_drop_origin_elem(mut ctx, a, info.arr_data_acc, x, index, len_a)
+            assume_drop_origin_elem(mut ctx, b, info.arr_data_acc, y, index, len_b)
+            parts.push(sym_equal(mut ctx, info.arr_elem_ty, x, y, depth + 1u32))
+        }
+        return smt_and(mut ctx.enc.pool, parts.view_of())
+    }
+    for c in info.ctors {
+        let (built_a, built_b) = (is_built_with(ctx, c, a), is_built_with(ctx, c, b))
+        if c.fields.len() == 0u64 || !(built_a || built_b) { continue }
+        if !info.is_struct && !info.is_tuple && !info.is_record {
+            if !built_a { parts.push(smt_is_ctor(mut ctx.enc.pool, c.smt_name, a)) }
+            if !built_b { parts.push(smt_is_ctor(mut ctx.enc.pool, c.smt_name, b)) }
+        }
+        for fi in 0..c.fields.len() {
+            let (x, y) = (project_ctor_field(mut ctx, c, fi, a), project_ctor_field(mut ctx, c, fi, b))
+            parts.push(sym_equal(mut ctx, recursive_field_type(ctx, ty, info, c.fields[fi]), x, y, depth + 1u32))
+        }
+        return smt_and(mut ctx.enc.pool, parts.view_of())
+    }
+    whole
+}
+
+/// Whether a value of type `ty` can hold a list. For other types `=` in the solver is `==`.
+fn holds_list(mut ctx: VcCtx, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, ty).to_u64()].clone()
+    if info.is_array || depth > 8u32 { return true }
+    for c in info.ctors {
+        for f in c.fields {
+            let field = recursive_field_type(ctx, ty, info, f)
+            if field.raw != ty.raw && holds_list(mut ctx, field, depth + 1u32) { return true }
+        }
+    }
+    false
+}
+
+fn is_built_with(ctx: VcCtx, c: EncodedCtor, e: SmtExpr) -> bool {
+    ctx.enc.pool.nodes[e.raw.to_u64()] is SmtNode.App { op, .. } && op == c.smt_name
+}
+
+/// The number of elements of a list literal of at most 32 elements.
+fn list_literal_len(ctx: VcCtx, info: EncodedTypeInfo, e: SmtExpr) -> Option<u64> {
+    let SmtNode.App { op, arg_start, arg_len } = ctx.enc.pool.nodes[e.raw.to_u64()] else { return .None }
+    if op != info.arr_ctor || arg_len != 2u32 { return .None }
+    let SmtNode.Int { value } = ctx.enc.pool.nodes[ctx.enc.pool.expr_args[arg_start.to_u64()].raw.to_u64()] else { return .None }
+    for n in 0..33u64 { if taut_base.BigInt.eq(taut_base.BigInt.from_i64(n.to_i64()), value) { return .Some(n) } }
+    .None
+}
+
+/// The length (0) or the storage (1) of a list.
+fn array_part(mut ctx: VcCtx, info: EncodedTypeInfo, e: SmtExpr, part: u64) -> SmtExpr {
+    if ctx.enc.pool.nodes[e.raw.to_u64()] is SmtNode.App { op, arg_start, .. } && op == info.arr_ctor { return ctx.enc.pool.expr_args[arg_start.to_u64() + part] }
+    smt_app1(mut ctx.enc.pool, if part == 0u64 { info.arr_len_acc } else { info.arr_data_acc }, e)
+}
+
+/// The element at `i`, read from the literal that stored it if there is one.
+fn stored_at(mut ctx: VcCtx, data: SmtExpr, i: i64) -> SmtExpr {
+    let index = smt_int(mut ctx.enc.pool, i)
+    let cur = data
+    while ctx.enc.pool.nodes[cur.raw.to_u64()] is SmtNode.App { op, arg_start, .. } && op == "store" {
+        let at = ctx.enc.pool.expr_args[arg_start.to_u64() + 1u64]
+        let SmtNode.Int { value: stored } = ctx.enc.pool.nodes[at.raw.to_u64()] else { break }
+        if taut_base.BigInt.eq(stored, taut_base.BigInt.from_i64(i)) { return ctx.enc.pool.expr_args[arg_start.to_u64() + 2u64] }
+        cur = ctx.enc.pool.expr_args[arg_start.to_u64()]
+    }
+    smt_select(mut ctx.enc.pool, cur, index)
 }
 
 fn assume_drop_origin_elem(
@@ -3380,7 +3496,7 @@ fn eval_unmodelled_args(mut ctx: VcCtx, args: taut_syntax.SliceRange, has_lhs: b
 fn eval_unmodelled_arg(mut ctx: VcCtx, arg: u32, suppress_vcs: bool) {
     let id = unwrap_paren_blk(ctx.asts[ctx.mi], arg)
     let ty = expr_ty_subst(mut ctx, id)
-    let taut_typecheck.TypeKind.Fn { params: types, .. } = ctx.tenv.pool.kind(ty) else {
+    let taut_typecheck.TypeKind.Fn { params: types, ret, fails, .. } = ctx.tenv.pool.kind(ty) else {
         let _ = sym_exec_expr(mut ctx, arg, suppress_vcs)
         return
     }
@@ -3394,7 +3510,13 @@ fn eval_unmodelled_arg(mut ctx: VcCtx, arg: u32, suppress_vcs: bool) {
             push_type_invariants(mut ctx, param_ty, value)
             push_local(mut ctx, ctx.asts[ctx.mi].idents[ctx.asts[ctx.mi].lambda_params[(params.start + i).to_u64()].name.to_u64()].name.clone(), value, param_ty)
         }
+        // `?` and `fail` leave the callback with one of its own errors.
+        let outer = (ctx.ok_ty, ctx.err_ty, ctx.outcome_ty)
+        ctx.ok_ty = ret
+        ctx.err_ty = if fails.len == 0u32 { taut_typecheck.TY_NEVER } else if fails.len == 1u32 { ctx.tenv.pool.id_at(fails, 0u32) } else { ctx.tenv.pool.push_kind(taut_typecheck.TypeKind.ErrorSet { errs: fails }) }
+        ctx.outcome_ty = make_outcome_ty(mut ctx.tenv, ret, ctx.err_ty)
         let _ = sym_exec_expr(mut ctx, body, suppress_vcs)
+        ctx.ok_ty = outer.0; ctx.err_ty = outer.1; ctx.outcome_ty = outer.2
         restore_locals(mut ctx, locals)
         restore_paths(mut ctx, paths)
         return
@@ -4105,9 +4227,8 @@ fn sym_exec_call_builtin(
     }
     if (cname is "Ok" | "Outcome.Ok" | "Core.Outcome.Ok" | "Fail" | "Outcome.Fail" | "Core.Outcome.Fail") && args.len == 1u32 {
         let is_ok = cname is "Ok" | "Outcome.Ok" | "Core.Outcome.Ok"
-        let ty = if ctx.pos.post {
-            if lookup_local(ctx, "outcome") is Option.Some((_, ot)) { ot } else { ctx.outcome_ty }
-        } else { expr_ty_subst(mut ctx, expr_id) }
+        // A clause has `outcome` in scope. The body of a function that it calls does not.
+        let ty = if ctx.pos.post && lookup_local(ctx, "outcome") is .Some((_, ot)) { ot } else { expr_ty_subst(mut ctx, expr_id) }
         let idx = ctx.enc.info_idx(ctx.tenv, ty).to_u64()
         if ctx.enc.infos[idx].is_outcome {
             let expected = if is_ok { ctx.enc.infos[idx].outcome_ok_ty } else { ctx.enc.infos[idx].outcome_err_ty }
@@ -4298,11 +4419,12 @@ fn sym_exec_call_builtin(
             let (arr_r, n_r) = (exec_checked_arg(mut ctx, a0, suppress_vcs), exec_checked_arg(mut ctx, a1, suppress_vcs))
             let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, arr_r.ty).to_u64()].clone()
             let len_e = smt_app1(mut ctx.enc.pool, info.arr_len_acc, arr_r.expr)
-            let data_e = smt_app1(mut ctx.enc.pool, info.arr_data_acc, arr_r.expr)
             let zero = smt_int(mut ctx.enc.pool, 0i64)
-            let capped = smt_ite(mut ctx.enc.pool, smt_ge(mut ctx.enc.pool, n_r.expr, len_e), len_e, n_r.expr)
-            let new_len = smt_ite(mut ctx.enc.pool, smt_le(mut ctx.enc.pool, n_r.expr, zero), zero, capped)
-            return Option.Some(sym_ok(smt_app2(mut ctx.enc.pool, info.arr_ctor, new_len, data_e), arr_r.ty))
+            let new_len = smt_ite(mut ctx.enc.pool, smt_le(mut ctx.enc.pool, n_r.expr, zero), zero, n_r.expr)
+            let part = array_range(mut ctx, arr_r.ty, arr_r.expr, zero, new_len)
+            let res = smt_ite(mut ctx.enc.pool, smt_ge(mut ctx.enc.pool, n_r.expr, len_e), arr_r.expr, part)
+            ctx.drop_origins.push((res, arr_r.expr, zero))
+            return Option.Some(sym_ok(res, arr_r.ty))
         }
     }
     if intr_opt == Option.Some(taut_core.IntrinsicId.ArraySlice) {
@@ -4311,18 +4433,13 @@ fn sym_exec_call_builtin(
         let a2 = find_named_arg(ctx.asts[ctx.mi], args, "end", p2)
         if a0 != taut_syntax.NO_ID && a1 != taut_syntax.NO_ID && a2 != taut_syntax.NO_ID {
             let (xs, lo, hi) = (exec_checked_arg(mut ctx, a0, suppress_vcs), exec_checked_arg(mut ctx, a1, suppress_vcs), exec_checked_arg(mut ctx, a2, suppress_vcs))
-            let idx = ctx.enc.info_idx(ctx.tenv, xs.ty)
-            let info = ctx.enc.infos[idx.to_u64()].clone()
+            let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, xs.ty).to_u64()].clone()
             let n = smt_app1(mut ctx.enc.pool, info.arr_len_acc, xs.expr)
             if !suppress_vcs {
                 let bounds = smt_and(mut ctx.enc.pool, [smt_le(mut ctx.enc.pool, smt_int(mut ctx.enc.pool, 0i64), lo.expr), smt_le(mut ctx.enc.pool, lo.expr, hi.expr), smt_le(mut ctx.enc.pool, hi.expr, n)])
                 emit_vc(mut ctx, wd_or(ctx, VcKind.ArrayBounds), "Array.slice requires 0 <= start <= end <= length", span, bounds, true)
             }
-            let name = "taut_arr_drop_${idx}"
-            ensure_uf_2(mut ctx, name.clone(), info.sort, ctx.enc.pool.int_sort, info.sort)
-            let data = smt_app1(mut ctx.enc.pool, info.arr_data_acc, smt_app2(mut ctx.enc.pool, name, xs.expr, lo.expr))
-            let res = smt_app2(mut ctx.enc.pool, info.arr_ctor, smt_sub(mut ctx.enc.pool, hi.expr, lo.expr), data)
-            ctx.drop_origins.push((res, xs.expr, lo.expr))
+            let res = array_range(mut ctx, xs.ty, xs.expr, lo.expr, hi.expr)
             if !suppress_vcs && is_known_exact_ty_expr(ctx, xs.ty, xs.expr) { ctx.typed_terms.push((res, xs.ty)) }
             return Option.Some(sym_ok(res, xs.ty))
         }
@@ -4515,15 +4632,38 @@ fn sym_exec_call_builtin(
             return Option.Some(sym_ok(res, arr_r.ty))
         }
     }
-    if norm is "Text.split" | "Text.split_once" | "Text.lines" | "Text.join" | "Text.contains"
-        | "Text.starts_with" | "Text.ends_with" | "Text.replace_all" | "Text.repeat" | "Text.has_whitespace"
-        | "Text.to_lower_ascii" | "Text.to_upper_ascii" | "Text.from_scalars" | "Text.index_of_utf16"
-        | "Text.pad_start_scalars" | "Text.utf8_byte_len" | "Array.contains" | "Array.index_of" | "Text.parse" | "Int.parse" | "Decimal.parse"
+    if norm is "Text.split_once" | "Text.contains" | "Text.starts_with" | "Text.ends_with" | "Text.has_whitespace"
+        | "Text.to_lower_ascii" | "Text.to_upper_ascii" | "Text.index_of_utf16" | "Text.utf8_byte_len"
+        | "Array.contains" | "Array.index_of" | "Int.parse" | "Decimal.parse"
     {
+        return .Some(sym_total_op(mut ctx, norm, args, has_lhs, lhs_id, expr_ty_subst(mut ctx, expr_id), suppress_vcs))
+    }
+    if norm is "Text.split" | "Text.lines" | "Text.join" | "Text.replace_all" | "Text.repeat" | "Text.from_scalars" | "Text.pad_start_scalars" | "Text.parse" {
         eval_unmodelled_args(mut ctx, args, has_lhs, lhs_id, suppress_vcs)
         return Option.Some(sym_unknown(mut ctx, expr_ty_subst(mut ctx, expr_id), "uninterpreted_${norm}"))
     }
     Option.None
+}
+
+/// A library function that returns for every argument. The solver only knows that equal arguments
+/// give equal results, and the type of the result.
+fn sym_total_op(mut ctx: VcCtx, norm: view str, args: taut_syntax.SliceRange, has_lhs: bool, lhs_id: u32, ty: taut_typecheck.TypeId, suppress_vcs: bool) -> SymResult {
+    let ids: Vec<u32> = if has_lhs { [lhs_id] } else { Vec.new() }
+    for a in taut_typecheck.slice_of(ctx.asts[ctx.mi].call_args, args) { ids.push(a.value) }
+    let name = "taut_op_${smt_safe_id(norm)}_${ctx.enc.info_idx(ctx.tenv, ty)}"
+    let (values, sorts): (Vec<SmtExpr>, Vec<SmtSortId>) = (Vec.new(), Vec.new())
+    for id in ids {
+        let r = exec_checked_arg(mut ctx, id, suppress_vcs)
+        let sort = ctx.enc.sort_of(ctx.tenv, r.ty)
+        values.push(r.expr); sorts.push(sort)
+        name.push("_${sort.raw}")
+    }
+    ensure_uf_n(mut ctx, name, sorts.view_of(), ctx.enc.sort_of(ctx.tenv, ty))
+    let res = smt_app(mut ctx.enc.pool, name, values.view_of())
+    let facts: Vec<SmtExpr> = Vec.new()
+    emit_type_invariants_d(mut ctx, ty, res, 0u32, true, mut facts)
+    for fact in facts { emit_path_scoped_axiom(mut ctx, fact) }
+    sym_ok(res, ty)
 }
 
 /// The module, index and declared name of the function that `name` refers to in the current module.
@@ -4913,6 +5053,16 @@ fn sym_exec_user_fn_call(
         let call_ret_ty = expr_ty_subst(mut ctx, expr_id)
         if call_ret_ty.raw != taut_typecheck.TY_ERROR.raw && (had_inst_map || !ty_contains_tyvar(ctx.tenv, call_ret_ty, 0u32)) { fi_ret_type = call_ret_ty }
     }
+    if !ctx.tenv.fns[fn_idx.to_u64()].has_requires && fi_param_types.any(|t| ctx.tenv.pool.kind(t) is taut_typecheck.TypeKind.Fn { .. }) {
+        // The solver has no functions as values. The callee was checked for every callback, and a
+        // lambda is checked here for every argument, so the call gives any result.
+        if !ctx.called_fn_idxs.any(|i| i == fn_idx) { ctx.called_fn_idxs.push(fn_idx) }
+        eval_unmodelled_args(mut ctx, args, has_lhs, lhs_id, suppress_vcs)
+        let ret = expr_ty_subst(mut ctx, expr_id)
+        if !fallible { return .Some(sym_unknown(mut ctx, ret, "callback_passed to ${fn_name}")) }
+        record_unknown_reason(mut ctx, "unmodeled callback: passed to ${fn_name}")
+        return .Some(any_outcome(mut ctx, fi_ret_type))
+    }
     if generic_params && !had_inst_map { record_unknown_reason(mut ctx, "Missing generic instantiation for ${fn_name}") }
 
     let values: Vec<(u32, SmtExpr, taut_typecheck.TypeId)> = Vec.new()
@@ -5176,15 +5326,13 @@ fn sym_apply_user_fn(
             if from_rule { ctx.pos.contract = false; ctx.pos.post = false; ctx.pos.pre = false }
             let br = sym_exec_expr(mut ctx, fd.body, !from_rule)
             ctx.pos = saved_pos
-            if from_rule && !seen_edge && ctx.called_fn_idxs.len() == edge_mark + 1u64
-                && !fi_has_assume && !is_cross_mod && fi_no_eff && !fi_in_rec && !callee_is_generic
+            // The body was checked for exactly these arguments, so the rule does not rest on its safety
+            // for others. The functions that it calls stay premises.
+            if from_rule && !seen_edge && !fi_has_assume && fi_no_eff && !fi_in_rec && !callee_is_generic
                 && fd.ens_clauses.len == 0u32 && fd.req_clauses.len == 0u32 && ctx.fold_or_lemma_count == fl_mark
-                && ctx.tenv.pool.kind(fi_ret_type) is taut_typecheck.TypeKind.Int
-                && ctx.asts[ctx.mi].exprs[fd.body.to_u64()].kind is taut_syntax.ExprKind.Binary { left, right, .. }
-                && ctx.asts[ctx.mi].exprs[left.to_u64()].kind is taut_syntax.ExprKind.Var
-                && ctx.asts[ctx.mi].exprs[right.to_u64()].kind is taut_syntax.ExprKind.Var
             {
-                ctx.called_fn_idxs.truncate(edge_mark)
+                emit_ty_check_vcs(mut ctx, fi_ret_type, br.expr, span, "return value")
+                ctx.called_fn_idxs = [ctx.called_fn_idxs[i] for i in 0..ctx.called_fn_idxs.len() if i != edge_mark]
             }
             let used_fold_or_lemma = ctx.fold_or_lemma_count > fl_mark
             ctx.locals = saved_locals_inl; ctx.inline_depth = ctx.inline_depth - 1u32
@@ -5323,6 +5471,8 @@ fn sym_exec_arms(
         let alts = sym_exec_pat_match(mut ctx, arm.pat, s_val, s_ty)
         for ji in 0..alts.len() {
             let alt_cond = alts[ji].0
+            // An arm for another variant than the one in hand never runs.
+            if ctx.enc.pool.nodes[alt_cond.raw.to_u64()] is SmtNode.Bool { value: false } { continue }
             let (pmark, lmark, term_mark) = (ctx.path_conds.len(), ctx.locals.len(), ctx.typed_terms.len())
             ctx.path_conds.push(smt_and2(mut ctx.enc.pool, prior_neg, alt_cond))
             let typed_scrutinee = is_known_exact_ty_expr(ctx, s_ty, s_val)
@@ -5682,8 +5832,8 @@ fn sym_exec_node(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
                         }
                         sym_ok(if is_div { smt_trunc_div(mut ctx.enc.pool, l_val, r_val, fresh_sym(mut ctx, "__td")) } else { smt_trunc_rem(mut ctx.enc.pool, l_val, r_val, fresh_sym(mut ctx, "__tr")) }, ty)
                     },
-                    taut_syntax.BinOp.Eq => sym_ok(smt_eq(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
-                    taut_syntax.BinOp.Neq => sym_ok(smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, l_val, r_val)), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Eq => sym_ok(sym_equal(mut ctx, l_ty, l_val, r_val, 0u32), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Neq => sym_ok(smt_not(mut ctx.enc.pool, sym_equal(mut ctx, l_ty, l_val, r_val, 0u32)), taut_typecheck.TY_BOOL),
                     taut_syntax.BinOp.Lt => sym_ok(smt_lt(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
                     taut_syntax.BinOp.LtEq => sym_ok(smt_le(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
                     taut_syntax.BinOp.Gt => sym_ok(smt_gt(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
@@ -5957,7 +6107,7 @@ fn sym_exec_node(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
             if sym_exec_ctor_call(mut ctx, ty, tail, args, suppress_vcs) is Option.Some(r) { return r }
             if sym_exec_user_fn_call(mut ctx, expr_id, cname, args, false, taut_syntax.NO_ID, span, suppress_vcs) is Option.Some(r) { return r }
             eval_unmodelled_args(mut ctx, args, false, taut_syntax.NO_ID, suppress_vcs)
-            sym_unknown(mut ctx, ty, if is_core_call(ctx, cname) { "uninterpreted_${cname}" } else { "call_${cname}" })
+            sym_unknown(mut ctx, ty, if lookup_local(ctx, cname).is_some() { "callback_${cname}" } else if is_core_call(ctx, cname) { "uninterpreted_${cname}" } else { "call_${cname}" })
         },
         // Floating-point values have no model; operations on them cannot fail.
         taut_syntax.ExprKind.FloatLit { .. } => sym_unknown(mut ctx, ty, "uninterpreted_Float64"),
