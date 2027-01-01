@@ -1063,6 +1063,9 @@ setTimeout(() => {}, 30000);
     if (pidMatch) {
       const gp1 = Number.parseInt(pidMatch[1], 10);
       const gp2 = Number.parseInt(pidMatch[2], 10);
+      // Their parent is gone, so the system reaps them, and a dead process answers until then. Left alone they live 6 s.
+      const reaped = Date.now() + 2000;
+      while ((isPidAlive(gp1) || isPidAlive(gp2)) && Date.now() < reaped) await new Promise((done) => setTimeout(done, 10));
       check(!isPidAlive(gp1) && !isPidAlive(gp2), `§5e P1-12 grandchildren (${gp1}, ${gp2}) MUST be dead after process-group kill`);
     }
     check(osRt.getActiveProcessCount() === 0, `§5e P1-12 active children must be 0, got ${osRt.getActiveProcessCount()}`);
