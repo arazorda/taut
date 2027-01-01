@@ -18,7 +18,7 @@ PORT=3000 ORIGIN=https://example.com node dist/start.mjs   # or bun; both variab
 | `Machine.tt` | `shared` | `State`, `UiMsg`, `ServerMsg`, `Cmd`, `Start` flags, `init`, `on_ui`, `on_server` |
 | `Api.tt` | `shared` | `pub remote fn` contracts |
 | `View.tt` | `shared` | Pure `view` functions |
-| `Client.tt` | `client` | `pub export app Site`: machine, view, `perform`, `on_defect`, `route`. A `remote fn` without an answer (no connection, server restart) arrives in `on_defect`, which does not say which call it was: keep that in the state |
+| `Client.tt` | `client` | `pub export app Site`: machine, view, `perform`, `on_defect`, `route`. A `remote fn` without an answer (no connection, server restart) arrives in `on_defect(info: Text, cmd: Option(Cmd))` with the command that failed (`None`: no command, such as `load`) |
 | `Server.tt` | `server` | `remote fn` bodies and `taut_get_routes()` |
 | `Main.tt` | `server` | `main()`, which starts the server |
 

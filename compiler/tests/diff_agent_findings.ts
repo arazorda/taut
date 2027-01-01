@@ -657,12 +657,15 @@ pub fn open(w: W) -> Int = match w { App.Q.W.One(App.Q.Out { n, .. }) => n, App.
 rule "abs" for a: Amount { Decimal.abs(Amount.to_decimal(a)) == Amount.to_decimal(a) }
 rule "min" for a: Amount { Decimal.min(Amount.to_decimal(a), 0.01d) == 0.01d }
 rule "max" for a: Amount { Decimal.max(Amount.to_decimal(a), 0.01d) == Amount.to_decimal(a) }
+pub fn cents(a: Amount) -> Int = Decimal.to_units(Amount.to_decimal(a))
+pub fn big(a: DecimalBig(2)) -> BigInt = Decimal.to_units(a)
+summary rule "cents" for cents { result >= 1 && result <= 1_000_000 && Decimal.mul_int(0.01d, result) == Amount.to_decimal(a) }
 rule "no abs" for a: Decimal53(2) { Decimal.abs(a) == a }
 rule "no max" for a: Decimal53(2) { Decimal.max(a, 0.01d) == 0.01d }
-test "values" = third(n: 10.00d) == 3.33d && open(w: W.One(Out { n: 4 })) == 4
+test "values" = third(n: 10.00d) == 3.33d && Decimal.to_units(-12.34d) == -1234 && cents(a: 0.05d) == 5 && open(w: W.One(Out { n: 4 })) == 4
 `;
 const decimals = project({ "App/Q.tt": DECIMALS });
 const proofs = taut(["verify"], decimals).out;
-check(["abs", "min", "max"].every((r) => new RegExp(` Proved App\\.Q:\\d+ rule: ${r} `).test(proofs)) && /Refuted App\.Q:\d+ rule: no abs/.test(proofs) && /Refuted App\.Q:\d+ rule: no max/.test(proofs), `decimal proofs: ${proofs}`);
+check(["abs", "min", "max", "cents"].every((r) => new RegExp(` Proved App\\.Q:\\d+ rule: ${r} `).test(proofs)) && /Refuted App\.Q:\d+ rule: no abs/.test(proofs) && /Refuted App\.Q:\d+ rule: no max/.test(proofs), `decimal proofs: ${proofs}`);
 check(taut(["test"], decimals).out.includes("PASS App.Q.values"), "decimal values");
 says("a hexadecimal number", { "App/M.tt": M + "pub fn f() -> Int = 0xff\n" }, ["decimal digits"]);

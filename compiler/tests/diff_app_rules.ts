@@ -105,6 +105,9 @@ const rules: RuleCase[] = [
   { id: "load writes", code: "LoadEffectForbidden", app: [["uses { Async }", "uses { Async, Write }"]] },
   { id: "load is not idempotent", code: "LoadEffectForbidden", app: [["uses { Async }", "uses { Async, NonIdempotent }"]] },
   { id: "an unrelated helper is called load", app: [["pub fn on_defect", "pub fn load(x: Int) -> Int uses { Write } = x\npub fn on_defect"]] },
+  { id: "on_defect takes the failed command", app: [["import Shop.Mach\n", "import Shop.Mach\nimport Core.Option\n"], ["on_defect(d: Text)", "on_defect(d: Text, _cmd: Option(Shop.Mach.Cmd))"]] },
+  { id: "on_defect takes a command that may be missing", code: "InvalidAppDecl", app: [["on_defect(d: Text)", "on_defect(d: Text, _cmd: Shop.Mach.Cmd)"]] },
+  { id: "on_defect takes another type", code: "InvalidAppDecl", app: [["import Shop.Mach\n", "import Shop.Mach\nimport Core.Option\n"], ["on_defect(d: Text)", "on_defect(d: Text, _cmd: Option(Int))"]] },
   { id: "app in a shared module", code: "AppRealmViolation", app: [["realm client", "realm shared"]] },
   {
     id: "a charge without an operation key",

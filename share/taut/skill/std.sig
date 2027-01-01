@@ -72,6 +72,7 @@ Core.Decimal.mul :: fn(Decimal53(s1), Decimal53(s2), to: Scale, round: RoundingM
 Core.Decimal.mul_int :: fn(Decimal53(s), Int) -> Decimal53(s)
 Core.Decimal.parse :: fn(Text, Int) -> Option(Decimal53(s))
 Core.Decimal.to_text :: fn(Decimal53(s)) -> Text
+Core.Decimal.to_units :: fn(Decimal53(s)) -> Int
 Core.Float64.total_cmp :: fn(lhs: Float64, rhs: Float64) -> Int
 Core.Int.MAX :: const Int = 9007199254740991
 Core.Int.MIN :: const Int = -9007199254740991

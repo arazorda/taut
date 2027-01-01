@@ -22,7 +22,7 @@ Import modules explicitly (`import Core.Array`). Core ops use module-qualified c
 
 ## Core.Int, Core.Decimal, Core.WrapInt32
 - `Int`: `MIN`/`MAX`, `abs(x)`, `min(a,b)`, `max(a,b)`, `clamp(x,lo,hi)`, `pow(b,e)`, `div_euclid`/`rem_euclid`, `parse(s)->Option(Int)`, `to_text(n)->Text`
-- `Decimal`: `mul_int(d,n)`, `mul(a, b, to: s, round: HalfEven)`, `div(a, divisor: b, to: s, round: HalfEven)`, `parse(s, scale)`, `to_text(d)`, `abs`/`min`/`max`/`compare`
+- `Decimal`: `mul_int(d,n)`, `mul(a, b, to: s, round: HalfEven)`, `div(a, divisor: b, to: s, round: HalfEven)`, `parse(s, scale)`, `to_text(d)`, `to_units(d)` (`12.34d` is 1234), `abs`/`min`/`max`/`compare`
 - `WrapInt32`: `MIN`/`MAX`, `from_int`, `to_int`, `not`, `and`, `or`, `xor`, `shl`, `shr`, `ushr`
 
 ## Core.Option, Core.Outcome, Core.Map, Core.Set, Core.Bytes, Core.Time

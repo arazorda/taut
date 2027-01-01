@@ -111,6 +111,7 @@ pub view page(state: App.Machine.State) -> View(App.Machine.UiMsg)
 module App.Client
 realm client
 
+import Core.Option
 import App.Domain
 import App.Machine
 import App.Api
@@ -129,8 +130,14 @@ fn perform_cmd(cmd: App.Machine.Cmd) -> App.Machine.ServerMsg
   App.Machine.Cmd.PostItem(_title) => App.Machine.ServerMsg.Failed("read-only demo"),
 }
 
-fn on_defect(info: Text) -> App.Machine.ServerMsg
-= App.Machine.ServerMsg.Failed(info)
+-- A call without an answer. `cmd` is the command that failed, `None` for `load` or a subscription.
+-- `fn(info: Text)` alone is enough when the command does not matter.
+fn on_defect(info: Text, cmd: Option(App.Machine.Cmd)) -> App.Machine.ServerMsg
+= match cmd {
+  Option.Some(App.Machine.Cmd.PostItem(title)) => App.Machine.ServerMsg.Failed("not saved: " ++ title),
+  Option.Some(App.Machine.Cmd.FetchItems) => App.Machine.ServerMsg.Failed(info),
+  Option.None => App.Machine.ServerMsg.Failed(info),
+}
 
 pub export app FullstackApp {
   machine: App.Machine.AppMachine,

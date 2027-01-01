@@ -205,6 +205,7 @@ const coreSrc = [
   `pub export fn calc_i53(a: Int, b: Int) -> Int = (a + b) * 3 - (a - b)`,
   `pub export fn div_i53(a: Int, b: Int) -> Int = a / b`,
   `pub export fn dec_half_even(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = Decimal.mul(a, b, to: 2, round: HalfEven)`,
+  `pub export fn dec_cents(a: Decimal53(2)) -> Int = Decimal.to_units(a) + 1`,
   `pub export fn text_ops(s: Text) -> Bool = Text.is_empty(s)`,
   `pub export fn text_cat(a: Text, b: Text) -> Text = a ++ b`,
   `pub export fn arr_pipeline(xs: Array(Int)) -> Int = Array.fold(Array.map(xs, fn(x) => x * 2), init: 0, step: fn(acc, y) => acc + y)`,
@@ -247,6 +248,9 @@ const rHe1 = runNativeJson(coreBins.san, "CoreSem.dec_half_even", '["0.05", "0.5
 check(rHe1.out?.ok === true && rHe1.rawOut.includes("0.02"), `§2 dec_half_even 0.025 expected 0.02: ${rHe1.rawOut}`);
 const rHe2 = runNativeJson(coreBins.san, "CoreSem.dec_half_even", '["0.07", "0.50"]');
 check(rHe2.out?.ok === true && rHe2.rawOut.includes("0.04"), `§2 dec_half_even 0.035 expected 0.04: ${rHe2.rawOut}`);
+
+const rCents = runNativeJson(coreBins.san, "CoreSem.dec_cents", '["-12.35"]');
+check(rCents.out?.ok === true && Number(rCents.out.value) === -1234, `§2 dec_cents expected -1234: ${rCents.rawOut}`);
 
 const rTxt = runNativeJson(coreBins.san, "CoreSem.text_ops", '["🚀é"]');
 check(rTxt.out?.ok === true && rTxt.out.value === false, `§2 text_ops is_empty expected false: ${rTxt.rawOut}`);

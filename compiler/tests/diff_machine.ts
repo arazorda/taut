@@ -200,6 +200,53 @@ await runCases([
   assert(commands(handle.dispatch("MsgA")).length === 0 && handle.getSnapshot().value === log, "a destroyed store still updates");
 });
 
+// `on_defect` gets the command that failed, with its arguments.
+const failing = build(project({
+  "Save/Mach.tt": `module Save.Mach
+realm shared
+import Core.Int
+pub struct State { log: Text }
+pub type UiMsg = | Save(Int) | Both
+pub type ServerMsg = | Saved(Int) | Lost(Int) | Broken
+pub type Cmd = | Write(Int, Int) | Ping(Int)
+pub fn init() -> (State, Array(Cmd)) = (State { log: "" }, [Cmd.Ping(0)])
+pub fn on_ui(s: State, m: UiMsg) -> (State, Array(Cmd)) = match m {
+  Save(n) => (s, [Cmd.Write(n, 1)]),
+  Both => (s, [Cmd.Write(4, 0), Cmd.Write(5, 1), Cmd.Write(6, 0)]),
+}
+pub fn on_server(s: State, m: ServerMsg) -> (State, Array(Cmd)) = match m {
+  Saved(n) => (State { log: s.log ++ "+" ++ Int.to_text(n) }, []),
+  Lost(n) => (State { log: s.log ++ "-" ++ Int.to_text(n) }, []),
+  Broken => (State { log: s.log ++ "?" }, []),
+}
+pub export machine Saver { state: State, ui_msg: UiMsg, server_msg: ServerMsg, cmd: Cmd, init: init, on_ui: on_ui, on_server: on_server }
+pub view page(s: State) -> View(UiMsg) content { Flow } = { div() { text(s.log) } }
+`,
+  "Save/App.tt": `module Save.App
+realm client
+import Core.Option
+import Save.Mach
+pub fn perform(c: Save.Mach.Cmd) -> Save.Mach.ServerMsg = match c {
+  Write(n, d) => Save.Mach.ServerMsg.Saved(n / d),
+  Ping(d) => Save.Mach.ServerMsg.Saved(1 / d),
+}
+pub fn on_defect(_info: Text, cmd: Option(Save.Mach.Cmd)) -> Save.Mach.ServerMsg = match cmd {
+  Some(Write(n, _d)) => Save.Mach.ServerMsg.Lost(n),
+  Some(Ping(_d)) => Save.Mach.ServerMsg.Broken,
+  None => Save.Mach.ServerMsg.Broken,
+}
+pub export app SaveApp { machine: Save.Mach.Saver, view: Save.Mach.page, perform: perform, on_defect: on_defect }
+`,
+}), "--js");
+{
+  const { createController } = await load<{ createController: () => { start(): void; dispatch(m: unknown): unknown; getSnapshot(): { log: string } } }>(failing, "Save.App.mjs");
+  const saver = createController();
+  saver.start();
+  saver.dispatch({ tag: "Save", value: 3 });
+  saver.dispatch({ tag: "Both" });
+  check(saver.getSnapshot().log === "?+3-4+5-6", `on_defect got the wrong command: ${saver.getSnapshot().log}`);
+}
+
 // The published types must compile and keep the state, message and command types.
 const machineOf = (name: string, state: string, zero: string, msg = "Msg", bump = "Bump", cmd = "Int") => `
 fn init_${name}() -> (${state}, Array(${cmd})) = (${zero}, [])

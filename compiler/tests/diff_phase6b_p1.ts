@@ -223,6 +223,7 @@ pub export fn d_ops2(sa: Text, sb: Text) -> Array(Text) = {
     Decimal.to_text(Decimal.min(a, b)),
     Decimal.to_text(Decimal.max(a, b)),
     Int.to_text(Decimal.compare(a, b)),
+    Int.to_text(Decimal.to_units(a)),
   ]
 }
 
@@ -649,9 +650,9 @@ async function main() {
   checkAll4("d_parse2", [" 1.00"], { tag: "None" });
   checkAll4("d_parse2", ["90071992547410.00"], { tag: "None" });
   checkAll4("d_parse6", ["0.000001"], { tag: "Some", value: "0.000001" });
-  checkAll4("d_ops2", ["-12.50", "3.25"], ["12.50", "-12.50", "3.25", "-1"]);
-  checkAll4("d_ops2", ["3.25", "3.25"], ["3.25", "3.25", "3.25", "0"]);
-  checkAll4("d_ops2", ["7.00", "3.25"], ["7.00", "3.25", "7.00", "1"]);
+  checkAll4("d_ops2", ["-12.50", "3.25"], ["12.50", "-12.50", "3.25", "-1", "-1250"]);
+  checkAll4("d_ops2", ["3.25", "3.25"], ["3.25", "3.25", "3.25", "0", "325"]);
+  checkAll4("d_ops2", ["7.00", "3.25"], ["7.00", "3.25", "7.00", "1", "700"]);
 
   // Core.Array edge cases + stability + scalar sort
   checkAll4("a_filter_pos", [[-2, 0, 3, -1, 5]], [3, 5]);

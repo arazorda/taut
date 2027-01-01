@@ -153,6 +153,8 @@ pub export fn split_even(amount: Usd, denom: Usd) -> Decimal53(2)
   requires denom >= 0.01d
 = Decimal.div(amount, divisor: denom, to: 2, round: HalfEven)
 
+pub export fn cents(a: SignedUsd) -> Int = Decimal.to_units(a) + 1
+
 pub export fn round_neg_mul(a: SignedUsd, r: Rate, mode_idx: Int) -> Decimal53(2) =
   if mode_idx == 0 {
     Decimal.mul(a, r, to: 2, round: HalfEven)
@@ -237,6 +239,8 @@ summary rule "total with tax" for total_with_tax {
         check(wasm.formatDecimal(wv, 2) === jv, `§1 round_neg_mul(${a},${r},${modeIdx}): wasm=${wasm.formatDecimal(wv, 2)} != js=${jv}`);
       }
     }
+
+    check(Number(wasm.cents("-12.35")) === -1234 && unwrapJs(jsMod.cents("-12.35"), "§1 cents") === -1234, "§1 Decimal.to_units");
 
     // Decimal.div HalfEven + div-by-zero trap
     const divRes = wasm.split_even("100.00", "3.00");

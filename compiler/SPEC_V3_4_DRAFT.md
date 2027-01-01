@@ -372,7 +372,7 @@ AppField      ::= ("machine" | "view" | "needs" | "load" | "perform"
 Let `machine` resolve to a `MachineDecl` with `(Flags, State, UiMsg, ServerMsg, Cmd)` — **strictly preserving frozen `SPEC.md` §7.2's mandatory `UiMsg` / `ServerMsg` separation** (single merged `Msg` sums are NOT permitted in `app`, ensuring `view` can never construct server-originated messages such as `Settled`):
 1. `Flags` ingress: `machine.init` has type `fn(Flags) -> (State, Array(Cmd))` (`uses {}`, `fails {}`). Unless `Flags == Unit`, `Flags` MUST be `<Flags>.schema`-eligible (`SchemaForbiddenType` on `Secret`, `StaticText`, functions, handles).
 2. `view`: Must have type `fn(State) -> View(UiMsg)` (`uses {}`, `fails {}`, valid HTML/SVG `content { ... }`).
-3. `on_defect`: Must have type `fn(DefectInfo) -> ServerMsg` (`uses {}`, `fails {}`), invoked whenever `load`, `perform`, or a `subscription` traps with a `Defect` (treated as `Ambiguous` for writes).
+3. `on_defect`: Must have type `fn(Text) -> ServerMsg` or `fn(Text, Option(Cmd)) -> ServerMsg`, where the second argument is the command whose `perform` failed (`uses {}`, `fails {}`), invoked whenever `load`, `perform`, or a `subscription` traps with a `Defect` (treated as `Ambiguous` for writes).
 4. `needs` & `load` (optional pair):
    - `needs`: `fn(State) -> Array(Need)` (`uses {}`, `fails {}`), each `Need` carrying a key.
    - `load`: `fn(Need) -> ServerMsg uses E fails {}` where **`Write ∉ E`**, **`NonIdempotent ∉ E`**, and outward `fails` is strictly `{}`. Replaces the fragile function-name check at `check_module.blood:2320–2335` (removed once `app` lands in 6G).

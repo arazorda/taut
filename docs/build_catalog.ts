@@ -238,6 +238,7 @@ const INTRINSIC_SIGNATURES: Record<string, string> = {
   "Core.Decimal.min": "fn(Decimal53(s), Decimal53(s)) -> Decimal53(s)",
   "Core.Decimal.max": "fn(Decimal53(s), Decimal53(s)) -> Decimal53(s)",
   "Core.Decimal.compare": "fn(Decimal53(s), Decimal53(s)) -> Int",
+  "Core.Decimal.to_units": "fn(Decimal53(s)) -> Int",
   "Core.Array.MAX_LEN": "const Int = 4294967295",
   "Core.Array.len": "fn(Array(a)) -> Int",
   "Core.Array.get": "fn(Array(a), Int) -> a",

@@ -741,7 +741,7 @@ for (const sf of ["with_scope", "with_layer", "text", "use_lemma"]) {
       if (f.endsWith(".tmi")) {
         const p = join(cacheDir, f);
         const buf = readFileSync(p);
-        const curVer = "tautc-phase6a-c190";
+        const curVer = "tautc-phase6a-c191";
         const oldIdx = buf.indexOf(Buffer.from(curVer));
         if (oldIdx >= 0) {
           const patched = Buffer.concat([
@@ -755,7 +755,7 @@ for (const sf of ["with_scope", "with_layer", "text", "use_lemma"]) {
       }
     }
   }
-  check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c190 in ${cacheDir}`);
+  check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c191 in ${cacheDir}`);
   writeFileSync(join(cOut, "_internal/App.CacheTest.mjs"), "// STALE_PHASE5B_HOLLOW\n", "utf8");
   const b2 = run(bin, ["build", "--js", cProj, "--out", cOut]);
   check(b2.status === 0, `§5 warm cache rebuild failed: ${b2.stderr}`);
@@ -894,6 +894,7 @@ pub export fn exercise_all() -> Int fails E = {
   let _d6 = Decimal.min(1.00d, 2.00d)
   let _d7 = Decimal.max(1.00d, 2.00d)
   let _d8 = Decimal.compare(1.00d, 2.00d)
+  let _d9 = Decimal.to_units(1.50d)
   let _ds = Decimal.decimal_string_schema(2)
   let _jd = Json.decode_string(_ds, "\\"12.34\\"")
   let _q0 = Qty.from_int(5)
