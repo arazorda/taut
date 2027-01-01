@@ -15,6 +15,8 @@
    - For `Decimal53` inputs use `kind: "text"`, `input_mode: "decimal"` (`Std.Ui.Form.InputMode.DecimalInput`) — never `type="number"`.
 6. **`Secret(a)` is non-loggable:** Never pass `Secret` to `Debug.show` or logs; unwrap only via `Secret.expose(s)`.
 7. **Verifier traps:** Recursive proofs need `decreases`; 53-bit overflow traps (add `requires`/`domain`); `Array.fold` needs `invariant`.
+8. **One name, one thing:** a local variable or parameter cannot have the name of a top-level function of the module. Call the function `read_head` when the value is `head`.
+9. **No `return`:** the last expression is the result. Use `if … else` or `match` for an early one.
 
 ## Runtime Honesty Notes (Zero Overclaiming!)
 - **Compiled-view in-place hydration is SHIPPED:** Emitted `<view>Block` (`_dom$...`) factories implement `.hydrate(...)` alongside `create/patch/destroy`. `hydrateDirect(rootEl, controller, pageBlock)` adopts SSR DOM nodes in-place (`adoptedInPlace: true`, preserving node identity & pre-hydration `<input>`/`<textarea>` edits) and cleanly clears + mounts a single fresh copy (`adoptedInPlace: false`, zero duplication) on SSR mismatch, empty root, or non-hydrating custom blocks.

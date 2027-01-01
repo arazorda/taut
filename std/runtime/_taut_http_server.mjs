@@ -1043,8 +1043,18 @@ const MIME_TYPES = new Map(Object.entries({
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   webp: "image/webp",
+  gif: "image/gif",
+  avif: "image/avif",
   woff2: "font/woff2",
   txt: "text/plain; charset=utf-8",
+  csv: "text/csv; charset=utf-8",
+  xml: "application/xml",
+  pdf: "application/pdf",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  webmanifest: "application/manifest+json",
 }));
 
 function hasPathTraversal(target) {
@@ -1091,7 +1101,10 @@ function staticEncodings(header) {
   return ["br", "gzip", "identity"].filter(k => weight(k) > 0).sort((a, b) => weight(b) - weight(a));
 }
 
-/** Returns `(target, req) => Response | null`; null means that `target` is not a file under `dir`. */
+/**
+ * Returns `(target, req, own) => Response | null`; null means that `target` is not a file under `dir`.
+ * `own` has the headers of a `GetRoute.File`, which sends exactly the named file.
+ */
 function createStaticFiles(dir) {
   let root;
   // Bounded cache for validators. Atomic replacement changes the inode.
@@ -1127,7 +1140,7 @@ function createStaticFiles(dir) {
     return null;
   }
 
-  return async function serveFile(target, req) {
+  return async function serveFile(target, req, own = null) {
     const mods = await loadFs();
     const { fs, path } = mods;
     root ??= await fs.realpath(dir).catch(() => null);
@@ -1135,20 +1148,25 @@ function createStaticFiles(dir) {
     const statOf = (found) => found && fs.stat(found).catch(() => null);
     let file = await realpathInside(mods, root, `./${target}`);
     let stat = await statOf(file);
-    if (stat?.isDirectory()) {
+    if (!own && stat?.isDirectory()) {
       file = await realpathInside(mods, root, path.join(file, "index.html"));
       stat = await statOf(file);
     }
     if (!stat?.isFile()) return null;
 
     // Ignore Range and return the entire negotiated representation.
-    const chosen = await negotiate(fs, { file, stat }, req);
+    const chosen = own ? { file, stat, encoding: "identity", digest: await digestOf(file, stat) } : await negotiate(fs, { file, stat }, req);
     const headers = new Headers({
       "content-type": MIME_TYPES.get(path.extname(file).slice(1).toLowerCase()) ?? "application/octet-stream",
       "x-content-type-options": "nosniff",
       vary: "Accept-Encoding",
       "cache-control": "no-cache",
     });
+    own?.forEach((value, name) => headers.set(name, value));
+    // Somebody may have uploaded this file. Its scripts must not run as part of the site.
+    if (own && /^(?:text\/html|[^;]*xml)/i.test(headers.get("content-type")) && !own.has("content-security-policy")) {
+      headers.set("content-security-policy", "sandbox");
+    }
     if (!chosen) return new Response(null, { status: 406, headers });
     if (chosen.encoding !== "identity") headers.set("content-encoding", chosen.encoding);
     headers.set("content-length", String(chosen.stat.size));
@@ -1283,18 +1301,43 @@ export function createTautHttpServer({
 
 // Keep the public GET extension separate from generated JSON RPC contracts.
 // Header checks run before Headers normalizes whitespace or joins duplicates.
-function textResponse({ status, headers, body }) {
-  if (!Number.isInteger(status) || status < 200 || status > 599) throw new Error("Invalid TextResponse");
+function responseHeaders(headers, type) {
   const out = new Headers();
   for (const { name, value } of headers) {
     if (!name || /[^!#$%&'*+.^_`|~0-9A-Za-z-]/.test(name) || /[^\t\x20-\x7e]/.test(value) ||
         /^(connection|content-length|keep-alive|proxy-connection|te|trailer|transfer-encoding|upgrade)$/i.test(name) ||
-        out.has(name)) throw new Error("Invalid TextResponse header");
+        out.has(name)) throw new Error(`Invalid ${type} header`);
     out.set(name, value);
   }
+  return out;
+}
+
+function textResponse({ status, headers, body }) {
+  if (!Number.isInteger(status) || status < 200 || status > 599) throw new Error("Invalid TextResponse");
+  const out = responseHeaders(headers, "TextResponse");
   const isBodyless = status === 204 || status === 205 || status === 304;
   if (isBodyless && body !== "") throw new Error("Unexpected response body");
   return new Response(isBodyless ? null : body, { status, headers: out });
+}
+
+/** Sends the file that the handler of a `GetRoute.File` names. Returns null when it is not a file in `dir`. */
+async function fileResponse(folders, answer, req) {
+  if (answer.tag === "Missing") return null;
+  if (answer.tag !== "Send") throw new Error("The handler of a GetRoute.File returns Std.HttpServer.FileResponse");
+  const headers = responseHeaders(answer.headers, "FileResponse");
+  const name = plainOption(answer.download);
+  if (name !== null) {
+    const encoded = encodeURIComponent(name.toWellFormed()).replace(/['()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+    headers.set("content-disposition", `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\%]/gu, "_")}"; filename*=UTF-8''${encoded}`);
+  }
+  if (folders.size >= 64) folders.clear(); // `dir` may depend on the request
+  if (!folders.has(answer.dir)) folders.set(answer.dir, createStaticFiles(answer.dir));
+  try {
+    return await folders.get(answer.dir)(answer.file, req, headers);
+  } catch (err) {
+    if (err instanceof PathEscape) return null;
+    throw err;
+  }
 }
 
 const publicFields = (entries) => Array.from(entries, ([name, value]) => ({ name, value }));
@@ -1383,19 +1426,21 @@ function remoteRoutes(handlers, uploadLimits) {
 function publicGetRoute(mod, { path, handler, tag, view_name }) {
   const ownFunction = (name) => (Object.hasOwn(mod, name) && typeof mod[name] === "function" ? mod[name] : undefined);
   const run = ownFunction(handler);
-  if (!path.startsWith("/") || /[?#\\\s*]/.test(path) || !["Page", "Raw"].includes(tag) ||
+  if (!path.startsWith("/") || /[?#\\\s*]/.test(path) || !["File", "Page", "Raw"].includes(tag) ||
       !run || handler.startsWith("_") || handler === "taut_get_routes") {
     throw new Error("Invalid Std.HttpServer.GetRoute");
   }
   const views = mod.__tautSsrMeta?.views ?? {};
   const render = tag === "Page" && Object.hasOwn(views, view_name) ? ownFunction(views[view_name].ssrFn) : undefined;
   if (tag === "Page" && !render) throw new Error("Missing SSR view for " + path);
+  const folders = new Map();
   return {
     method: "GET",
     path,
     async handler(request) {
       const result = await run(pageRequest(request));
       if (result?.ok !== true) throw new Error("GET handler failed");
+      if (tag === "File") return (await fileResponse(folders, result.value, request.req)) ?? notFound();
       if (!render) return textResponse(result.value);
       return new Response(render(result.value), { headers: { "content-type": "text/html; charset=utf-8" } });
     },
@@ -1434,11 +1479,15 @@ async function importRouteModule(mods, root, spec) {
   return import(pathToFileURL(file).href);
 }
 
+/** The value of a Taut `Option`, or null for `None`. Other values stay as they are. */
+const plainOption = (value) =>
+  value?.tag === "None" || value?._tag === 0 ? null : value?.tag === "Some" || value?._tag === 1 ? ("value" in value ? value.value : value._0) : value;
+
 // `Std.HttpServer.ServeOptions` has snake_case fields and Taut options; JS hosts pass camelCase and plain values.
 function serverOptions(opts) {
   return Object.fromEntries(Object.entries(opts).map(([name, value]) => [
     name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()),
-    value?.tag === "None" || value?._tag === 0 ? null : value?.tag === "Some" || value?._tag === 1 ? value._0 : value,
+    plainOption(value),
   ]));
 }
 

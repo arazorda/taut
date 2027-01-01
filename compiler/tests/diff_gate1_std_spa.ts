@@ -716,7 +716,8 @@ summary rule "doc outbox len" for doc_outbox_len {
   ]);
   check(laws.bodies === 8 && laws.rules === 8, `§3b expected 8 law bodies and rules, got ${laws.bodies}/${laws.rules}`);
   const enqueue = laws.conditions.get("VerifyLaws.StorageLaws.doc_enqueue");
-  for (const kind of ["IntOverflow", "StructInvariant", "ArrayMaxLen", "Ensures"]) {
+  // No IntOverflow: the only integer it writes is the constant 0. `diff_agent_findings.ts` tests that a real sum is still checked.
+  for (const kind of ["StructInvariant", "ArrayMaxLen", "Ensures"]) {
     check(enqueue?.has(kind), `§3b doc_enqueue missing ${kind}`);
   }
 

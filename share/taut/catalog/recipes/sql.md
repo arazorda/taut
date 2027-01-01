@@ -44,6 +44,20 @@ pub fn count() -> Int
   uses { Std.Sql.Db }
 = Std.Sql.one(q: Std.Sql.read(sql: "SELECT COUNT(*) FROM notes", params: []), row: Int.schema)?
 
+-- Both notes or none: a failure in the body undoes its writes.
+pub fn add_both(
+  first: Text,
+  second: Text,
+) -> Unit
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db, Write }
+= Std.Sql.transaction(
+  body: fn(_tx) => {
+    add(body: first)?
+    add(body: second)?
+  },
+)?
+
 -- Runs against a new database in memory.
 fn two_notes() -> Int
   fails Std.Sql.SqlError
@@ -51,8 +65,7 @@ fn two_notes() -> Int
 = Std.Sql.memory(
   body: fn() => {
     migrate()?
-    add(body: "milk")?
-    add(body: "bread")?
+    add_both(first: "milk", second: "bread")?
     Array.len(all()?) + count()?
   },
 )?
@@ -62,7 +75,7 @@ test "notes are kept" uses { Write } = match Outcome.attempt(fn() => two_notes()
   Fail(_why) => false,
 }
 ```
-One row: `one` (fails with `NotFound`), `maybe_one` (gives an `Option`). Several writes that belong together: `Std.Sql.transaction(body: fn(tx) => …)`.
+One row: `one` (fails with `NotFound`), `maybe_one` (gives an `Option`). Several writes that belong together: `Std.Sql.transaction`, as in `add_both`.
 
 ## 2. Turning database errors into the app's own (`src/App/Server.tt`)
 One function opens the file and maps `SqlError`. A wire error must not show SQL to a visitor.

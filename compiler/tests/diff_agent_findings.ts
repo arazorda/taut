@@ -368,7 +368,25 @@ for (const runtime of ["bun", "node"]) {
 const call = (args: string) => run(bin, ["run", parsed, "--fn", "App.J.words", "--args", args]).stdout;
 check(call('["a", true, [1, -2]]').includes('"v":"a!"'), `run with plain arguments: ${call('["a", true, [1, -2]]')}`);
 check(call('[{"k":"Text","v":"a"}, false, []]').includes('"v":"off"'), "run with a tagged argument");
-check(call('[{"n":4}, true, []]').includes("needs a kind 'k'"), "run with an object");
+check(call('[{"n":4}, true, []]').includes("Argument 'text' must be Text"), `run with an object: ${call('[{"n":4}, true, []]')}`);
+const typed = project({ "App/K.tt": `module App.K
+realm shared
+import Core.Array
+import Core.Option
+pub domain Pct = Int in 0..=100
+pub struct S { k: Int, price: Decimal53(2), on: Array(Bool) }
+pub fn size(xs: Array(Int)) -> Int = Array.len(xs)
+pub fn same(s: S) -> S = s
+pub fn half(p: Pct) -> Int = Pct.to_int(p) / 2
+pub fn or_zero(o: Option(Int)) -> Int = match o { Some(n) => n, None => 0 }
+` });
+const ran = (fn: string, args: string) => run(bin, ["run", typed, "--fn", `App.K.${fn}`, "--args", args]).stdout;
+for (const [fn, args, want] of [
+  ["size", "[[1,2]]", '"v":"2"'], ["size", '[["x"]]', "Argument 'xs' must be Array(Int): invalid number"], ["size", "[[1],]", "Invalid JSON"],
+  ["same", '[{"k":1,"price":"1.50","on":[true]}]', '"c":"150"'], ["same", '[{"k":1,"price":"1.50"}]', "missing field 'on'"], ["same", '[{"k":1,"price":1.5,"on":[]}]', "Argument 's' must be"],
+  ["half", "[50]", '"v":"25"'], ["half", "[101]", "DomainBoundViolation"],
+  ["or_zero", "[3]", "Write a variant as"], ["or_zero", '[{"k":"Variant","owner":"Core.Option.Option","tag":"Some","payload":[3]}]', '"v":"3"'],
+] as const) check(ran(fn, args).includes(want), `run ${fn} ${args}: ${ran(fn, args)}`);
 
 // `fmt` on a directory needs `--check` or `--write`.
 const unformatted = run(bin, ["fmt", parsed]);
@@ -498,3 +516,153 @@ check(!hints.includes("'total'") && !hints.includes("'Blob'"), `follow-on errors
 const shop = join(root, "my-shop");
 mkdirSync(shop);
 check(run(bin, ["init", "."], { cwd: shop }).status === 0 && readFileSync(join(shop, "taut.toml"), "utf8").includes('name = "my-shop"'), "init names the project after its folder");
+
+// Functions with effects take one line of the report, not two each.
+const effects = taut(["verify"], project({ "App/E.tt": "module App.E\nrealm server\npub cap Box in realm server { pub fn get() -> Int }\npub fn one() -> Int uses { Box } = Box.get()\npub fn two() -> Int uses { Box } = Box.get()\n" }));
+check(effects.ok && effects.out.includes("Unchecked App.E: functions with effects are left to tests (one, two)"), `functions with effects: ${effects.out}`);
+
+// A list of a field is compared with a list literal, also when the elements are of a domain.
+const COMPARED = `module App.Z
+realm shared
+import Core.Array
+pub domain Pct = Int in 0..=100
+pub struct Item { id: Text, p: Pct }
+pub fn ids(xs: Array(Item)) -> Bool = Array.map(xs, fn(i) => i.id) == ["b"] && 1 / Array.len(xs) > 0
+pub fn parts(xs: Array(Item)) -> Bool = Array.map(xs, fn(i) => i.p) == [5] && 1 / Array.len(xs) > 0
+rule "no text" for s: Text { Array.map([s], fn(x) => x) == ["a"] }
+rule "no part" for p: Pct { Array.map([p], fn(x) => x) != [7] }
+`;
+const compared = taut(["verify"], project({ "App/Z.tt": COMPARED })).out;
+check(/ProvedSafe App\.Z\.ids/.test(compared) && /ProvedSafe App\.Z\.parts/.test(compared) && !compared.includes("SolverError"), `compared lists: ${compared}`);
+check(/Refuted App\.Z:\d+ rule: no text/.test(compared) && !/Proved App\.Z:\d+ rule: no part/.test(compared), `false claims about lists: ${compared}`);
+
+// `Url.parse` is checked: a path of the site is safe, and for other text the check at run time stays.
+const LINKS = `module App.U
+realm shared
+import Core.Text
+pub fn site(t: Text) -> Url = if Text.starts_with(t, "/") { Url.parse(t) } else { Url.parse_literal("/") }
+pub fn any(t: Text) -> Url = Url.parse(t)
+test "script" = { let _ = Url.parse("java\\nScript:alert(1)")
+true }
+test "page" = { let _ = Url.parse("data:text/html,x")
+true }
+test "fine" = { let _ = (Url.parse("/a"), Url.parse("https://x.y/javascript:"), Url.parse("DATA:image/png;base64,AA"), Url.parse("\\u{e9}javascript:"))
+true }
+`;
+const urls = project({ "App/U.tt": LINKS });
+const safety = taut(["verify"], urls);
+check(safety.ok && safety.out.includes("ProvedSafe App.U.site") && safety.out.includes("RuntimeGuarded App.U.any"), `links: ${safety.out}`);
+const opened = taut(["test"], urls).out;
+check(/FAIL App\.U\.script[^\n]*\n\s*UnsafeUrl/.test(opened) && /FAIL App\.U\.page/.test(opened) && /PASS App\.U\.fine/.test(opened), `unsafe links: ${opened}`);
+
+// The built-in kinds may be written with their type, and a fold that starts with "" collects any text.
+const KINDS = `module App.K
+realm shared
+import Core.Array
+fn alt_of(t: Text) -> ImgAlt = if t == "" { ImgAlt.Decorative } else { ImgAlt.Description(t) }
+view pic(src: Url, alt: ImgAlt) -> View(Never) content { Flow, Phrasing, Embedded } = { img(src: src, alt: alt) }
+pub view pics(src: Url, t: Text) -> View(Never) content { Flow, Phrasing, Embedded, Interactive } = {
+  pic(src: src, alt: ImgAlt.Decorative)
+  pic(src: src, alt: alt_of(t: t))
+  button(kind: ButtonKind.Button) { text(t) }
+}
+pub fn last(xs: Array(Text)) -> Bool = {
+  let found = Array.fold(xs, init: "", step: fn(a, x) => if x == "" { a } else { x })
+  found == "b"
+}
+`;
+const kinds = taut(["check"], project({ "App/K.tt": KINDS }));
+check(kinds.ok, `built-in kinds: ${kinds.out}`);
+
+// Several messages that led to a wrong repair.
+says("return", { "App/M.tt": M + "pub fn f(n: Int) -> Int = {\n  if n > 3 { return 5 }\n  n\n}\n" }, ["Taut has no `return`"]);
+says("a local with the name of a function", { "App/M.tt": M + "pub struct P { name: Text }\nfn photo(n: Text) -> P = P { name: n }\npub fn g(n: Text) -> Text = {\n  let photo = P { name: n }\n  photo.name\n}\n" }, ["'photo' shadows top-level declaration"], ["UnknownField"]);
+says("a needless '?'", { "App/M.tt": M + "pub fn f(n: Int) -> Int = n?\n" }, ["Remove the '?'"]);
+
+// A folder with a .gitignore is not a project yet, and the file stays as it is.
+const cloned = join(root, "cloned");
+writeFiles(cloned, { ".gitignore": "mine\n" });
+check(run(bin, ["init", "."], { cwd: cloned }).status === 0 && readFileSync(join(cloned, ".gitignore"), "utf8") === "mine\n", "init keeps a .gitignore");
+
+// One `tautc lock` writes what `verify --ci` needs, also for a project with a dependency.
+const shared = project({ "L.tt": "module L\nrealm shared\npub fn one() -> Int = 1\n" });
+const user = project({ "App/M.tt": M + "import L\npub fn two() -> Int = L.one() + 1\n" });
+writeFiles(shared, { "taut.toml": '[package]\nname = "low"\nversion = "0.1.0"\n' });
+writeFiles(user, { "taut.toml": `[package]\nname = "user"\nversion = "0.1.0"\n\n[dependencies]\nlow = { path = ${JSON.stringify(shared)} }\n` });
+const both = taut(["lock"], user);
+check(both.ok && both.out.includes("taut.lock") && both.out.includes("taut.contracts.lock") && taut(["verify", "--ci"], user).ok, `lock with a dependency: ${both.out}${taut(["verify", "--ci"], user).out}`);
+
+// A query in a transaction may fail: its error comes out, and the writes before it are undone.
+const TRANSACTION = `module App.T
+realm server
+import Core.Outcome
+import Std.Sql
+fn add(n: Int) -> Unit fails Std.Sql.SqlError uses { Std.Sql.Db, Write } = {
+  let _ = Std.Sql.execute(q: Std.Sql.write(sql: "INSERT INTO t (x) VALUES (?)", params: [Std.Sql.SqlParam.Int(n)]))?
+}
+fn both(second: Int) -> Bool uses { Std.Sql.Db, Write }
+= Outcome.is_ok(Outcome.attempt(fn() => Std.Sql.transaction(body: fn(_tx) => {
+  add(n: 1)?
+  add(n: second)?
+})?))
+fn counted() -> (Bool, Int, Bool, Int) fails Std.Sql.SqlError uses { Write } = Std.Sql.memory(body: fn() => {
+  Std.Sql.migrate(migrations: [Std.Sql.Migration { version: 1, name: "t", sql: "CREATE TABLE t (x INTEGER UNIQUE)" }])?
+  let bad = both(second: 1)
+  let none = Std.Sql.one(q: Std.Sql.read(sql: "SELECT COUNT(*) FROM t", params: []), row: Int.schema)?
+  let good = both(second: 2)
+  (bad, none, good, Std.Sql.one(q: Std.Sql.read(sql: "SELECT COUNT(*) FROM t", params: []), row: Int.schema)?)
+})?
+test "both or none" uses { Write } = match Outcome.attempt(fn() => counted()?) { Ok(seen) => seen == (false, 0, true, 2), Fail(_e) => false }
+`;
+const transaction = taut(["test"], project({ "App/T.tt": TRANSACTION }));
+check(transaction.ok && transaction.out.includes("PASS App.T.both or none"), `a failed transaction: ${transaction.out}`);
+
+// Values that a function only passes on need no proof, and a sum is checked where it is computed.
+const PASSED = `module App.P
+realm shared
+import Core.Array
+pub domain Pct = Int in 0..=100
+pub struct Item { id: Int, p: Pct }
+pub struct Box { revision: Int, items: Array(Item) }
+pub type Place = | Home | Open(Box) | Lost(Text)
+pub struct S { place: Place, n: Int, q: Pct }
+fn bump(s: S) -> S = S { ..s, n: s.n + 1 }
+fn cut(n: Int) -> Pct = Pct.from_int(n)
+pub fn through(s: S, t: Bool) -> S = if t { S { ..s, place: Place.Lost("x") } } else {
+  match s.place {
+    Place.Open(b) => S { ..s, place: Place.Open(Box { ..b, items: Array.filter(b.items, fn(i) => i.id == 3) }) },
+    Place.Home => s,
+    Place.Lost(_x) => S { ..s, n: 7 },
+  }
+}
+pub fn caller(s: S) -> S = if s.n > 3 { bump(s: s) } else { s }
+pub fn bad_field(s: S) -> S = S { ..s, q: Pct.from_int(s.n) }
+pub fn bad_item(s: S, b: Box) -> Box = Box { ..b, items: Array.push(b.items, value: Item { id: 1, p: Pct.from_int(s.n) }) }
+pub fn bad_call(n: Int) -> (Pct, Int) = (cut(n: n), 1)
+rule "sum" for s: S { caller(s: s).n >= s.n }
+`;
+const passed = taut(["verify"], project({ "App/P.tt": PASSED })).out;
+check(passed.includes("ProvedSafe App.P.through") && passed.includes("RuntimeGuarded App.P.bump") && passed.includes("ProvedModulo App.P.caller"), `passed values: ${passed}`);
+for (const name of ["App.P.bad_field", "App.P.bad_item", "App.P.cut", "App.P.bad_call", "rule App.P: sum"]) check((passed.match(/^Not accepted: .*$/m)?.[0] ?? "").includes(name), `unsafe ${name}: ${passed}`);
+
+// Decimals in proofs, `RoundingMode.Floor`, and a struct with its module in a pattern.
+const DECIMALS = `module App.Q
+realm shared
+import Core.Decimal
+pub domain Amount = Decimal53(2) in 0.01d..=10_000.00d
+pub struct Out { n: Int }
+pub type W = | One(Out) | Two
+pub fn third(n: Decimal53(2)) -> Decimal53(2) = Decimal.div(n, divisor: 3.00d, to: 2, round: RoundingMode.Floor)
+pub fn open(w: W) -> Int = match w { App.Q.W.One(App.Q.Out { n, .. }) => n, App.Q.W.Two => 0 }
+rule "abs" for a: Amount { Decimal.abs(Amount.to_decimal(a)) == Amount.to_decimal(a) }
+rule "min" for a: Amount { Decimal.min(Amount.to_decimal(a), 0.01d) == 0.01d }
+rule "max" for a: Amount { Decimal.max(Amount.to_decimal(a), 0.01d) == Amount.to_decimal(a) }
+rule "no abs" for a: Decimal53(2) { Decimal.abs(a) == a }
+rule "no max" for a: Decimal53(2) { Decimal.max(a, 0.01d) == 0.01d }
+test "values" = third(n: 10.00d) == 3.33d && open(w: W.One(Out { n: 4 })) == 4
+`;
+const decimals = project({ "App/Q.tt": DECIMALS });
+const proofs = taut(["verify"], decimals).out;
+check(["abs", "min", "max"].every((r) => new RegExp(` Proved App\\.Q:\\d+ rule: ${r} `).test(proofs)) && /Refuted App\.Q:\d+ rule: no abs/.test(proofs) && /Refuted App\.Q:\d+ rule: no max/.test(proofs), `decimal proofs: ${proofs}`);
+check(taut(["test"], decimals).out.includes("PASS App.Q.values"), "decimal values");
+says("a hexadecimal number", { "App/M.tt": M + "pub fn f() -> Int = 0xff\n" }, ["decimal digits"]);

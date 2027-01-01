@@ -115,6 +115,14 @@ struct VcCtx {
     // Expression IDs never alias. Keep only facts justified by typed
     // parameters, their projections, and checked array constructors.
     typed_terms: Vec<(SmtExpr, taut_typecheck.TypeId)> = Vec.new(),
+    // Results of arithmetic that have a check of their own where they are computed.
+    checked_sums: std.Set<u32> = std.Set.new(),
+    // Results of inlined calls. The checks of the function cover them, and the caller rests on those.
+    call_results: std.Map<u32, taut_typecheck.TypeId> = std.Map.new(),
+    call_sums: std.Set<u32> = std.Set.new(),
+    // The body of a function that a rule calls is checked with all that it calls, which finds more counterexamples.
+    checks_calls: bool = false,
+    typed_walk: TypedWalk = TypedWalk { types: std.Map.new(), seen: std.Map.new(), left: 0u32 },
     array_shapes: Vec<(SmtExpr, SmtExpr, SmtExpr)> = Vec.new(),
     filter_all: Vec<SmtExpr> = Vec.new(),
     drop_origins: Vec<(SmtExpr, SmtExpr, SmtExpr)> = Vec.new(),
@@ -1517,6 +1525,7 @@ fn emit_ty_check_vcs(
     span: taut_syntax.NodeSpan,
     label: view str,
 ) {
+    start_typed_walk(mut ctx)
     emit_ty_check_vcs_d(mut ctx, ty, val, span, label, 0u32)
 }
 
@@ -1635,6 +1644,201 @@ fn is_known_exact_ty_expr(ctx: VcCtx, expected_ty: taut_typecheck.TypeId, val: S
     }
 }
 
+/// Looks for a proof that a value needs no check against its type, from its shape alone: it is put
+/// together from literals and from values that the program already holds, such as the fields of a
+/// parameter. A sum or a product is not: its own check says whether it fits.
+struct TypedWalk {
+    /// The type of each term that a local variable or a checked constructor stands for.
+    types: std.Map<u32, taut_typecheck.TypeId>,
+    seen: std.Map<str, bool>,
+    left: u32,
+}
+
+fn start_typed_walk(mut ctx: VcCtx) {
+    let walk = TypedWalk { types: std.Map.new(), seen: std.Map.new(), left: 20000u32 }
+    for local in ctx.locals {
+        if ctx.enc.pool.nodes[local.expr.raw.to_u64()] is SmtNode.Sym { .. } { walk.types.insert(local.expr.raw, local.ty) }
+    }
+    for (term, term_ty) in ctx.typed_terms { walk.types.insert(term.raw, term_ty) }
+    ctx.typed_walk = walk
+}
+
+fn is_typed_value(mut ctx: VcCtx, ty: taut_typecheck.TypeId, val: SmtExpr) -> bool {
+    if is_known_exact_ty_expr(ctx, ty, val) { return true }
+    let walk = std.mem.replace(mut ctx.typed_walk, TypedWalk { types: std.Map.new(), seen: std.Map.new(), left: 0u32 })
+    let known = typed_part(mut ctx, mut walk, ty, [], val, 0u32)
+    ctx.typed_walk = walk
+    known
+}
+
+/// The field of `parent` that `accessor` reads, as its constructor, its position and its type.
+fn field_of_accessor(mut ctx: VcCtx, parent: taut_typecheck.TypeId, accessor: view str) -> Option<taut_typecheck.TypeId> {
+    let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, parent).to_u64()].clone()
+    for ci in 0..info.ctors.len() {
+        for fi in 0..info.ctors[ci].fields.len() {
+            if info.ctors[ci].fields[fi].accessor == accessor { return payload_type(mut ctx, parent, info, ci, fi) }
+        }
+    }
+    .None
+}
+
+fn payload_type(mut ctx: VcCtx, parent: taut_typecheck.TypeId, info: EncodedTypeInfo, ci: u64, fi: u64) -> Option<taut_typecheck.TypeId> {
+    let fallback = info.ctors[ci].fields[fi].ty
+    match ctx.tenv.pool.kind(parent) {
+        taut_typecheck.TypeKind.Struct { .. } => .Some(struct_field_ty(mut ctx, parent, fi, fallback)),
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            let adt = ctx.tenv.adt_by_def.get_view(def.raw)
+            let params: Vec<str> = if adt is .Some(ai) { ctx.tenv.adts[ai.to_u64()].type_params.clone() } else { Vec.new() }
+            let raw = adt_variant_field_ty(ctx.tenv, adt, ci, fi, fallback)
+            let (ty, capped) = subst_ty_params_pool(mut ctx.tenv.pool, raw, params.view_of(), args, 0u32)
+            if capped { .None } else { .Some(ty) }
+        },
+        taut_typecheck.TypeKind.Tuple { .. } | taut_typecheck.TypeKind.Record { .. } => .Some(fallback),
+        _ => .None,
+    }
+}
+
+/// The type of a term that stands for a value the program holds.
+fn held_type(mut ctx: VcCtx, mut walk: TypedWalk, e: SmtExpr, depth: u32) -> Option<taut_typecheck.TypeId> {
+    if walk.types.get_view(e.raw) is .Some(ty) { return .Some(ty) }
+    if !ctx.checks_calls && ctx.call_results.get_view(e.raw) is .Some(ty) { return .Some(ty) }
+    if depth > 64u32 { return .None }
+    let SmtNode.App { op, arg_start, arg_len } = ctx.enc.pool.nodes[e.raw.to_u64()].clone() else { return .None }
+    let first = if arg_len > 0u32 { ctx.enc.pool.expr_args[arg_start.to_u64()] } else { return .None }
+    let ty: Option<taut_typecheck.TypeId> = .None
+    if arg_len == 1u32 {
+        let parent = held_type(mut ctx, mut walk, first, depth + 1u32) ?? return .None
+        ty = field_of_accessor(mut ctx, parent, op)
+    } else if op == "select" && ctx.enc.pool.nodes[first.raw.to_u64()].clone() is SmtNode.App { op: data, arg_start: list_at, arg_len: 1u32 } {
+        let list = ctx.enc.pool.expr_args[list_at.to_u64()]
+        let list_ty = held_type(mut ctx, mut walk, list, depth + 1u32) ?? return .None
+        if ctx.tenv.pool.kind(list_ty) is taut_typecheck.TypeKind.Array { elem } && ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, list_ty).to_u64()].arr_data_acc == data { ty = .Some(elem) }
+    }
+    if ty is .Some(known) { walk.types.insert(e.raw, known) }
+    ty
+}
+
+/// Whether the part of `e` that `path` reads, from its last accessor to its first, is a typed value of `ty`.
+fn typed_part(mut ctx: VcCtx, mut walk: TypedWalk, ty: taut_typecheck.TypeId, path: [str], e: SmtExpr, depth: u32) -> bool {
+    if depth > 200u32 || walk.left == 0u32 { return false }
+    walk.left = walk.left - 1u32
+    let key = "${ty.raw}|${std.text.join([step.clone() for step in path], "|")}|${e.raw}"
+    if walk.seen.get_view_str(key) is .Some(known) { return known }
+    let known = typed_part_of(mut ctx, mut walk, ty, path, e, depth)
+    walk.seen.insert(key, known)
+    known
+}
+
+fn typed_part_of(mut ctx: VcCtx, mut walk: TypedWalk, ty: taut_typecheck.TypeId, path: [str], e: SmtExpr, depth: u32) -> bool {
+    if !has_type_check(ctx, ty) { return true }
+    if path.len() == 0u64 && (is_known_exact_ty_expr(ctx, ty, e) || is_checked_sum(ctx, ty, e)) { return true }
+    if held_type(mut ctx, mut walk, e, 0u32) is .Some(base) {
+        let part: Option<taut_typecheck.TypeId> = .Some(base)
+        let i = path.len()
+        while i > 0u64 && part is .Some(parent) {
+            i = i - 1u64
+            part = field_of_accessor(mut ctx, parent, path[i])
+        }
+        if part is .Some(found) && same_canonical_ty(ctx, found, ty) { return true }
+    }
+    if smt_as_ite(ctx.enc.pool, e) is .Some((_, then_e, else_e)) {
+        return typed_part(mut ctx, mut walk, ty, path, then_e, depth + 1u32) && typed_part(mut ctx, mut walk, ty, path, else_e, depth + 1u32)
+    }
+    let (op, args): (str, Vec<SmtExpr>) = match ctx.enc.pool.nodes[e.raw.to_u64()] {
+        SmtNode.Int { value } => return path.len() == 0u64 && match ctx.tenv.pool.kind(ty) {
+            taut_typecheck.TypeKind.Int | taut_typecheck.TypeKind.Decimal53 { .. } => is_between(value, INT53_MIN, INT53_MAX),
+            taut_typecheck.TypeKind.Int32 => is_between(value, INT32_MIN, INT32_MAX),
+            _ => false,
+        },
+        SmtNode.App { op, arg_start, arg_len } => (op.clone(), [ctx.enc.pool.expr_args[(arg_start + i).to_u64()] for i in 0..arg_len]),
+        _ => return false,
+    }
+    if path.len() > 0u64 {
+        let owner = ctor_of_accessor(ctx, path[path.len() - 1u64], op)
+        match owner {
+            .Field(fi) => return fi < args.len() && typed_part(mut ctx, mut walk, ty, path[..path.len() - 1u64], args[fi], depth + 1u32),
+            // The pattern that guards this read excludes the constructor, so nothing ever reads it.
+            .OtherCtor => return true,
+            .NotBuilt => {},
+        }
+    }
+    if args.len() == 1u64 && is_accessor(ctx, op) {
+        let longer: Vec<str> = [step.clone() for step in path]
+        longer.push(op)
+        return typed_part(mut ctx, mut walk, ty, longer.view_of(), args[0u64], depth + 1u32)
+    }
+    if path.len() > 0u64 { return false }
+    let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, ty).to_u64()].clone()
+    if ctx.tenv.pool.kind(ty) is taut_typecheck.TypeKind.Array { elem } {
+        if op == info.arr_ctor && args.len() == 2u64 { return typed_storage(mut ctx, mut walk, ty, elem, info, args[1u64], depth + 1u32) }
+        let keeps = op.starts_with("taut_arr_filter_") || op.starts_with("taut_arr_reverse_") || op.starts_with("taut_arr_sort_by_") || op.starts_with("taut_arr_drop_")
+        return keeps && args.len() >= 1u64 && typed_part(mut ctx, mut walk, ty, [], args[0u64], depth + 1u32)
+    }
+    for ci in 0..info.ctors.len() {
+        if info.ctors[ci].smt_name != op { continue }
+        for fi in 0..args.len() {
+            let part = payload_type(mut ctx, ty, info, ci, fi) ?? return false
+            if !typed_part(mut ctx, mut walk, part, [], args[fi], depth + 1u32) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Whether the elements stored in the list storage `data` are typed values of `elem`.
+fn typed_storage(mut ctx: VcCtx, mut walk: TypedWalk, list: taut_typecheck.TypeId, elem: taut_typecheck.TypeId, info: EncodedTypeInfo, data: SmtExpr, depth: u32) -> bool {
+    let cur = data
+    loop {
+        let (op, args): (str, Vec<SmtExpr>) = match ctx.enc.pool.nodes[cur.raw.to_u64()] {
+            SmtNode.Sym { name } => return name.starts_with("__arr_data"),
+            SmtNode.App { op, arg_start, arg_len } => (op.clone(), [ctx.enc.pool.expr_args[(arg_start + i).to_u64()] for i in 0..arg_len]),
+            _ => return false,
+        }
+        if op == info.arr_data_acc { return typed_part(mut ctx, mut walk, list, [], args[0u64], depth + 1u32) }
+        if op != "store" || !typed_part(mut ctx, mut walk, elem, [], args[2u64], depth + 1u32) { return false }
+        cur = args[0u64]
+    }
+}
+
+fn is_checked_sum(ctx: VcCtx, ty: taut_typecheck.TypeId, e: SmtExpr) -> bool {
+    (ctx.checked_sums.contains(e.raw) || !ctx.checks_calls && ctx.call_sums.contains(e.raw)) && ctx.tenv.pool.kind(ty) is taut_typecheck.TypeKind.Int | taut_typecheck.TypeKind.Int32 | taut_typecheck.TypeKind.Decimal53 { .. }
+}
+
+fn is_between(value: taut_base.BigInt, lo: i64, hi: i64) -> bool {
+    taut_base.BigInt.cmp(value, taut_base.BigInt.from_i64(lo)) >= 0i32 && taut_base.BigInt.cmp(value, taut_base.BigInt.from_i64(hi)) <= 0i32
+}
+
+/// Whether `emit_ty_check_vcs_d` checks anything for values of `ty`.
+fn has_type_check(ctx: VcCtx, ty: taut_typecheck.TypeId) -> bool {
+    match ctx.tenv.pool.kind(ty) {
+        taut_typecheck.TypeKind.Array { elem } => ty_needs_elem_check(ctx.tenv, elem),
+        taut_typecheck.TypeKind.Domain { .. } | taut_typecheck.TypeKind.Opaque { .. } | taut_typecheck.TypeKind.Struct { .. }
+        | taut_typecheck.TypeKind.Tuple { .. } | taut_typecheck.TypeKind.Record { .. } | taut_typecheck.TypeKind.Adt { .. }
+        | taut_typecheck.TypeKind.Int | taut_typecheck.TypeKind.Int32 | taut_typecheck.TypeKind.Decimal53 { .. } => true,
+        _ => false,
+    }
+}
+
+enum AccessorUse { Field(u64), OtherCtor, NotBuilt }
+
+/// What reading `accessor` from a term with the head `op` gives.
+fn ctor_of_accessor(ctx: VcCtx, accessor: view str, op: view str) -> AccessorUse {
+    for info in ctx.enc.infos {
+        for c in info.ctors {
+            for fi in 0..c.fields.len() {
+                if c.fields[fi].accessor != accessor { continue }
+                if c.smt_name == op { return .Field(fi) }
+                return if info.ctors.any({ other => other.smt_name == op }) { .OtherCtor } else { .NotBuilt }
+            }
+        }
+    }
+    .NotBuilt
+}
+
+fn is_accessor(ctx: VcCtx, op: view str) -> bool {
+    ctx.enc.infos.any({ info => info.ctors.any({ c => c.fields.any({ f => f.accessor == op }) }) })
+}
+
 fn smt_as_ite(pool: SmtPool, e: SmtExpr) -> Option<(SmtExpr, SmtExpr, SmtExpr)> {
     if pool.nodes[e.raw.to_u64()] is SmtNode.App { op, arg_start, arg_len } && op == "ite" && arg_len == 3u32 {
         return Option.Some((pool.expr_args[arg_start.to_u64()], pool.expr_args[(arg_start + 1u32).to_u64()], pool.expr_args[(arg_start + 2u32).to_u64()]))
@@ -1647,7 +1851,7 @@ fn emit_array_ty_check_d(
     val: SmtExpr, span: taut_syntax.NodeSpan, label: view str, depth: u32,
 ) {
     if depth > 12u32 { record_unknown_reason(mut ctx, "Nested type limit"); return }
-    if is_known_exact_ty_expr(ctx, arr_ty, val) { return }
+    if is_typed_value(mut ctx, arr_ty, val) { return }
     if smt_as_ite(ctx.enc.pool, val) is Option.Some((ite_c, ite_t, ite_e)) {
         let pmark = ctx.path_conds.len(); ctx.path_conds.push(ite_c)
         emit_array_ty_check_d(mut ctx, arr_ty, elem_ty, ite_t, span, label, depth + 1u32)
@@ -1710,7 +1914,7 @@ fn emit_ty_check_vcs_d(
     mut ctx: VcCtx, ty: taut_typecheck.TypeId, val: SmtExpr, span: taut_syntax.NodeSpan, label: view str, depth: u32,
 ) {
     if depth > 12u32 { record_unknown_reason(mut ctx, "Nested type limit"); return }
-    if is_known_exact_ty_expr(ctx, ty, val) { return }
+    if is_typed_value(mut ctx, ty, val) { return }
     if smt_as_ite(ctx.enc.pool, val) is Option.Some((iv_c, iv_t, iv_e)) {
         let pmark = ctx.path_conds.len(); ctx.path_conds.push(iv_c)
         emit_ty_check_vcs_d(mut ctx, ty, iv_t, span, label, depth)
@@ -2990,6 +3194,19 @@ fn array_range(mut ctx: VcCtx, ty: taut_typecheck.TypeId, xs: SmtExpr, lo: SmtEx
     let res = smt_app2(mut ctx.enc.pool, info.arr_ctor, smt_sub(mut ctx.enc.pool, hi, lo), data)
     ctx.drop_origins.push((res, xs, lo))
     res
+}
+
+/// `a == b` for operands of different types, such as a list of a domain and a list literal of `Int`.
+fn sym_equal_types(mut ctx: VcCtx, a_ty: taut_typecheck.TypeId, b_ty: taut_typecheck.TypeId, a: SmtExpr, b: SmtExpr) -> SmtExpr {
+    let info_a = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, a_ty).to_u64()].clone()
+    let info_b = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, b_ty).to_u64()].clone()
+    if info_a.sort == info_b.sort { return sym_equal(mut ctx, a_ty, a, b, 0u32) }
+    if info_a.is_array && info_b.is_array && info_a.arr_elem_sort == info_b.arr_elem_sort {
+        let (len_b, data_b) = (array_part(mut ctx, info_b, b, 0u64), array_part(mut ctx, info_b, b, 1u64))
+        let as_a = smt_app2(mut ctx.enc.pool, info_a.arr_ctor, len_b, data_b)
+        return sym_equal(mut ctx, a_ty, a, as_a, 0u32)
+    }
+    sym_unknown(mut ctx, taut_typecheck.TY_BOOL, "equal_types").expr
 }
 
 /// Whether `a == b` holds for values of type `ty`. A list in the solver also has storage behind its
@@ -4363,8 +4580,8 @@ fn sym_exec_call_builtin(
             return Option.Some(sym_ok(r_ab, taut_typecheck.TY_INT))
         }
     }
-    if norm == "Int.abs" {
-        let a0 = if has_lhs { lhs_id } else { find_arg_any(ctx.asts[ctx.mi], args, "x", "n", 0u32) }
+    if norm is "Int.abs" | "Decimal.abs" {
+        let a0 = if has_lhs { lhs_id } else { find_arg_any(ctx.asts[ctx.mi], args, "x", if norm == "Int.abs" { "n" } else { "d" }, 0u32) }
         if a0 != taut_syntax.NO_ID {
             let r0 = exec_checked_arg(mut ctx, a0, suppress_vcs)
             let res_ty = expr_ty_subst(mut ctx, expr_id)
@@ -4375,12 +4592,13 @@ fn sym_exec_call_builtin(
             return Option.Some(sym_ok(res, res_ty))
         }
     }
-    if norm is "Int.min" | "Int.max" {
+    // Decimals of one scale are ordered like the whole numbers that stand for them.
+    if norm is "Int.min" | "Int.max" | "Decimal.min" | "Decimal.max" {
         let a0 = if has_lhs { lhs_id } else { find_arg_any(ctx.asts[ctx.mi], args, "a", "lhs", 0u32) }
         let a1 = find_arg_any(ctx.asts[ctx.mi], args, "b", "rhs", p1)
         if a0 != taut_syntax.NO_ID && a1 != taut_syntax.NO_ID {
             let (r0, r1) = (exec_checked_arg(mut ctx, a0, suppress_vcs), exec_checked_arg(mut ctx, a1, suppress_vcs))
-            let cond = if norm == "Int.min" { smt_le(mut ctx.enc.pool, r0.expr, r1.expr) } else { smt_ge(mut ctx.enc.pool, r0.expr, r1.expr) }
+            let cond = if norm.ends_with(".min") { smt_le(mut ctx.enc.pool, r0.expr, r1.expr) } else { smt_ge(mut ctx.enc.pool, r0.expr, r1.expr) }
             return Option.Some(sym_ok(smt_ite(mut ctx.enc.pool, cond, r0.expr, r1.expr), expr_ty_subst(mut ctx, expr_id)))
         }
     }
@@ -4634,9 +4852,9 @@ fn sym_exec_call_builtin(
     }
     if norm is "Text.split_once" | "Text.contains" | "Text.starts_with" | "Text.ends_with" | "Text.has_whitespace"
         | "Text.to_lower_ascii" | "Text.to_upper_ascii" | "Text.index_of_utf16" | "Text.utf8_byte_len"
-        | "Array.contains" | "Array.index_of" | "Int.parse" | "Decimal.parse"
+        | "Array.contains" | "Array.index_of" | "Int.parse" | "Decimal.parse" | "Url.parse_literal" | "Url.parse"
     {
-        return .Some(sym_total_op(mut ctx, norm, args, has_lhs, lhs_id, expr_ty_subst(mut ctx, expr_id), suppress_vcs))
+        return .Some(sym_total_op(mut ctx, norm, args, has_lhs, lhs_id, expr_ty_subst(mut ctx, expr_id), span, suppress_vcs))
     }
     if norm is "Text.split" | "Text.lines" | "Text.join" | "Text.replace_all" | "Text.repeat" | "Text.from_scalars" | "Text.pad_start_scalars" | "Text.parse" {
         eval_unmodelled_args(mut ctx, args, has_lhs, lhs_id, suppress_vcs)
@@ -4645,25 +4863,37 @@ fn sym_exec_call_builtin(
     Option.None
 }
 
-/// A library function that returns for every argument. The solver only knows that equal arguments
+/// A library function that returns for every argument, or `Url.parse`, which is checked here. The solver only knows that equal arguments
 /// give equal results, and the type of the result.
-fn sym_total_op(mut ctx: VcCtx, norm: view str, args: taut_syntax.SliceRange, has_lhs: bool, lhs_id: u32, ty: taut_typecheck.TypeId, suppress_vcs: bool) -> SymResult {
+fn sym_total_op(mut ctx: VcCtx, norm: view str, args: taut_syntax.SliceRange, has_lhs: bool, lhs_id: u32, ty: taut_typecheck.TypeId, span: taut_syntax.NodeSpan, suppress_vcs: bool) -> SymResult {
     let ids: Vec<u32> = if has_lhs { [lhs_id] } else { Vec.new() }
     for a in taut_typecheck.slice_of(ctx.asts[ctx.mi].call_args, args) { ids.push(a.value) }
-    let name = "taut_op_${smt_safe_id(norm)}_${ctx.enc.info_idx(ctx.tenv, ty)}"
     let (values, sorts): (Vec<SmtExpr>, Vec<SmtSortId>) = (Vec.new(), Vec.new())
     for id in ids {
         let r = exec_checked_arg(mut ctx, id, suppress_vcs)
         let sort = ctx.enc.sort_of(ctx.tenv, r.ty)
         values.push(r.expr); sorts.push(sort)
-        name.push("_${sort.raw}")
     }
-    ensure_uf_n(mut ctx, name, sorts.view_of(), ctx.enc.sort_of(ctx.tenv, ty))
-    let res = smt_app(mut ctx.enc.pool, name, values.view_of())
+    if norm == "Url.parse" && !suppress_vcs {
+        // An address that starts with '/' has no scheme. Of other texts the solver knows nothing.
+        let slash = ctx.enc.intern_str_lit("/")
+        let in_site = total_op_app(mut ctx, "Text.starts_with", taut_typecheck.TY_BOOL, [values[0u64], slash], [sorts[0u64], sorts[0u64]])
+        let is_safe = total_op_app(mut ctx, "Url.is_safe", taut_typecheck.TY_BOOL, [values[0u64]], [sorts[0u64]])
+        let claim = smt_or2(mut ctx.enc.pool, in_site, is_safe)
+        emit_vc(mut ctx, wd_or(ctx, VcKind.UnsafeUrl), "a URL without a scheme such as 'javascript:'", span, claim, true)
+    }
+    let res = total_op_app(mut ctx, norm, ty, values.view_of(), sorts.view_of())
     let facts: Vec<SmtExpr> = Vec.new()
     emit_type_invariants_d(mut ctx, ty, res, 0u32, true, mut facts)
     for fact in facts { emit_path_scoped_axiom(mut ctx, fact) }
     sym_ok(res, ty)
+}
+
+fn total_op_app(mut ctx: VcCtx, norm: view str, ty: taut_typecheck.TypeId, values: [SmtExpr], sorts: [SmtSortId]) -> SmtExpr {
+    let name = "taut_op_${smt_safe_id(norm)}_${ctx.enc.info_idx(ctx.tenv, ty)}"
+    for sort in sorts { name.push("_${sort.raw}") }
+    ensure_uf_n(mut ctx, name, sorts, ctx.enc.sort_of(ctx.tenv, ty))
+    smt_app(mut ctx.enc.pool, name, values)
 }
 
 /// The module, index and declared name of the function that `name` refers to in the current module.
@@ -5324,6 +5554,8 @@ fn sym_apply_user_fn(
             let fl_mark = ctx.fold_or_lemma_count
             let saved_pos = ctx.pos
             if from_rule { ctx.pos.contract = false; ctx.pos.post = false; ctx.pos.pre = false }
+            let checked_calls = ctx.checks_calls
+            if from_rule { ctx.checks_calls = true }
             let br = sym_exec_expr(mut ctx, fd.body, !from_rule)
             ctx.pos = saved_pos
             // The body was checked for exactly these arguments, so the rule does not rest on its safety
@@ -5334,6 +5566,7 @@ fn sym_apply_user_fn(
                 emit_ty_check_vcs(mut ctx, fi_ret_type, br.expr, span, "return value")
                 ctx.called_fn_idxs = [ctx.called_fn_idxs[i] for i in 0..ctx.called_fn_idxs.len() if i != edge_mark]
             }
+            ctx.checks_calls = checked_calls
             let used_fold_or_lemma = ctx.fold_or_lemma_count > fl_mark
             ctx.locals = saved_locals_inl; ctx.inline_depth = ctx.inline_depth - 1u32
             let evidence = ctx.evidence(fn_idx)
@@ -5349,6 +5582,7 @@ fn sym_apply_user_fn(
                 ctx.path_conds.push(summary_ax)
             }
             if is_cross_mod { ctx.mi = saved_mi }; ctx.inline_ty_subst = saved_subst
+            if !from_rule && !ctx.pos.contract && same_canonical_ty(ctx, br.ty, fi_ret_type) { ctx.call_results.insert(br.expr.raw, fi_ret_type) }
             if !suppress_vcs && !same_scc && fi_no_eff && evidence is .Proved && same_canonical_ty(ctx, br.ty, fi_ret_type) {
                 ctx.typed_terms.push((br.expr, fi_ret_type))
             }
@@ -5558,8 +5792,10 @@ fn resolve_std_builtin_qname(ctx: VcCtx, cname: view str) -> Option<str> {
 fn emit_arith_overflow_vc(mut ctx: VcCtx, ty: taut_typecheck.TypeId, res: SmtExpr, op_lbl: view str, allow_dec53: bool, span: taut_syntax.NodeSpan) {
     if ty_is_int32(ctx.tenv, ty) {
         emit_vc(mut ctx, VcKind.IntOverflow, "Int32 ${op_lbl} overflow", span, smt_in_range(mut ctx.enc.pool, res, INT32_MIN, INT32_MAX), true)
+        let _ = ctx.checked_sums.insert(res.raw)
     } else if ty_is_int53(ctx.tenv, ty) || (allow_dec53 && ty_is_dec53(ctx.tenv, ty)) {
         emit_vc(mut ctx, VcKind.IntOverflow, "53-bit ${op_lbl} overflow", span, smt_in_range(mut ctx.enc.pool, res, INT53_MIN, INT53_MAX), true)
+        let _ = ctx.checked_sums.insert(res.raw)
     }
 }
 
@@ -5818,6 +6054,8 @@ fn sym_exec_node(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
                             _ => (smt_mul(mut ctx.enc.pool, l_val, r_val), "mul", false),
                         }
                         if !suppress_vcs && !ctx.pos.contract { emit_arith_overflow_vc(mut ctx, ty, res, lbl, dec53, span) }
+                        // The function that is inlined here has this check itself.
+                        if suppress_vcs && !ctx.pos.contract && ctx.inline_depth > 0u32 && (lbl != "mul" || !ty_is_dec53(ctx.tenv, ty)) { let _ = ctx.call_sums.insert(res.raw) }
                         sym_ok(res, ty)
                     },
                     taut_syntax.BinOp.Div | taut_syntax.BinOp.Rem => {
@@ -5832,8 +6070,8 @@ fn sym_exec_node(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
                         }
                         sym_ok(if is_div { smt_trunc_div(mut ctx.enc.pool, l_val, r_val, fresh_sym(mut ctx, "__td")) } else { smt_trunc_rem(mut ctx.enc.pool, l_val, r_val, fresh_sym(mut ctx, "__tr")) }, ty)
                     },
-                    taut_syntax.BinOp.Eq => sym_ok(sym_equal(mut ctx, l_ty, l_val, r_val, 0u32), taut_typecheck.TY_BOOL),
-                    taut_syntax.BinOp.Neq => sym_ok(smt_not(mut ctx.enc.pool, sym_equal(mut ctx, l_ty, l_val, r_val, 0u32)), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Eq => sym_ok(sym_equal_types(mut ctx, l_ty, r_ty, l_val, r_val), taut_typecheck.TY_BOOL),
+                    taut_syntax.BinOp.Neq => sym_ok(smt_not(mut ctx.enc.pool, sym_equal_types(mut ctx, l_ty, r_ty, l_val, r_val)), taut_typecheck.TY_BOOL),
                     taut_syntax.BinOp.Lt => sym_ok(smt_lt(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
                     taut_syntax.BinOp.LtEq => sym_ok(smt_le(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),
                     taut_syntax.BinOp.Gt => sym_ok(smt_gt(mut ctx.enc.pool, l_val, r_val), taut_typecheck.TY_BOOL),

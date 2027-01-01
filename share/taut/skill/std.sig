@@ -451,7 +451,8 @@ Std.HttpClient.validate_url :: pub fn validate_url(url: Text, allow_private_ips:
 Std.HttpServer.AppPage :: pub type AppPage(flags) = | Show(flags) | Missing(flags) | Redirect(Text)
 Std.HttpServer.CsrfVerdict :: pub type CsrfVerdict = | Allowed | RejectedOriginMismatch | RejectedOriginNull | RejectedMissingOrigin | RejectedNoAllowedOrigin
 Std.HttpServer.Field :: pub struct Field { name: Text, value: Text, }
-Std.HttpServer.GetRoute :: pub type GetRoute = | Raw { path: Text, handler: Text } | Page { path: Text, handler: Text, view_name: Text } | App { path: Text, handler: Text, app: Text }
+Std.HttpServer.FileResponse :: pub type FileResponse = | Send { dir: Text, file: Text, download: Core.Option.Option(Text), headers: Array(Field) } | Missing
+Std.HttpServer.GetRoute :: pub type GetRoute = | Raw { path: Text, handler: Text } | File { path: Text, handler: Text } | Page { path: Text, handler: Text, view_name: Text } | App { path: Text, handler: Text, app: Text }
 Std.HttpServer.MultipartLimits :: pub struct MultipartLimits { max_file_bytes: Int, max_files: Int, max_field_bytes: Int, }
 Std.HttpServer.PageRequest :: pub struct PageRequest { path: Text, params: Array(Field), query: Array(Field), cookies: Array(Field), }
 Std.HttpServer.RunningServer :: pub struct RunningServer { handle_id: Int, port: Int, url: Text, }
@@ -683,7 +684,7 @@ Std.Sql.migrate :: pub fn migrate(migrations: Array(Migration)) -> Unit fails Sq
 Std.Sql.one :: pub fn one(q: Sql(SqlRead), row: Schema(a, rd, re)) -> a fails SqlError uses { Db }
 Std.Sql.read :: pub fn read(sql: StaticText, params: Array(SqlParam)) -> Sql(SqlRead)
 Std.Sql.sim :: pub fn sim(db_key: Text, body: fn() -> a fails { SqlError, ..x } uses { Db, ..e }) -> a fails { SqlError, ..x } uses e
-Std.Sql.transaction :: pub fn transaction(body: fn(Tx(TxScope)) -> a fails x uses sync e) -> a fails { SqlError, ..x } uses { Db, Write, ..sync e }
+Std.Sql.transaction :: pub fn transaction(body: fn(Tx(TxScope)) -> a fails { SqlError, ..x } uses sync e) -> a fails { SqlError, ..x } uses { Db, Write, ..sync e }
 Std.Sql.when :: pub fn when(cond: Bool, piece: Sql(m)) -> Sql(m)
 Std.Sql.write :: pub fn write(sql: StaticText, params: Array(SqlParam)) -> Sql(SqlWrite)
 Std.SqlAsync.AsyncDb :: pub cap AsyncDb in realm server

@@ -784,11 +784,11 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
   // Template: core
   const coreDir = join(tmp, "core-app");
   check(runBin(bin, ["init", coreDir, "--template", "core"]).status === 0, `§4 init core failed`);
-  // Non-clobber without --force (including when only .gitignore or .tt exists!)
+  // Non-clobber without --force (including when only one of the files exists; a .gitignore is kept!)
   check(runBin(bin, ["init", coreDir, "--template", "core"]).status === 1, `§4 init core must refuse to clobber without --force`);
   const preflightDir = join(tmp, "preflight-app");
-  writeProjFile(preflightDir, ".gitignore", "# keep\n");
-  check(runBin(bin, ["init", preflightDir, "--template", "core"]).status === 1, `§4 init must refuse to clobber existing .gitignore`);
+  writeProjFile(preflightDir, "src/App/Ledger.tt", "module App.Ledger\n");
+  check(runBin(bin, ["init", preflightDir, "--template", "core"]).status === 1, `§4 init must refuse to clobber an existing file`);
   check(!existsSync(join(preflightDir, "taut.toml")), `§4 init preflight failure must not create taut.toml`);
   check(runBin(bin, ["init", coreDir, "--template", "core", "--force"]).status === 0, `§4 init core --force failed`);
   // Implicit `.` project root via taut.toml

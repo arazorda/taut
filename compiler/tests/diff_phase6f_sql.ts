@@ -213,20 +213,6 @@ pub fn bad() -> Int uses { Std.Sql.Db, Write, Async } fails Std.Sql.SqlError =
     ["AsyncCallbackForbiddenInSyncRow"],
   );
 
-  // 1j. Overlapping error row (`SqlError`) rejected in Sql.transaction!
-  expectCheckFail(
-    "overlapping-sqlerror-in-transaction",
-    `module App.Neg
-realm server
-import Std.Sql
-pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
-  Std.Sql.transaction(body: fn(_tx) => {
-    Std.Sql.execute(q: Std.Sql.write(sql: "DELETE FROM t", params: []))?
-  })?
-`,
-    ["OverlappingErrorRow"],
-  );
-
   // 1k. FileDb & DurableObjectDb carry non-dischargeable Host (cannot pretend uses {})!
   expectCheckFail(
     "filedb-cannot-discharge-host",

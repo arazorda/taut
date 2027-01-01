@@ -4,7 +4,7 @@
  */
 import { assert, check, mkTmp, parseBin, run, writeFiles } from "./helpers/harness.ts";
 import { inChrome, serving } from "./helpers/app_server.ts";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const bin = parseBin();
@@ -119,7 +119,20 @@ pub remote fn send(receipt: Up.Api.Receipt, more: Array(Std.File.File)) -> Text
 }
 
 pub export fn taut_get_routes() -> Array(Std.HttpServer.GetRoute)
-= [Std.HttpServer.GetRoute.App { path: "/", handler: "home", app: "Up.Client.Main" }]
+= [
+  Std.HttpServer.GetRoute.App { path: "/", handler: "home", app: "Up.Client.Main" },
+  Std.HttpServer.GetRoute.File { path: "/saved/{name}", handler: "saved" },
+]
+pub export fn saved(r: Std.HttpServer.PageRequest) -> Std.HttpServer.FileResponse = {
+  let of = fn(fields: Array(Std.HttpServer.Field), name: Text) => Array.fold(fields, init: "", step: fn(found, field) => if field.name == name { field.value } else { found })
+  let as_name = of(r.query, "as")
+  let kind = of(r.query, "type")
+  if as_name == "nothing" {
+    Std.HttpServer.FileResponse.Missing
+  } else {
+    Std.HttpServer.FileResponse.Send { dir: ${JSON.stringify(saveDir)}, file: of(r.params, "name"), download: if as_name == "" { None } else { Some(as_name) }, headers: if kind == "" { [] } else { [Std.HttpServer.Field { name: "content-type", value: kind }] } }
+  }
+}
 pub export fn home(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(Unit) = Std.HttpServer.AppPage.Show(())
 `,
   "src/Up/Main.tt": `module Up.Main
@@ -137,6 +150,7 @@ const name = `h\u00e9 "1".png`;
 writeFiles(dir, files(dir));
 writeFileSync(join(dir, name), photo);
 writeFileSync(join(dir, "b.txt"), "hi!\r\n");
+symlinkSync("/etc/hostname", join(dir, "link"));
 tautc("test", dir);
 // A folder of its own: the same suite may run on the other engine at the same time.
 const temp = mkTmp("taut_upload_tmp_");
@@ -161,6 +175,23 @@ for (const link of [[], ["--link-runtime"]]) {
       check(out === `trip|${name}|image/png|250000|6869210d0a|2`, `the server reads them: ${out}`);
       check(Buffer.compare(readFileSync(join(dir, "photo")), photo) === 0, "the saved bytes are the same");
     });
+    // ---- `GetRoute.File` ----
+    const plain = await fetch(`${url}/saved/photo`);
+    check(Buffer.compare(new Uint8Array(await plain.arrayBuffer()), photo) === 0, "the file comes back byte for byte");
+    check(plain.headers.get("content-type") === "application/octet-stream" && plain.headers.get("x-content-type-options") === "nosniff", "an unknown type is not guessed");
+    check((await fetch(`${url}/saved/b.txt`)).headers.get("content-type") === "text/plain; charset=utf-8", "the type follows the ending");
+    const cached = await fetch(`${url}/saved/photo`, { headers: { "if-none-match": plain.headers.get("etag")! } });
+    check(cached.status === 304, `a known file is not sent again: ${cached.status}`);
+    const head = await fetch(`${url}/saved/photo`, { method: "HEAD" });
+    check(head.status === 200 && head.headers.get("content-length") === "250000", "HEAD gives the size");
+    const named = await fetch(`${url}/saved/photo?type=image/png&as=${encodeURIComponent(`h\u00e9 "1"\r\n.png`)}`);
+    const disposition = named.headers.get("content-disposition");
+    check(named.headers.get("content-type") === "image/png" && disposition === `attachment; filename="h_ _1___.png"; filename*=UTF-8''h%C3%A9%20%221%22%0D%0A.png`, `a download name: ${disposition}`);
+    check((await fetch(`${url}/saved/photo?type=text/html`)).headers.get("content-security-policy") === "sandbox", "an uploaded page cannot run scripts");
+    for (const missing of ["nope", "link", "src", "%2e", "..%2f..%2fetc%2fpasswd", "photo?as=nothing", "a%2Fb"]) {
+      const answer = await fetch(`${url}/saved/${missing}`);
+      check(answer.status === 404 || answer.status === 403 && missing.startsWith(".."), `no such file: ${missing} ${answer.status}`);
+    }
     check(home.includes('type="file"') && home.includes('accept="image/*"'), `the input is in the page: ${home}`);
 
     const address = `${url}/_taut/rpc/Up.Api`;

@@ -180,7 +180,8 @@ void [n1, n2];
       }
     }
     assert(fnNames.includes("compute_window"), "VirtualList must prove compute_window");
-    assert(totalVcs >= 70, `Expected >= 70 proved VCs for VirtualList, got ${totalVcs}`);
+    // Values that are only passed on need no check of their own, so these are the checks with something to prove.
+    assert(totalVcs >= 33, `Expected >= 33 proved VCs for VirtualList, got ${totalVcs}`);
 
     // 3c. Compile `VirtualList.tt` to JS and run 100,000-row runtime tests!
     const buildOut = join(baseTmp, "out_js");

@@ -26,7 +26,7 @@ Import modules explicitly (`import Core.Array`). Core ops use module-qualified c
 - `WrapInt32`: `MIN`/`MAX`, `from_int`, `to_int`, `not`, `and`, `or`, `xor`, `shl`, `shr`, `ushr`
 
 ## Core.Option, Core.Outcome, Core.Map, Core.Set, Core.Bytes, Core.Time
-- `Option`: `None | Some(a)`, `is_some`, `is_none`, `unwrap_or`, `map`, `and_then`
+- `Option`: `None | Some(a)`, `is_some`, `is_none`, `with_default`, `map`, `and_then`
 - `Outcome`: `Ok(a) | Fail(e)`, `Outcome.attempt(fn() => ...)`, `is_ok`, `is_fail`, `map`, `map_fail`
 - `Map(k,v)` (ordered WBT): `empty`, `singleton`, `get`, `insert`, `remove`, `contains_key`, `keys`, `values`, `entries`, `size`
 - `Set(k)`: `empty`, `singleton`, `insert`, `remove`, `contains`, `union`, `intersect`, `diff`, `to_array`, `size`

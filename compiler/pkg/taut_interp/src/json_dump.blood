@@ -443,7 +443,7 @@ priv fn parse_tagged_val(mut p: JParser, mut vp: ValPool) -> ValId fails { Inter
         }
     }
     fail InterpTrap.new(TrapKind.Internal, if kind.is_empty() {
-        "An object in --args needs a kind 'k'. Write it as 'tautc run --json' prints values, for example {\"k\":\"Record\",\"v\":[[\"name\",\"Ann\"]]}"
+        "A variant or map in --args needs a kind 'k'. Write it as 'tautc run --json' prints values, for example {\"k\":\"Record\",\"v\":[[\"name\",\"Ann\"]]}"
     } else { "Unknown value kind '${kind}' in --args" })
 }
 
@@ -451,5 +451,65 @@ pub fn parse_args_json(json: view str, mut vp: ValPool) -> Vec<ValId> fails { In
     let p = JParser { s: json.to_owned(), pos: 0u64 }
     let out = parse_val_array(mut p, mut vp)?
     p.skip_ws()
+    out
+}
+
+/// Whether `Json.parse` can read a value of this type here. Variants and maps are written tagged.
+fn has_plain_json(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE { return false }
+    match env.pool.kind(ty) {
+        .Unit | .Bool | .Int | .Int32 | .WrapInt32 | .Float64 | .FiniteFloat | .Text | .Decimal53 { .. } => true,
+        .Domain { def, .. } => if env.domain_by_def.get_view(def.raw) is .Some(di) { has_plain_json(env, env.domains[di.to_u64()].base_ty, depth + 1u32) } else { false },
+        .Array { elem } => has_plain_json(env, elem, depth + 1u32),
+        .Tuple { elems } => for i in 0..elems.len { if !has_plain_json(env, env.pool.id_at(elems, i), depth + 1u32) { break false } } else { true },
+        .Record { fields } => for i in 0..fields.len { if !has_plain_json(env, env.pool.field_at(fields, i).ty, depth + 1u32) { break false } } else { true },
+        .Struct { def, args } => if args.len == 0u32 && env.struct_by_def.get_view(def.raw) is .Some(si) {
+            !(env.structs[si.to_u64()].field_types.any { t => !has_plain_json(env, t, depth + 1u32) })
+        } else { false },
+        _ => false,
+    }
+}
+
+/// Reads the arguments of a function with the parameters `names` of `types`. What is not plain JSON of
+/// its type must be tagged, as in the result of `tautc run --json`.
+pub fn parse_typed_args(json: view str, env: taut_typecheck.TypeEnv, names: [str], types: [taut_typecheck.TypeId], mut vp: ValPool) -> Vec<ValId> fails { InterpTrap } {
+    let p = JParser { s: json.to_owned(), pos: 0u64 }
+    let parts: Vec<str> = Vec.new()
+    p.expect_byte(91u8)?; p.skip_ws()
+    while p.peek() != 93u8 {
+        p.skip_ws()
+        let start = p.pos
+        p.skip_value()?
+        if p.pos == start { fail InterpTrap.new(TrapKind.Internal, "Invalid JSON in --args at byte ${p.pos}") }
+        parts.push(p.s[start..p.pos].clone())
+        p.skip_ws()
+        if p.peek() != 44u8 { break }
+        p.pos = p.pos + 1u64
+        p.skip_ws()
+        if p.peek() == 93u8 { fail InterpTrap.new(TrapKind.Internal, "Invalid JSON in --args at byte ${p.pos}") }
+    }
+    p.expect_byte(93u8)?
+    if parts.len() != types.len() { return parse_args_json(json, mut vp)? }
+    let out: Vec<ValId> = Vec.new()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        // A tagged value starts with its kind. A struct can have a field `k` of its own.
+        let tagged = std.text.contains(part, "\"k\"")
+        if !has_plain_json(env, types[i], 0u32) {
+            if !tagged && env.pool.kind(types[i]) is taut_typecheck.TypeKind.Adt { .. } | taut_typecheck.TypeKind.Error { .. } {
+                fail InterpTrap.new(TrapKind.TypeError, "Argument '${names[i]}' must be ${taut_typecheck.format_type(env.pool, env.interner, types[i])}. Write a variant as 'tautc run --json' prints it, for example {\"k\":\"Variant\",\"owner\":\"Core.Option.Option\",\"tag\":\"Some\",\"payload\":[3]}")
+            }
+            out.push(parse_args_json("[${part}]", mut vp)?[0u64])
+            continue
+        }
+        let value = try { json_decode_plain(env, mut vp, part, types[i])? } catch {
+            trap => {
+                let problem = "Argument '${names[i]}' must be ${taut_typecheck.format_type(env.pool, env.interner, types[i])}: ${trap.message.replace("JsonDecodeError: ", "")}"
+                if !tagged { fail InterpTrap.new(trap.kind, problem) }
+                try { parse_args_json("[${part}]", mut vp)?[0u64] } catch { _ => fail InterpTrap.new(trap.kind, problem) }
+            }
+        }
+        out.push(value)
+    }
     out
 }

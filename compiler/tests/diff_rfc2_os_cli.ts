@@ -133,7 +133,8 @@ check(
   pathSum.nonBareProved.length === 0,
   `§1 TautOs.Path must be 100% bare Proved (0 ProvedModulo/unproven), got ${JSON.stringify(pathSum.nonBareProved)}`,
 );
-check(pathSum.fns >= 15 && pathSum.vcs >= 100, `§1 TautOs.Path expected >=15 fns and >=100 VCs, got ${JSON.stringify(pathSum)}`);
+// Values that are only passed on need no check of their own, so these are the checks with something to prove.
+check(pathSum.fns >= 15 && pathSum.vcs >= 82, `§1 TautOs.Path expected >=15 fns and >=82 VCs, got ${JSON.stringify(pathSum)}`);
 
 // bare `Proved` verification of `TautCli.Spec`
 const verSpec = runTautc(bin, stdDir, [

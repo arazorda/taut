@@ -39,6 +39,22 @@ pub remote fn send_photo(photo: Std.File.File) -> Text
 - `name`, `media_type` and `size` of a file come from the browser. Do not build a path from `name`.
 - A received file is deleted when the call ends, so `read` or `save` it before that.
 
+`GetRoute.File` sends saved files back, for `img(src: "/photos/" ++ id, alt: caption)` or a download link:
+
+```taut
+pub export fn taut_get_routes() -> Array(Std.HttpServer.GetRoute)
+= [Std.HttpServer.GetRoute.File { path: "/photos/{id}", handler: "photo_file" }]
+
+pub export fn photo_file(req: Std.HttpServer.PageRequest) -> Std.HttpServer.FileResponse
+= match Array.find(req.params, fn(field) => field.name == "id") {
+  Some(id) => Std.HttpServer.FileResponse.Send { dir: "photos", file: id.value, download: None, headers: [Std.HttpServer.Field { name: "content-type", value: "image/png" }] },
+  None => Std.HttpServer.FileResponse.Missing,
+}
+```
+- A name that leads out of `dir` or that is not there gives 404. Without a `content-type` the ending of the name decides.
+- `download: Some("Trip.png")` makes the browser save the file under that name.
+- The handler may use `Host`: read the signed-in account (`recipe.auth`) and answer `Missing` for files of others.
+
 # JS hosts: Two-Phase Streaming SSR, In-Place Hydration & Manual Resumability Helpers
 
 Materialize the runtime units in `taut.toml`:
