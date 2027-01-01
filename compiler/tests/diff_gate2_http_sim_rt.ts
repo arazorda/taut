@@ -857,6 +857,14 @@ pub fn sample_csrf_null_blocked() -> Int
       { allowedOrigin: null, cookieAuth: true },
     );
     check(!noOriginCfg.ok, "checkCsrf fails closed when allowedOrigin is missing");
+    // The names of this machine are one host: a server prints one and people open another.
+    const fromOrigin = (origin: string, allowedOrigin: string) =>
+      checkCsrf(new Request("http://localhost:4000/x", { method: "POST", headers: { cookie: "s=1", origin } }), { allowedOrigin, cookieAuth: true }).ok;
+    for (const a of ["http://localhost:4000", "http://127.0.0.1:4000", "http://[::1]:4000"]) {
+      for (const b of ["http://localhost:4000", "http://127.0.0.1:4000", "http://[::1]:4000"]) check(fromOrigin(a, b), `origin ${a} for ${b}`);
+      for (const b of ["http://localhost:4001", "https://localhost:4000", "https://app.taut.dev"]) check(!fromOrigin(a, b), `origin ${a} must not pass for ${b}`);
+    }
+    for (const origin of ["http://127.0.0.2:4000", "http://localhost.evil.dev:4000", "http://127.0.0.1.evil.dev:4000"]) check(!fromOrigin(origin, "http://localhost:4000"), `origin ${origin} must not pass`);
 
     // §4 Streaming Multipart Upload (`parseMultipartStream`)
     const boundary = "----TautBoundary987654";

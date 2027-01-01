@@ -137,6 +137,9 @@ struct VcCtx {
     used_summary: bool = false,
     rule_substitution: Option<(u32, SmtExpr, taut_typecheck.TypeId)> = .None,
     inline_depth: u32 = 0u32,
+    operands: Vec<OperandValue> = Vec.new(),
+    /// The next expression is a call whose errors leave through `?` or `capture`.
+    raising: bool = false,
     cur_fn_uses_assume: bool = false,
     has_unknown: bool = false,
     unknown_reasons: Vec<str> = Vec.new(),
@@ -194,6 +197,20 @@ struct SymResult {
     is_fail: bool,
     terminated: bool,
     may_fail: bool,
+}
+
+/// An operand that may leave the function early, and where its success is assumed in `path_conds`.
+struct EarlyExit {
+    outcome: SymResult,
+    at: u64,
+}
+
+/// The value of an operand that was evaluated before the expression that contains it.
+struct OperandValue {
+    mi: u64,
+    depth: u32,
+    expr_id: u32,
+    value: SymResult,
 }
 
 fn sym_ok(expr: SmtExpr, ty: taut_typecheck.TypeId) -> SymResult {
@@ -1100,6 +1117,19 @@ fn emit_type_invariants_d(
                         if finvs.len() > 0u64 { out.push(smt_implies(mut ctx.enc.pool, smt_is_ctor(mut ctx.enc.pool, c.smt_name, val), smt_and(mut ctx.enc.pool, finvs.view_of()))) }
                     }
                 }
+            }
+        },
+        taut_typecheck.TypeKind.Error { .. } | taut_typecheck.TypeKind.ErrorSet { .. } => {
+            let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, ty).to_u64()].clone()
+            for c in info.ctors {
+                let held: Vec<SmtExpr> = Vec.new()
+                for f in c.fields {
+                    // Facts about text and collections in an error cost the solver more than they help.
+                    if !(ctx.tenv.pool.kind(f.ty) is taut_typecheck.TypeKind.Int | taut_typecheck.TypeKind.Int32 | taut_typecheck.TypeKind.Decimal53 { .. } | taut_typecheck.TypeKind.Domain { .. }) { continue }
+                    let fval = smt_app1(mut ctx.enc.pool, f.accessor, val)
+                    emit_type_invariants_d(mut ctx, f.ty, fval, depth + 1u32, call_result, mut held)
+                }
+                if held.len() > 0u64 { out.push(smt_implies(mut ctx.enc.pool, smt_is_ctor(mut ctx.enc.pool, c.smt_name, val), smt_and(mut ctx.enc.pool, held.view_of()))) }
             }
         },
         _ => {},
@@ -2304,7 +2334,7 @@ fn sym_exec_pat_match(
             let tail = if p.segs.len > 0u32 { ctx.asts[ctx.mi].idents[(p.segs.start + p.segs.len - 1u32).to_u64()].name } else { "" }
             let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, scrut_ty).to_u64()].clone()
             if info.is_rounding_mode { return [(smt_eq(mut ctx.enc.pool, scrut, smt_sym(mut ctx.enc.pool, "RM_${tail}")), Vec.new())] }
-            let ci_opt = if info.is_struct && info.ctors.len() > 0u64 { Option.Some(0u64) } else { find_encoded_ctor(info, tail) }
+            let ci_opt = if info.is_struct && info.ctors.len() > 0u64 { Option.Some(0u64) } else { pattern_ctor(ctx, info, path, tail) }
             let Option.Some(ci) = ci_opt else { record_unknown_reason(mut ctx, "Missing pattern constructor ${tail}"); return Vec.new() }
             let c = info.ctors[ci]
             let root_cond = if info.is_struct { smt_bool(ctx.enc.pool, true) } else { smt_is_ctor(mut ctx.enc.pool, c.smt_name, scrut) }
@@ -2330,6 +2360,17 @@ fn sym_exec_pat_match(
             cur
         },
     }
+}
+
+/// The variant that a pattern names. Different errors can have a variant of the same name.
+fn pattern_ctor(ctx: VcCtx, info: EncodedTypeInfo, path: u32, variant: view str) -> Option<u64> {
+    let named: Vec<u64> = [i for i in 0..info.ctors.len() if info.ctors[i].taut_name == variant]
+    if named.len() > 1u64 {
+        let segs = path_names(ctx, path)
+        let owner = if segs.len() > 1u64 { segs[segs.len() - 2u64].clone() } else { "" }
+        named.retain(|i| info.ctors[i].error is .Some(def) && ctx.tenv.error_by_def.get_view(def.raw) is .Some(at) && ctx.tenv.errors[at.to_u64()].name == owner)
+    }
+    if named.len() == 1u64 { .Some(named[0u64]) } else { .None }
 }
 
 fn sym_exec_struct_lit(
@@ -2499,12 +2540,89 @@ fn sym_exec_ctor_call(
 
 // Each following argument is evaluated only on the success path.
 // merge_argument_exits restores the saved path and preserves the first failure.
-fn argument_value(mut ctx: VcCtx, r: SymResult, mut exits: Vec<SymResult>) -> SymResult {
+fn argument_value(mut ctx: VcCtx, r: SymResult, mut exits: Vec<EarlyExit>) -> SymResult {
     if !r.may_fail { return r }
+    exits.push(EarlyExit { outcome: r.clone(), at: ctx.path_conds.len() })
     ctx.path_conds.push(emit_outcome_is_ok_ty(mut ctx, r.ty, r.expr))
     let value = emit_outcome_ok_val_ty(mut ctx, r.ty, r.expr)
-    exits.push(r.clone())
     sym_ok(value, outcome_ok_ty(ctx.tenv, r.ty))
+}
+
+/// A call to a library function that can fail. The solver has no model for these, so the result
+/// is any value or any error that is possible here.
+fn sym_raising_library_call(mut ctx: VcCtx, id: u32, suppress_vcs: bool) -> Option<SymResult> {
+    let (call, has_lhs, lhs) = match ctx.asts[ctx.mi].exprs[id.to_u64()].kind {
+        .Pipe { left, right } => (piped_step(ctx.asts[ctx.mi], right), true, left),
+        _ => (id, false, taut_syntax.NO_ID),
+    }
+    let (callee, args) = match ctx.asts[ctx.mi].exprs[call.to_u64()].kind {
+        .Call { callee, args, .. } => (callee, args),
+        _ => (call, taut_syntax.SliceRange { start: 0u32, len: 0u32 }),
+    }
+    let name = callee_name_str(ctx.asts[ctx.mi], callee)
+    if resolve_callee_fn(ctx, name).is_some() && resolve_std_builtin_qname(ctx, name) is .None { return .None }
+    if lookup_inline_cb_idx(ctx, name).is_some() { return .None }
+    let ty = expr_ty_subst(mut ctx, id)
+    if sym_exec_foreign_fn_call(mut ctx, id, name, args, has_lhs, lhs, suppress_vcs).is_some() { return .Some(any_outcome(mut ctx, ty)) }
+    eval_unmodelled_args(mut ctx, args, has_lhs, lhs, suppress_vcs)
+    record_unknown_reason(mut ctx, if is_core_call(ctx, name) { "unmodeled op: ${name}" } else if has_lhs { "unmodeled pipe call: ${name}" } else { "unmodeled call: ${name}" })
+    .Some(any_outcome(mut ctx, ty))
+}
+
+/// Any value of type `ok`, or any error that is possible here.
+fn any_outcome(mut ctx: VcCtx, ok: taut_typecheck.TypeId) -> SymResult {
+    let out_ty = outcome_ty_for_ok(mut ctx, ok)
+    let sym = fresh_sym(mut ctx, "__any_outcome")
+    let out = ctx.declare(sym, out_ty)
+    let facts: Vec<SmtExpr> = Vec.new()
+    emit_type_invariants_d(mut ctx, out_ty, out, 0u32, true, mut facts)
+    ctx.extra_axioms.append_copy(facts)
+    sym_partial_fail(out, out_ty)
+}
+
+/// Whether evaluating `id` can leave the function through `?` or `fail`. A lambda runs later.
+fn may_exit(ast: taut_syntax.Ast, id: u32) -> bool {
+    if id == taut_syntax.NO_ID { return false }
+    match ast.exprs[id.to_u64()].kind {
+        .TryProp { .. } | .Fail { .. } => true,
+        .Lambda { .. } => false,
+        // Every error of the body is caught.
+        .TryCatch { arms, .. } => taut_typecheck.slice_of(ast.match_arms, arms).any(|arm| may_exit(ast, arm.body)),
+        .Call { callee, .. } if callee_name_str(ast, callee).starts_with("capture:") => false,
+        _ => taut_typecheck.child_exprs(ast, id).any(|child| may_exit(ast, child)),
+    }
+}
+
+/// The call or function on the right of `|>`. `x |> f?` raises the errors of `f`.
+fn piped_step(ast: taut_syntax.Ast, right: u32) -> u32 {
+    let id = unwrap_paren_blk(ast, right)
+    if ast.exprs[id.to_u64()].kind is .TryProp { target } { piped_step(ast, target) } else { id }
+}
+
+/// The operands of `id` up to the last one that can leave the function, in the order they run.
+/// The others keep their place: they run after every early exit.
+fn exiting_operands(ast: taut_syntax.Ast, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = match ast.exprs[id.to_u64()].kind {
+        .Array { .. } | .StructLit { .. } | .RecordLit { .. } | .Index { .. } | .Field { .. } | .TupleIndex { .. } | .Fail { .. } =>
+            taut_typecheck.child_exprs(ast, id),
+        .Call { callee, args, .. } => {
+            let name = callee_name_str(ast, callee)
+            // The outcome of this argument is the result.
+            if name.starts_with("capture:") || lookup_intrinsic_by_qname(name) == .Some(taut_core.IntrinsicId.OutcomeAttempt) { return Vec.new() }
+            [a.value for a in taut_typecheck.slice_of(ast.call_args, args)]
+        },
+        .Pipe { left, right } => {
+            let parts: Vec<u32> = [left]
+            if ast.exprs[piped_step(ast, right).to_u64()].kind is .Call { args, .. } {
+                for a in taut_typecheck.slice_of(ast.call_args, args) { parts.push(a.value) }
+            }
+            parts
+        },
+        _ => return Vec.new(),
+    }
+    while out.len() > 0u64 && !may_exit(ast, out[out.len() - 1u64]) { out.truncate(out.len() - 1u64) }
+    out.retain(|part| part != taut_syntax.NO_ID && !(ast.exprs[part.to_u64()].kind is .Lambda { .. }))
+    out
 }
 
 fn sym_tuple(mut ctx: VcCtx, elems: taut_syntax.SliceRange, ty: taut_typecheck.TypeId, suppress: bool) -> SymResult {
@@ -2514,7 +2632,7 @@ fn sym_tuple(mut ctx: VcCtx, elems: taut_syntax.SliceRange, ty: taut_typecheck.T
         return sym_unknown(mut ctx, ty, "missing_tuple_encoding")
     }
     let mark = ctx.path_conds.len()
-    let exits: Vec<SymResult> = Vec.new()
+    let exits: Vec<EarlyExit> = Vec.new()
     let values: Vec<SmtExpr> = Vec.with_capacity(elems.len.to_u64())
     for i in 0..elems.len {
         let id = ctx.asts[ctx.mi].id_pool[(elems.start + i).to_u64()]
@@ -2546,14 +2664,8 @@ fn sym_exec_fold(
     suppress_vcs: bool,
 ) -> SymResult {
     let res_ty = expr_ty_subst(mut ctx, expr_id)
-    let mark = ctx.path_conds.len()
-    let exits: Vec<SymResult> = Vec.new()
-    let array = sym_exec_expr(mut ctx, arr_expr, suppress_vcs)
-    if array.is_fail && array.terminated { return array }
-    let arr_r = argument_value(mut ctx, array, mut exits)
-    let init = sym_exec_expr(mut ctx, init_expr, suppress_vcs)
-    if init.is_fail && init.terminated { return merge_argument_exits(mut ctx, exits.view_of(), init, mark, res_ty) }
-    let init_r = argument_value(mut ctx, init, mut exits)
+    let arr_r = sym_exec_expr(mut ctx, arr_expr, suppress_vcs)
+    let init_r = sym_exec_expr(mut ctx, init_expr, suppress_vcs)
     // A polymorphic nullary constructor (e.g. empty()) has no arguments
     // from which to infer the fold's accumulator instantiation. Rebuild
     // only a matching nullary variant of the same nominal datatype.
@@ -2580,8 +2692,7 @@ fn sym_exec_fold(
         },
         _ => {},
     }
-    let result = sym_fold_values(mut ctx, res_ty, arr_r, init_r, inv_expr, inv_i_name, inv_acc_name, step_expr, span, suppress_vcs)
-    merge_argument_exits(mut ctx, exits.view_of(), result, mark, res_ty)
+    sym_fold_values(mut ctx, res_ty, arr_r, init_r, inv_expr, inv_i_name, inv_acc_name, step_expr, span, suppress_vcs)
 }
 
 fn fresh_fold_step_vars(
@@ -2903,7 +3014,7 @@ fn verify_array_elem_callback(
     op_label: view str,
     span: taut_syntax.NodeSpan,
     suppress_vcs: bool,
-    map_out: taut_typecheck.TypeId,
+    result_ty: taut_typecheck.TypeId,
 ) {
     if suppress_vcs { return }
     let cid = unwrap_paren_blk(ctx.asts[ctx.mi], cb_id)
@@ -2924,7 +3035,7 @@ fn verify_array_elem_callback(
             }
             let br = sym_exec_expr(mut ctx, body, false)
             check_subexpr_fail(mut ctx, br)
-            if ctx.tenv.pool.kind(map_out) is taut_typecheck.TypeKind.Array { elem } { emit_ty_check_vcs(mut ctx, elem, br.expr, span, "Array.map result") }
+            if result_ty.raw != taut_typecheck.TY_ERROR.raw { emit_ty_check_vcs(mut ctx, result_ty, br.expr, span, "${op_label} result") }
             restore_locals(mut ctx, lmark_cb)
             restore_paths(mut ctx, pmark_cb)
         },
@@ -3260,9 +3371,37 @@ fn push_type_invariants(mut ctx: VcCtx, ty: taut_typecheck.TypeId, e: SmtExpr) {
     for inv in invs { ctx.path_conds.push(inv) }
 }
 
+/// Checks the arguments of a call whose result the solver does not model.
 fn eval_unmodelled_args(mut ctx: VcCtx, args: taut_syntax.SliceRange, has_lhs: bool, lhs_id: u32, suppress_vcs: bool) {
-    if has_lhs && lhs_id != taut_syntax.NO_ID { let _ = sym_exec_expr(mut ctx, lhs_id, suppress_vcs) }
-    for ai in 0..args.len { let _ = sym_exec_expr(mut ctx, ctx.asts[ctx.mi].call_args[(args.start + ai).to_u64()].value, suppress_vcs) }
+    if has_lhs && lhs_id != taut_syntax.NO_ID { eval_unmodelled_arg(mut ctx, lhs_id, suppress_vcs) }
+    for ai in 0..args.len { eval_unmodelled_arg(mut ctx, ctx.asts[ctx.mi].call_args[(args.start + ai).to_u64()].value, suppress_vcs) }
+}
+
+fn eval_unmodelled_arg(mut ctx: VcCtx, arg: u32, suppress_vcs: bool) {
+    let id = unwrap_paren_blk(ctx.asts[ctx.mi], arg)
+    let ty = expr_ty_subst(mut ctx, id)
+    let taut_typecheck.TypeKind.Fn { params: types, .. } = ctx.tenv.pool.kind(ty) else {
+        let _ = sym_exec_expr(mut ctx, arg, suppress_vcs)
+        return
+    }
+    if ctx.asts[ctx.mi].exprs[id.to_u64()].kind is taut_syntax.ExprKind.Lambda { params, body, .. } && params.len == types.len {
+        // The callback can be called with any values of its parameter types, any number of times.
+        let (locals, paths) = (ctx.locals.len(), ctx.path_conds.len())
+        for i in 0..params.len {
+            let param_ty = ctx.tenv.pool.id_at(types, i)
+            let sym = fresh_sym(mut ctx, "__cb_arg")
+            let value = ctx.declare(sym, param_ty)
+            push_type_invariants(mut ctx, param_ty, value)
+            push_local(mut ctx, ctx.asts[ctx.mi].idents[ctx.asts[ctx.mi].lambda_params[(params.start + i).to_u64()].name.to_u64()].name.clone(), value, param_ty)
+        }
+        let _ = sym_exec_expr(mut ctx, body, suppress_vcs)
+        restore_locals(mut ctx, locals)
+        restore_paths(mut ctx, paths)
+        return
+    }
+    // A named function without a precondition is checked on its own.
+    if resolve_callee_fn(ctx, callee_name_str(ctx.asts[ctx.mi], id)) is Option.Some((_, fn_idx, _)) && !ctx.tenv.fns[fn_idx.to_u64()].has_requires { return }
+    let _ = sym_exec_expr(mut ctx, arg, suppress_vcs)
 }
 
 fn resolve_map_or_set_receiver(
@@ -3742,14 +3881,9 @@ fn sym_exec_call_builtin(
     if intr_opt == Option.Some(taut_core.IntrinsicId.ArrayLen) {
         let a0 = if has_lhs { lhs_id } else { find_named_arg(ctx.asts[ctx.mi], args, "xs", 0u32) }
         if a0 != taut_syntax.NO_ID {
-            let raw = sym_exec_expr(mut ctx, a0, suppress_vcs)
-            if raw.is_fail && raw.terminated { return Option.Some(raw) }
-            let mark = ctx.path_conds.len()
-            let exits: Vec<SymResult> = Vec.new()
-            let r = argument_value(mut ctx, raw, mut exits)
+            let r = sym_exec_expr(mut ctx, a0, suppress_vcs)
             let len_acc = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, r.ty).to_u64()].arr_len_acc.clone()
-            let len = sym_ok(smt_app1(mut ctx.enc.pool, len_acc, r.expr), taut_typecheck.TY_INT)
-            return Option.Some(merge_argument_exits(mut ctx, exits.view_of(), len, mark, taut_typecheck.TY_INT))
+            return Option.Some(sym_ok(smt_app1(mut ctx.enc.pool, len_acc, r.expr), taut_typecheck.TY_INT))
         }
     }
     if intr_opt == Option.Some(taut_core.IntrinsicId.ArrayGet) {
@@ -3887,11 +4021,15 @@ fn sym_exec_call_builtin(
             let arr_r = exec_checked_arg(mut ctx, a0, suppress_vcs)
             let elem_ty = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, arr_r.ty).to_u64()].arr_elem_ty
             let out = expr_ty_subst(mut ctx, expr_id)
-            verify_array_elem_callback(mut ctx, elem_ty, cb, cname, span, suppress_vcs, out)
+            let result_ty = match ctx.tenv.pool.kind(out) {
+                taut_typecheck.TypeKind.Array { elem } => if cname == "Array.filter_map" { taut_typecheck.mk_core_option_ty(mut ctx.tenv, elem) } else { elem },
+                _ => taut_typecheck.TY_ERROR,
+            }
+            verify_array_elem_callback(mut ctx, elem_ty, cb, cname, span, suppress_vcs, result_ty)
             if intr_opt == Option.Some(taut_core.IntrinsicId.ArrayMap) && ctx.asts[ctx.mi].exprs[unwrap_paren_blk(ctx.asts[ctx.mi], cb).to_u64()].kind is taut_syntax.ExprKind.Lambda && ctx.tenv.pool.kind(out) is taut_typecheck.TypeKind.Array {
                 return Option.Some(array_transform(mut ctx, arr_r, out, cb, true, span, suppress_vcs))
             }
-            return Option.Some(sym_unknown(mut ctx, out, "uninterpreted_Array.map"))
+            return Option.Some(sym_unknown(mut ctx, out, "uninterpreted_${cname}"))
         }
     }
     if intr_opt == Option.Some(taut_core.IntrinsicId.ArrayFold) {
@@ -4380,7 +4518,7 @@ fn sym_exec_call_builtin(
     if norm is "Text.split" | "Text.split_once" | "Text.lines" | "Text.join" | "Text.contains"
         | "Text.starts_with" | "Text.ends_with" | "Text.replace_all" | "Text.repeat" | "Text.has_whitespace"
         | "Text.to_lower_ascii" | "Text.to_upper_ascii" | "Text.from_scalars" | "Text.index_of_utf16"
-        | "Text.pad_start_scalars" | "Text.utf8_byte_len" | "Text.parse" | "Int.parse" | "Decimal.parse"
+        | "Text.pad_start_scalars" | "Text.utf8_byte_len" | "Array.contains" | "Array.index_of" | "Text.parse" | "Int.parse" | "Decimal.parse"
     {
         eval_unmodelled_args(mut ctx, args, has_lhs, lhs_id, suppress_vcs)
         return Option.Some(sym_unknown(mut ctx, expr_ty_subst(mut ctx, expr_id), "uninterpreted_${norm}"))
@@ -4516,15 +4654,8 @@ fn sym_exec_inline_cb_call(
     let cb = clone_inline_cb(ctx.inline_cbs[cb_idx])
     let cb_arg_exprs: Vec<SmtExpr> = Vec.with_capacity(args.len.to_u64())
     let cb_arg_tys: Vec<taut_typecheck.TypeId> = Vec.with_capacity(args.len.to_u64())
-    let exits: Vec<SymResult> = Vec.new()
-    let pmark = ctx.path_conds.len()
     for ai in 0..args.len {
-        let ar = sym_exec_expr(mut ctx, ctx.asts[ctx.mi].call_args[(args.start + ai).to_u64()].value, suppress_vcs)
-        if ar.is_fail && ar.terminated {
-            restore_paths(mut ctx, pmark)
-            return sym_term(retarget_fail_outcome(mut ctx, ar), ctx.outcome_ty, true)
-        }
-        let v = argument_value(mut ctx, ar, mut exits)
+        let v = sym_exec_expr(mut ctx, ctx.asts[ctx.mi].call_args[(args.start + ai).to_u64()].value, suppress_vcs)
         cb_arg_exprs.push(v.expr); cb_arg_tys.push(v.ty)
     }
     let saved_mi = std.mem.replace(mut ctx.mi, cb.caller_mi)
@@ -4560,7 +4691,6 @@ fn sym_exec_inline_cb_call(
     } else { sym_unknown(mut ctx, taut_typecheck.TY_ERROR, "cb_${cb.fn_name}") }
     ctx.mi = saved_mi; ctx.locals = saved_locals; ctx.inline_ty_subst = saved_subst
     ctx.inline_cbs = saved_cbs; ctx.ok_ty = saved_ok_ty; ctx.outcome_ty = saved_outcome_ty
-    if exits.len() > 0u64 { return merge_argument_exits(mut ctx, exits.view_of(), res, pmark, cb_ret_ty) }
     if res.is_fail && res.terminated { return sym_term(retarget_fail_outcome(mut ctx, res), ctx.outcome_ty, true) }
     res
 }
@@ -4687,26 +4817,44 @@ fn call_contract(
     if guards.len() == 0u64 { conj } else { smt_implies(mut ctx.enc.pool, smt_and(mut ctx.enc.pool, guards.view_of()), conj) }
 }
 
+/// The errors that make up an error type.
+fn error_defs(tenv: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> Vec<taut_typecheck.DefId> {
+    match tenv.pool.kind(ty) {
+        .Error { def } => [def],
+        .ErrorSet { errs } => {
+            let out: Vec<taut_typecheck.DefId> = Vec.new()
+            for i in 0..errs.len { out.append_copy(error_defs(tenv, tenv.pool.id_at(errs, i))) }
+            out
+        },
+        _ => Vec.new(),
+    }
+}
+
 // Phase 0B lowerModularCall: a fallible call produces a fresh *outcome*.
 fn sym_fallible_call(
     mut ctx: VcCtx, fd: taut_syntax.FnDecl, fn_idx: u32, args: [SmtExpr],
     ret: taut_typecheck.TypeId, same_scc: bool,
 ) -> SymResult {
     let fi = ctx.tenv.fns[fn_idx.to_u64()]
-    let same_error = match ctx.tenv.pool.kind(ctx.err_ty) {
-        taut_typecheck.TypeKind.Error { def } => fi.fails_defs.len() == 1u64 && fi.fails_defs[0u64].raw == def.raw,
-        taut_typecheck.TypeKind.ErrorSet { errs } => {
-            let j = 0u32
-            while j < errs.len && j.to_u64() < fi.fails_defs.len() {
-                if !(ctx.tenv.pool.kind(ctx.tenv.pool.id_at(errs, j)) is taut_typecheck.TypeKind.Error { def } && def.raw == fi.fails_defs[j.to_u64()].raw) { break }
-                j = j + 1u32
-            }
-            j == errs.len && j.to_u64() == fi.fails_defs.len()
-        },
-        _ => false,
+    let accepted = error_defs(ctx.tenv, ctx.err_ty)
+    let raised = fi.fails_defs.clone()
+    if fi.fails_row_var.len() > 0u64 || !raised.all(|def| accepted.any(|a| a.raw == def.raw)) || fi.uses_names.len() > 0u64 || args.len() != fi.param_names.len() {
+        record_unknown_reason(mut ctx, "unmodeled: fallible_call_error_row")
+        return any_outcome(mut ctx, ret)
     }
-    if !same_error || fi.uses_names.len() > 0u64 || args.len() != fi.param_names.len() {
-        return sym_unknown(mut ctx, ret, "fallible_call_error_row")
+    if raised.len() < accepted.len() {
+        // The callee raises some of the errors that are possible here. Model the call with its
+        // own errors, then name the error among those of this function.
+        let outer = ctx.err_ty
+        ctx.err_ty = make_err_ty_for_fn(mut ctx.tenv, fi.clone())
+        let outer_outcome = std.mem.replace(mut ctx.outcome_ty, make_outcome_ty(mut ctx.tenv, ctx.ok_ty, ctx.err_ty))
+        let r = sym_fallible_call(mut ctx, fd, fn_idx, args, ret, same_scc)
+        let own = ctx.err_ty
+        ctx.err_ty = outer; ctx.outcome_ty = outer_outcome
+        let error = inject_error_member(mut ctx, sym_ok(emit_outcome_fail_val_ty(mut ctx, r.ty, r.expr), own))
+        let out_ty = outcome_ty_for_ok(mut ctx, ret)
+        let value = make_outcome_ok_ty(mut ctx, out_ty, emit_outcome_ok_val_ty(mut ctx, r.ty, r.expr))
+        return sym_partial_fail(smt_ite(mut ctx.enc.pool, emit_outcome_is_ok_ty(mut ctx, r.ty, r.expr), value, make_outcome_fail_ty(mut ctx, out_ty, error)), out_ty)
     }
     let out_ty = outcome_ty_for_ok(mut ctx, ret)
     let sym = fresh_sym(mut ctx, "__call_outcome")
@@ -4767,15 +4915,11 @@ fn sym_exec_user_fn_call(
     }
     if generic_params && !had_inst_map { record_unknown_reason(mut ctx, "Missing generic instantiation for ${fn_name}") }
 
-    let mark = ctx.path_conds.len()
-    let exits: Vec<SymResult> = Vec.new()
     let values: Vec<(u32, SmtExpr, taut_typecheck.TypeId)> = Vec.new()
     let total = args.len + if has_lhs { 1u32 } else { 0u32 }
     for ai in 0..total {
         let id = if has_lhs && ai == 0u32 { lhs_id } else { ctx.asts[ctx.mi].call_args[(args.start + (if has_lhs { ai - 1u32 } else { ai })).to_u64()].value }
-        let r = sym_exec_expr(mut ctx, id, suppress_vcs)
-        if r.is_fail && r.terminated { return Option.Some(merge_argument_exits(mut ctx, exits.view_of(), r, mark, fi_ret_type)) }
-        let v = argument_value(mut ctx, r, mut exits)
+        let v = sym_exec_expr(mut ctx, id, suppress_vcs)
         values.push((id, v.expr, v.ty))
     }
     let arg_exprs: Vec<SmtExpr> = Vec.with_capacity(fi_param_names.len())
@@ -4797,17 +4941,17 @@ fn sym_exec_user_fn_call(
             arg_exprs.push(values[k].1)
         } else { arg_exprs.push(sym_unknown(mut ctx, fi_param_types[pi], "missing_call_arg").expr) }
     }
-    let result = sym_apply_user_fn(mut ctx, expr_id, fn_name, span, suppress_vcs, target_midx, fn_idx,
+    sym_apply_user_fn(mut ctx, expr_id, fn_name, span, suppress_vcs, target_midx, fn_idx,
         tail_name, is_cross_mod, fallible, callee_is_generic, fi_ret_type, fi_param_names, fi_param_types, arg_exprs)
-    if exits.len() == 0u64 { return result }
-    match result {
-        Option.Some(r) => Option.Some(merge_argument_exits(mut ctx, exits.view_of(), r, mark, fi_ret_type)),
-        Option.None => { restore_paths(mut ctx, mark); Option.Some(sym_unknown(mut ctx, fi_ret_type, "unresolved_fallible_call")) },
-    }
 }
 
-fn merge_argument_exits(mut ctx: VcCtx, exits: [SymResult], result: SymResult, mark: u64, ret: taut_typecheck.TypeId) -> SymResult {
+fn merge_argument_exits(mut ctx: VcCtx, exits: [EarlyExit], result: SymResult, mark: u64, ret: taut_typecheck.TypeId) -> SymResult {
     if exits.len() == 0u64 { return result }
+    // A fact found between two exits must not imply that the later operand succeeded.
+    let facts = ctx.path_conds[mark..].to_vec()
+    restore_paths(mut ctx, mark)
+    for e in exits { ctx.path_conds.push(facts[e.at - mark]) }
+    for i in 0..facts.len() { if !exits.any(|e| e.at == mark + i) { ctx.path_conds.push(facts[i]) } }
     lift_branch_path_facts(mut ctx, mark + exits.len())
     restore_paths(mut ctx, mark)
     let out = outcome_ty_for_ok(mut ctx, ret)
@@ -4815,7 +4959,7 @@ fn merge_argument_exits(mut ctx: VcCtx, exits: [SymResult], result: SymResult, m
     let i = exits.len()
     while i > 0u64 {
         i = i - 1u64
-        let r = exits[i]
+        let r = exits[i].outcome
         acc = smt_ite(mut ctx.enc.pool, emit_outcome_is_ok_ty(mut ctx, r.ty, r.expr), acc, retarget_fail_outcome_ty(mut ctx, out, r))
     }
     if result.is_fail { sym_term(acc, out, true) } else { sym_partial_fail(acc, out) }
@@ -5287,9 +5431,75 @@ fn sym_exec_pipe_call(
     sym_exec_call_builtin(mut ctx, expr_id, cname, args, true, left, span, suppress_vcs)
 }
 
+/// True for the pure functions built into `Core`, whose own checks run at run time.
+fn is_core_call(ctx: VcCtx, name: view str) -> bool {
+    let full: str = resolve_std_builtin_qname(ctx, name) ?? name.to_owned()
+    let parts = try { full.rsplit_once(".")? } catch { _ => return false }
+    parts.before is "Array" | "ArrayBuilder" | "Text" | "Int" | "Int32" | "WrapInt32" | "Float64" | "Decimal"
+        && taut_core.lookup_intrinsic(parts.before, parts.after).is_some()
+}
+
+fn path_names(ctx: VcCtx, path: u32) -> Vec<str> {
+    let segs = ctx.asts[ctx.mi].paths[path.to_u64()].segs
+    [ctx.asts[ctx.mi].idents[i.to_u64()].name.clone() for i in segs.start..segs.start + segs.len]
+}
+
+/// The value of a top-level `let`, which is checked where it is declared. A large table stays unknown, because every use would repeat it in the query.
+fn sym_exec_constant(mut ctx: VcCtx, names: Vec<str>, ty: taut_typecheck.TypeId) -> Option<SymResult> {
+    let found = taut_typecheck.resolve_symbol_path(ctx.tenv, ctx.mi.to_u32(), names)
+    if !found.found || found.kind != taut_typecheck.DECL_KIND_LET { return Option.None }
+    let (mi, value) = (ctx.tenv.lets[found.idx.to_u64()].mod_idx.to_u64(), ctx.tenv.lets[found.idx.to_u64()].value_expr)
+    if taut_typecheck.exprs_under(ctx.asts[mi], value).len() > 256u64 { return Option.None }
+    let saved_mi = std.mem.replace(mut ctx.mi, mi)
+    let saved_locals = std.mem.replace(mut ctx.locals, Vec.new())
+    let saved_subst = std.mem.replace(mut ctx.inline_ty_subst, taut_typecheck.SubstMap.new())
+    let r = sym_exec_expr(mut ctx, value, true)
+    ctx.mi = saved_mi
+    ctx.locals = saved_locals
+    ctx.inline_ty_subst = saved_subst
+    if r.is_fail || r.may_fail || r.terminated || ctx.enc.sort_of(ctx.tenv, r.ty) != ctx.enc.sort_of(ctx.tenv, ty) { return Option.None }
+    Option.Some(sym_ok(r.expr, ty))
+}
+
 fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult {
+    let raising = std.mem.replace(mut ctx.raising, false)
     if ctx.rule_substitution is .Some(sub) { if sub.0 == expr_id { return sym_ok(sub.1, sub.2) } }
     if expr_id == taut_syntax.NO_ID { return sym_ok(smt_bool(ctx.enc.pool, true), taut_typecheck.TY_BOOL) }
+    for op in ctx.operands {
+        if op.expr_id == expr_id && op.mi == ctx.mi && op.depth == ctx.inline_depth { return op.value.clone() }
+    }
+    raising = raising || ctx.asts[ctx.mi].exprs[expr_id.to_u64()].kind is .Pipe { right, .. }
+        && ctx.asts[ctx.mi].exprs[unwrap_paren_blk(ctx.asts[ctx.mi], right).to_u64()].kind is .TryProp { .. }
+    let parts = exiting_operands(ctx.asts[ctx.mi], expr_id)
+    if parts.len() == 0u64 { return sym_exec_values(mut ctx, expr_id, raising, suppress_vcs) }
+
+    // Evaluate the operands first, so that the expression itself only sees values.
+    let (mark, seen, typed) = (ctx.path_conds.len(), ctx.operands.len(), ctx.typed_terms.len())
+    let exits: Vec<EarlyExit> = Vec.new()
+    let stopped: Option<SymResult> = .None
+    for part in parts {
+        let r = sym_exec_expr(mut ctx, part, suppress_vcs)
+        if r.is_fail && r.terminated { stopped = .Some(r); break }
+        if r.may_fail && exits.len() == 0u64 { typed = ctx.typed_terms.len() }
+        let value = argument_value(mut ctx, r, mut exits)
+        ctx.operands.push(OperandValue { mi: ctx.mi, depth: ctx.inline_depth, expr_id: part, value })
+    }
+    let result = stopped ?? sym_exec_values(mut ctx, expr_id, raising, suppress_vcs)
+    ctx.operands.truncate(seen)
+    if exits.len() == 0u64 { return result }
+    ctx.typed_terms.truncate(typed)
+    let ret = if result.may_fail { outcome_ok_ty(ctx.tenv, result.ty) } else { result.ty }
+    merge_argument_exits(mut ctx, exits.view_of(), result, mark, ret)
+}
+
+/// Evaluates an expression whose operands cannot leave the function.
+fn sym_exec_values(mut ctx: VcCtx, expr_id: u32, raising: bool, suppress_vcs: bool) -> SymResult {
+    if ctx.asts[ctx.mi].exprs[expr_id.to_u64()].kind is .Paren { inner } { ctx.raising = raising; return sym_exec_expr(mut ctx, inner, suppress_vcs) }
+    if raising && sym_raising_library_call(mut ctx, expr_id, suppress_vcs) is .Some(r) { return r }
+    sym_exec_node(mut ctx, expr_id, suppress_vcs)
+}
+
+fn sym_exec_node(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult {
     let node = ctx.asts[ctx.mi].exprs[expr_id.to_u64()]
     let span = node.span
     let ty = expr_ty_subst(mut ctx, expr_id)
@@ -5319,14 +5529,7 @@ fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
             if find_encoded_ctor(info, nm) is Option.Some(ci) && info.ctors[ci].fields.len() == 0u64 {
                 return sym_ok(smt_sym(mut ctx.enc.pool, info.ctors[ci].smt_name), ty)
             }
-            for lid in ctx.tenv.modules[ctx.mi].let_ids.view_of() {
-                let binding = ctx.tenv.lets[lid.to_u64()]
-                if binding.name == nm && binding.ty.raw == ty.raw
-                    && ctx.asts[ctx.mi].exprs[binding.value_expr.to_u64()].kind is taut_syntax.ExprKind.IntLit | taut_syntax.ExprKind.BoolLit | taut_syntax.ExprKind.DecLit | taut_syntax.ExprKind.StrLit
-                {
-                    return sym_exec_expr(mut ctx, binding.value_expr, suppress_vcs)
-                }
-            }
+            if sym_exec_constant(mut ctx, [nm.clone()], ty) is Option.Some(r) { return r }
             sym_unknown(mut ctx, ty, "unresolved binding ${nm}")
         },
         taut_syntax.ExprKind.PathExpr { path } => {
@@ -5339,6 +5542,7 @@ fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
             if find_encoded_ctor(info, tail) is Option.Some(ci) && info.ctors[ci].fields.len() == 0u64 {
                 return sym_ok(smt_sym(mut ctx.enc.pool, info.ctors[ci].smt_name), ty)
             }
+            if sym_exec_constant(mut ctx, path_names(ctx, path), ty) is Option.Some(r) { return r }
             sym_unknown(mut ctx, ty, "unresolved path ${ps}")
         },
         taut_syntax.ExprKind.Unary { op, operand } => {
@@ -5564,6 +5768,11 @@ fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
             }
             let owner = callee_name_str(ctx.asts[ctx.mi], target)
             if owner.len() > 0u64 && get_domain_const(mut ctx, "${owner}.${fname}") is Option.Some((bv, dty)) { return smt_int_or_wrap32(mut ctx, bv, dty) }
+            if ctx.asts[ctx.mi].exprs[target.to_u64()].kind is taut_syntax.ExprKind.PathExpr { path } {
+                let names = path_names(ctx, path)
+                names.push(fname.clone())
+                if sym_exec_constant(mut ctx, names, ty) is Option.Some(r) { return r }
+            }
             let tr = exec_checked_arg(mut ctx, target, suppress_vcs)
             let at_sort = ctx.enc.sort_of(ctx.tenv, ty)
             let info = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, tr.ty).to_u64()]
@@ -5612,7 +5821,7 @@ fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
             sym_ok(br.expr, ty)
         },
         taut_syntax.ExprKind.TryCatch { body, arms } => sym_exec_try(mut ctx, expr_id, body, arms, ty, suppress_vcs),
-        taut_syntax.ExprKind.TryProp { target } => sym_exec_expr(mut ctx, target, suppress_vcs),
+        taut_syntax.ExprKind.TryProp { target } => { ctx.raising = true; sym_exec_expr(mut ctx, target, suppress_vcs) },
         taut_syntax.ExprKind.Fail { error } => {
             let er = sym_exec_expr(mut ctx, error, suppress_vcs)
             let payload = if ctx.tenv.pool.kind(ctx.err_ty) is taut_typecheck.TypeKind.ErrorSet { .. } { inject_error_member(mut ctx, er) } else { er.expr }
@@ -5686,13 +5895,13 @@ fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
             m_res
         },
         taut_syntax.ExprKind.Pipe { left, right } => {
-            let rid = unwrap_paren_blk(ctx.asts[ctx.mi], right)
+            let rid = piped_step(ctx.asts[ctx.mi], right)
             match ctx.asts[ctx.mi].exprs[rid.to_u64()].kind {
                 taut_syntax.ExprKind.Call { callee, args, .. } => {
                     let cname = callee_name_str(ctx.asts[ctx.mi], unwrap_paren_blk(ctx.asts[ctx.mi], callee))
                     if sym_exec_pipe_call(mut ctx, expr_id, cname, args, left, span, suppress_vcs) is Option.Some(r) { return r }
                     eval_unmodelled_args(mut ctx, args, true, left, suppress_vcs)
-                    sym_unknown(mut ctx, ty, "pipe_call_${cname}")
+                    sym_unknown(mut ctx, ty, if is_core_call(ctx, cname) { "uninterpreted_${cname}" } else { "pipe_call_${cname}" })
                 },
                 _ => {
                     let cname = callee_name_str(ctx.asts[ctx.mi], rid)
@@ -5724,6 +5933,7 @@ fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
                 }
                 let outer = (ctx.ok_ty, ctx.err_ty, ctx.outcome_ty)
                 ctx.ok_ty = ok; ctx.err_ty = err; ctx.outcome_ty = ty
+                ctx.raising = !attempt
                 let r = sym_exec_expr(mut ctx, target, suppress_vcs)
                 let out = retarget_outcome_to_ty(mut ctx, ty, r)
                 ctx.ok_ty = outer.0; ctx.err_ty = outer.1; ctx.outcome_ty = outer.2
@@ -5747,8 +5957,10 @@ fn sym_exec_expr(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
             if sym_exec_ctor_call(mut ctx, ty, tail, args, suppress_vcs) is Option.Some(r) { return r }
             if sym_exec_user_fn_call(mut ctx, expr_id, cname, args, false, taut_syntax.NO_ID, span, suppress_vcs) is Option.Some(r) { return r }
             eval_unmodelled_args(mut ctx, args, false, taut_syntax.NO_ID, suppress_vcs)
-            sym_unknown(mut ctx, ty, "call_${cname}")
+            sym_unknown(mut ctx, ty, if is_core_call(ctx, cname) { "uninterpreted_${cname}" } else { "call_${cname}" })
         },
+        // Floating-point values have no model; operations on them cannot fail.
+        taut_syntax.ExprKind.FloatLit { .. } => sym_unknown(mut ctx, ty, "uninterpreted_Float64"),
         _ => sym_unknown(mut ctx, ty, "unmodelled_expr"),
     }
 }
@@ -5782,7 +5994,11 @@ fn inject_error_member(mut ctx: VcCtx, error: SymResult) -> SmtExpr {
     for i in 0..src.ctors.len() {
         let c = src.ctors[i]
         let (n, index) = (0u64, 0u64)
-        for j in 0..dest.ctors.len() { if dest.ctors[j].taut_name == c.taut_name { index = j; n = n + 1u64 } }
+        let owner: Option<taut_typecheck.DefId> = if c.error is .Some(def) { .Some(def) } else if ctx.tenv.pool.kind(error.ty) is taut_typecheck.TypeKind.Error { def } { .Some(def) } else { .None }
+        for j in 0..dest.ctors.len() {
+            let d = dest.ctors[j]
+            if d.taut_name == c.taut_name && (d.error is .None || owner is .None || d.error == owner) { index = j; n = n + 1u64 }
+        }
         if n != 1u64 || dest.ctors[index].fields.len() != c.fields.len() { return sym_unknown(mut ctx, err_ty, "ambiguous_error_member").expr }
         let args: Vec<SmtExpr> = [project_ctor_field(mut ctx, c, j, error.expr) for j in 0..c.fields.len()]
         let name = dest.ctors[index].smt_name

@@ -611,9 +611,15 @@ const svc = await import(pathToFileURL(join(outDir, "_taut_services.mjs")).href)
   const tEqDiff: number[] = [];
   const tEqBytes: number[] = [];
 
-  // Views that start at an odd address are compared byte by byte.
-  const oddA = bytesRt.byte_slice(bA, 1, N);
-  const oddB = bytesRt.byte_slice(bB, 1, N);
+  // Views that start at an odd address are compared byte by byte. The speed is measured on 256 KiB,
+  // because the time for 16 MiB depends on how much other processes use the memory.
+  const [kA, kB, kDiff, oddA, oddB] = ([[bA, 0], [bB, 0], [bDiff, N - 262144], [bA, 1], [bB, 1]] as const)
+    .map(([b, at]) => bytesRt.byte_slice(b, at, at + 262144 - (at & 1)));
+  const sixteen = (a: typeof bA, b: typeof bA): boolean => {
+    let eq = false;
+    for (let n = 0; n < 16; n++) eq = bytesRt.equal_constant_time(a, b);
+    return eq;
+  };
 
   const RUNS = 9;
   for (let r = 0; r < RUNS; r++) {
@@ -648,23 +654,26 @@ const svc = await import(pathToFileURL(join(outDir, "_taut_services.mjs")).href)
     tCopy.push(t1 - t0);
     check(plain[N - 1] === seedA[N - 1], "§4 baseline copy");
 
+    check(bytesRt.equal_constant_time(bA, bB), "§4 16 MiB equal_constant_time equal");
+    check(!bytesRt.equal_constant_time(bA, bDiff), "§4 16 MiB equal_constant_time last-byte diff");
+
     t0 = performance.now();
-    const eq1 = bytesRt.equal_constant_time(bA, bB);
+    const eq1 = sixteen(kA, kB);
     t1 = performance.now();
     tEqSame.push(t1 - t0);
-    check(eq1 === true, "§4 16 MiB equal_constant_time equal");
+    check(eq1 === true, "§4 256 KiB equal_constant_time equal");
 
     t0 = performance.now();
-    const eq2 = bytesRt.equal_constant_time(bA, bDiff);
+    const eq2 = sixteen(kA, kDiff);
     t1 = performance.now();
     tEqDiff.push(t1 - t0);
-    check(eq2 === false, "§4 16 MiB equal_constant_time last-byte diff");
+    check(eq2 === false, "§4 256 KiB equal_constant_time last-byte diff");
 
     t0 = performance.now();
-    const eq3 = bytesRt.equal_constant_time(oddA, oddB);
+    const eq3 = sixteen(oddA, oddB);
     t1 = performance.now();
     tEqBytes.push(t1 - t0);
-    check(eq3 === true, "§4 16 MiB equal_constant_time unaligned");
+    check(eq3 === true, "§4 256 KiB equal_constant_time unaligned");
   }
 
   const medTransfer = medianMs(tTransfer);
@@ -707,8 +716,8 @@ const svc = await import(pathToFileURL(join(outDir, "_taut_services.mjs")).href)
   check(bestConcat <= copyGate, `§4 16 MiB concat must be <= ${copyGate.toFixed(3)} ms (got ${bestConcat.toFixed(3)} ms)`);
   // Aligned views are compared four bytes at a time, which must be much faster on any machine.
   const eqGate = Math.min(...tEqBytes) / 2;
-  check(bestEqSame <= eqGate, `§4 16 MiB equal_constant_time(same) must be <= ${eqGate.toFixed(3)} ms (got ${bestEqSame.toFixed(3)} ms)`);
-  check(bestEqDiff <= eqGate, `§4 16 MiB equal_constant_time(diff) must be <= ${eqGate.toFixed(3)} ms (got ${bestEqDiff.toFixed(3)} ms)`);
+  check(bestEqSame <= eqGate, `§4 256 KiB equal_constant_time(same) must be <= ${eqGate.toFixed(3)} ms (got ${bestEqSame.toFixed(3)} ms)`);
+  check(bestEqDiff <= eqGate, `§4 256 KiB equal_constant_time(diff) must be <= ${eqGate.toFixed(3)} ms (got ${bestEqDiff.toFixed(3)} ms)`);
   check(heapDeltaMb < 8, `§4 16 MiB zero-copy round-trip must avoid 134 MB JS-heap spike (delta=${heapDeltaMb.toFixed(2)} MB)`);
 
 }

@@ -1313,9 +1313,14 @@ fn unnarrow_domain_ty(mut pool: TypePool, ty: TypeId) -> TypeId {
     if pool.kind(ty) is TypeKind.Domain { def, .. } { pool.mk_domain(def, true) } else { ty }
 }
 
+/// How to bring two operands to one type: a domain value is turned into its number where only one side is a domain.
+fn CheckCtx.either_conversion(ctx: CheckCtx, lt: TypeId, rt: TypeId) -> str {
+    if ctx.domain_of(lt).is_none() { ctx.domain_conversion(rt, lt) } else { ctx.domain_conversion(lt, rt) }
+}
+
 fn check_arith_binop_types(mut ctx: CheckCtx, op: taut_syntax.BinOp, lt: TypeId, rt: TypeId, left_expr: u32, check_prev_bind: bool, sp: taut_syntax.NodeSpan) -> TypeId {
     if is_distinct_domain_pair(ctx.env.pool, lt, rt) {
-        ctx.diag("DomainMismatch", sp, "Cannot apply operator across distinct nominal domains '${ctx.show(lt)}' and '${ctx.show(rt)}'")
+        ctx.diag("DomainMismatch", sp, "The operator needs two values of one type, got '${ctx.show(lt)}' and '${ctx.show(rt)}'${ctx.either_conversion(lt, rt)}")
         return TY_NEVER
     }
     if is_decimal_scale_mismatch(ctx.env.pool, lt, rt) {
@@ -1367,7 +1372,7 @@ fn check_cmp_compat(mut ctx: CheckCtx, lt: TypeId, rt: TypeId, tr: BuiltinTrait,
     let trr = check_trait(ctx.env.pool, ctx.env.payloads, rt, tr, ctx.where_bounds)
     if trr != TraitCheckResult.Ok { ctx.diag(TraitCheckResult.error_code(trr), sp, msg) }
     if is_decimal_scale_mismatch(ctx.env.pool, lt, rt) { ctx.diag("ScaleMismatch", sp, "Cannot compare decimals with different scales") }
-    else if is_distinct_domain_pair(ctx.env.pool, lt, rt) { ctx.diag("DomainMismatch", sp, "Cannot compare distinct nominal domains") }
+    else if is_distinct_domain_pair(ctx.env.pool, lt, rt) { ctx.diag("DomainMismatch", sp, "Cannot compare '${ctx.show(lt)}' with '${ctx.show(rt)}'${ctx.either_conversion(lt, rt)}") }
     else if !cmp_types_compatible(ctx.env.pool, lt, rt) { ctx.diag("TypeMismatch", sp, "Cannot compare incompatible types '${ctx.show(lt)}' and '${ctx.show(rt)}'") }
     TY_BOOL
 }
@@ -1475,8 +1480,14 @@ fn check_binary_expr_inner(mut ctx: CheckCtx, op: taut_syntax.BinOp, left: u32, 
             lt = check_expr(mut ctx, left, l_ctx_hint)
         }
     }
-    if is_eq && is_unsolved_instance_of(ctx.env.pool, rt, lt) { rt = lt }
-    else if is_eq && is_unsolved_instance_of(ctx.env.pool, lt, rt) { lt = rt }
+    // `x == None`: the operand takes the other side's type, which the verifier reads from the expression.
+    if is_eq && is_unsolved_instance_of(ctx.env.pool, rt, lt) {
+        rt = lt
+        ctx.set_expr_ty(right, lt)
+    } else if is_eq && is_unsolved_instance_of(ctx.env.pool, lt, rt) {
+        lt = rt
+        ctx.set_expr_ty(left, rt)
+    }
     if is_eq { return check_cmp_compat(mut ctx, lt, rt, BuiltinTrait.Eq, "Type does not support equality '==' / '!='", sp) }
     if is_cmp {
         if ctx.env.pool.kind(lt) is TypeKind.Opaque { def: od, .. } && ctx.env.opaque_by_def.get_view(od.raw) is Option.Some(oidx) {
@@ -2256,6 +2267,30 @@ fn check_core_fn_val_import(mut ctx: CheckCtx, q: view str, mod_name: view str, 
     ctx.env.pool.mk_fn(params, ret, empty_f, empty_u, NO_REGIONS)
 }
 
+/// Reports `Module.name` where the imported module has no such name, which would otherwise read as an unknown path.
+fn CheckCtx.reject_unknown_member(mut ctx: CheckCtx, target: u32, name: view str, sp: taut_syntax.NodeSpan) -> bool {
+    let segs: Vec<str> = collect_field_chain_segs(ctx.ast, target) ?? return false
+    let path: str = std.text.join(segs, ".")
+    let m: view ModuleEnv = ctx.env.modules[ctx.mod_idx.to_u64()]
+    if ctx.lookup_local(segs[0u64]).is_some() || lookup_in_module(ctx.env, ctx.mod_idx, path, false, SymbolSpace.Decls).found { return false }
+    let at: u64 = m.imports.find_index({ i => i == path }) ?? m.imports.find_index({ i => taut_core.module_leaf_name(i) == path }) ?? return false
+    let full: str = m.imports[at].clone()
+    let found: u32 = ctx.env.mod_name_to_idx.lookup(full) ?? return false
+    let lk: SymbolLookup = lookup_in_module(ctx.env, found, name, true, SymbolSpace.Decls)
+    if lk.found && !lk.is_private { return false }
+    if lk.found {
+        ctx.diag("PrivateSymbolAccess", sp, "Cannot access private symbol '${path}.${name}'")
+        return true
+    }
+    let end: str = ""
+    if !ctx.env.modules[found.to_u64()].is_std {
+        let names: Vec<str> = [f.name.clone() for f in ctx.env.fns if f.mod_idx == found && f.is_pub]
+        if names.len() > 0u64 && names.len() <= 12u64 { end = ". It has ${std.text.join(names, ", ")}" }
+    }
+    ctx.diag("UnknownField", sp, "Module '${full}' exports no function/member '${name}'${end}")
+    true
+}
+
 fn check_field_expr(mut ctx: CheckCtx, target: u32, field: u32, sp: taut_syntax.NodeSpan, expected: TypeId) -> TypeId {
     let fnm = ctx.ast.idents[field.to_u64()].name
     if collect_field_chain_segs(ctx.ast, target) is Option.Some(qsegs) {
@@ -2376,6 +2411,7 @@ fn check_field_expr(mut ctx: CheckCtx, target: u32, field: u32, sp: taut_syntax.
             }
         }
     }
+    if ctx.reject_unknown_member(target, fnm, sp) { return TY_ERROR }
     let tty = check_expr(mut ctx, target, NO_TY)
     match ctx.env.pool.kind(tty) {
         TypeKind.ArrayBuilder { elem, reg } => {
@@ -2411,7 +2447,11 @@ fn check_field_expr(mut ctx: CheckCtx, target: u32, field: u32, sp: taut_syntax.
             for i in 0..fields.len { let fe = ctx.env.pool.field_at(fields, i); if fe.name.raw == sym.raw { return fe.ty } }
             ctx.diag("UnknownField", sp, "Record has no field '${fnm}'"); TY_NEVER
         },
-        TypeKind.Never => { ctx.diag("UnknownField", sp, "Type 'Never' has no field '${fnm}'"); TY_NEVER },
+        TypeKind.Never => {
+            // The target already has an error of its own.
+            if !ctx.env.diagnostics.any(|d| d.line == sp.line && d.file == ctx.file) { ctx.diag("UnknownField", sp, "Type 'Never' has no field '${fnm}'") }
+            TY_NEVER
+        },
         _ => { ctx.diag("UnknownField", sp, "Type '${ctx.show(tty)}' has no field '${fnm}'"); TY_NEVER },
     }
 }
@@ -3535,7 +3575,12 @@ fn check_try_catch_expr(
             sp.col,
         )
         for pd in compiled.diagnostics {
-            ctx.env.push_diag(pd.code, ctx.file, pd.line, pd.col, pd.message)
+            let message: str = pd.message.clone()
+            if pd.code == "NonExhaustiveMatch" && vars.find_index({ v => message.ends_with("variant '${v.name}'") }) is Option.Some(vi) {
+                let owner: u32 = vars[vi].owner_def.raw
+                if ctx.raised_lines.get_view(owner) is Option.Some(line) { message.push(" of ${ctx.env.pool.def_name(vars[vi].owner_def)}, raised on line ${line}") }
+            }
+            ctx.env.push_diag(pd.code, ctx.file, pd.line, pd.col, message)
         }
     }
     let joined: TypeId = if expected.raw != NO_TYPE && !eff_try_ho && ctx.env.pool.kind(bty) != TypeKind.Never {

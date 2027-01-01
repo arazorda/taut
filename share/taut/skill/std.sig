@@ -2,14 +2,14 @@
 # Format: <id> :: <signature>
 
 Assert.that :: fn(Bool, Text) -> Unit
-ClassList.from :: fn(Array(Text)) -> ClassList
+ClassList.from :: fn(Array(StaticText)) -> ClassList
 ClassList.join :: fn(ClassList, ClassList) -> ClassList
 ClassList.of :: fn(StaticText) -> ClassList
 Core.Array.MAX_LEN :: const Int = 4294967295
 Core.Array.all :: fn(Array(a), fn(a) -> Bool) -> Bool
 Core.Array.any :: fn(Array(a), fn(a) -> Bool) -> Bool
 Core.Array.build :: fn(fn(ArrayBuilder(r, a)) -> Unit) -> Array(a)
-Core.Array.concat :: fn(Array(a), Array(a)) -> Array(a)
+Core.Array.concat :: fn(Array(a), ys: Array(a)) -> Array(a)
 Core.Array.contains :: fn(Array(a), a) -> Bool
 Core.Array.count_by :: fn(Array(a), fn(a) -> Bool) -> Int
 Core.Array.dedupe_by :: fn(Array(a), fn(a) -> k) -> Array(a)
@@ -64,7 +64,7 @@ Core.Bytes.to_hex :: pub fn to_hex(b: Bytes) -> Text
 Core.Bytes.to_utf8 :: pub fn to_utf8(b: Bytes) -> Outcome(Text, BytesError)
 Core.Decimal.abs :: fn(Decimal53(s)) -> Decimal53(s)
 Core.Decimal.compare :: fn(Decimal53(s), Decimal53(s)) -> Int
-Core.Decimal.decimal_string_schema :: fn(scale: Int) -> Schema(Decimal53(scale))
+Core.Decimal.decimal_string_schema :: fn(Int) -> Schema(Decimal53(scale))
 Core.Decimal.div :: fn(Decimal53(s1), divisor: Decimal53(s2), to: Scale, round: RoundingMode) -> Decimal53(Scale)
 Core.Decimal.max :: fn(Decimal53(s), Decimal53(s)) -> Decimal53(s)
 Core.Decimal.min :: fn(Decimal53(s), Decimal53(s)) -> Decimal53(s)
@@ -72,17 +72,17 @@ Core.Decimal.mul :: fn(Decimal53(s1), Decimal53(s2), to: Scale, round: RoundingM
 Core.Decimal.mul_int :: fn(Decimal53(s), Int) -> Decimal53(s)
 Core.Decimal.parse :: fn(Text, Int) -> Option(Decimal53(s))
 Core.Decimal.to_text :: fn(Decimal53(s)) -> Text
-Core.Float64.total_cmp :: fn(Float64, Float64) -> Int
+Core.Float64.total_cmp :: fn(lhs: Float64, rhs: Float64) -> Int
 Core.Int.MAX :: const Int = 9007199254740991
 Core.Int.MIN :: const Int = -9007199254740991
 Core.Int.abs :: fn(Int) -> Int
 Core.Int.clamp :: fn(Int, Int, Int) -> Int
-Core.Int.div_euclid :: fn(Int, Int) -> Int
+Core.Int.div_euclid :: fn(lhs: Int, rhs: Int) -> Int
 Core.Int.max :: fn(Int, Int) -> Int
 Core.Int.min :: fn(Int, Int) -> Int
 Core.Int.parse :: fn(Text) -> Option(Int)
 Core.Int.pow :: fn(Int, Int) -> Int
-Core.Int.rem_euclid :: fn(Int, Int) -> Int
+Core.Int.rem_euclid :: fn(lhs: Int, rhs: Int) -> Int
 Core.Int.to_text :: fn(Int) -> Text
 Core.Int32.MAX :: const Int32 = 2147483647
 Core.Int32.MIN :: const Int32 = -2147483648
@@ -148,8 +148,8 @@ Core.Set.singleton :: pub fn singleton(_ value: k) -> Set(k)
 Core.Set.size :: pub fn size(_ s: Set(k)) -> Int
 Core.Set.to_array :: pub fn to_array(_ s: Set(k)) -> Array(k)
 Core.Set.union :: pub fn union(_ a: Set(k), other: Set(k)) -> Set(k) where k: Ord
-Core.Text.compare_scalar :: fn(Text, Text) -> Int
-Core.Text.compare_utf16 :: fn(Text, Text) -> Int
+Core.Text.compare_scalar :: fn(lhs: Text, rhs: Text) -> Int
+Core.Text.compare_utf16 :: fn(lhs: Text, rhs: Text) -> Int
 Core.Text.contains :: fn(Text, Text) -> Bool
 Core.Text.ends_with :: fn(Text, Text) -> Bool
 Core.Text.from_scalars :: fn(Array(Int)) -> Text
@@ -220,9 +220,10 @@ Core.WrapInt32.to_int :: fn(WrapInt32) -> Int
 Core.WrapInt32.ushr :: fn(WrapInt32, Int) -> WrapInt32
 Core.WrapInt32.xor :: fn(WrapInt32, WrapInt32) -> WrapInt32
 Debug.show :: fn(a) -> Text
-Html.trusted :: fn(StaticText) -> TrustedHtml
+Html.trusted :: fn(StaticText) -> StaticText
 ImgAlt.Description :: ctor(Text) -> ImgAlt
-Json.decode_string :: fn(Text, Schema(a)) -> Outcome(a, DecodeError)
+Json.decode_string :: fn(Schema(a), Text) -> a
+Json.parse :: fn(Schema(a), Text) -> Option(a)
 Ref.get :: fn(Ref(a)) -> a
 Ref.new :: fn(a) -> Ref(a)
 Ref.set :: fn(Ref(a), a) -> Unit
@@ -234,11 +235,11 @@ Scope.sleep :: fn(Int) -> Unit uses { Async }
 Scope.spawn :: fn(Scope(r), fn() -> a uses { Async }) -> Task(r, a) uses { Async }
 Scope.step_read :: fn(Text, fn() -> a) -> a uses { Async }
 Scope.step_write :: fn(Text, fn() -> a) -> a uses { Async, Write }
-Scope.timeout :: fn(Int, fn() -> a uses { Async }) -> Option(a) uses { Async }
+Scope.timeout :: fn(Int, fn() -> a uses { Async }) -> a uses { Async }
 Secret.expose :: fn(Secret(a)) -> a
 Secret.wrap :: fn(a) -> Secret(a)
-Shell.arg :: fn(StaticText) -> ShellArg
-Sql.query :: fn(StaticText, Array(SqlParam)) -> SqlQuery
+Shell.arg :: fn(StaticText) -> StaticText
+Sql.query :: fn(StaticText, Array(a)) -> { sql: StaticText, params: Array(a) }
 Std.Batch.BatchConfig :: pub struct BatchConfig { max_batch_size: Int, flush_delay_ms: Int, }
 Std.Batch.BatchError :: pub type BatchError(e) = | ResolverError(e) | Closed | Cancelled | InvalidConfig | ResultLengthMismatch | ResolverDefect(Text)
 Std.Batch.BatchStats :: pub struct BatchStats { batch_calls: Int, total_requests: Int, deduplicated_requests: Int, cancelled_requests: Int, aborted_batches: Int, pending_keys: Int, in_flight_batches: Int, }
@@ -673,15 +674,15 @@ Std.Sql.concat :: pub fn concat(parts: Array(Sql(m))) -> Sql(m)
 Std.Sql.configure_durable_object :: pub fn configure_durable_object(binding_name: Text) -> Unit uses { Host }
 Std.Sql.configure_file_path :: pub fn configure_file_path(path: Text) -> Unit uses { Host }
 Std.Sql.configure_sim_key :: pub fn configure_sim_key(db_key: Text) -> Unit
-Std.Sql.durable_object :: pub fn durable_object(binding_name: Text, body: fn() -> a fails x uses { Db, ..e }) -> a fails { SqlError, ..x } uses { Host, ..e }
+Std.Sql.durable_object :: pub fn durable_object(binding_name: Text, body: fn() -> a fails { SqlError, ..x } uses { Db, ..e }) -> a fails { SqlError, ..x } uses { Host, ..e }
 Std.Sql.execute :: pub fn execute(q: Sql(SqlWrite)) -> Int fails SqlError uses { Db, Write }
-Std.Sql.file :: pub fn file(path: Text, body: fn() -> a fails x uses { Db, ..e }) -> a fails { SqlError, ..x } uses { Host, ..e }
+Std.Sql.file :: pub fn file(path: Text, body: fn() -> a fails { SqlError, ..x } uses { Db, ..e }) -> a fails { SqlError, ..x } uses { Host, ..e }
 Std.Sql.maybe_one :: pub fn maybe_one(q: Sql(SqlRead), row: Schema(a, rd, re)) -> Core.Option.Option(a) fails SqlError uses { Db }
-Std.Sql.memory :: pub fn memory(body: fn() -> a fails x uses { Db, ..e }) -> a fails { SqlError, ..x } uses e
+Std.Sql.memory :: pub fn memory(body: fn() -> a fails { SqlError, ..x } uses { Db, ..e }) -> a fails { SqlError, ..x } uses e
 Std.Sql.migrate :: pub fn migrate(migrations: Array(Migration)) -> Unit fails SqlError uses { Db, Write }
 Std.Sql.one :: pub fn one(q: Sql(SqlRead), row: Schema(a, rd, re)) -> a fails SqlError uses { Db }
 Std.Sql.read :: pub fn read(sql: StaticText, params: Array(SqlParam)) -> Sql(SqlRead)
-Std.Sql.sim :: pub fn sim(db_key: Text, body: fn() -> a fails x uses { Db, ..e }) -> a fails { SqlError, ..x } uses e
+Std.Sql.sim :: pub fn sim(db_key: Text, body: fn() -> a fails { SqlError, ..x } uses { Db, ..e }) -> a fails { SqlError, ..x } uses e
 Std.Sql.transaction :: pub fn transaction(body: fn(Tx(TxScope)) -> a fails x uses sync e) -> a fails { SqlError, ..x } uses { Db, Write, ..sync e }
 Std.Sql.when :: pub fn when(cond: Bool, piece: Sql(m)) -> Sql(m)
 Std.Sql.write :: pub fn write(sql: StaticText, params: Array(SqlParam)) -> Sql(SqlWrite)
@@ -963,7 +964,7 @@ Std.Ui.VirtualList.scroll_offset_for_index :: pub fn scroll_offset_for_index(cfg
 Std.Ui.VirtualList.visible_row_budget :: pub fn visible_row_budget(cfg: VirtualConfig) -> Int
 Std.Ui.VirtualList.window_count :: pub fn window_count(_ w: VisibleWindow) -> Int
 Task.join :: fn(Task(r, a)) -> a uses { Async }
-Url.parse :: fn(Text) -> Option(Url)
+Url.parse :: fn(Text) -> Url
 Url.parse_literal :: fn(StaticText) -> Url
 View.empty :: const View(Never)
 View.fragment :: fn(Array(View(m))) -> View(m)

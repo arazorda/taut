@@ -1,8 +1,8 @@
 namespace taut_audit
 
 // `tautc check [--fix] [--json] <project-root>`: formats parseable `.tt` files,
-// sorts/deduplicates `import`s, and propagates missing `uses { ... }` transitively
-// ONLY for private functions; public/export functions are recorded in `skipped_public`.
+// sorts/deduplicates `import`s, and adds the capabilities that the type checker reports as missing
+// to the `uses` of private functions; public/export functions are recorded in `skipped_public`.
 
 pub struct PropagatedUse { pub file: str, pub module_name: str, pub fn_name: str, pub added: Vec<str> }
 pub struct SkippedPublicUse { pub file: str, pub module_name: str, pub fn_name: str, pub missing: Vec<str> }
@@ -14,86 +14,6 @@ pub struct CheckFixResult {
     pub propagated_uses: Vec<PropagatedUse>,
     pub skipped_public: Vec<SkippedPublicUse>,
     pub diagnostics: Vec<taut_typecheck.DeclDiag>,
-}
-
-fn sort_and_dedup_strs(mut xs: Vec<str>) -> Vec<str> {
-    taut_core.sort_strs(mut xs)
-    let out: Vec<str> = Vec.with_capacity(xs.len())
-    for i in 0..xs.len() { if i == 0 || xs[i] != xs[i - 1] { out.push(xs[i].clone()) } }
-    out
-}
-
-fn split_last_dot(s: view str) -> (view str, view str) {
-    let i = s.len()
-    while i > 0 {
-        i = i - 1
-        if s.byte(i) == '.' { return (s[0..i], s[(i + 1)..s.len()]) }
-    }
-    ("", s)
-}
-
-fn collect_refs_in_expr(ast: view taut_syntax.Ast, root_expr: u32, mut out_refs: Vec<str>) {
-    for eid in taut_typecheck.exprs_under(ast, root_expr) {
-        if eid.to_u64() >= ast.exprs.len() { continue }
-        match ast.exprs[eid.to_u64()].kind {
-            taut_syntax.ExprKind.Var { name } => out_refs.push(ast.idents[name.to_u64()].name.clone()),
-            taut_syntax.ExprKind.PathExpr { path } => out_refs.push(taut_syntax.Ast.path_str(ast, path)),
-            taut_syntax.ExprKind.Field { target, field } => {
-                let fnm: view str = ast.idents[field.to_u64()].name
-                match ast.exprs[target.to_u64()].kind {
-                    taut_syntax.ExprKind.Var { name: tnm } => out_refs.push("${ast.idents[tnm.to_u64()].name}.${fnm}"),
-                    taut_syntax.ExprKind.PathExpr { path: tp } => out_refs.push("${taut_syntax.Ast.path_str(ast, tp)}.${fnm}"),
-                    _ => {},
-                }
-            },
-            _ => {},
-        }
-    }
-}
-
-fn append_uses_to_ast(mut ast: taut_syntax.Ast, uses_list: view Vec<str>, span: taut_syntax.NodeSpan) -> taut_syntax.SliceRange {
-    let pool_start = ast.id_pool.len().to_u32()
-    for cap_s in uses_list {
-        let seg_start = ast.idents.len().to_u32()
-        let seg_count: u32 = 0
-        let seg_b: u64 = 0
-        for p in 0..=cap_s.len() {
-            if p == cap_s.len() || cap_s.byte(p) == '.' {
-                ast.idents.push(taut_syntax.Ident { name: cap_s[seg_b..p].clone(), span })
-                seg_count = seg_count + 1
-                seg_b = p + 1
-            }
-        }
-        let pid = ast.paths.len().to_u32()
-        ast.paths.push(taut_syntax.Path { segs: taut_syntax.SliceRange { start: seg_start, len: seg_count }, span })
-        ast.id_pool.push(pid)
-    }
-    taut_syntax.SliceRange { start: pool_start, len: uses_list.len().to_u32() }
-}
-
-fn read_decl_uses(ast: view taut_syntax.Ast, uses_range: taut_syntax.SliceRange) -> Vec<str> {
-    let out = [taut_syntax.Ast.path_str(ast, pid) for pid in taut_typecheck.slice_of(ast.id_pool, uses_range)]
-    sort_and_dedup_strs(mut out)
-}
-
-fn read_foreign_effective_uses(ast: view taut_syntax.Ast, ff: taut_syntax.ForeignFnDecl) -> Vec<str> {
-    let out = read_decl_uses(ast, ff.uses)
-    let has_idem = false
-    for fc in taut_typecheck.slice_of(ast.foreign_clauses, ff.clauses) {
-        let cname: view str = ast.idents[fc.name.to_u64()].name
-        let cval: str = match ast.exprs[fc.value.to_u64()].kind {
-            taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
-            taut_syntax.ExprKind.BoolLit { val } => if val { "true" } else { "false" },
-            _ => "",
-        }
-        if cname == "access" && cval == "write" { push_str_dedup(mut out, "Write") }
-        else if cname == "idempotent" {
-            has_idem = true
-            if cval == "false" { push_str_dedup(mut out, "NonIdempotent") }
-        }
-    }
-    if !has_idem { push_str_dedup(mut out, "NonIdempotent") }
-    sort_and_dedup_strs(mut out)
 }
 
 fn sort_imports(mut ast: taut_syntax.Ast) -> bool {
@@ -124,20 +44,6 @@ fn sort_imports(mut ast: taut_syntax.Ast) -> bool {
     changed
 }
 
-fn lookup_callee_uses(mod_name: view str, imports: view Vec<str>, ref_s: view str, uses_map: view std.Map<str, Vec<str>>) -> Option<Vec<str>> {
-    if uses_map.get_view("${mod_name}.${ref_s}") is .Some(v) { return .Some(v.to_owned()) }
-    if uses_map.get_view(ref_s.to_owned()) is .Some(v) { return .Some(v.to_owned()) }
-    let (prefix, rest) = split_last_dot(ref_s)
-    if !prefix.is_empty() {
-        for imp in imports {
-            if imp == prefix || taut_core.module_leaf_name(imp) == prefix {
-                if uses_map.get_view("${imp}.${rest}") is .Some(v) { return .Some(v.to_owned()) }
-            }
-        }
-    }
-    .None
-}
-
 fn has_line_comment(src: view str) -> bool {
     let ts = try { taut_syntax.tokenize(src)? } catch { _ => return true }
     let b: [u8] = src
@@ -155,21 +61,40 @@ fn has_line_comment(src: view str) -> bool {
     false
 }
 
-fn find_private_fn_decl(ast: view taut_syntax.Ast, fn_name: view str) -> Option<taut_syntax.FnDecl> {
+/// The top-level function that contains a position, if any.
+fn fn_decl_at(ast: view taut_syntax.Ast, line: u32, col: u32) -> Option<taut_syntax.FnDecl> {
     for d in ast.decls {
-        if d is taut_syntax.TopDecl.Fn(fd) && !fd.is_pub && !fd.is_export
-            && fd.modifier == taut_syntax.FnModifier.Fn && ast.idents[fd.name.to_u64()].name == fn_name
-        {
-            return .Some(fd)
-        }
+        let taut_syntax.TopDecl.Fn(fd) = d else { continue }
+        let s = fd.span
+        if (line > s.line || line == s.line && col >= s.col) && (line < s.end_line || line == s.end_line && col <= s.end_col) { return .Some(fd) }
     }
     .None
 }
 
-fn splice_uses_in_source(src: view str, fd_span_start: u32, fn_name: view str, uses_list: view Vec<str>, missing_list: view Vec<str>) -> str {
+/// The capability that a diagnostic asks for in `uses`, as the module writes it.
+fn missing_cap(d: view taut_typecheck.DeclDiag) -> Option<str> {
+    let before = if d.code == "MissingCapability" { "requires capability '" } else if d.code == "UnhandledEffect" { "requires non-dischargeable effect '" } else { return .None }
+    let rest: str = try { d.message.split_once(before)?.after } catch { _ => return .None }
+    let parts = try { rest.split_once("'")? } catch { _ => return .None }
+    // Elsewhere the type of a lambda rules the capability out, and no `uses` would help.
+    if parts.after.starts_with(" in 'uses'") || parts.after.starts_with(" in caller 'uses'") { .Some(parts.before) } else { .None }
+}
+
+/// `src` with `cap` in the `uses` of the function at `line`:`col`, or None if that cannot be written safely.
+fn add_use(src: view str, fd: view taut_syntax.FnDecl, name: view str, cap: view str, line: u32, col: u32) -> Option<str> {
+    let next = splice_use_in_source(src, fd.span.start, name, cap)
+    let ast = try { taut_syntax.parse_module(next, false)? } catch { _ => return .None }
+    let .Some(found) = fn_decl_at(ast, line, col) else { return .None }
+    if ast.idents[found.name.to_u64()].name == name && declares_use(ast, found, cap) { .Some(next) } else { .None }
+}
+
+fn declares_use(ast: view taut_syntax.Ast, fd: view taut_syntax.FnDecl, cap: view str) -> bool {
+    taut_typecheck.slice_of(ast.id_pool, fd.uses).any { pid => taut_syntax.Ast.path_str(ast, pid) == cap }
+}
+
+fn splice_use_in_source(src: view str, fd_span_start: u32, fn_name: view str, add_str: view str) -> str {
     let ts = try { taut_syntax.tokenize(src)? } catch { _ => return src.to_owned() }
-    let uses_bare = "uses { ${join_strs(uses_list.view_of(), ", ")} }"
-    let add_str = join_strs(missing_list.view_of(), ", ")
+    let uses_bare = "uses { ${add_str} }"
     let n_toks = ts.tokens.len()
     let ti: u64 = 0
     while ti < n_toks && ts.tokens[ti].start < fd_span_start { ti = ti + 1 }
@@ -228,7 +153,6 @@ fn splice_uses_in_source(src: view str, fd_span_start: u32, fn_name: view str, u
     }
     if eq_pos >= sb.len() { return src.to_owned() }
     if existing_close < sb.len() {
-        if add_str.is_empty() { return src.to_owned() }
         let out = std.bytes.Bytes.with_capacity(sb.len() + add_str.len() + 6)
         if !existing_has_items {
             out.push_bytes(sb[0..existing_close]); out.push_str(" ${add_str} "); out.push_bytes(sb[existing_close..sb.len()])
@@ -257,217 +181,61 @@ fn normalize_fix_src_path(rel: view str, src_dir: view str) -> str {
     if rel.starts_with(pfx) { "src/${rel[pfx.len()..rel.len()]}" } else { rel.to_owned() }
 }
 
-pub fn check_project_with_fix_in_src(root: view str, src_dir: view str, do_fix: bool) -> CheckFixResult needs { std.sys.Fs } fails { std.sys.IoError } {
-    let collected = taut_core.collect_tt_files_in_src(root, src_dir)?
-    taut_core.sort_strs(mut collected)
-    let n = collected.len()
-    let (paths, real_paths, contents): (Vec<str>, Vec<str>, Vec<str>) = (Vec.with_capacity(n), Vec.with_capacity(n), Vec.with_capacity(n))
-    for rel in collected {
-        let text = try { std.sys.Fs.read_text("${root}/${rel}")? } catch {
-            std.Malformed { .. } => {
-                let env = taut_typecheck.TypeEnv.new()
-                env.push_diag("UnexpectedChar", rel, 1, 1, "File is not valid UTF-8")
-                return CheckFixResult {
-                    ok: false, fix: do_fix, fixed_files: Vec.new(),
-                    propagated_uses: Vec.new(), skipped_public: Vec.new(), diagnostics: env.diagnostics,
-                }
-            },
-            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-        }
-        paths.push(normalize_fix_src_path(rel, src_dir))
-        real_paths.push(rel.clone())
-        contents.push(text)
-    }
-    if !do_fix {
-        let tc = taut_typecheck.check_files(paths, contents)
-        return CheckFixResult {
-            ok: tc.env.diagnostics.is_empty(), fix: false, fixed_files: Vec.new(),
-            propagated_uses: Vec.new(), skipped_public: Vec.new(), diagnostics: tc.env.diagnostics,
-        }
-    }
+/// Fixes the project's files in place. The checker sees them with the packages and library modules they use.
+pub fn fix_project(
+    root: view str, src_dir: view str,
+    deps: Vec<Vec<(str, str)>>, std_files: Vec<(str, str)>, published: std.Map<str, str>,
+) -> CheckFixResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let real_paths = taut_core.collect_tt_files_in_src(root, src_dir)?
+    taut_core.sort_strs(mut real_paths)
+    let files: Vec<(str, str)> = Vec.with_capacity(real_paths.len())
+    for rel in real_paths { files.push((normalize_fix_src_path(rel, src_dir), std.sys.Fs.read_text("${root}/${rel}")?)) }
+    let original = files.clone()
 
-    let asts: Vec<Option<taut_syntax.Ast>> = Vec.with_capacity(n)
-    let mod_names: Vec<str> = Vec.with_capacity(n)
-    let mod_imports: Vec<Vec<str>> = Vec.with_capacity(n)
-    let file_dirty: Vec<bool> = Vec.with_capacity(n)
-    let uses_map: std.Map<str, Vec<str>> = std.Map.new()
-    for i in 0..n {
-        let parsed: Option<taut_syntax.Ast> = try { .Some(taut_syntax.parse_module(contents[i], false)?) } catch { _ => .None }
-        match parsed {
-            .Some(ast) => {
-                let mname = taut_syntax.Ast.path_str(ast, ast.header.name)
-                let imps = [taut_syntax.Ast.path_str(ast, imp.path) for imp in ast.imports]
-                for d in ast.decls {
-                    match d {
-                        taut_syntax.TopDecl.Fn(fd) => uses_map.insert("${mname}.${ast.idents[fd.name.to_u64()].name}", read_decl_uses(ast, fd.uses)),
-                        taut_syntax.TopDecl.ForeignFn(ff) => {
-                            let tgt = taut_syntax.Ast.path_str(ast, ff.target)
-                            let u = read_foreign_effective_uses(ast, ff)
-                            uses_map.insert("${mname}.${tgt}", u.clone())
-                            uses_map.insert("${mname}.${split_last_dot(tgt).1}", u.clone())
-                            uses_map.insert(tgt, u)
-                        },
-                        _ => {},
-                    }
-                }
-                let dirty = sort_imports(mut ast)
-                mod_names.push(mname); mod_imports.push(imps); asts.push(.Some(ast)); file_dirty.push(dirty)
-            },
-            .None => { mod_names.push(""); mod_imports.push(Vec.new()); asts.push(.None); file_dirty.push(false) },
-        }
-    }
-
-    // Fixed-point private-only `uses` propagation (NEVER touches `pub` / `export`).
-    let propagated_map: std.Map<str, Vec<str>> = std.Map.new()
-    let prop_order: Vec<(str, str, str)> = Vec.new()
+    // A function that gains a capability may need it from its callers too.
+    let propagated_uses: Vec<PropagatedUse> = Vec.new()
+    let skipped_public: Vec<SkippedPublicUse> = Vec.new()
     let (round, any_added) = (0u32, true)
     while any_added && round < 32 {
         any_added = false
         round = round + 1
-        for i in 0..n {
-            let .Some(ast) = asts[i].clone() else { continue }
-            let (mname, imps): (view str, view Vec<str>) = (mod_names[i], mod_imports[i])
-            for di in 0..ast.decls.len() {
-                let taut_syntax.TopDecl.Fn(fd) = ast.decls[di] else { continue }
-                if fd.is_pub || fd.is_export || fd.modifier != taut_syntax.FnModifier.Fn || fd.body == taut_syntax.NO_ID { continue }
-                let fnm = ast.idents[fd.name.to_u64()].name.clone()
-                let refs: Vec<str> = Vec.new()
-                collect_refs_in_expr(ast, fd.body, mut refs)
-                let cur_uses = read_decl_uses(ast, fd.uses)
-                let added_here: Vec<str> = Vec.new()
-                for r in refs {
-                    if lookup_callee_uses(mname, imps, r, uses_map) is .Some(callee_u) {
-                        for cap in callee_u {
-                            if !(cur_uses.any { x => x == cap }) { push_str_dedup(mut added_here, cap) }
-                        }
-                    }
-                }
-                if added_here.is_empty() { continue }
-                let merged = cur_uses.clone()
-                for a in added_here { merged.push(a.clone()) }
-                let sorted_merged = sort_and_dedup_strs(mut merged)
-                let new_range = append_uses_to_ast(mut ast, sorted_merged, fd.span)
-                ast.decls[di] = taut_syntax.TopDecl.Fn(taut_syntax.FnDecl { has_uses: true, uses: new_range, ..fd })
-                let key = "${mname}.${fnm}"
-                uses_map.insert(key.clone(), sorted_merged)
-                match propagated_map.get_view(key.clone()) {
-                    .Some(prev) => {
-                        let acc = prev.to_owned()
-                        for a in added_here { acc.push(a.clone()) }
-                        propagated_map.insert(key, sort_and_dedup_strs(mut acc))
-                    },
-                    .None => {
-                        prop_order.push((paths[i].clone(), mname.to_owned(), fnm))
-                        propagated_map.insert(key, sort_and_dedup_strs(mut added_here))
-                    },
-                }
-                file_dirty[i] = true
-                any_added = true
+        skipped_public = Vec.new()
+        let (tc, _, _) = taut_typecheck.check_rule_graph(deps, std_files, files, taut_syntax.RuleMode.Rules, published)
+        for d in tc.env.diagnostics {
+            let .Some(cap) = missing_cap(d) else { continue }
+            let .Some(i) = files.find_index { f => f.0 == d.file } else { continue }
+            let ast = try { taut_syntax.parse_module(files[i].1, false)? } catch { _ => continue }
+            let .Some(fd) = fn_decl_at(ast, d.line, d.col) else { continue }
+            let (module_name, fn_name) = (taut_syntax.Ast.path_str(ast, ast.header.name), ast.idents[fd.name.to_u64()].name.clone())
+            if fd.is_pub || fd.is_export {
+                let at = (skipped_public.find_index { s => s.file == d.file && s.fn_name == fn_name }) ?? skipped_public.len()
+                if at == skipped_public.len() { skipped_public.push(SkippedPublicUse { file: d.file.clone(), module_name, fn_name, missing: Vec.new() }) }
+                push_str_dedup(mut skipped_public[at].missing, cap)
+                continue
             }
-            asts[i] = .Some(ast)
+            if fd.modifier != taut_syntax.FnModifier.Fn || declares_use(ast, fd, cap) { continue }
+            let .Some(next) = add_use(files[i].1, fd, fn_name, cap, d.line, d.col) else { continue }
+            files[i].1 = next
+            any_added = true
+            let at = (propagated_uses.find_index { p => p.file == d.file && p.fn_name == fn_name }) ?? propagated_uses.len()
+            if at == propagated_uses.len() { propagated_uses.push(PropagatedUse { file: d.file.clone(), module_name, fn_name, added: Vec.new() }) }
+            push_str_dedup(mut propagated_uses[at].added, cap)
         }
     }
 
-    // Report public/export functions missing `uses` (never auto-edited).
-    let skipped_public: Vec<SkippedPublicUse> = Vec.new()
-    for i in 0..n {
-        let .Some(ast) = asts[i] else { continue }
-        let (mname, imps): (view str, view Vec<str>) = (mod_names[i], mod_imports[i])
-        for d in ast.decls {
-            let taut_syntax.TopDecl.Fn(fd) = d else { continue }
-            if (!fd.is_pub && !fd.is_export) || fd.body == taut_syntax.NO_ID { continue }
-            let refs: Vec<str> = Vec.new()
-            collect_refs_in_expr(ast, fd.body, mut refs)
-            let cur_uses = read_decl_uses(ast, fd.uses)
-            let missing: Vec<str> = Vec.new()
-            for r in refs {
-                if lookup_callee_uses(mname, imps, r, uses_map) is .Some(callee_u) {
-                    for cap in callee_u { if !(cur_uses.any { x => x == cap }) { push_str_dedup(mut missing, cap) } }
-                }
-            }
-            if !missing.is_empty() {
-                taut_core.sort_strs(mut missing)
-                skipped_public.push(SkippedPublicUse {
-                    file: paths[i].clone(), module_name: mname.to_owned(),
-                    fn_name: ast.idents[fd.name.to_u64()].name.clone(), missing,
-                })
-            }
-        }
-    }
-
-    // Format and atomically write modified files (preserving `--` comments in place).
+    // Formatting would move `--` comments, so files with comments only get their `uses`.
     let fixed_files: Vec<str> = Vec.new()
-    let unspliced_keys: std.Set<str> = std.Set.new()
-    for i in 0..n {
-        let .Some(ast) = asts[i] else { continue }
-        if has_line_comment(contents[i]) {
-            if !file_dirty[i] { continue }
-            let mname_s: view str = mod_names[i]
-            let updated_src = contents[i].clone()
-            let (file_keys, file_fn_names): (Vec<str>, Vec<str>) = (Vec.new(), Vec.new())
-            for po in prop_order {
-                if po.1 != mname_s { continue }
-                let fnm_s: view str = po.2
-                let key_s = "${mname_s}.${fnm_s}"
-                let added_u = match propagated_map.get_view(key_s.clone()) { .Some(v) => v.to_owned(), .None => Vec.new() }
-                if uses_map.get_view(key_s) is .Some(full_u) {
-                    let span_start: u32 = try {
-                        match find_private_fn_decl(taut_syntax.parse_module(updated_src, false)?, fnm_s) {
-                            .Some(f) => f.span.start, .None => 0,
-                        }
-                    } catch { _ => match find_private_fn_decl(ast, fnm_s) { .Some(f) => f.span.start, .None => 0 } }
-                    let next_src = splice_uses_in_source(updated_src, span_start, fnm_s, full_u, added_u)
-                    if next_src == updated_src { let _ = unspliced_keys.insert(key_s) }
-                    else { updated_src = next_src; file_keys.push(key_s); file_fn_names.push(fnm_s.to_owned()) }
-                }
-            }
-            if updated_src != contents[i] {
-                let parse_ok: bool = try {
-                    let v_ast = taut_syntax.parse_module(updated_src, false)?
-                    let ok_all = true
-                    for vki in 0..file_keys.len() {
-                        let req_u = match uses_map.get_view(file_keys[vki]) { .Some(v) => v.to_owned(), .None => Vec.new() }
-                        let has_all = match find_private_fn_decl(v_ast, file_fn_names[vki]) {
-                            .Some(f) => {
-                                let cur = read_decl_uses(v_ast, f.uses)
-                                req_u.all { x => cur.any { c => c == x } }
-                            },
-                            .None => false,
-                        }
-                        if !has_all { ok_all = false; break }
-                    }
-                    ok_all
-                } catch { _ => false }
-                if parse_ok {
-                    std.sys.Fs.write_atomic("${root}/${real_paths[i]}", updated_src)?
-                    contents[i] = updated_src
-                    fixed_files.push(real_paths[i].clone())
-                } else {
-                    for fk in file_keys { let _ = unspliced_keys.insert(fk.clone()) }
-                }
-            }
-        } else {
-            let formatted = taut_syntax.format_module(ast)
-            if file_dirty[i] || formatted != contents[i] {
-                std.sys.Fs.write_atomic("${root}/${real_paths[i]}", formatted)?
-                contents[i] = formatted
-                fixed_files.push(real_paths[i].clone())
-            }
+    for i in 0..files.len() {
+        if !has_line_comment(files[i].1) {
+            let ast = try { taut_syntax.parse_module(files[i].1, false)? } catch { _ => continue }
+            let _ = sort_imports(mut ast)
+            files[i].1 = taut_syntax.format_module(ast)
         }
+        if files[i].1 == original[i].1 { continue }
+        std.sys.Fs.write_atomic("${root}/${real_paths[i]}", files[i].1)?
+        fixed_files.push(real_paths[i].clone())
     }
-
-    let propagated_uses: Vec<PropagatedUse> = Vec.with_capacity(prop_order.len())
-    for po in prop_order {
-        let key = "${po.1}.${po.2}"
-        if !unspliced_keys.contains(key) {
-            let added = match propagated_map.get_view(key) { .Some(v) => v.to_owned(), .None => Vec.new() }
-            propagated_uses.push(PropagatedUse { file: po.0.clone(), module_name: po.1.clone(), fn_name: po.2.clone(), added })
-        }
-    }
-    let tc = taut_typecheck.check_files(paths, contents)
-    CheckFixResult {
-        ok: tc.env.diagnostics.is_empty(), fix: true, fixed_files, propagated_uses, skipped_public, diagnostics: tc.env.diagnostics,
-    }
+    CheckFixResult { ok: true, fix: true, fixed_files, propagated_uses, skipped_public, diagnostics: Vec.new() }
 }
 
 pub fn dump_check_fix_json(res: CheckFixResult) -> str {

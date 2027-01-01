@@ -95,5 +95,5 @@ pub layer SimClipboard(buf: Ref(Text)) implements Clipboard {
 
 ## 3. Rules for Any `foreign npm` Binding
 - Put browser APIs in `realm client`, Node/Bun/DB drivers in `realm server`.
-- Validate untrusted foreign strings/JSON immediately with `Json.decode_string` or a Taut parser into a `domain`/`opaque` type.
+- Validate untrusted foreign strings/JSON immediately with `Json.parse` or a Taut parser into a `domain`/`opaque` type.
 - Never unwrap `Secret(a)` except directly at the audited `foreign fn` call site via `Secret.expose`.

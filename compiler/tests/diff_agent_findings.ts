@@ -1,0 +1,375 @@
+/** What agents tripped over when they built apps with Taut: each case was a false error, a wrong hint or a silent failure. */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { check, mkTmp, parseBin, run, writeFiles } from "./helpers/harness.ts";
+
+const bin = parseBin();
+const root = mkTmp("taut_findings_");
+let count = 0;
+
+function project(files: Record<string, string>): string {
+  const dir = join(root, String(count++));
+  writeFiles(dir, { "taut.toml": '[package]\nname = "x"\nversion = "0.1.0"\n', ...Object.fromEntries(Object.entries(files).map(([name, text]) => [`src/${name}`, text])) });
+  return dir;
+}
+
+function taut(args: string[], dir: string): { ok: boolean; out: string } {
+  const r = run(bin, [...args, dir]);
+  return { ok: r.status === 0, out: r.stdout + r.stderr };
+}
+
+// Errors raised in a lambda reach an enclosing `try` only when the called function passes them on.
+const TRY = `module App.M
+realm server
+import Core.Array
+import Core.Option
+import Core.Outcome
+pub error Inner = | Bad
+pub error Outer = | Worse
+pub cap C in realm server { pub fn get() -> Int }
+pub layer L provides { C } = provide { C: { get: fn() => 1 } }
+fn wrap(body: fn() -> Int fails Inner) -> Int fails Outer = try { body()? } catch { Inner.Bad => fail Outer.Worse }
+fn same(body: fn() -> Int fails Inner) -> Int fails Inner = body()?
+fn pass(body: fn() -> a fails { ..e }) -> a fails { ..e } = body()?
+fn both(body: fn() -> a fails { ..e }) -> a fails { Outer, ..e } = body()?
+fn inner() -> Int fails Inner = { fail Inner.Bad }
+`;
+const ESCAPES: [body: string, errors: string, uses?: string][] = [
+  ["wrap(body: fn() => inner()?)?", "O"],
+  ["same(body: fn() => inner()?)?", "I"],
+  ["pass(body: fn() => inner()?)?", "I"],
+  ["both(body: fn() => inner()?)?", "IO"],
+  ["pass(body: fn() => wrap(body: fn() => inner()?)?)?", "O"],
+  ["both(body: fn() => same(body: fn() => inner()?)?)?", "IO"],
+  ["same(body: fn() => inner()?)? + wrap(body: fn() => inner()?)?", "IO"],
+  ["same(body: fn() => { fail Inner.Bad })?", "I"],
+  ["pass(body: fn() => { fail Inner.Bad })?", "I"],
+  ["pass(body: fn() => try { inner()? } catch { Inner.Bad => fail Outer.Worse })?", "O"],
+  ["with_layer(L, fn() => inner()? + C.get())", "I"],
+  ["with_layer(L, fn() => wrap(body: fn() => inner()?)?)", "O"],
+  ["pass(body: fn() => with_layer(L, fn() => inner()?))?", "I"],
+  ["wrap(body: fn() => with_layer(L, fn() => inner()?))?", "O"],
+  ["Array.len(Array.try_map([1], fn(_x) => inner()?)?)", "I"],
+  ["Array.len(Array.try_map([1], fn(_x) => wrap(body: fn() => inner()?)?)?)", "O"],
+  ["Array.len(Array.filter([1], fn(_x) => inner()? > 0)?)", "I"],
+  ["Scope.timeout(5, fn() => inner()?).await", "I", "Async"],
+];
+const ARMS: Record<string, string> = { I: "Inner.Bad => 1", O: "Outer.Worse => 2" };
+for (const [body, errors, uses] of ESCAPES) {
+  for (const caught of ["I", "O", "IO"]) {
+    const fn = `pub fn t() -> Int${uses ? ` uses { ${uses} }` : ""} = try { ${body} } catch { ${[...caught].map((e) => ARMS[e]).join(", ")} }\n`;
+    const r = taut(["check"], project({ "App/M.tt": TRY + fn }));
+    const handlesAll = [...errors].every((e) => caught.includes(e));
+    if (!handlesAll) check(!r.ok, `${body} escapes a catch of ${caught}`);
+    else if (caught === errors) check(r.ok, `${body} caught ${caught}: ${r.out}`);
+  }
+}
+// A callback that cannot fail says so, instead of pointing at the function's `fails`.
+const fold = taut(["check"], project({ "App/M.tt": TRY + "pub fn t() -> Int = try { Array.fold([1], init: 0, step: fn(acc, _x) => acc + inner()?) } catch { Inner.Bad => 1 }\n" }));
+check(!fold.ok && fold.out.includes("this callback cannot fail"), `fold: ${fold.out}`);
+
+// A missing capability is named the way the module has to write it, and `--fix` adds only what the checker asks for.
+const LOG = "module A.L\nrealm server\npub cap Log in realm server { pub fn put(_ x: Int) -> Unit }\npub fn say() -> Unit uses { Log } = Log.put(1)\npub fn run(body: fn() -> Int) -> Int = body()\n";
+const MAIN = "module A.M\nrealm server\nimport A.L\n\nfn one() -> Int = {\n  A.L.say()\n  1\n}\n\nfn two() -> Int = one() + 1\n\nfn three() -> Int = A.L.run(body: fn() => {\n  A.L.say()\n  2\n})\n\npub fn four() -> Int = two() + three()\n";
+for (const comment of ["", "-- keep\n"]) {
+  const dir = project({ "A/L.tt": LOG, "A/M.tt": MAIN + comment });
+  const before = taut(["check"], dir);
+  check(before.out.includes("'say' requires capability 'A.L.Log' in 'uses'"), `capability name: ${before.out}`);
+  check(before.out.includes("requires capability 'A.L.Log', but 'run' takes 'fn() -> Int'"), `lambda without capabilities: ${before.out}`);
+  const fixed = JSON.parse(run(bin, ["check", "--fix", "--json", dir]).stdout) as { propagated_uses: { fn: string; added: string[] }[]; skipped_public: { fn: string; missing: string[] }[] };
+  check(JSON.stringify(fixed.propagated_uses.map((p) => [p.fn, p.added])) === '[["one",["A.L.Log"]],["two",["A.L.Log"]]]', `fixed: ${JSON.stringify(fixed)}`);
+  check(JSON.stringify(fixed.skipped_public.map((p) => [p.fn, p.missing])) === '[["four",["A.L.Log"]]]', `skipped: ${JSON.stringify(fixed.skipped_public)}`);
+  const text = readFileSync(join(dir, "src/A/M.tt"), "utf8");
+  check((text.match(/uses \{ A\.L\.Log \}/g) ?? []).length === 2 && text.includes(comment), `fixed text: ${text}`);
+}
+const provided = project({ "S.tt": "module S\nrealm server\n\nimport Std.Sql\n\nfn migrate() -> Unit\n  fails Std.Sql.SqlError\n  uses { Std.Sql.Db, Write }\n= Std.Sql.migrate(migrations: [])?\n\nfn prepare() -> Unit\n  fails Std.Sql.SqlError\n  uses { Write }\n= with_scoped_layer(Std.Sql.MemoryDb, fn() => migrate()?)?\n\npub fn run() -> Unit\n  fails Std.Sql.SqlError\n  uses { Write }\n= prepare()?\n" });
+const source = readFileSync(join(provided, "src/S.tt"), "utf8");
+check(taut(["check", "--fix"], provided).ok && readFileSync(join(provided, "src/S.tt"), "utf8") === source, "--fix leaves a capability that a layer provides alone");
+
+// Rules can compare an `Option` with `None` on either side.
+const none = taut(["verify"], project({ "App/M.tt": "module App.M\nrealm shared\nimport Core.Option\npub struct S { a: Option(Int), b: Option(Text) }\npub fn one(_ s: S) -> S = S { ..s, a: None }\npub fn two(_ s: S) -> S = S { ..s, b: None }\nsummary rule \"a\" for one { result.a == None && result.b == s.b }\nsummary rule \"b\" for two { (None) == result.b }\n" }));
+check(none.ok, `rules with None: ${none.out}`);
+const wrongNone = taut(["verify"], project({ "App/M.tt": "module App.M\nrealm shared\nimport Core.Option\npub struct S { a: Option(Int), b: Option(Text) }\npub fn one(_ s: S) -> S = s\nsummary rule \"a\" for one { result.a == None }\n" }));
+check(!wrongNone.ok && wrongNone.out.includes("Refuted"), `a false rule with None: ${wrongNone.out}`);
+
+// `verify` names what it does not accept.
+const CONSTANTS = "module B\nrealm shared\nimport Core.Text\nimport Core.Array\nimport Core.Option\npub domain Pct = Int in 0..=100\n";
+const good = taut(["verify"], project({
+  "B.tt": `${CONSTANTS}pub struct Cfg { max: Int, names: Array(Text) }\npub let cfg: Cfg = Cfg { max: 5, names: ["a", "b"] }\npub let limit: Int = cfg.max * 2\npub let words: Array(Text) = Text.split("a,b", ",")\npub let some: Option(Int) = Some(3)\npub let pct: Pct = Pct.from_int(50)\npub fn has() -> Bool = Array.contains(words, "a")\npub fn of_pct() -> Int = 100 / Pct.to_int(pct)\n`,
+  "C.tt": 'module C\nrealm shared\nimport B\npub fn capped(_ n: Int) -> Int = if n > B.limit { B.limit } else { n }\nsummary rule "at most ten" for capped { result <= 10 }\npub fn names() -> Array(Text) = B.cfg.names\n',
+}));
+check(good.ok && good.out.includes("ProvedSafe B.of_pct") && good.out.includes("Proved C"), `constants: ${good.out}`);
+const bad: [name: string, code: string, want: string][] = [
+  ["a constant that cannot be computed", 'pub let trap: Text = Text.repeat("ab", 0 - 1)\npub fn one() -> Int = 1\n', "Not accepted: B: let trap"],
+  ["a constant that divides by zero", "pub let zero: Int = 1 / (1 - 1)\npub fn one() -> Int = 1\n", "Not accepted: B: let zero"],
+  ["a constant outside its domain", "pub let much: Pct = Pct.from_int(150)\npub fn one() -> Int = 1\n", "Not accepted: B: let much"],
+  ["a type without values", "pub struct Odd { n: Int } invariant { self.n > 1 && self.n < 1 }\n", "Not accepted: B: type Odd"],
+  ["an unreachable branch in a callback", "pub fn f(_ xs: Array(Int)) -> (Array(Int), Array(Int)) = Array.partition(xs, fn(x) => if x == 7 { unreachable } else { true })\n", "Not accepted: B.f"],
+  ["a rule about an opaque result", "pub fn f(_ xs: Array(Int)) -> Array(Int) = Array.dedupe_by(xs, fn(x) => x)\nsummary rule \"same\" for f { result == xs }\n", "same"],
+];
+for (const [name, code, want] of bad) {
+  const r = taut(["verify"], project({ "B.tt": CONSTANTS + code }));
+  check(!r.ok && r.out.includes(want) && !/Proved(Safe)? B(\.f\n|:\d+ rule)/.test(r.out), `${name}: ${r.out}`);
+}
+
+// A plain function around any library call passes, whatever the solver knows about the call.
+const library = taut(["verify"], project({
+  "R.tt": `module R
+realm shared
+import Core.Array
+import Core.ArrayBuilder
+import Core.Int
+import Core.Int32
+import Core.WrapInt32
+import Core.Float64
+import Core.Option
+import Core.Outcome
+import Core.Map
+import Core.Set
+import Core.Bytes
+import Core.Decimal
+import Core.Text
+pub fn a01(_ s: Array(Int)) -> Bool = Array.all(s, fn(x) => x > 0)
+pub fn a02(_ s: Array(Int)) -> Bool = Array.any(s, fn(x) => x > 0)
+pub fn a03(_ s: Array(Int)) -> Array(Int) = Array.build(fn(b) => ArrayBuilder.push(b, 1))
+pub fn a04(_ s: Array(Int)) -> Array(Int) = Array.concat(s, ys: [1])
+pub fn a05(_ s: Array(Int)) -> Bool = Array.contains(s, 1)
+pub fn a06(_ s: Array(Int)) -> Int = Array.count_by(s, fn(x) => x > 0)
+pub fn a07(_ s: Array(Int)) -> Array(Int) = Array.dedupe_by(s, fn(x) => x)
+pub fn a08(_ s: Array(Int)) -> Array(Int) = Array.drop(s, 1)
+pub fn a09(_ s: Array(Int)) -> Array(Int) = Array.filter(s, fn(x) => x > 0)
+pub fn a10(_ s: Array(Int)) -> Array(Int) = Array.filter_map(s, fn(x) => if x > 0 { Some(x) } else { None })
+pub fn a11(_ s: Array(Int)) -> Option(Int) = Array.find(s, fn(x) => x > 0)
+pub fn a12(_ s: Array(Int)) -> Option(Int) = Array.find_index(s, fn(x) => x > 0)
+pub fn a13(_ s: Array(Int)) -> Option(Int) = Array.first(s)
+pub fn a14(_ s: Array(Int)) -> Array(Int) = Array.flat_map(s, fn(x) => [x, x])
+pub fn a15(_ s: Array(Int)) -> Int = Array.fold(s, init: 0, step: fn(acc, x) => Int.max(acc, x))
+pub fn a16(_ s: Array(Int)) -> Array((Bool, Array(Int))) = Array.group_by(s, fn(x) => x > 0)
+pub fn a17(_ s: Array(Int)) -> Option(Int) = Array.index_of(s, 1)
+pub fn a18(_ s: Array(Int)) -> Option(Int) = Array.last(s)
+pub fn a19(_ s: Array(Int)) -> Int = Array.len(s)
+pub fn a20(_ s: Array(Int)) -> Array(Bool) = Array.map(s, fn(x) => x > 0)
+pub fn a21(_ s: Array(Int)) -> (Array(Int), Array(Int)) = Array.partition(s, fn(x) => x > 0)
+pub fn a22(_ s: Array(Int)) -> Array(Int) = Array.push(s, value: 1)
+pub fn a23(_ s: Array(Int)) -> Array(Int) = Array.reverse(s)
+pub fn a24(_ s: Array(Int)) -> Array(Int) = Array.slice(s, start: 0, end: 0)
+pub fn a25(_ s: Array(Int)) -> Array(Int) = Array.take(s, 2)
+pub fn a26(_ s: Array(Int)) -> Array((Int, Int)) = Array.zip(s, s)
+pub fn a27(_ s: Array(Int)) -> Array(Int) = Array.sort_by(s, fn(x) => x)
+pub fn i01(_ n: Int) -> Int = Int.abs(n)
+pub fn i02(_ n: Int) -> Int = Int.clamp(n, 0, 10)
+pub fn i03(_ n: Int) -> Int = Int.pow(2, 3)
+pub fn i04(_ n: Int) -> WrapInt32 = WrapInt32.from_int(n)
+pub fn i05(_ n: WrapInt32) -> Int = WrapInt32.to_int(n)
+pub fn i06(_ n: WrapInt32) -> WrapInt32 = WrapInt32.xor(n, n)
+pub fn i07(_ n: Float64) -> Int = Float64.total_cmp(lhs: n, rhs: n)
+pub fn i08(_ n: Int) -> Text = "n \${n}"
+pub fn o01(_ n: Option(Int)) -> Bool = Option.is_some(n)
+pub fn o02(_ n: Option(Int)) -> Int = Option.with_default(n, default: 0)
+pub fn o03(_ n: Option(Int)) -> Option(Bool) = Option.map(n, f: fn(x) => x > 0)
+pub fn o04(_ n: Outcome(Int, Text)) -> Int = Outcome.with_default(n, default: 0)
+pub fn o05(_ n: Outcome(Int, Text)) -> Outcome(Bool, Text) = Outcome.map(n, f: fn(x) => x > 0)
+pub fn m01(_ n: Int) -> Map.Map(Int, Text) = Map.insert(Map.empty(), key: n, value: "a")
+pub fn m02(_ m: Map.Map(Int, Text)) -> Option(Text) = Map.get(m, key: 1)
+pub fn m03(_ m: Map.Map(Int, Text)) -> Array((Int, Text)) = Map.entries(m)
+pub fn m04(_ m: Map.Map(Int, Text)) -> Int = Map.size(m)
+pub fn m05(_ m: Array((Int, Text))) -> Map.Map(Int, Text) = Map.from_entries(m)
+pub fn m06(_ m: Map.Map(Int, Text)) -> Map.Map(Int, Text) = Map.remove(m, key: 1)
+pub fn m07(_ m: Map.Map(Int, Text)) -> Array(Int) = Map.keys(m)
+pub fn s01(_ m: Array(Int)) -> Set.Set(Int) = Set.from_array(m)
+pub fn s02(_ m: Set.Set(Int)) -> Bool = Set.contains(m, value: 1)
+pub fn s03(_ m: Set.Set(Int)) -> Array(Int) = Set.to_array(m)
+pub fn s04(_ m: Set.Set(Int), other: Set.Set(Int)) -> Set.Set(Int) = Set.union(m, other: other)
+pub fn b01(_ m: Text) -> Bytes.Bytes = Bytes.from_utf8(s: m)
+pub fn b02(_ m: Bytes.Bytes) -> Text = Bytes.to_hex(b: m)
+pub fn b03(_ m: Bytes.Bytes) -> Int = Bytes.len(b: m)
+pub fn d01(_ m: Decimal53(2)) -> Text = Decimal.to_text(m)
+pub fn d02(_ m: Decimal53(2)) -> Decimal53(2) = Decimal.mul_int(m, 2)
+pub fn d03(_ m: Text) -> Option(Decimal53(2)) = Decimal.parse(m, 2)
+`,
+}));
+check(library.ok && !library.out.includes("Unknown"), `library calls: ${library.out.split("\n").filter((l) => /Unknown|Not acc|Solver|^\[/.test(l)).join("\n")}`);
+
+// Messages say what to write instead.
+function says(name: string, files: Record<string, string>, wanted: string[], unwanted: string[] = []): void {
+  const r = taut(["check"], project(files));
+  check(!r.ok && wanted.every((w) => r.out.includes(w)) && !unwanted.some((u) => r.out.includes(u)), `${name}: ${r.out}`);
+}
+const DOMAINS = "module App.D\nrealm shared\npub domain Qty = Int in 0..=100\npub domain Big = Int in 0..=1000\npub domain Price = Decimal53(2) in 0.00d..=9.00d\n";
+const inD = (code: string) => ({ "App/D.tt": DOMAINS + code });
+says("domain to number", inD("pub fn f(_ q: Qty) -> Int = q\n"), ["expected 'Int', got 'App.D.Qty'", "'Qty.to_int(value)'"]);
+says("number to domain", inD("pub fn f(_ n: Int) -> Qty = n\n"), ["'Qty.from_int(value)'"]);
+says("decimal domain", inD("pub fn f(_ p: Price) -> Decimal53(2) = p\n"), ["'Price.to_decimal(value)'"]);
+says("domain to domain", inD("pub fn f(_ q: Qty) -> Big = q\n"), ["'Big.from_int(Qty.to_int(value))'"]);
+says("no conversion", inD("pub fn f(_ q: Qty) -> Text = q\n"), ["expected 'Text'"], ["Convert"]);
+says("operator", inD("pub fn f(_ q: Qty, n: Int) -> Int = n + q\n"), ["got 'Int' and 'App.D.Qty'", "'Qty.to_int(value)'"]);
+says("comparison", inD("pub fn f(_ q: Qty, n: Int) -> Bool = q > n\n"), ["'App.D.Qty' with 'Int'", "'Qty.to_int(value)'"]);
+says("other module", { "App/D.tt": DOMAINS, "App/M.tt": "module App.M\nrealm shared\nimport App.D\npub fn f(_ q: D.Qty) -> Int = q\n" }, ["'App.D.Qty.to_int(value)'"]);
+check(taut(["check"], project({ "App/D.tt": DOMAINS, "App/M.tt": "module App.M\nrealm shared\nimport App.D\npub fn f(_ q: App.D.Qty) -> Int = App.D.Qty.to_int(q)\npub fn g(_ q: App.D.Qty) -> App.D.Big = App.D.Big.from_int(App.D.Qty.to_int(q))\n" })).ok, "the conversions that messages name exist");
+
+const M = "module App.M\nrealm shared\n";
+says("reserved word in a pattern", { "App/M.tt": M + "pub type R = | Fail(Int)\npub fn f(_ r: R) -> Int = match r { Fail(error) => 1 }\n" }, ["Expected pattern, but 'error' is a reserved word"]);
+says("reserved word as a name", { "App/M.tt": M + "pub fn f(error: Int) -> Int = 1\n" }, ["'error' is a reserved word"]);
+says("what is there instead", { "App/M.tt": M + "pub fn f(a: Int -> Int = 1\n" }, ["found '->'"]);
+says("end of the file", { "App/M.tt": M + "pub fn f(a: Int" }, ["found the end of the file"]);
+says("a broken module is not missing", { "App/A.tt": "module App.A\nrealm shared\npub fn f( -> Int = 1\n", "App/M.tt": M + "import App.A\nimport App.Gone\npub fn g() -> Int = App.A.f()\n" }, ["src/App/A.tt:3", "'App.Gone' not found"], ["'App.A' not found"]);
+says("name for an unused value", { "App/M.tt": M + "pub type In = | A | B\npub type R = | Good | Because(In)\npub fn f(_ r: R) -> Int = match r { Good => 1, Because(_) => 2 }\n" }, ["'Variant(_problem)'"]);
+check(taut(["check"], project({ "App/M.tt": M + "pub type In = | A | B\npub type R = | Good | Because(In)\npub fn f(_ r: R) -> Int = match r { Good => 1, Because(_problem) => 2 }\n" })).ok, "a named unused value is accepted");
+says("which call raises an uncaught error", { "App/M.tt": TRY + "pub fn t() -> Int = try {\n  let a = wrap(body: fn() => 1)?\n  a + inner()?\n} catch { Outer.Worse => 1 }\n" }, ["'Bad' of App.M.Inner, raised on line 17"]);
+
+const SUMMARY = M + "fn f(_ n: Int) -> Int = n\nsummary rule \"first\" for f { result == n }\n";
+says("second summary", { "App/M.tt": SUMMARY + "summary rule \"second\" for f { result >= n }\npub fn g() -> Int = 1\n" }, ["App/M.tt:5:1", "already has the summary 'first'", "'&&'"]);
+says("summary of nothing", { "App/M.tt": SUMMARY + "summary rule \"second\" for h { result >= n }\npub fn g() -> Int = 1\n" }, ["App/M.tt:5:1", "'h'"]);
+
+// A stale contract lock names what changed.
+const locked = project({ "App/M.tt": M + "pub fn f(_ n: Int) -> Int = n\nrule \"same\" for n: Int { f(n) == n }\nrule \"gone\" for n: Int { f(n) == n }\n" });
+check(taut(["lock", "--contracts"], locked).ok, "lock");
+writeFiles(locked, { "src/App/M.tt": M + "pub fn f(_ n: Int) -> Int = n\npub fn g() -> Int = 1\nrule \"same\" for n: Int { f(n) >= n }\nrule \"new\" for n: Int { f(n) == n }\n" });
+const drift = taut(["verify", "--ci"], locked);
+check(!drift.ok && ["App.M.g", "changed rule 'same' in App.M", "new rule 'new' in App.M", "removed rule 'gone' in App.M"].every((w) => drift.out.includes(w)), `drift: ${drift.out}`);
+
+// A function that provides a capability to its callback can be called from another module, and may share an error with it.
+const RUNNER = `module App.L
+realm server
+pub error Broken = | Lost
+pub cap Log in realm server { pub fn put(_ x: Int) -> Int }
+layer Quiet provides { Log } = provide { Log: { put: fn(x) => x } }
+pub fn say() -> Int fails Broken uses { Log } = if Log.put(1) == 1 { 7 } else { fail Broken.Lost }
+pub fn lost() -> Int fails Broken uses { Log } = if Log.put(1) == 2 { 7 } else { fail Broken.Lost }
+pub fn run(body: fn() -> a fails { Broken, ..x } uses { Log, ..e }) -> a fails { Broken, ..x } uses e = with_scoped_layer(Quiet, fn() => body()?)
+pub fn only(body: fn() -> Int uses { Log }) -> Int = with_scoped_layer(Quiet, fn() => body())
+`;
+const CALLER = `module App.M
+realm server
+import App.L
+fn step() -> Int fails App.L.Broken uses { App.L.Log } = App.L.say()? + 1
+fn nested() -> Int fails App.L.Broken = App.L.run(body: fn() => App.L.say()?)?
+fn named() -> Int fails App.L.Broken = App.L.run(body: step)?
+fn plain() -> Int = App.L.only(body: fn() => App.L.Log.put(3))
+fn failing() -> Int = try { App.L.run(body: fn() => App.L.lost()?)? } catch { App.L.Broken.Lost => 5 }
+test "callbacks get what the function provides" = match Outcome.attempt(fn() => nested()? + named()?) {
+  Ok(n) => n + plain() + failing() == 7 + 8 + 3 + 5,
+  Fail(_why) => false,
+}
+`;
+const runner = project({ "App/L.tt": RUNNER, "App/M.tt": CALLER });
+for (const runtime of ["bun", "node"]) {
+  const r = taut(["test", "--runtime", runtime], runner);
+  check(r.ok && r.out.includes("PASS"), `capability for a callback, ${runtime}: ${r.out}`);
+}
+says("only the provided capability", { "App/L.tt": RUNNER + "pub cap Other in realm server { pub fn get() -> Int }\n", "App/M.tt": "module App.M\nrealm server\nimport App.L\npub fn f() -> Int = App.L.only(body: fn() => App.L.Other.get())\n" }, ["'App.L.Other'"]);
+
+// A call of a name that the module does not have says so once.
+const member = taut(["check"], project({ "App/L.tt": "module App.L\nrealm shared\npub fn one() -> Int = 1\n", "App/M.tt": M + "import App.L\npub fn f() -> Int = App.L.two(1)\n" }));
+check(!member.ok && member.out.trim() === "[UnknownField] src/App/M.tt:4:21: Module 'App.L' exports no function/member 'two'. It has one", `unknown member: ${member.out}`);
+
+// A view that is a list row with a button fits a list, as the row itself does. What an ancestor forbids stays forbidden.
+const row = (kinds: string, body: string, around: string) => ({ "App/M.tt": `${M}pub type Msg = | Go
+view part() -> View(Msg) content { ${kinds} } = {
+  ${body}
+}
+pub view page() -> View(Msg) content { Flow, Phrasing, Interactive, Form, Label } = {
+  ${around.replace("PART", "part()")}
+}
+` });
+const BUTTON = 'button(kind: Button, on_click: Msg.Go) { "x" }';
+const fits = taut(["check"], project(row("ListItem, Interactive", `li() { ${BUTTON} }`, "ul() { PART }")));
+check(fits.ok, `list row: ${fits.out}`);
+says("no button outside an li", row("Phrasing, Interactive", BUTTON, "ul() { PART }"), ["ViewContentModelViolation"]);
+says("no button in a button", row("Phrasing, Interactive", `span() { ${BUTTON} }`, 'button(kind: Button, on_click: Msg.Go) { PART }'), ["ViewContentModelViolation"]);
+says("no form in a form", row("Flow, Form", 'div() { form(on_submit: Msg.Go) { "x" } }', "form(on_submit: Msg.Go) { PART }"), ["ViewContentModelViolation"]);
+
+// `?` inside a larger expression: `verify` follows the value and the early exit.
+const EXITS = `module App.M
+realm shared
+import Core.Array
+import Core.Int
+import Core.Option
+pub error E = | A
+pub error F = | A | B(Int)
+pub struct S { n: Int, xs: Array(Int) }
+pub type T = | Pair(Int, Int)
+fn a(_ x: Int) -> Int fails E = if x > 0 && x < 100 { x } else { fail E.A }
+summary rule "a returns its argument" for a {
+  match outcome { Ok(v) => v == x && x > 0 && x < 100, Fail(_e) => x <= 0 || x >= 100 }
+}
+fn s(_ x: Int) -> S fails E = if x > 0 && x < 100 { S { n: 1, xs: [x] } } else { fail E.A }
+fn id(_ x: Int) -> Int requires x > 0 && x < 1000 = x
+fn never(_ x: Int) -> Int requires x == 999 = x
+fn two(_ x: Int) -> Int fails { E, F } = if x == 1 { fail E.A } else { if x == 2 { fail F.A } else { a(x)? } }
+`;
+const PROVED = `pub fn array(_ x: Int) -> Array(Int) fails E = [a(x)?, 2]
+pub fn index(_ x: Int) -> Int fails E = [a(x)?, 2][0]
+pub fn record(_ x: Int) -> { n: Int, m: Int } fails E = { n: a(x)?, m: a(2)? }
+pub fn made(_ x: Int) -> S fails E = S { n: a(x)?, xs: [] }
+pub fn spread(_ x: Int) -> S fails E = S { ..s(x)?, n: 2 }
+pub fn field(_ x: Int) -> Int fails E = Array.len(s(x)?.xs)
+pub fn tuple(_ x: Int) -> (Int, Array(Int)) fails E = ((a(x)?, 1).0, [a(x)?])
+pub fn variant(_ x: Int) -> T fails E = T.Pair(a(x)?, 1)
+pub fn library(_ x: Int) -> Int fails E = Option.with_default(Some(a(x)?), default: 0)
+pub fn argument(_ x: Int) -> Int fails E = id(a(x)?)
+pub fn piped(_ x: Int) -> Int fails E = a(x)? |> id
+pub fn step(_ x: Int) -> Int fails E = x |> a? |> id
+pub fn fold(_ xs: Array(Int)) -> Int fails E = Array.fold(xs, init: a(1)?, step: fn(acc, v) => if v > 0 && acc < 1000 { acc + 1 } else { acc })
+pub fn payload(_ x: Int) -> Int fails { E, F } = if x > 3 { fail F.B(a(x)?) } else { 1 }
+pub fn some_errors(_ x: Int) -> Int fails { E, F } = {
+  let y = a(x)?
+  if y == x { 1 } else { never(7) }
+}
+pub fn one_name(_ x: Int) -> Int = try { two(x)? } catch { E.A => 1, F.A => 2, F.B(n) => n }
+pub fn filtered(_ xs: Array(Int)) -> Array(Int) fails E = Array.filter_map(xs, fn(v) => if a(v)? > 1 { Some(v) } else { None })?
+pub fn twice(_ xs: Array(Int)) -> Array(Int) fails E = {
+  let ys = Array.try_map(xs, fn(v) => a(v)?)?
+  Array.try_map(ys, a)?
+}
+`;
+const exits = taut(["verify"], project({ "App/M.tt": EXITS + PROVED }));
+check(exits.ok, `exits in expressions: ${exits.out}`);
+
+// Nothing behind or beside an early exit is taken for granted.
+const DEFECTS = `pub fn before(_ x: Int) -> Array(Int) fails E = [never(x), a(x)?]
+pub fn after(_ x: Int) -> Array(Int) fails E = [a(x)?, never(x)]
+pub fn in_struct(_ x: Int) -> S fails E = S { n: never(x), xs: [a(x)?] }
+pub fn in_handler(_ xs: Array(Int)) -> Int = {
+  let _v = try { Array.len([a(1)?, Array.fold(xs, init: 0, step: fn(_acc, _x) => 0), a(-1)?]) } catch { E.A => never(6) }
+  1
+}
+pub fn first_name(_ x: Int) -> Int = try { two(x)? } catch { E.A => never(6), F.A => 1, F.B(_n) => 3 }
+pub fn second_name(_ x: Int) -> Int = try { two(x)? } catch { E.A => 1, F.A => never(6), F.B(_n) => 3 }
+pub fn mapped(_ xs: Array(Int)) -> Array(Int) = try { Array.try_map(xs, fn(v) => a(v)?)? } catch { E.A => [never(6)] }
+pub fn mapped_pipe(_ xs: Array(Int)) -> Array(Int) = try { xs |> Array.try_map(fn(v) => a(v)?)? } catch { E.A => [never(6)] }
+pub fn mapped_name(_ xs: Array(Int)) -> Array(Int) = try { Array.try_map(xs, a)? } catch { E.A => [never(6)] }
+pub fn in_callback(_ xs: Array(Int)) -> Array(Int) fails E = Array.try_map(xs, fn(v) => never(a(v)?))?
+`;
+const defects = taut(["verify"], project({ "App/M.tt": EXITS + DEFECTS }));
+const refused = defects.out.match(/^Not accepted: .*$/m)?.[0] ?? "";
+for (const [, name] of DEFECTS.matchAll(/^pub fn (\w+)/gm)) check(!defects.ok && refused.includes(`App.M.${name} (Refuted)`), `defect in ${name}: ${defects.out}`);
+
+// An undecided check names itself and its line.
+const undecided = taut(["verify"], project({ "App/M.tt": EXITS + "fn opaque_exit(_ x: Int) -> Int fails E = a(x)?\npub fn use_it(_ x: Int) -> Int fails E = id(opaque_exit(x)?)\n" }));
+check(!undecided.ok && undecided.out.includes("Not established at line 19: precondition of id"), `undecided: ${undecided.out}`);
+
+// `Json.parse` gives `None` for text that does not fit, in every engine.
+const PARSE = `module App.J
+realm shared
+pub struct P { n: Int, tags: Array(Text) }
+pub fn words(_ text: Text, on: Bool, xs: Array(Int)) -> Text = if on && Array.len(xs) == 2 { text ++ "!" } else { "off" }
+pub fn size(_ text: Text) -> Int = match Json.parse(P.schema, text) { Some(p) => p.n + Array.len(p.tags), None => -1 }
+test "parse" = size("{\\"n\\":2,\\"tags\\":[\\"a\\"]}") == 3 && size("{") == -1 && size("{\\"n\\":\\"2\\",\\"tags\\":[]}") == -1
+`;
+const parsed = project({ "App/J.tt": PARSE.replace("realm shared\n", "realm shared\nimport Core.Array\n") });
+check(taut(["verify"], parsed).ok, "Json.parse verifies");
+for (const runtime of ["bun", "node"]) {
+  const r = taut(["test", "--runtime", runtime], parsed);
+  check(r.ok && r.out.includes("PASS"), `Json.parse, ${runtime}: ${r.out}`);
+}
+
+// `run` takes plain JSON for the plain types.
+const call = (args: string) => run(bin, ["run", parsed, "--fn", "App.J.words", "--args", args]).stdout;
+check(call('["a", true, [1, -2]]').includes('"v":"a!"'), `run with plain arguments: ${call('["a", true, [1, -2]]')}`);
+check(call('[{"k":"Text","v":"a"}, false, []]').includes('"v":"off"'), "run with a tagged argument");
+check(call('[{"n":4}, true, []]').includes("needs a kind 'k'"), "run with an object");
+
+// `fmt` on a directory needs `--check` or `--write`.
+const unformatted = run(bin, ["fmt", parsed]);
+check(unformatted.status !== 0 && /--check|--write/.test(unformatted.stderr), `fmt: ${unformatted.stderr}`);

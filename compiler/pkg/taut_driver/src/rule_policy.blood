@@ -11,6 +11,44 @@ fn rule_policy_error(env: view taut_typecheck.TypeEnv, imports: view Dependencie
     ""
 }
 
+/// The rules of a policy: how a person calls each one, and its text.
+fn policy_rules(policy: view str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let start = policy.find("\"rules\":[") ?? return out
+    let rules: str = policy[start..policy.len()].clone()
+    for entry in rules.split("{\"module\":\"") {
+        let label = entry.find("\",\"label\":\"") ?? continue
+        let from = entry.find("\",\"from\":") ?? continue
+        // The last entry is followed by the end of the whole policy.
+        let end = entry.rfind("}]}") ?? entry.rfind("}") ?? continue
+        out.push(("rule '${entry[label + 11..from]}' in ${entry[0..label]}", entry[from..end].clone()))
+    }
+    out
+}
+
+/// What differs between a stored policy and the current one, as a sentence with a final space.
+fn policy_drift(stored: view str, current: view str) -> str {
+    let old = taut_verify.parse_lockfile_checked(stored) ?? return "taut.contracts.lock cannot be read. "
+    let new = taut_verify.parse_lockfile(current)
+    let names: Vec<str> = Vec.new()
+    for c in taut_verify.diff_policies(old, new) {
+        names.push(if c.fn_name.starts_with("<std") { "the standard library" } else if c.fn_name.starts_with("<") { "${c.module_name} (${c.summary})" } else { "${c.module_name}.${c.fn_name}" })
+    }
+    let old_rules = policy_rules(stored)
+    let new_rules = policy_rules(current)
+    for (name, text) in new_rules {
+        match old_rules.find_index({ r => r.0 == name }) {
+            .None => names.push("new ${name}"),
+            .Some(i) => if old_rules[i].1 != text { names.push("changed ${name}") },
+        }
+    }
+    for (name, _) in old_rules { if !new_rules.any({ r => r.0 == name }) { names.push("removed ${name}") } }
+    if names.is_empty() { return "Verification settings, profiles or 'spec' functions changed. " }
+    let shown = if names.len() > 8 { 8 } else { names.len() }
+    let more = if names.len() > shown { " and ${names.len() - shown} more" } else { "" }
+    "Changed: ${std.text.join(names[0..shown].to_vec(), ", ")}${more}. "
+}
+
 fn check_rule_lock(
     request: view RuleRequest,
     env: view taut_typecheck.TypeEnv,
@@ -36,7 +74,9 @@ fn check_rule_lock(
     } else {
         if !std.sys.Fs.exists(path)? { fail rule_exit(json, false, "Missing taut.contracts.lock${place}. Run tautc lock --contracts${root}") }
         let current = try { std.sys.Fs.read_text(path)? } catch { _ => fail rule_exit(json, false, "Cannot read taut.contracts.lock") }
-        if current.trim() != policy { fail rule_exit(json, false, "Rule policy drift${place}. Review changes and regenerate taut.contracts.lock") }
+        if current.trim() != policy { 
+            fail rule_exit(json, false, "Rule policy drift${place}. ${policy_drift(current, policy)}Review changes and regenerate it with 'tautc lock --contracts${root}'")
+        }
     }
     if request.command != .Verify {
         let hash = taut_verify.sha256_hex_safe(policy)

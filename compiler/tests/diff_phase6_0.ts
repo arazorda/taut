@@ -741,7 +741,7 @@ for (const sf of ["with_scope", "with_layer", "text", "use_lemma"]) {
       if (f.endsWith(".tmi")) {
         const p = join(cacheDir, f);
         const buf = readFileSync(p);
-        const curVer = "tautc-phase6a-c187";
+        const curVer = "tautc-phase6a-c188";
         const oldIdx = buf.indexOf(Buffer.from(curVer));
         if (oldIdx >= 0) {
           const patched = Buffer.concat([
@@ -755,7 +755,7 @@ for (const sf of ["with_scope", "with_layer", "text", "use_lemma"]) {
       }
     }
   }
-  check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c187 in ${cacheDir}`);
+  check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c188 in ${cacheDir}`);
   writeFileSync(join(cOut, "_internal/App.CacheTest.mjs"), "// STALE_PHASE5B_HOLLOW\n", "utf8");
   const b2 = run(bin, ["build", "--js", cProj, "--out", cOut]);
   check(b2.status === 0, `§5 warm cache rebuild failed: ${b2.stderr}`);
@@ -827,6 +827,7 @@ import Core.Outcome
 
 pub error E = | Boom
 pub type UiMsg = | Clicked
+pub struct Point { n: Int }
 
 pub domain Qty = Int in 0..=100
 pub domain Price = Decimal53(2) in 0.00d..=1000.00d
@@ -936,6 +937,7 @@ pub export fn exercise_all() -> Int fails E = {
   let _sc = sum_check(xs: [1, 2])
   let _s0 = Secret.expose(Secret.wrap("tok"))
   let _db = Debug.show(123)
+  let _jp = match Json.parse(Point.schema, "{\\"n\\":1}") { Some(point) => point.n, None => 0 }
   let _sq = Sql.query("SELECT $1", [1])
   let _ht = Html.trusted("<span>ok</span>")
   let _sh = Shell.arg("--flag")

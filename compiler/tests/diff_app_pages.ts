@@ -89,24 +89,35 @@ const shared = `module Note.Page
 realm shared
 
 import Core.Array
+import Core.Int
 import Core.Option
 
 pub type Mood = | Calm | Loud(Int)
 pub struct Start { text: Text, mood: Mood, tag: Option(Text), marks: Array(Int) }
-pub struct State { text: Text, mood: Mood, tag: Option(Text), marks: Array(Int), edits: Int }
-pub type Msg = | Edit(Text) | Mark(Bool)
+pub struct State { text: Text, mood: Mood, tag: Option(Text), marks: Array(Int), edits: Int, size: Text, sent: Int }
+pub type Msg = | Edit(Text) | Mark(Bool) | Size(Text) | Send
 
 pub fn init(start: Start) -> (State, Array(Never))
-= (State { text: start.text, mood: start.mood, tag: start.tag, marks: start.marks, edits: 0 }, [])
+= (State { text: start.text, mood: start.mood, tag: start.tag, marks: start.marks, edits: 0, size: "s", sent: 0 }, [])
 pub fn on_ui(s: State, msg: Msg) -> (State, Array(Never)) = match msg {
   Msg.Edit(text) => (State { ..s, text: text, edits: s.edits + 1 }, []),
   Msg.Mark(on) => (State { ..s, mood: if on { Mood.Loud(9) } else { Mood.Calm }, edits: s.edits + 1 }, []),
+  Msg.Size(size) => (State { ..s, size: size }, []),
+  Msg.Send => (State { ..s, sent: s.sent + 1 }, []),
 }
 pub machine Notes { state: State, flags: Start, ui_msg: Msg, server_msg: Never, cmd: Never, init: init, on_ui: on_ui }
 
 pub view page(s: State) -> View(Msg) content { Flow, Phrasing, Interactive, Form, Label } = {
   input(id: "text", aria_label: "text", value: s.text, on_input: Msg.Edit)
   input(id: "mark", aria_label: "mark", kind: "checkbox", checked: s.mood != Mood.Calm, on_checked_change: Msg.Mark)
+  form(id: "form", on_submit: Msg.Send) {
+    select(id: "size", aria_label: "size", on_change: Msg.Size) {
+      for c in ["s", "m", "l"] key c { option(value: c, selected: c == s.size) { text(c) } }
+    }
+    select(id: "plain", aria_label: "plain", on_change: Msg.Size) { option(value: "x") { "x" } option(value: "y") { "y" } }
+    button(id: "send", kind: Submit) { "send" }
+  }
+  p(id: "form-out") { text(s.size ++ "|" ++ Int.to_text(s.sent)) }
   p(id: "out") {
     text(s.text ++ "|" ++ Debug.show(s.mood) ++ "|" ++ Debug.show(s.tag) ++ "|" ++ Debug.show(s.marks) ++ "|" ++ Debug.show(s.edits))
   }
@@ -165,7 +176,7 @@ const notes = (extra: Record<string, string> = {}, path = "/notes/{id}") => {
   return dir;
 };
 {
-  const typed = `const typed = document.getElementById("text"); typed.value = "typed early"; document.getElementById("mark").checked = false`;
+  const typed = `const typed = document.getElementById("text"); typed.value = "typed early"; document.getElementById("mark").checked = false; document.getElementById("size").value = "l"; document.getElementById("send").click()`;
   const dir = notes({
     "index.html": early('<!doctype html><title>notes</title><body><main class="wide" id="app"></main><script type="module" src="./dist/app.mjs"></script></body>',
       `if (location.search) { ${typed} }`),
@@ -197,9 +208,14 @@ const notes = (extra: Record<string, string> = {}, path = "/notes/{id}") => {
       await page.open("/notes/7");
       const served = `</script><b>&\u20287|Loud(2)|Some("t")|[1,2]|0`;
       check((await text(page, "#out")) === served, `start values arrive: ${await text(page, "#out")}`);
+      check((await text(page, "#form-out")) === "s|0", `no choice was made: ${await text(page, "#form-out")}`);
+      await page.run(() => document.querySelector<HTMLButtonElement>("#send")!.click());
+      check((await text(page, "#form-out")) === "s|1", `a form is sent to the app: ${await text(page, "#form-out")}`);
       await page.open("/notes/7?typed");
       await page.until(`document.getElementById("out").textContent.startsWith("typed early|Calm|")`);
       check((await page.run(() => document.querySelector<HTMLInputElement>("#text")!.value)) === "typed early", "typed text stays");
+      check((await text(page, "#form-out")) === "l|0", `a choice made early stays: ${await text(page, "#form-out")}`);
+      check((await page.run(() => location.search)) === "?typed", "an early submit does not load the page again");
     });
   });
 

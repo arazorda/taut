@@ -10,6 +10,11 @@ test "transfer rejects overdraft" = try {
   false
 } catch { Insufficient { .. } => true, Overflow => false }
 ```
+A test that uses effects names them, and a layer stands in for the outside world:
+```taut
+test "notes are kept" uses { Write } = match Outcome.attempt(fn() => two_notes()?) { Ok(n) => n == 2, Fail(_why) => false }
+```
+`Std.Sql.memory(body: …)` gives a test its own database (`tautc docs recipe.sql`).
 ```sh
 tautc test                      # run all test blocks on Bun (default)
 tautc test --runtime node       # run on Node (V8)

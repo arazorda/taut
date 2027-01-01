@@ -70,11 +70,13 @@ for (const [name, options, frames, close] of [
 }
 same("reserved close codes are never sent", [1000, 1005, 1006, 1009, 1015, 4000].map(sanitizeCloseCode), [1000, 1000, 1000, 1009, 1000, 4000]);
 
+// About 100 MB: more than any kernel keeps for a socket, so that the queue has to refuse the rest.
+const BURST = 200_000;
 const burst = { ok: 0, FailedFull: 0 };
 await session({ maxOutboundQueue: 2, highWaterMarkBytes: 1024, overflowPolicy: "Fail", onConnection(conn) {
-  for (let i = 0; i < 10_000; i++) burst[conn.trySend({ text: "x".repeat(512), count: i }).ok ? "ok" : "FailedFull"]++;
+  for (let i = 0; i < BURST; i++) burst[conn.trySend({ text: "x".repeat(512), count: i }).ok ? "ok" : "FailedFull"]++;
 } }, []);
-check(burst.FailedFull > 5000, `a peer that does not read cannot grow the queue: ${JSON.stringify(burst)}`);
+check(burst.FailedFull > BURST / 2, `a peer that does not read cannot grow the queue: ${JSON.stringify(burst)}`);
 
 {
   const order: string[] = [];

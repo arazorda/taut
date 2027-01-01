@@ -31,7 +31,7 @@ foreign fn ClipboardRt.write_text_raw(
 
 ## 2. Boundary Validation Rules
 - **Hostile-JS ingress:** Every `pub export fn`, `pub view`, and `remote fn` auto-validates JS arguments (rejects `NaN`, `-0`, precision loss, `Proxy`, `__proto__`, sparse arrays, lone surrogates, >32 MiB payloads).
-- **Validating untrusted foreign returns:** Return primitive/JSON strings or `Outcome`-encoded structs from JS glue and decode via `Json.decode_string(raw, MySchema)` or a Taut parser into a `domain` / `opaque` type.
+- **Validating untrusted foreign returns:** Return primitive/JSON strings or `Outcome`-encoded structs from JS glue and decode via `Json.parse(MyType.schema, raw)`, which gives `None` for text that does not match (`Json.decode_string` stops the program instead), or a Taut parser into a `domain` / `opaque` type.
 - **Secrets across FFI:** Unwrap `Secret(Text)` ONLY at the audited call site with `Secret.expose(tok)` — never return secrets into logs or client realms.
 
 ## 3. Custom clipboard adapter (for built-in access use `Std.Clipboard`)

@@ -880,6 +880,7 @@ fn CheckCtx.set_expr_ty(mut ctx: CheckCtx, expr: u32, ty: TypeId) {
 /// How the enclosing function handles failures.
 struct FailureHandling {
     in_try_catch: bool,
+    limit: str,
     fails: Vec<str>,
     fails_defs: Vec<DefId>,
 }
@@ -889,6 +890,7 @@ fn CheckCtx.seal_failures(mut ctx: CheckCtx, cb: u32) -> Option<FailureHandling>
     if !ctx.is_lambda(cb) { return Option.None }
     Option.Some(FailureHandling {
         in_try_catch: std.mem.replace(mut ctx.in_try_catch, false),
+        limit: std.mem.replace(mut ctx.fails_limit, "this callback cannot fail"),
         fails: std.mem.take(mut ctx.current_fails),
         fails_defs: std.mem.take(mut ctx.current_fails_defs),
     })
@@ -897,6 +899,7 @@ fn CheckCtx.seal_failures(mut ctx: CheckCtx, cb: u32) -> Option<FailureHandling>
 fn CheckCtx.unseal_failures(mut ctx: CheckCtx, move sealed: Option<FailureHandling>) {
     let Option.Some(outer) = sealed else { return }
     ctx.in_try_catch = outer.in_try_catch
+    ctx.fails_limit = outer.limit
     ctx.current_fails = outer.fails
     ctx.current_fails_defs = outer.fails_defs
 }
@@ -929,10 +932,19 @@ fn error_defs(pool: TypePool, fails: TyRange) -> Vec<DefId> {
     defs
 }
 
+/// The end of a message about a missing capability: where it has to be declared, or why it cannot be.
+fn CheckCtx.uses_end(ctx: CheckCtx) -> str { if ctx.uses_limit.is_empty() { " in 'uses'" } else { ", but ${ctx.uses_limit}" } }
+
+fn CheckCtx.reject_error(mut ctx: CheckCtx, err: DefId, sp: taut_syntax.NodeSpan) {
+    let end: str = if ctx.fails_limit.is_empty() { "is not declared in '${ctx.current_fn_name}' fails clause" } else { "has to be handled here: ${ctx.fails_limit}" }
+    ctx.diag("UnhandledFailure", sp, "Propagated error '${ctx.env.pool.def_name(err)}' ${end}")
+}
+
 /// Hands errors that escape a call to the `try` block collecting them, if any.
 fn CheckCtx.raise_to_try(mut ctx: CheckCtx, errs: [DefId]) {
     if !ctx.collect_try_errors { return }
-    for e in errs { ctx.try_body_errors.push(e) }
+    let line: u32 = ctx.ast.exprs[ctx.cur_expr_id.to_u64()].span.line
+    for e in errs { ctx.try_body_errors.push(e); ctx.raised_lines.insert(e.raw, line) }
 }
 
 /// Records failures of a called function value for the enclosing lambda's inferred `fails`.
@@ -1080,7 +1092,7 @@ fn builtin_arity(label: view str) -> Option<(u32, TypeId)> {
         "Array.sort_by" | "Array.take" | "Array.zip" => (2u32, TY_ERROR),
         "ArrayBuilder.push" => (2u32, TY_UNIT),
         "Decimal.abs" | "Decimal.decimal_string_schema" | "Secret.expose" | "Secret.wrap" => (1u32, TY_NEVER),
-        "Decimal.max" | "Decimal.min" | "Decimal.mul_int" | "Decimal.parse" | "Json.decode_string" => (2u32, TY_NEVER),
+        "Decimal.max" | "Decimal.min" | "Decimal.mul_int" | "Decimal.parse" | "Json.decode_string" | "Json.parse" => (2u32, TY_NEVER),
         "Decimal.div" | "Decimal.mul" => (4u32, TY_NEVER),
         "Debug.show" | "Decimal.to_text" => (1u32, TY_TEXT),
         "Array.build" | "Ref.get" | "Ref.new" | "Task.join" => (1u32, TY_NEVER),
@@ -1104,7 +1116,7 @@ fn wrong_arity_message(name: view str, want: u32, got: u32) -> str {
         "Assert.that" => "2 arguments (cond: Bool, msg: Text)",
         "Decimal.decimal_string_schema" => "1 scale argument",
         "Decimal.parse" => "2 arguments (s, scale)",
-        "Json.decode_string" => "2 arguments (schema, raw)",
+        "Json.decode_string" | "Json.parse" => "2 arguments (schema, raw)",
         "Outcome.attempt" => "1 argument (thunk)",
         "Ref.get" => "1 argument (r: Ref(T))",
         "Ref.new" => "1 argument (initial value)",
@@ -1227,7 +1239,11 @@ fn check_builtin_call(mut ctx: CheckCtx, call: BuiltinCall) -> Option<TypeId> {
         "Decimal.mul_int" => check_decimal_mul_int(mut ctx, call),
         "Decimal.parse" => check_decimal_parse(mut ctx, call),
         "Decimal.to_text" => check_decimal_to_text(mut ctx, call),
-        "Json.decode_string" => check_json_decode_string(mut ctx, call),
+        "Json.decode_string" => check_json_decode(mut ctx, call),
+        "Json.parse" => {
+            let inner: TypeId = check_json_decode(mut ctx, call)
+            if inner.raw == TY_NEVER.raw { inner } else { mk_core_option_ty(mut ctx.env, inner) }
+        },
         "Layer.compose" | "Layer.decorate" | "Layer.merge" => check_layer_combinator(mut ctx, sp),
         "Outcome.attempt" => check_outcome_attempt(mut ctx, call),
         "Ref.get" => check_ref_get(mut ctx, call),
@@ -1628,7 +1644,7 @@ fn check_map_function(mut ctx: CheckCtx, call: BuiltinCall, cb: u32, elem: TypeI
         }
         if !ctx.in_contract {
             for cap in f.uses_names {
-                if !ctx.use_cap(cap, f.mod_idx) { ctx.diag("MissingCapability", sp, "${what} requires capability '${cap}'") }
+                if !ctx.use_cap(cap, f.mod_idx) { ctx.diag("MissingCapability", sp, "${what} requires capability '${ctx.cap_shown(cap, f.mod_idx)}'") }
             }
         } else if call.is_piped() && (f.uses_names.len() > 0u64 || f.fails_names.len() > 0u64) {
             ctx.diag("ImpureContractExpr", sp, "Cannot pass impure/fallible callback '${f.name}' to Array.map inside a contract clause")
@@ -2143,7 +2159,7 @@ fn check_named_callback(mut ctx: CheckCtx, expr_id: u32, arg: TypeId, sp: taut_s
         for cap in f.uses_names {
             if cap == "Async" { ctx.reject_async_callback(reason, sp) }
             if !ctx.use_cap(cap, f.mod_idx) {
-                ctx.diag("MissingCapability", sp, "${reason} callback '${f.name}' requires capability '${cap}' in 'uses'")
+                ctx.diag("MissingCapability", sp, "${reason} callback '${f.name}' requires capability '${ctx.cap_shown(cap, f.mod_idx)}'${ctx.uses_end()}")
             }
         }
         return ret
@@ -2213,7 +2229,7 @@ fn check_fold_callback(mut ctx: CheckCtx, expr_id: u32, args: [TypeId], sp: taut
         if cap == "NonIdempotent" { ctx.retry_saw_non_idempotent = true }
         if cap == "Async" { ctx.reject_async_callback("fold_step", sp) }
         if !ctx.in_contract && !ctx.use_cap(cap, ctx.mod_idx) {
-            ctx.diag("MissingCapability", sp, "Callback requires capability '${cap}'")
+            ctx.diag("MissingCapability", sp, "Callback requires capability '${ctx.cap_shown(cap, ctx.mod_idx)}'")
         }
     }
     ret
@@ -2242,7 +2258,7 @@ fn check_callback_uses_and_fails(
             if !ctx.use_effect_row(row, cap) { ctx.diag("MissingCapability", sp, "${reason} callback requires effect row '${row}' in 'uses'") }
         } else {
             if cap == "Async" { ctx.reject_async_callback(reason, sp) }
-            if !ctx.use_cap(cap, ctx.mod_idx) { ctx.diag("MissingCapability", sp, "${reason} callback requires capability '${cap}' in 'uses'") }
+            if !ctx.use_cap(cap, ctx.mod_idx) { ctx.diag("MissingCapability", sp, "${reason} callback requires capability '${ctx.cap_shown(cap, ctx.mod_idx)}'${ctx.uses_end()}") }
         }
     }
     if allow_fails && reason != "Outcome.attempt" { ctx.infer_fails(fails) }
@@ -2354,21 +2370,22 @@ fn check_sql_query(mut ctx: CheckCtx, call: BuiltinCall) -> TypeId {
     ctx.env.pool.mk_record(query)
 }
 
-fn check_json_decode_string(mut ctx: CheckCtx, call: BuiltinCall) -> TypeId {
+/// The type that the schema given to `Json.decode_string` or `Json.parse` describes.
+fn check_json_decode(mut ctx: CheckCtx, call: BuiltinCall) -> TypeId {
     let sp: taut_syntax.NodeSpan = ctx.operand(call, 0u32).span
     let schema: TypeId = ctx.check_operand(call, 0u32, NO_TY)
     let raw: TypeId = ctx.check_operand(call, 1u32, TY_TEXT)
-    let _ = ctx.check_assign(TY_TEXT, raw, ctx.operand(call, 1u32).span, "Json.decode_string")
+    let _ = ctx.check_assign(TY_TEXT, raw, ctx.operand(call, 1u32).span, call.label)
     if is_config_schema_ty(ctx.env, schema) {
-        ctx.diag("InvalidSchema", sp, "Json.decode_string expects bidirectional Schema(a, rd, re), got decode-only ConfigSchema")
+        ctx.diag("InvalidSchema", sp, "${call.label} expects bidirectional Schema(a, rd, re), got decode-only ConfigSchema")
         return TY_NEVER
     }
     let TypeKind.Schema { inner, .. } = ctx.env.pool.kind(schema) else {
-        ctx.diag("InvalidSchema", sp, "Json.decode_string expects Schema(a, rd, re), got '${ctx.show(schema)}'")
+        ctx.diag("InvalidSchema", sp, "${call.label} expects Schema(a, rd, re), got '${ctx.show(schema)}'")
         return TY_NEVER
     }
     if contains_forbidden_schema_ty(ctx.env, inner) is Option.Some(name) {
-        ctx.diag("InvalidSchema", sp, "Json.decode_string schema must not contain '${name}'")
+        ctx.diag("InvalidSchema", sp, "${call.label} schema must not contain '${name}'")
     } else {
         let elig: SchemaEligibility = check_schema_eligibility_full(
             ctx.env,
@@ -2378,10 +2395,10 @@ fn check_json_decode_string(mut ctx: CheckCtx, call: BuiltinCall) -> TypeId {
             ctx.env.derived_schema_opaques,
         )
         if !(elig is SchemaEligibility.Eligible | SchemaEligibility.MissingGenericArg(_)) {
-            let _ = emit_schema_eligibility_diag(mut ctx, elig, sp, "Json.decode_string")
+            let _ = emit_schema_eligibility_diag(mut ctx, elig, sp, call.label)
         }
     }
-    if ty_has_type_var(ctx.env.pool, inner) { ctx.diag("InvalidSchema", sp, "Json.decode_string requires a concrete Schema type") }
+    if ty_has_type_var(ctx.env.pool, inner) { ctx.diag("InvalidSchema", sp, "${call.label} requires a concrete Schema type") }
     inner
 }
 
@@ -2993,7 +3010,7 @@ fn check_retried_function(mut ctx: CheckCtx, uses: TyRange, fails: TyRange, sp: 
         let cap: str = ctx.cap_name(uses, i)
         let (is_row, _, _) = parse_uses_row_sym_str(cap)
         if !is_row && !ctx.in_contract && !ctx.has_capability_from(cap, ctx.mod_idx) {
-            ctx.diag("MissingCapability", sp, "Schedule.retry callback requires capability '${cap}' in 'uses'")
+            ctx.diag("MissingCapability", sp, "Schedule.retry callback requires capability '${ctx.cap_shown(cap, ctx.mod_idx)}'${ctx.uses_end()}")
         }
     }
     if fails.len == 0u32 { return }
@@ -3769,7 +3786,7 @@ fn check_with_layer_impl(
         if !ctx.has_capability_from(req_u, ctx.mod_idx) {
             if ctx.in_cap_op_impl { ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' uses layer requiring undeclared effect '${req_u}'") }
             else if req_u == "Host" { ctx.diag("UnhandledEffect", sp, "Layer requires non-dischargeable effect 'Host' in caller 'uses'") }
-            else { ctx.diag("MissingCapability", sp, "Layer requires capability '${req_u}' in caller 'uses'") }
+            else { ctx.diag("MissingCapability", sp, "Layer requires capability '${ctx.cap_shown(req_u, ctx.mod_idx)}' in caller 'uses'") }
         }
         ctx.record_cap_region_use(req_u, ctx.mod_idx)
     }
@@ -3915,7 +3932,7 @@ fn check_cap_op_call(mut ctx: CheckCtx, cap_idx: u32, op_name: view str, args_sr
         if !ctx.has_capability_from(cap_qname, cap_mod_idx) {
             if ctx.in_cap_op_impl { ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' calls '${cap_name}.${op_name}' requiring undeclared capability '${cap_name}'") }
             else if ctx.in_top_level_let { ctx.diag("MissingCapability", sp, "Top-level initializer cannot invoke capability operation '${cap_name}.${op_name}' (requires '${cap_name}')") }
-            else { ctx.diag("MissingCapability", sp, "Calling '${cap_name}.${op_name}' requires capability '${cap_name}' in 'uses'") }
+            else { ctx.diag("MissingCapability", sp, "Calling '${cap_name}.${op_name}' requires capability '${ctx.cap_shown(cap_qname, cap_mod_idx)}'${ctx.uses_end()}") }
         }
         ctx.record_cap_region_use(cap_qname, cap_mod_idx)
         let is_async_op = false
@@ -3929,7 +3946,7 @@ fn check_cap_op_call(mut ctx: CheckCtx, cap_idx: u32, op_name: view str, args_sr
             }
             if !ctx.has_capability_from(req_u, cap_mod_idx) {
                 if ctx.in_cap_op_impl { ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' uses undeclared effect '${req_u}' via '${cap_name}.${op_name}'") }
-                else { ctx.diag("MissingCapability", sp, "Calling '${cap_name}.${op_name}' requires capability '${req_u}' in 'uses'") }
+                else { ctx.diag("MissingCapability", sp, "Calling '${cap_name}.${op_name}' requires capability '${ctx.cap_shown(req_u, cap_mod_idx)}'${ctx.uses_end()}") }
             }
             ctx.record_cap_region_use(req_u, cap_mod_idx)
         }
@@ -4136,6 +4153,7 @@ fn check_call_expr_inner(mut ctx: CheckCtx, callee: u32, args_sr: taut_syntax.Sl
                     if check_ctor_call_prefixed(mut ctx, [qual], fn_nm, args_sr, sp, expected) is Option.Some(rt) { return rt }
                 }
             }
+            if ctx.reject_unknown_member(target, fn_nm, sp) { return TY_ERROR }
             if fn_nm == "push" {
                 let lt = check_expr(mut ctx, target, NO_TY)
                 if ctx.env.pool.kind(lt) is TypeKind.ArrayBuilder { .. } {
@@ -4359,7 +4377,7 @@ fn check_call_expr_inner(mut ctx: CheckCtx, callee: u32, args_sr: taut_syntax.Sl
                         if req_cap == "NonIdempotent" { ctx.retry_saw_non_idempotent = true }
                         if !ctx.has_capability_from(req_cap, ctx.mod_idx) {
                             if ctx.in_cap_op_impl { ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' uses undeclared effect '${req_cap}'") }
-                            else { ctx.diag("MissingCapability", sp, "Calling function value requires capability '${req_cap}' in 'uses'") }
+                            else { ctx.diag("MissingCapability", sp, "Calling function value requires capability '${ctx.cap_shown(req_cap, ctx.mod_idx)}'${ctx.uses_end()}") }
                         }
                         ctx.record_cap_region_use(req_cap, ctx.mod_idx)
                     }
@@ -4380,7 +4398,7 @@ fn check_call_expr_inner(mut ctx: CheckCtx, callee: u32, args_sr: taut_syntax.Sl
                     if direct_try_prop_fc && !ctx.in_try_catch {
                         for edef in error_defs(ctx.env.pool, fails) {
                             if !ctx.is_error_def_in_current_fails(edef) && !(ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
-                                ctx.diag("UnhandledFailure", sp, "Propagated error '${ctx.env.pool.def_name(edef)}' is not declared in '${ctx.current_fn_name}' fails clause")
+                                ctx.reject_error(edef, sp)
                             }
                         }
                     }
@@ -5191,7 +5209,18 @@ fn check_fn_args(mut ctx: CheckCtx, f: FnInfo, mut types: CallTypes, call: FnCal
         if ignores_ret { hint = NO_TY }
         let expected: TypeId = if is_fixed && !ignores_ret { hint } else { fn_arg_hint(mut ctx, types, param, a.value, call) }
         ctx.hint_only = types.quant_ids.len() > 0u64 && expected.raw != NO_TYPE
+        // The call itself raises what its signature says about a lambda's errors.
+        let outer: Option<(bool, Vec<DefId>)> = if is_lambda { Option.Some(ctx.start_collecting()) } else { Option.None }
+        let (uses_limit, fails_limit): (str, str) = (ctx.uses_limit.clone(), ctx.fails_limit.clone())
+        if is_lambda && ctx.env.pool.kind(param) is TypeKind.Fn { uses, fails, .. } {
+            let limit: str = "'${f.name}' takes '${ctx.show(param)}'"
+            if !fn_uses_row_info(ctx.env.pool, ctx.env.interner, uses).0 { ctx.uses_limit = limit.clone() }
+            if !fn_fails_row_info(ctx.env.pool, fails).0 { ctx.fails_limit = limit }
+        }
         let ty: TypeId = resolve_builder_elem_tys(mut ctx, check_expr(mut ctx, a.value, expected))
+        if outer is Option.Some(saved) { let _ = ctx.stop_collecting(saved) }
+        ctx.uses_limit = uses_limit
+        ctx.fails_limit = fails_limit
         ctx.hint_only = types.is_hint_only
         args.push(match_fn_arg(mut ctx, f, mut types, param, hint, FnArg { ty, sp: a.span, is_lambda, is_piped: false, state: ArgState.Checked }))
     }
@@ -5384,7 +5413,7 @@ fn solve_fails_row(mut ctx: CheckCtx, f: FnInfo, fixed: TyRange, fails: TyRange,
     let (is_forwarded, _) = fn_fails_row_info(ctx.env.pool, fails)
     if is_forwarded { rows.forwards_errs = true }
     for err in error_defs(ctx.env.pool, fails) {
-        if f.fails_defs.contains(err) {
+        if f.fails_defs.contains(err) && !fixed_errs.contains(err) {
             ctx.diag("OverlappingErrorRow", sp, "Callback error '${ctx.env.pool.def_name(err)}' overlaps fixed failure in '${f.name}' fails clause (handle or wrap it before returning)")
         }
         if !fixed_errs.contains(err) && !rows.errs.contains(err) { rows.errs.push(err) }
@@ -5448,7 +5477,7 @@ fn check_fn_call_failures(mut ctx: CheckCtx, name: view str, errs: [DefId], forw
         let is_handled: bool = ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch
         for err in errs {
             if is_handled || ctx.is_error_def_in_current_fails(err) { continue }
-            ctx.diag("UnhandledFailure", sp, "Propagated error '${ctx.env.pool.def_name(err)}' is not declared in '${ctx.current_fn_name}' fails clause")
+            ctx.reject_error(err, sp)
         }
         if forwards_row && ctx.current_fails_row.len() == 0u64 {
             ctx.diag("UnhandledFailure", sp, "Propagated failure row from '${name}' is not declared in '${ctx.current_fn_name}' fails clause")
@@ -5460,11 +5489,11 @@ fn check_fn_call_cap(mut ctx: CheckCtx, name: view str, cap: view str, from_mod_
     if cap == "Async" && !is_awaited { ctx.diag("UnhandledAsync", sp, "Call to async function '${name}' must be awaited with '.await'") }
     if ctx.use_cap(cap, from_mod_idx) { return }
     if ctx.in_cap_op_impl {
-        ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' calls '${name}' requiring undeclared effect '${cap}'")
+        ctx.diag("CapOpEffectMismatch", sp, "Operation implementation '${ctx.cur_cap_op_name}' calls '${name}' requiring undeclared effect '${ctx.cap_shown(cap, from_mod_idx)}'")
     } else if ctx.in_top_level_let {
-        ctx.diag("MissingCapability", sp, "Top-level initializer cannot invoke capability-requiring function '${name}' (requires '${cap}')")
+        ctx.diag("MissingCapability", sp, "Top-level initializer cannot invoke capability-requiring function '${name}' (requires '${ctx.cap_shown(cap, from_mod_idx)}')")
     } else {
-        ctx.diag("MissingCapability", sp, "Calling '${name}' requires capability '${cap}' in 'uses'")
+        ctx.diag("MissingCapability", sp, "Calling '${name}' requires capability '${ctx.cap_shown(cap, from_mod_idx)}'${ctx.uses_end()}")
     }
 }
 
@@ -5875,7 +5904,7 @@ fn check_piped_value_effects(mut ctx: CheckCtx, tried: bool, uses: TyRange, fail
         if is_row {
             if !ctx.use_effect_row(row, cap) { ctx.diag("MissingCapability", sp, "Piped call requires effect row '${row}' in 'uses'") }
         } else if !ctx.use_cap(cap, ctx.mod_idx) {
-            ctx.diag("MissingCapability", sp, "Piped call requires capability '${cap}' in 'uses'")
+            ctx.diag("MissingCapability", sp, "Piped call requires capability '${ctx.cap_shown(cap, ctx.mod_idx)}'${ctx.uses_end()}")
         }
     }
     if fails.len == 0u32 {

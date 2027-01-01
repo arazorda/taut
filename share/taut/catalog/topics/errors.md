@@ -1,0 +1,25 @@
+# Compiler Messages
+
+Most messages say what to write. These need more than one line.
+
+| Code | What to do |
+|---|---|
+| `MissingCapability` | Add the named capability to `uses`. `tautc check --fix` does this for private functions. If the message says a callback cannot have it, call the function before, and pass the result in |
+| `UnhandledFailure` | Write `f()?` and declare the error in `fails`, or handle it: `try { f()? } catch { E.A => … }` |
+| `NonExhaustiveMatch` | Add an arm for the named variant. For an error, the message names the line that raises it |
+| `WildcardOnAdtForbidden` | `_` cannot stand for the variants of a closed type. List them: `A \| B => …`. Inside a variant, name the value: `Because(_problem)` |
+| `DomainMismatch` | A domain and its number are different types: `Qty.to_int(q)`, `Qty.from_int(n)`, `Price.to_decimal(p)`, `Price.from_decimal(d)`. `from_*` has to be proved in range |
+| `MissingArgumentLabel` | Write `name: value`. Only a parameter declared as `_ name` goes without |
+| `OverlappingErrorRow` | The callback raises an error that the called function also raises. Handle it in the callback, or declare it there: `body: fn() -> a fails { E, ..x }` |
+| `RealmViolation` | `shared` imports only `shared`, and `client` never imports `server`. Move the code, or call a `remote fn` |
+| `UnknownConstructor` | Import the module. Write variants in full: `App.Domain.Problem.Taken` |
+| `ExpectedToken` | Look at the word that was found. `error`, `domain`, `opaque`, `type`, `in`, `as`, `where`, `uses`, `fails`, `requires`, `ensures`, `invariant` and `decreases` are reserved |
+| `Rule policy drift` | The public interface or a rule changed. Review the names in the message, then `tautc lock --contracts` |
+
+## `verify`
+- **`Refuted`**: the rule is false for the inputs shown. Fix the code or the rule.
+- **`Unknown`**: the solver could not decide. Say more with `requires`, split the function, or use a `check rule` with fixed values (`tautc docs verification`).
+- **`Unchecked`**: the function has effects, so there is no static proof. That is not a failure.
+- **Narrowing**: `from_int`, or a value given where a domain is expected, needs a proof that it fits. Test it first: `if n >= 0 && n <= 100 { Qty.from_int(n) } else { … }`.
+
+The same text for one code: `tautc docs <Code>`.

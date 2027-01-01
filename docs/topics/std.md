@@ -2,7 +2,7 @@
 
 Import modules explicitly (`import Core.Array`). Core ops use module-qualified calls (no `x.method()`).
 
-## Core.Text (concat with `++`)
+## Core.Text (concat with `++`, no interpolation)
 - `is_empty(s)->Bool` | `utf16_len(s)->Int` | `utf8_byte_len(s)->Int` | `scalar_count(s)->Int`
 - `trim(s)` / `trim_start(s)` / `trim_end(s)->Text` | `has_whitespace(s)->Bool`
 - `split(s, sep)->Array(Text)` | `split_once(s, sep)->Option((Text,Text))` | `lines(s)->Array(Text)` | `join(xs, sep)->Text`
@@ -12,7 +12,7 @@ Import modules explicitly (`import Core.Array`). Core ops use module-qualified c
 
 ## Core.Array (immutable; `Array.MAX_LEN`)
 - `len(xs)->Int` | `get(xs, i)->a` | `first(xs)` / `last(xs)->Option(a)`
-- `set(xs, i, value: v)` | `push(xs, value: v)` | `concat(a, b)->Array(a)`
+- `set(xs, i, value: v)` | `push(xs, value: v)` | `concat(a, ys: b)->Array(a)`
 - `slice(xs, start: s, end: e)` | `take(xs, n)` | `drop(xs, n)` | `reverse(xs)->Array(a)`
 - `contains(xs, x)->Bool` | `index_of(xs, x)->Option(Int)` | `find(xs, p)->Option(a)` | `find_index(xs, p)->Option(Int)`
 - `map(xs, f)` | `try_map(xs, f)` | `filter(xs, p)` | `filter_map(xs, f)` | `flat_map(xs, f)`

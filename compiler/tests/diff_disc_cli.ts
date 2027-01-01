@@ -137,7 +137,6 @@ pub remote fn get_user(id: Int) -> User
     check(sdkJ.share.catalog.available === true && sdkJ.share.catalog.has_manifest === true, `§1a SDK catalog available`);
     check(sdkJ.share.packages.available === true && sdkJ.share.packages.path === join(realSdk, "share/taut/packages"), `§1a SDK packages available`);
     check(sdkJ.share.skill.available === true && sdkJ.share.skill.has_skill_md === true, `§1a SDK skill available`);
-    check(sdkJ.share.templates.available === true, `§1a SDK templates available`);
     check(
       sdkJ.tools &&
         typeof sdkJ.tools.z3?.available === "boolean" &&

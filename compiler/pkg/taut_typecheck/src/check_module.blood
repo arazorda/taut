@@ -71,6 +71,8 @@ pub struct CheckCtx {
     pub in_try_catch: bool,
     pub collect_try_errors: bool,
     pub try_body_errors: Vec<DefId>,
+    /// The line of the last call seen to raise each error, by definition.
+    pub raised_lines: std.Map<u32, u32>,
     pub in_top_level_let: bool,
     pub last_expr_fallible: bool,
     pub last_expr_async: bool,
@@ -132,6 +134,9 @@ pub struct CheckCtx {
     pub current_uses_row_sync: bool,
     pub current_uses_row_exclusions: Vec<str>,
     pub current_fails_row: str,
+    /// Why the lambda being checked cannot use more capabilities or fail with more errors, or "" when the function's clauses decide.
+    pub uses_limit: str,
+    pub fails_limit: str,
     pub infer_lam_uses_row: bool,
     pub infer_lam_uses_sync: bool,
     pub infer_lam_fails_row: bool,
@@ -311,6 +316,41 @@ pub fn resolve_cap_qname_env(env: TypeEnv, cap_name: view str, from_mod_idx: u32
 
 pub fn CheckCtx.resolve_cap_qname(ctx: CheckCtx, cap_name: view str, from_mod_idx: u32) -> str {
     resolve_cap_qname_env(ctx.env, cap_name, from_mod_idx)
+}
+
+/// Capability `cap_name` of module `from_mod_idx` as this module writes it in `uses`.
+fn CheckCtx.cap_shown(ctx: CheckCtx, cap_name: view str, from_mod_idx: u32) -> str {
+    let full: str = ctx.resolve_cap_qname(cap_name, from_mod_idx)
+    let own: str = "${ctx.env.modules[ctx.mod_idx.to_u64()].name}."
+    if full.starts_with(own) { full[own.len()..full.len()].clone() } else { full }
+}
+
+/// How to turn a value of type `from` into `to` when a domain is involved, as the end of a message, or "".
+fn CheckCtx.domain_conversion(ctx: CheckCtx, from: TypeId, to: TypeId) -> str {
+    let value: str = "value"
+    let base: TypeId = from
+    if ctx.domain_of(from) is Option.Some(info) {
+        let method: view str = if info.has_scale { "to_decimal" } else if info.base_ty == TY_INT { "to_int" } else { "to_int32" }
+        value = "${ctx.written_name(from)}.${method}(value)"
+        base = info.base_ty
+    }
+    if ctx.domain_of(to) is Option.Some(info) {
+        if info.base_ty != base { return "" }
+        value = "${ctx.written_name(to)}.${if info.has_scale { "from_decimal" } else { "from_int" }}(${value})"
+    } else if to != base { return "" }
+    if value == "value" { "" } else { ". Convert it with '${value}'" }
+}
+
+fn CheckCtx.domain_of(ctx: CheckCtx, ty: TypeId) -> Option<view DomainInfo> {
+    let TypeKind.Domain { def, .. } = ctx.env.pool.kind(ty) else { return .None }
+    .Some(ctx.env.domains[(ctx.env.domain_by_def.lookup(def.raw)?).to_u64()])
+}
+
+/// The name of a nominal type as this module writes it.
+fn CheckCtx.written_name(ctx: CheckCtx, ty: TypeId) -> str {
+    let full: str = ctx.show(ty).replace("~", "")
+    let own: str = "${ctx.env.modules[ctx.mod_idx.to_u64()].name}."
+    if full.starts_with(own) { full[own.len()..full.len()].clone() } else { full }
 }
 
 fn CheckCtx.has_capability_from(ctx: CheckCtx, cap_name: view str, from_mod_idx: u32) -> bool {
@@ -727,7 +767,8 @@ fn CheckCtx.check_assign_memo(
             true
         },
         AssignResult.DomainMismatch => {
-            ctx.diag("DomainMismatch", sp, "Domain mismatch: expected '${ctx.show(expected)}', got '${ctx.show(actual)}'")
+            let end: str = ctx.domain_conversion(actual, expected)
+            ctx.diag("DomainMismatch", sp, "Domain mismatch: expected '${ctx.show(expected)}', got '${ctx.show(actual)}'${end}")
             false
         },
         AssignResult.Mismatch => ctx.check_parts_assign(expected, actual, sp, mut seen),
@@ -1006,6 +1047,7 @@ fn check_resolved_modules(
             in_try_catch: false,
             collect_try_errors: false,
             try_body_errors: Vec.new(),
+            raised_lines: std.Map.new(),
             in_top_level_let: false,
             last_expr_fallible: false,
             last_expr_async: false,
@@ -1067,6 +1109,8 @@ fn check_resolved_modules(
             current_uses_row_sync: false,
             current_uses_row_exclusions: Vec.new(),
             current_fails_row: "",
+            uses_limit: "",
+            fails_limit: "",
             infer_lam_uses_row: false,
             infer_lam_uses_sync: false,
             infer_lam_fails_row: false,

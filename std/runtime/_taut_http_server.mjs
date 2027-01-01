@@ -38,10 +38,12 @@ const decodeReject = (issues) => new HttpReject(422, { error: "DecodeError", iss
 // CSRF
 // ---------------------------------------------------------------------------
 
+/** The origin as the browser writes it. The names of this machine count as one host: a server prints one and people open another. */
 function canonicalOrigin(raw) {
   try {
-    const { origin } = new URL(raw.trim());
-    return origin === "null" ? null : origin;
+    const url = new URL(raw.trim());
+    if (url.hostname === "127.0.0.1" || url.hostname === "[::1]") url.hostname = "localhost";
+    return url.origin === "null" ? null : url.origin;
   } catch {
     return null;
   }

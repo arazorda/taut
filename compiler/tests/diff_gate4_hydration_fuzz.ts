@@ -1352,7 +1352,9 @@ window.__runHydrationFuzz = async function () {
 
     // Compare parsed SSR tree vs fresh VNode oracle tree (normalizing HTML5 input value attr vs prop)
     {
-      const sParsed = JSON.stringify(canonicalDom(ssrRoot, { normalizeInputValueAttr: true, normalizeSelectValueAttr: true }).children);
+      // Only the served page has this attribute, which keeps an early submit from loading the page again.
+      if ([...ssrRoot.querySelectorAll("form")].some((form) => form.getAttribute("method") !== "dialog")) mismatches.push(spec.id + ": a served form would load the page again");
+      const sParsed = JSON.stringify(canonicalDom(ssrRoot, { normalizeInputValueAttr: true, normalizeSelectValueAttr: true }).children).replaceAll(',"method":"dialog"', "");
       const oParsed = JSON.stringify(canonicalDom(oracleRoot, { normalizeInputValueAttr: true, normalizeSelectValueAttr: true }).children);
       if (sParsed !== oParsed) {
         if (mismatches.length < 8) {

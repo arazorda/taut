@@ -106,8 +106,8 @@ for (const [mod, fns] of Object.entries(spec.builtins)) {
     allCallable.push(f);
   }
 }
-check(allCallable.length === 122, `§1 expected exactly 122 callable builtins, got ${allCallable.length}`);
-check(new Set(allCallable).size === 122, `§1 duplicate callable builtin detected`);
+check(allCallable.length === 123, `§1 expected exactly 123 callable builtins, got ${allCallable.length}`);
+check(new Set(allCallable).size === 123, `§1 duplicate callable builtin detected`);
 check(!spec.builtins.ImgAlt.includes("ImgAlt.Decorative"), `§1 ImgAlt.Decorative must not appear in callable builtins`);
 
 // Verify `spec.std_sha256` matches actual SHA-256 of `std/manifest.json`

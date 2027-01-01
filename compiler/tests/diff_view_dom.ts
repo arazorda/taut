@@ -473,7 +473,8 @@ async function replay(steps: Step[]): Promise<Report> {
       if (blockRoot.childNodes.length > 0) failures.push(`${label}: destroy left ${blockRoot.innerHTML.slice(0, 200)}`);
       const parsed = new DOMParser().parseFromString(`<!doctype html><body><div>${plain.app_viewSsr(state)}</div>`, "text/html");
       blockRoot.append(...parsed.body.firstElementChild!.childNodes);
-      compare(`${label} ssr`, blockRoot, expected);
+      // Until the app runs, a submit must not load the page again.
+      compare(`${label} ssr`, blockRoot, expected.replace("<form >", '<form method="dialog">'));
       const first = blockRoot.firstElementChild;
       const hydrated = hydrateDirect(blockRoot, controller, plain.app_viewBlock as never, { attachStream: false });
       if (hydrated.adoptedInPlace && blockRoot.firstElementChild === first) adopted++;

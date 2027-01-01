@@ -23,22 +23,13 @@ fn checked_crossing(f: view taut_verify.FnVerifyReport, env: view taut_typecheck
     true
 }
 
-// Intrinsics whose arguments (including map callbacks) are already
-// checked by VC generation, but whose result is opaque to the solver.
+// Library calls whose arguments (including map callbacks) are already checked by VC generation ("unmodeled op"),
+// or that cannot fail, but whose result is opaque to the solver.
 // Keep the generated checks. This does not supply a premise to a proof.
 fn checked_intrinsic_gap(gap: view str) -> bool {
-    gap == "unmodeled op: Array.map" || gap == "unmodeled op: Int.parse"
-        || gap == "unmodeled op: Decimal.parse" || gap == "unmodeled op: Text.split"
-        || gap == "unmodeled op: Text.split_once" || gap == "unmodeled op: Text.join"
-        || gap == "unmodeled op: Text.contains" || gap == "unmodeled op: Text.starts_with"
-        || gap == "unmodeled op: Text.repeat" || gap == "unmodeled op: Text.has_whitespace"
-        || gap == "unmodeled op: Text.to_lower_ascii" || gap == "unmodeled op: Text.from_scalars"
-        || gap == "unmodeled op: Text.scalar_count" || gap == "unmodeled op: Text.utf8_byte_len"
-        || gap == "unmodeled call: Debug.show" || gap == "unmodeled call: Decimal.to_text"
-        || gap == "unmodeled call: Array.slice" || gap == "unmodeled call: Array.zip" || gap == "unmodeled call: Json.decode_string"
-        || gap == "unmodeled call: Ref.get" || gap == "unmodeled call: Ref.set"
-        || gap == "unmodeled call: Int.to_text" || gap == "unmodeled: field_missing_schema"
-        || gap == "unmodeled: map_unmodelled_Map.schema" || gap == "unmodeled: set_unmodelled_Set.schema"
+    gap.starts_with("unmodeled op: ") || gap.starts_with("unmodeled: map_unmodelled_") || gap.starts_with("unmodeled: set_unmodelled_")
+        || gap == "unmodeled call: Debug.show" || gap == "unmodeled call: Json.decode_string" || gap == "unmodeled call: Json.parse"
+        || gap == "unmodeled call: Ref.get" || gap == "unmodeled call: Ref.set" || gap == "unmodeled: field_missing_schema"
 }
 
 fn guarded_operation(kind: taut_verify.VcKind) -> bool {
@@ -99,24 +90,25 @@ fn undecided_detail(f: view taut_verify.FnVerifyReport) -> str {
         }
         i = i + 1u64
     }
+    // A failed check says more than a library call that is accepted anyway.
+    for vc in f.vcs { if !vc.passed && !guarded_operation(vc.kind) { return "Not established at line ${vc.line}: ${vc.description}" } }
+    if !f.inhabitation.passed { return f.inhabitation.message.clone() }
+    if !f.vacuity.passed && f.vacuity.message != "vacuity unknown" { return f.vacuity.message.clone() }
+    if !f.ok_reachable.passed { return f.ok_reachable.message.clone() }
     if f.modular_spec_gaps.len() > 0u64 {
-        let gap = f.modular_spec_gaps[0u64]
+        let gap = f.modular_spec_gaps.find(|g| !checked_intrinsic_gap(g)) ?? f.modular_spec_gaps[0u64].clone()
         let more = if f.modular_spec_gaps.len() > 1u64 { " (and ${f.modular_spec_gaps.len() - 1u64} more)" } else { "" }
         return "Outside the solver model: ${gap}${more}"
     }
-    for i in 0..f.vcs.len() {
-        if !f.vcs[i].passed { return "Not established: ${f.vcs[i].description}" }
-    }
-    if !f.inhabitation.passed { return f.inhabitation.message.clone() }
-    if !f.vacuity.passed { return if f.vacuity.message == "vacuity unknown" { "No satisfiable input found within the solver limit" } else { f.vacuity.message.clone() } }
-    if !f.ok_reachable.passed { return f.ok_reachable.message.clone() }
+    for vc in f.vcs { if !vc.passed { return "Not established at line ${vc.line}: ${vc.description}" } }
+    if !f.vacuity.passed { return "No satisfiable input found within the solver limit" }
     ""
 }
 
 fn check_module_safety(mut rt: taut_interp.Interp, mut proof: taut_verify.ProjectVerifyReport,
     mi: u64, rules: [Vec<taut_syntax.RuleDecl>], m: view TautManifest, imports: view Dependencies,
     deps: view taut_verify.ProofDependencies, pass_keys: view std.Map<str, str>, replay_argv: view str,
-    mut safety: std.bytes.Bytes, json: bool, strict: bool) -> (bool, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    mut safety: std.bytes.Bytes, mut failed: Vec<str>, json: bool, strict: bool) -> (bool, str) needs { std.sys.Host } fails { std.sys.IoError } {
     let ok = true
     // Much of the library takes callbacks or calls the host, which no solver
     // decides. There, only a reproduced defect is a failure.
@@ -125,12 +117,22 @@ fn check_module_safety(mut rt: taut_interp.Interp, mut proof: taut_verify.Projec
     let location = escaped(rt.env.modules[mi].path)
     let j: u64 = 0u64
     if mi >= proof.modules.len() { return (false, "Missing module proof") }
-    if !proof.modules[mi].all_proved && proof.modules[mi].functions.len() == 0u64 { ok = false }
+    for d in proof.modules[mi].declarations {
+        // A constant has no inputs, so computing it once settles what the solver does not model.
+        let defect = if d.gaps.len() > 0u64 && d.name.starts_with("let ") { rt.constant_defect(mi.to_u32(), d.name["let ".len()..d.name.len()]) } else { "" }
+        let open = d.gaps.len() > 0u64 && defect.is_empty() && (d.name.starts_with("let ") || d.gaps.all({ gap => checked_intrinsic_gap(gap) }))
+        if open || library && defect.is_empty() { continue }
+        ok = false
+        let reason = if defect.is_empty() { d.reason.clone() } else { defect }
+        taut_audit.push_str_dedup(mut failed, "${module_name}: ${d.name}")
+        if !json { std.sys.Stdio.write_out("  Unknown ${module_name}: ${d.name}\n    ${location}:${d.line}:${d.col} ${reason}\n")? }
+    }
     while j < proof.modules[mi].functions.len() {
         let f = proof.modules[mi].functions[j]
         let name = f.fn_name.clone()
         if !name.starts_with("rule: ") {
             let qualified = "${module_name}.${name}"
+            let earlier_ok = std.mem.replace(mut ok, true)
             let helper = match rt.modules[mi].find_fn(name) {
                 .Some(idx) => rt.modules[mi].fns[idx.to_u64()].is_spec || rt.modules[mi].fns[idx.to_u64()].is_proof,
                 .None => false,
@@ -179,7 +181,7 @@ fn check_module_safety(mut rt: taut_interp.Interp, mut proof: taut_verify.Projec
                 if fn_info.is_spec || fn_info.is_proof || fn_info.uses_names.len() != 0u64 {
                     if !library { ok = false }
                     status = "Unknown"
-                    detail = "No executable safety replay"
+                    detail = "${detail}. A body with effects cannot be replayed"
                     proof.modules[mi].functions[j].status = taut_verify.EvidenceStatus.Unknown
                 } else {
                     let replay = taut_interp.execute_rule(mut rt, mi.to_u32(), fi, qualified,
@@ -194,7 +196,7 @@ fn check_module_safety(mut rt: taut_interp.Interp, mut proof: taut_verify.Projec
                             ok = false
                         } else if guarded { status = "RuntimeGuarded" }
                     } else {
-                        detail = "No concrete replay"
+                        detail = "${detail}. No sampled input reproduces it"
                         status = if guarded { "RuntimeGuarded" } else { "Unknown" }
                         proof.modules[mi].functions[j].status = taut_verify.EvidenceStatus.Unknown
                     }
@@ -209,6 +211,8 @@ fn check_module_safety(mut rt: taut_interp.Interp, mut proof: taut_verify.Projec
             } else if guarded && !required && f.status is taut_verify.EvidenceStatus.ProvedModulo {
                 detail = "Conditional call or intrinsic. Runtime checks retained"
             } else if !(f.status is taut_verify.EvidenceStatus.Proved) && !library { ok = false }
+            if !ok { failed.push("${qualified} (${status})") }
+            ok = ok && earlier_ok
             let replay = if reproduced { replay_argv.to_owned() } else { "null" }
             let span = "null"
             let position = location.clone()

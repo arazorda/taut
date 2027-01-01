@@ -324,45 +324,27 @@ fn attempt_fn(mut ctx: VcCtx, mut sess: Z3Session, mut audit: BodyAudit, fn_idx:
 }
 
 /// What the declarations of a module other than functions fail to establish.
-struct DeclFindings {
-    uninhabited: Vec<str> = Vec.new(),
-    failed: Vec<VcResult> = Vec.new(),
-}
-
-/// Proves the obligations collected for a declaration and keeps those that fail. `at` replaces the
-/// position inside an expression by that of the declaration.
-fn DeclFindings.solve(mut found: DeclFindings, ctx: VcCtx, mut sess: Z3Session, label: view str, at: Option<taut_syntax.NodeSpan>)
-    needs { std.sys.Clock } {
+/// Proves the obligations collected for a declaration and keeps those that fail.
+fn solve_declaration(mut found: Vec<DeclFailure>, ctx: VcCtx, mut sess: Z3Session, name: view str, at: taut_syntax.NodeSpan) needs { std.sys.Clock } {
     for pending in ctx.pending_vcs {
         let vc = pending.solve(mut sess)
-        if vc.passed { continue }
-        vc.description = "${label}: ${vc.description}"
-        if at is .Some(span) {
-            vc.line = span.line
-            vc.col = span.col
-        }
-        found.failed.push(vc)
+        if !vc.passed { found.push(DeclFailure { name: name.to_owned(), reason: "Not established: ${vc.description}", line: at.line, col: at.col }) }
     }
 }
 
 /// Declarations have no evidence status of their own, so one that rests on an assumption or on an
-/// operation the verifier does not model counts as failed.
-fn DeclFindings.require_unconditional(mut found: DeclFindings, ctx: VcCtx, assumed: view str, unmodelled: view str, line: u32, col: u32) {
+/// operation the verifier does not model is reported.
+fn require_unconditional(mut found: Vec<DeclFailure>, ctx: VcCtx, name: view str, at: taut_syntax.NodeSpan) {
     let assumes = ctx.cur_fn_uses_assume || ctx.assumed_deps.len() > 0u64
     if !assumes && !ctx.has_unknown && ctx.unverified_deps.len() == 0u64 { return }
-    found.failed.push(VcResult {
-        id: "${ctx.fn_name}:status",
-        kind: VcKind.ContractWD,
-        description: (if assumes { assumed } else { unmodelled }).to_owned(),
-        line,
-        col,
-        discharged_by: "vcgen",
-    })
+    let gaps: Vec<str> = if assumes || ctx.unverified_deps.len() > 0u64 { Vec.new() } else { ctx.unknown_reasons.clone() }
+    let reason: str = if assumes { "Rests on an assumption" } else if gaps.len() == 0u64 { "Uses something that is not verified" } else { "Outside the solver model: ${gaps[0u64]}" }
+    found.push(DeclFailure { name: name.to_owned(), reason, line: at.line, col: at.col, gaps })
 }
 
 /// Checks that the invariants of the struct, opaque type or domain `name` are well defined, each
 /// under the earlier ones, and that some value satisfies them all.
-fn check_type_decl(mut ctx: VcCtx, mut sess: Z3Session, mut found: DeclFindings, name_id: u32, invariants: taut_syntax.SliceRange, span: taut_syntax.NodeSpan)
+fn check_type_decl(mut ctx: VcCtx, mut sess: Z3Session, mut found: Vec<DeclFailure>, name_id: u32, invariants: taut_syntax.SliceRange, span: taut_syntax.NodeSpan)
     needs { std.sys.Clock } {
     if invariants.len == 0u32 { return }
     let mi = ctx.mi
@@ -405,10 +387,12 @@ fn check_type_decl(mut ctx: VcCtx, mut sess: Z3Session, mut found: DeclFindings,
         ctx.path_conds.push(r.expr)
     }
     let claims = std.mem.take(mut ctx.path_conds)
-    found.solve(ctx, mut sess, "type ${name} invariant WD", .Some(span))
+    solve_declaration(mut found, ctx, mut sess, "type ${name}", span)
     let all = smt_and(mut ctx.enc.pool, claims.view_of())
     let answer = sess.check("type:${name}:inhabitation", build_current_smt_body(mut ctx, all), false)
-    if ctx.has_unknown || !(answer.status is .Sat) { found.uninhabited.push(name) }
+    if ctx.has_unknown || !(answer.status is .Sat) {
+        found.push(DeclFailure { name: "type ${name}", reason: "No value is known to satisfy its invariants", line: span.line, col: span.col })
+    }
 }
 
 /// Runs a machine's `init` or `update` on arbitrary arguments and checks the state and commands it returns.
@@ -462,24 +446,30 @@ fn check_machine_handler(mut ctx: VcCtx, m: taut_typecheck.MachineInfo, is_init:
     restore_paths(mut ctx, paths)
 }
 
-fn check_let(mut ctx: VcCtx, mut sess: Z3Session, mut found: DeclFindings, d: taut_syntax.LetDecl) needs { std.sys.Clock } {
+fn check_let(mut ctx: VcCtx, mut sess: Z3Session, mut found: Vec<DeclFailure>, d: taut_syntax.LetDecl) needs { std.sys.Clock } {
     let name = ctx.asts[ctx.mi].idents[d.name.to_u64()].name.clone()
     ctx.begin(ctx.mi, "let:${name}")
     let r = sym_exec_expr(mut ctx, d.value, false)
     check_subexpr_fail(mut ctx, r)
     if d.ty != taut_syntax.NO_ID {
-        match resolve_syntax_ty_opt(mut ctx, d.ty) {
-            .Some(ty) => emit_ty_check_vcs(mut ctx, ty, r.expr, d.span, "top-level let ${name}"),
-            .None => { ctx.has_unknown = true },
+        for id in ctx.tenv.modules[ctx.mi].let_ids.clone() {
+            if ctx.tenv.lets[id.to_u64()].name == name { emit_ty_check_vcs(mut ctx, ctx.tenv.lets[id.to_u64()].ty, r.expr, d.span, "top-level let ${name}") }
         }
     }
-    found.solve(ctx, mut sess, "let ${name}", .Some(d.span))
-    found.require_unconditional(ctx, "let ${name} uses assume/foreign dep", "let ${name} contains unmodelled/unverified expression", d.span.line, d.span.col)
+    solve_declaration(mut found, ctx, mut sess, "let ${name}", d.span)
+    require_unconditional(mut found, ctx, "let ${name}", d.span)
+}
+
+fn machine_span(ast: taut_syntax.Ast, name: view str) -> taut_syntax.NodeSpan {
+    for d in ast.decls {
+        if d is taut_syntax.TopDecl.Machine(m) && ast.idents[m.name.to_u64()].name == name { return m.span }
+    }
+    ast.header.span
 }
 
 /// Checks the type invariants, machines and top-level values of module `mi`.
-fn check_declarations(mut ctx: VcCtx, mut sess: Z3Session, mi: u64) -> DeclFindings needs { std.sys.Clock } {
-    let found = DeclFindings {}
+fn check_declarations(mut ctx: VcCtx, mut sess: Z3Session, mi: u64) -> Vec<DeclFailure> needs { std.sys.Clock } {
+    let found: Vec<DeclFailure> = Vec.new()
     ctx.mi = mi
     for i in 0..ctx.asts[mi].decls.len() {
         match ctx.asts[mi].decls[i] {
@@ -495,9 +485,9 @@ fn check_declarations(mut ctx: VcCtx, mut sess: Z3Session, mi: u64) -> DeclFindi
         ctx.begin(mi, "machine:${m.name}")
         check_machine_handler(mut ctx, m, true)
         check_machine_handler(mut ctx, m, false)
-        found.require_unconditional(ctx, "machine ${m.name} uses assume/foreign dep (not bare Proved)",
-            "machine ${m.name} contains unmodelled/unverified expression (Unknown)", 0u32, 0u32)
-        found.solve(ctx, mut sess, "machine ${m.name}", .None)
+        let at = machine_span(ctx.asts[mi], m.name)
+        require_unconditional(mut found, ctx, "machine ${m.name}", at)
+        solve_declaration(mut found, ctx, mut sess, "machine ${m.name}", at)
     }
     for i in 0..ctx.asts[mi].decls.len() {
         if ctx.asts[mi].decls[i] is taut_syntax.TopDecl.Let(d) { check_let(mut ctx, mut sess, mut found, d) }
