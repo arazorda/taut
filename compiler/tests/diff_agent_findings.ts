@@ -668,4 +668,133 @@ const decimals = project({ "App/Q.tt": DECIMALS });
 const proofs = taut(["verify"], decimals).out;
 check(["abs", "min", "max", "cents"].every((r) => new RegExp(` Proved App\\.Q:\\d+ rule: ${r} `).test(proofs)) && /Refuted App\.Q:\d+ rule: no abs/.test(proofs) && /Refuted App\.Q:\d+ rule: no max/.test(proofs), `decimal proofs: ${proofs}`);
 check(taut(["test"], decimals).out.includes("PASS App.Q.values"), "decimal values");
+// Lists that were joined or cut, and one step of a recursive function.
+const STEPS = `module App.S
+realm shared
+import Core.Array
+pub struct Task { id: Int }
+pub struct Scope { task: Task }
+pub fn task(s: Scope) -> Task = s.task
+fn total(xs: Array(Int), n: Int) -> Int
+  requires n >= 0 && n <= Array.len(xs)
+  decreases n
+= if n == 0 { 0 } else { total(xs: xs, n: n - 1) + 1 }
+summary rule "bounds" for total { result >= 0 && result <= n }
+fn loops(n: Int) -> Int = if n == 0 { 0 } else { loops(n: n) + 1 }
+rule "base" for xs: Array(Int) { total(xs: xs, n: 0) == 0 }
+rule "step" for xs: Array(Int), n: Int when n > 0 && n <= Array.len(xs) { total(xs: xs, n: n) == total(xs: xs, n: n - 1) + 1 }
+rule "join" for w: Array(Int), a: Int when Array.len(w) < 1000 { Array.concat(w, ys: [a, 2]) == Array.push(Array.push(w, value: a), value: 2) }
+rule "join nothing" for w: Array(Int) { Array.concat(w, ys: []) == w }
+rule "join again" for w: Array(Int), v: Array(Int) when Array.len(w) + Array.len(v) < 1000 { Array.concat(w, ys: v) == Array.concat(w, ys: v) }
+rule "cut" for w: Array(Int), c: Int when Array.len(w) < 1000 { Array.take(Array.push(w, value: c), Array.len(w)) == w }
+rule "no step" for xs: Array(Int), n: Int when n > 0 && n <= Array.len(xs) { total(xs: xs, n: n) == total(xs: xs, n: n - 1) }
+rule "no swap" for w: Array(Int), v: Array(Int) when Array.len(w) + Array.len(v) < 1000 { Array.concat(w, ys: v) == Array.concat(v, ys: w) }
+rule "no cut" for w: Array(Int), c: Int, n: Int when Array.len(w) < 1000 { Array.take(Array.push(w, value: c), n) == Array.take(w, n) }
+rule "no end" for n: Int when n == 1 { loops(n: n) == 0 - 5 }
+rule "two steps" for xs: Array(Int) when Array.len(xs) > 2 { total(xs: xs, n: 2) == 2 }
+`;
+const steps = taut(["verify"], project({ "App/S.tt": STEPS })).out;
+for (const r of ["base", "step", "join", "join nothing", "join again", "cut"]) check(new RegExp(` Proved App\\.S:\\d+ rule: ${r} `).test(steps), `proof of ${r}: ${steps}`);
+for (const r of ["no step", "no swap", "no cut", "no end"]) check((steps.match(/^Not accepted: .*$/m)?.[0] ?? "").includes(`rule App.S: ${r}`), `false claim ${r}: ${steps}`);
+check(/rule: two steps [^]*?The solver knows only some facts about the results of total/.test(steps), `the calls behind an undecided rule: ${steps}`);
+// Equal error sets in another order, generic functions that can fail, and one generic function at two types.
+const GENERIC = `module App.G
+realm shared
+import Core.Array
+import Core.Int
+import Core.Option
+import Core.Text
+pub domain Pct = Int in 0..=100
+pub error Bad = | No
+pub error Worse = | Yes
+pub fn need(x: Option(a)) -> a fails { Bad } = match x { Some(v) => v, None => fail Bad.No }
+pub fn two(x: Option(b), n: Int) -> b fails { Worse, Bad } = if n > 3 { fail Worse.Yes } else { need(x: x)? }
+pub fn one(x: Option(Pct)) -> Pct fails { Bad, Worse } = two(x: x, n: 2)?
+pub fn plain(x: Option(Int)) -> Int fails { Bad } = need(x: x)?
+pub struct Row { q: Pct }
+pub struct Page { lines: Array(Row) }
+fn page_of(rows: Array(Row)) -> Page = Page { lines: Array.map(rows, fn(r) => Row { q: r.q }) }
+pub fn page(x: Option(Array(Row)), k: Option(Int)) -> Option(Page) fails { Bad } = match need(x: Some(k))? { None => None, Some(_n) => { let rows = need(x: x)?
+  Some(page_of(rows: rows)) } }
+pub fn mapped(x: Option(Array(Row))) -> Array(Row) fails { Bad } = need(x: x)? |> Array.map(fn(r) => Row { q: r.q })
+pub fn kept(x: Option(Array(Row))) -> Page fails { Bad } = { let rows = Array.map(need(x: x)?, fn(r) => Row { q: r.q })
+  Page { lines: rows } }
+pub fn shifted(x: Option(Array(Row))) -> Array(Row) fails { Bad } = need(x: x)? |> Array.map(fn(r) => Row { q: Pct.from_int(Pct.to_int(r.q) + 1) })
+pub fn too_big(n: Int) -> Pct fails { Bad } = if n < 0 { fail Bad.No } else if n > 150 { 3 } else { Pct.from_int(n) }
+pub fn first(xs: Array(a)) -> Option(a) = { let none: Array(a) = []
+  Array.first(Array.concat(none, ys: xs)) }
+pub fn use_first(n: Pct, t: Text) -> (Option(Pct), Option(Text)) = (first(xs: [n]), first(xs: [t]))
+fn last_of(d: a, n: Int) -> a
+  requires n >= 0
+  decreases n
+= if n == 0 { d } else { last_of(d: d, n: n - 1) }
+pub fn two_types(t: Text, k: Int) -> Int = Int.min(Text.utf16_len(last_of(d: t, n: 2)), 5) + Int.min(last_of(d: k, n: 3), 5)
+fn twice(xs: Array(Int)) -> Array(Int) = Array.map(xs, fn(x) => Int.min(x, 1000) * 2)
+pub fn nested(xs: Array(Int)) -> Array(Int) fails { Bad } = Array.try_map(twice(xs: xs), fn(x) => if x > 0 { x } else { fail Bad.No })?
+summary rule "in range" for one { match outcome { Ok(n) => Pct.to_int(n) <= 100, Fail(_e) => true } }
+rule "the value" for n: Pct { match capture(need(x: Some(Pct.to_int(n)))) { Ok(m) => m <= 100, Fail(_e) => false } }
+summary rule "never negative" for plain { match outcome { Ok(n) => n >= 0, Fail(_e) => true } }
+rule "too small" for n: Pct { match capture(need(x: Some(Pct.to_int(n)))) { Ok(m) => m < 100, Fail(_e) => false } }
+`;
+const generic = taut(["verify"], project({ "App/G.tt": GENERIC })).out;
+for (const f of ["need", "two", "one", "first", "use_first", "page", "mapped", "kept"]) check(generic.includes(` ProvedSafe App.G.${f}\n`), `generic ${f}: ${generic}`);
+for (const f of ["too_big", "shifted"]) check(generic.includes(` Refuted App.G.${f}\n`), `a wrong value beside a failure, ${f}: ${generic}`);
+check(!/SolverError|Postfix/.test(generic), `no wrong query: ${generic}`);
+for (const r of ["in range", "the value"]) check(new RegExp(` Proved App\\.G:\\d+ rule: ${r} `).test(generic), `proof of ${r}: ${generic}`);
+for (const r of ["never negative", "too small"]) check(new RegExp(` Refuted App\\.G:\\d+ rule: ${r} `).test(generic), `false claim ${r}: ${generic}`);
+// A query that mixed two solver types for one set of errors.
+const ERRORS = `module App.E
+realm server
+import Core.Array
+import Core.Option
+import Std.Sql
+pub error Problem = | Refused
+fn settle(_ n: Int) -> Option(Text)
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db, Write }
+= {
+  let _ = Std.Sql.execute(q: Std.Sql.write(sql: "DELETE FROM x", params: []))?
+  if n > 0 { Some("no") } else { None }
+}
+fn work(_ xs: Array(Int)) -> Unit
+  fails { Std.Sql.SqlError, Problem }
+  uses { Std.Sql.Db, Write }
+= {
+  let _done = Array.try_map(xs, fn(x) => match settle(x)? { Some(_why) => fail Problem.Refused, None => () })?
+}
+pub fn all(xs: Array(Int)) -> Int
+  fails { Std.Sql.SqlError, Problem }
+  uses { Std.Sql.Db, Write }
+= {
+  Std.Sql.transaction(body: fn(_tx) => work(xs)?)?
+  Array.len(xs)
+}
+`;
+const errors = taut(["verify"], project({ "App/E.tt": ERRORS })).out;
+check(/Unchecked App\.E/.test(errors) && !errors.includes("SolverError"), `one solver type for equal error sets: ${errors}`);
+// A helper that only gives a number for each variant, and the part of an invariant that is open.
+const PARTS = `module App.I
+realm shared
+pub type Vat = | Twenty | Ten
+fn percent(v: Vat) -> Int = match v { Twenty => 20, Ten => 10 }
+fn vat_on(base: Int, vat: Vat) -> Int
+  requires 0 <= base && base <= 1_000_000
+= (base * percent(v: vat) + 50) / 100
+pub struct Sum { net: Int, vat: Int }
+  invariant 0 <= self.net
+    && 0 <= self.vat
+    && self.vat <= self.net
+pub fn sum(net: Int) -> Sum
+  requires 0 <= net && net <= 1_000_000
+= Sum { net: net, vat: vat_on(base: net, vat: Vat.Twenty) }
+fn odd(a: Int, b: Int, c: Int) -> Int
+  requires a > 1 && b > 1 && c > 1 && a < 9000 && b < 9000 && c < 9000
+= if a * a * a + b * b * b == c * c * c { 1 } else { 0 }
+pub fn open(a: Int, b: Int, c: Int) -> Sum
+  requires a > 1 && b > 1 && c > 1 && a < 9000 && b < 9000 && c < 9000
+= Sum { net: 0, vat: odd(a: a, b: b, c: c) }
+`;
+const parts = taut(["verify"], project({ "App/I.tt": PARTS })).out;
+check(parts.includes(" ProvedSafe App.I.sum\n"), `a helper with one match: ${parts}`);
+check(/App\.I\.open\n.*struct invariant of Sum, part 3 of 3 at line 11/.test(parts), `the open part of an invariant: ${parts}`);
 says("a hexadecimal number", { "App/M.tt": M + "pub fn f() -> Int = 0xff\n" }, ["decimal digits"]);

@@ -28,6 +28,13 @@ let active_ids = users
   |> Array.map(fn(u) => u.id)
 ```
 
+`Array.push` in a fold copies the list each time, which is slow for thousands of entries. Build a long list in place:
+```taut
+fn positive(_ ns: Array(Int)) -> Array(Int) = Array.build(fn(out) => {
+  for n in ns { if n > 0 { ArrayBuilder.push(out, n) } else { () } }
+})
+```
+
 ## Exhaustive `match` & Or-Patterns
 `match` is exhaustive at compile time; or-patterns share one branch while keeping per-alternative Z3 verification conditions:
 ```taut

@@ -13,7 +13,7 @@ Most messages say what to write. These need more than one line.
 | `OverlappingErrorRow` | The callback raises an error that the called function also raises. Handle it in the callback, or declare it there: `body: fn() -> a fails { E, ..x }` |
 | `RealmViolation` | `shared` imports only `shared`, and `client` never imports `server`. Move the code, or call a `remote fn` |
 | `UnknownConstructor` | Import the module. Write variants in full: `App.Domain.Problem.Taken` |
-| `ExpectedToken` | Look at the word that was found. `error`, `domain`, `opaque`, `type`, `in`, `as`, `where`, `uses`, `fails`, `requires`, `ensures`, `invariant` and `decreases` are reserved |
+| `ExpectedToken` | Look at the word that was found. `error`, `domain`, `opaque`, `type`, `in`, `as`, `where`, `uses`, `fails`, `requires`, `ensures`, `invariant` and `decreases` are reserved. Only a `proof fn` has `ensures`: for a function, write a `summary rule` |
 | `Rule policy drift` | The public interface or a rule changed. Review the names in the message, then `tautc lock --contracts` |
 
 ## `verify`

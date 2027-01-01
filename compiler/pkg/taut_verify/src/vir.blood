@@ -93,6 +93,8 @@ pub struct FnVerifyReport {
     pub unverified_deps: Vec<str>,
     pub assumed_deps: Vec<str>,
     pub modular_spec_gaps: Vec<str>,
+    /// Calls whose results are only symbols to the solver.
+    pub opaque_calls: Vec<str> = Vec.new(),
     pub total_duration_ms: u64,
 }
 
@@ -217,6 +219,7 @@ pub struct SmtTypeEncoder {
     pub encoding_active: std.Set<u32> = std.Set.new(),
     pub open_types: Vec<OpenType> = Vec.new(),
     pub err_cache: std.Map<u32, u32> = std.Map.new(),
+    pub err_set_cache: std.Map<str, u32> = std.Map.new(),
     pub struct_cache: std.Map<str, u32> = std.Map.new(),
     pub adt_cache: std.Map<str, u32> = std.Map.new(),
     pub outcome_cache: std.Map<str, u32> = std.Map.new(),
@@ -508,7 +511,12 @@ fn format_type_subst_opt(tenv: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId
             fkeys.sort()
             "{ ${std.text.join(fkeys, ", ")} }"
         },
-        taut_typecheck.TypeKind.ErrorSet { errs } => "ErrorSet(${format_ty_range_subst(tenv, errs, subst, depth, include_ids)})",
+        taut_typecheck.TypeKind.ErrorSet { errs } => {
+            let members: Vec<str> = [format_type_subst_opt(tenv, tenv.pool.id_at(errs, i), subst, depth + 1u32, include_ids) for i in 0..errs.len]
+            // With ids, the text is the key of a solver sort, and the order of the errors means nothing.
+            if include_ids { members.sort() }
+            "ErrorSet(${std.text.join(members, ", ")})"
+        },
         taut_typecheck.TypeKind.Fn { params, ret, .. } => "Fn(${format_ty_range_subst(tenv, params, subst, depth, include_ids)})->${format_type_subst_opt(tenv, ret, subst, depth + 1u32, include_ids)}",
     }
 }
@@ -690,6 +698,11 @@ fn SmtTypeEncoder.info_idx_s(
                 let inner_idx = enc.info_idx(tenv, tenv.pool.id_at(errs, 0u32))
                 push_info(mut enc, ty.raw, enc.infos[inner_idx.to_u64()].clone())
             } else {
+                // Each place that names the same errors has its own type id, but all need one sort.
+                let set_key = format_type_subst(tenv, ty, [], 0u32)
+                if enc.err_set_cache.get_view_str(set_key) is Option.Some(c_idx) {
+                    enc.ty_map.insert(ty.raw, c_idx); let _ = enc.encoding_active.remove(ty.raw); return c_idx
+                }
                 let sid = enc.next_sort_id; enc.next_sort_id = sid + 1u32
                 let s_name = "Taut_ErrSet_${sid}"
                 let (dt_ctors, enc_ctors): (Vec<SmtDatatypeCtor>, Vec<EncodedCtor>) = (Vec.new(), Vec.new())
@@ -705,7 +718,9 @@ fn SmtTypeEncoder.info_idx_s(
                 enc.decls.push(smt_datatype(s_name, move dt_ctors))
                 let info = EncodedTypeInfo.plain(smt_sort(mut enc.pool, s_name))
                 info.is_adt = true; info.ctors = move enc_ctors
-                push_info(mut enc, ty.raw, move info)
+                let sidx = push_info(mut enc, ty.raw, move info)
+                enc.err_set_cache.insert(set_key, sidx)
+                sidx
             }
         },
         taut_typecheck.TypeKind.Tuple { elems } => {

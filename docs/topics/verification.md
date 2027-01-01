@@ -16,4 +16,39 @@ For a transformation that processes entries independently, check its result on t
 
 The release report separates pure bodies from effects and proof helpers. An open condition is a generated obligation the solver did not discharge. A body can also remain unknown because an operation has no solver model, even when all its generated conditions passed.
 
+## What `verify --ci` accepts
+
+| Result | `--ci` | What to do |
+|---|---|---|
+| `ProvedSafe`, `Proved`, `Evaluated`, `Tested`, `Unchecked` | accepts | `Unchecked` is a function with effects. Test it |
+| `RuntimeGuarded` | accepts | A check stays at run time. A `requires` or a `domain` can remove it |
+| `Refuted` | refuses | The printed input breaks the claim |
+| `Unknown` | refuses | The next line names the condition or operation that is open |
+| `ProvedModulo` | refuses | The proof rests on a named assumption. Write the claim another way |
+
+Two forms cause most `Unknown` results:
+
+- A pure function builds a struct with an `invariant` from values that the types do not bound, such as the columns of a database row. Put the same `invariant` on the row struct: a row that breaks it then fails to decode, and the function has its fact.
+- A claim needs a fact about a function that the solver sees only as a symbol. Give that function a `summary rule`.
+
+## What the solver knows about lists
+
+| Result | Functions |
+|---|---|
+| Exact | literals, `len`, `xs[i]`, `push`, `set`, `take`, `slice`, `first`, `last`, `concat` when one side is a literal |
+| Some facts | `concat` (length), `drop`, `sum_by`, `contains`, `index_of`, and `map` and `filter`, which are exact for one pushed element |
+| Some facts, under an assumption (`ProvedModulo`, refused by `--ci`) | `all`, `any`, `count_by`, `find`, `reverse`, `sort_by` |
+| Nothing | `find_index`, `fold` without `inv`, `zip`, `partition`, `group_by`, `flat_map`, `filter_map`, `dedupe_by`, `is_permutation_of` |
+
+When a claim needs more, write a recursive function with `decreases` over a position. A rule sees the body of such a function for the arguments in the rule, one call deep. So the first case and one step can be proved as rules, and a `summary rule` carries a fact through all steps:
+
+```taut
+fn total(xs: Array(Int), n: Int) -> Int
+  requires n >= 0 && n <= Array.len(xs)
+  decreases n
+= if n == 0 { 0 } else { total(xs: xs, n: n - 1) + 1 }
+summary rule "no more than the list" for total { result >= 0 && result <= n }
+rule "starts at zero" for xs: Array(Int) { total(xs: xs, n: 0) == 0 }
+```
+
 These operations have no solver model: `Text.split`, `Text.lines`, `Text.join`, `Text.replace_all`, `Text.repeat`, `Text.from_scalars`, `Text.pad_start_scalars`, `Text.parse`, and a call of a function parameter. `Text.contains`, `Text.split_once`, `Int.parse`, `Decimal.parse` and similar calls give an unknown result that is the same for the same arguments. Keep such calls at the edge, and write rules about the function that takes the parsed value.
