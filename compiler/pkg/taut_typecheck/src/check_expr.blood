@@ -43,7 +43,7 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
     match ctx.ast.exprs[expr_id.to_u64()].kind {
         taut_syntax.ExprKind.UnitLit => TY_UNIT,
         taut_syntax.ExprKind.BoolLit { val: _ } => TY_BOOL,
-        taut_syntax.ExprKind.Unreachable => TY_NEVER,
+        taut_syntax.ExprKind.Unreachable | taut_syntax.ExprKind.PassOn => TY_NEVER,
         taut_syntax.ExprKind.StrLit { val: _ } => TY_STATIC_TEXT,
         taut_syntax.ExprKind.MultilineStrLit { val: _, lines: _ } => TY_STATIC_TEXT,
         taut_syntax.ExprKind.FloatLit { raw: _ } => {
@@ -284,7 +284,7 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
                         ctx.try_body_errors.push(def)
                     }
                     ctx.record_inferred_fail(def)
-                    if error_can_carry_region_payload(ctx.env.pool, ctx.env.payloads, def) {
+                    if error_can_carry_region_payload(mut ctx.env.pool, ctx.env.payloads, def) {
                         ctx.diag("TypeMismatch", sp, "Error payload cannot carry an ArrayBuilder region closure")
                     }
                     if !ctx.in_contract && !ctx.in_try_catch && !ctx.is_error_def_in_current_fails(def) && !(ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
@@ -795,7 +795,7 @@ fn check_ident_expr(mut ctx: CheckCtx, nm: view str, sp: taut_syntax.NodeSpan, e
     }
     let library = nm is "Array" | "Decimal" | "Float64" | "Int" | "Map" | "Option" | "Outcome" | "Set" | "Text"
     let hint = if library && !ctx.has_import("Core.${nm}") { " (add 'import Core.${nm}')" } else { "" }
-    ctx.diag("UnknownIdentifier", sp, "Unknown identifier '${nm}'${hint}")
+    ctx.diag("UnknownIdentifier", sp, "Unknown identifier '${nm}'${if hint.is_empty() { declared_elsewhere(ctx.env, ctx.mod_idx, nm, true) } else { hint }}")
     TY_NEVER
 }
 
@@ -1024,7 +1024,7 @@ fn lookup_nullary_variant_on_decl(mut ctx: CheckCtx, lk: SymbolLookup, owner_lbl
         let er = ctx.env.errors[lk.idx.to_u64()]
         for v in er.variants {
             if v.name == mem {
-                if v.is_tuple || v.is_record { ctx.diag("TypeMismatch", sp, "Variant '${mem}' requires a payload"); return Option.Some(TY_NEVER) }
+                if v.is_tuple || v.is_record { ctx.diag("TypeMismatch", sp, "Variant '${mem}' requires a payload. Write '${mem}(...)', or 'fn(x) => ${owner_lbl}.${mem}(x)' where a function is expected"); return Option.Some(TY_NEVER) }
                 return Option.Some(ctx.env.pool.mk_error(er.def))
             }
         }
@@ -1035,7 +1035,7 @@ fn lookup_nullary_variant_on_decl(mut ctx: CheckCtx, lk: SymbolLookup, owner_lbl
         let ad = ctx.env.adts[lk.idx.to_u64()]
         for v in ad.variants {
             if v.name == mem {
-                if v.is_tuple || v.is_record { ctx.diag("TypeMismatch", sp, "Variant '${mem}' requires a payload"); return Option.Some(TY_NEVER) }
+                if v.is_tuple || v.is_record { ctx.diag("TypeMismatch", sp, "Variant '${mem}' requires a payload. Write '${mem}(...)', or 'fn(x) => ${owner_lbl}.${mem}(x)' where a function is expected"); return Option.Some(TY_NEVER) }
                 return Option.Some(mk_fresh_adt_ty(mut ctx.env.pool, ad))
             }
         }
@@ -3288,7 +3288,8 @@ fn check_match_expr(
             continue
         }
         if !(ctx.in_contract && is_outcome_scrut && pd.code == "WildcardOnAdtForbidden") {
-            ctx.env.push_diag(pd.code, ctx.file, pd.line, pd.col, pd.message)
+            let of: str = if pd.code == "UnknownPatternConstructor" && pd.message.starts_with("Unknown constructor") { ". The value is of type '${ctx.show(sty)}'" } else { "" }
+            ctx.env.push_diag(pd.code, ctx.file, pd.line, pd.col, "${pd.message}${of}")
         }
     }
     if ctx.in_contract && is_outcome_scrut {
@@ -3500,6 +3501,16 @@ fn check_for_expr(
     TY_UNIT
 }
 
+/// `catch { why => ... }` takes the whole error, like `Fail(why)` does for an `Outcome`. Only as the only arm, and not
+/// where a failure of the caller's own function (`fails x`) could end up in it.
+fn names_whole_error(ctx: CheckCtx, arms: taut_syntax.SliceRange) -> bool {
+    if arms.len != 1u32 || ctx.fn_fails_row { return false }
+    match ctx.ast.pats[ctx.ast.match_arms[arms.start.to_u64()].pat.to_u64()].kind {
+        taut_syntax.PatKind.Var { name } => !ctx.ast.idents[name.to_u64()].name.starts_with("_"),
+        _ => false,
+    }
+}
+
 fn check_try_catch_expr(
     mut ctx: CheckCtx,
     body: u32,
@@ -3555,7 +3566,7 @@ fn check_try_catch_expr(
         ctx.try_err_tys[try_eid.to_u64()] = err_ty
     }
     // Rule handlers require the same coverage as executable handlers.
-    if !ctx.in_contract || ctx.ast.rules.len() > 0u64 {
+    if (!ctx.in_contract || ctx.ast.rules.len() > 0u64) && !(uniq_defs.len() == 1u64 && names_whole_error(ctx, arms)) {
         let simple_arms: Vec<SimplePat> = Vec.with_capacity(arms.len.to_u64())
         for si in 0..arms.len {
             let arm: view taut_syntax.MatchArm = ctx.ast.match_arms[(arms.start + si).to_u64()]

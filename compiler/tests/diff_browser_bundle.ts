@@ -76,7 +76,7 @@ try {
         const urls=[];
         globalThis.__tautHttpFetch=async url=>{
           urls.push(url);
-          return new Response('{"name":"ok","count":3,"note":{"tag":"None"},"ratio":1.25,"people":[{"id":1,"name":"ok"}]}');
+          return new Response('{"name":"ok","count":3,"note":null,"ratio":1.25,"people":[{"id":1,"name":"ok"}]}');
         };
         a.querySelector("button").click();
         for(let i=0;i<100&&!calls;i++)await new Promise(r=>setTimeout(r,10));

@@ -511,6 +511,32 @@ pub export fn go() -> Int = Ghost.ping()
     `§4a missing shim must fail with MissingForeignShim, got status=${rMiss.status} out=${rMiss.stdout} err=${rMiss.stderr}`,
   );
 
+  // §4a2: the package root is `.` when the command runs inside the package
+  const insideProj = mkTmp("taut_gap014_inside_");
+  writeProjFile(insideProj, "taut.toml", `[package]\nname = "inside_shim"\nversion = "0.1.0"\n`);
+  writeProjFile(insideProj, "runtime/helper.mjs", "export function one() { return 1; }\n");
+  writeProjFile(
+    insideProj,
+    "src/Near.tt",
+    `module Near
+realm shared
+foreign npm "../helper.mjs" as NearRt
+@pure_foreign
+foreign fn NearRt.one() -> Int
+  access read
+  idempotent true
+test "one" = NearRt.one() == 1
+`,
+  );
+  const rInside = spawnSync(bin, ["--std-dir", resolve(STD_DIR), "test"], { cwd: insideProj, encoding: "utf8" });
+  check(rInside.status === 0, `§4a2 a helper file must be found from inside the package: ${rInside.stdout}${rInside.stderr}`);
+
+  // §4a3: Bun and macOS would load one file for both names
+  writeProjFile(insideProj, "runtime/near.mjs", "export function one() { return 1; }\n");
+  writeProjFile(insideProj, "src/Near.tt", readFileSync(join(insideProj, "src/Near.tt"), "utf8").replace("../helper.mjs", "../near.mjs"));
+  const rTwin = spawnSync(bin, ["--std-dir", resolve(STD_DIR), "test"], { cwd: insideProj, encoding: "utf8" });
+  check(rTwin.status !== 0 && `${rTwin.stdout}${rTwin.stderr}`.includes("differ only in upper and lower case"), `§4a3 names that differ only in case must be refused: ${rTwin.stdout}${rTwin.stderr}`);
+
   // 4b. Path traversal escaping package root
   const travProj = mkTmp("taut_gap014_trav_");
   writeProjFile(travProj, "taut.toml", `[package]\nname = "trav_shim"\nversion = "0.1.0"\n`);

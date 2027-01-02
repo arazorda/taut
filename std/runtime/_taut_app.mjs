@@ -84,6 +84,14 @@ const SOURCES = {
     queueMicrotask(tell);
     return on(document, "visibilitychange", tell);
   },
+  in_view(arg, send) {
+    const observer = new IntersectionObserver((entries) => send({ flag: entries.at(-1).isIntersecting }), { rootMargin: "300px" });
+    queueMicrotask(() => {
+      const el = document.getElementById(arg);
+      if (el) observer.observe(el);
+    });
+    return () => observer.disconnect();
+  },
   online(_arg, send) {
     const tell = () => send({ flag: navigator.onLine });
     queueMicrotask(tell);
@@ -261,6 +269,17 @@ export const patchActive = (el, name, id) => {
   el.setAttribute(name, id);
   queueMicrotask(() => document.getElementById(id)?.scrollIntoView({ block: "nearest" }));
 };
+
+/** Keeps `autofocus` and moves the focus to an element that gets it. An element of the server's page has it already. */
+export const patchFocus = (el, on) => {
+  if (!on) return el.removeAttribute("autofocus");
+  if (el.hasAttribute("autofocus")) return;
+  el.setAttribute("autofocus", "");
+  queueMicrotask(() => el.focus());
+};
+
+/** Marks the whole text of a field that gets the focus. Safari takes the mark away again when the button comes up, so it waits for that. */
+export const selectOnFocus = (el) => el.addEventListener("focus", () => setTimeout(() => el.select(), 1));
 
 /** The key of an event, which keeps its usual effect unless `data_prevent_keys` lists it. That list calls the space bar `Space`. */
 export const pressedKey = (event, el) => {

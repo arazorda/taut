@@ -26,4 +26,5 @@ export interface TautRouter {
 export declare function createRouter(opts?: RouterOptions): TautRouter;
 
 export declare function browserPath(): string;
+export declare function browserOrigin(): string;
 export declare function browserNavigate(action: "push" | "replace" | "back" | "forward", path: string): boolean;

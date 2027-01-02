@@ -9,11 +9,11 @@ tautc tool path <tool>        # print path to standalone JS CLI tool
 ## 1. UI, Browser & Local-First (3)
 - **`taut-ui-kit`** provides a native, stateless Popover view and state machines for Dialog, Menu, Tabs and Toast. It uses `<dialog closedby="any">`, `popover` and `commandfor` with no React dependency.
 - **`taut-local`** (`Local.{Outbox,Sync,Tabs}`): Offline outbox, merge/reconcile surviving ITP eviction, bfcache-safe multi-tab dedup.
-- **`taut-intl`** (`TautIntl.{Locale,Intl}`): BCP-47/IANA/ISO-4217 validation, `LiveIntl`, deterministic ICU-free `SimIntl`.
+- **`taut-intl`** (`TautIntl.{Show,Browser,Locale,Intl}`): `Show.money`/`day`/`time` are plain functions for a `view`; `Browser.time_zone()`; locale and zone validation; `LiveIntl`, ICU-free `SimIntl`.
 
 ## 2. Data, SQL & Money (3)
 - **`taut-money`** (`Money.{Allocate,Kernel,Ledger}`): Penny-conserving splits (Hamilton largest-remainder), double-entry ledger, Wasm/C99/JS kernel.
-- **`taut-sql-pg`** (`TautPg.{Driver,Lexer,Outbox,Validator}`): Async Postgres `AsyncDb` (`LivePg`/`SimPg`), read-only lexer, outbox.
+- **`taut-sql-pg`** (`TautPg.{Driver,Lexer,Outbox,Validator}`): Async Postgres `AsyncDb` (`LivePg`/`SimPg`), read-only lexer, outbox. Cast a text that holds JSON: `?::jsonb`.
 - **`taut-sql-check`** (`TautSqlCheck.Model` + CLI): External SQLite DDL & query verifier (`bun:sqlite`/`node:sqlite`), `Sql.when` enumeration.
 
 ## 3. Networking, Edge & Scheduling (3)

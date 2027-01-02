@@ -12,7 +12,7 @@
 | `Text.utf16_len(s)` / `Text.scalar_count(s)` | `s.length` / `Text.len(s)` |
 | `a ++ b` | `a + b` (strings) or `` `${a}${b}` `` |
 | `match v { A \| B => ..., C(x) => ... }` | `switch (v.tag)` / `if (typeof x === ...)` |
-| `try { f()? } catch { E => ... }` | `try/catch` untyped exceptions |
+| `try { f()? } catch { E.A => 0, E => ? }` | untyped `try/catch` |
 | `f(x).await` (postfix) | `await f(x)` (prefix) |
 | `pub domain Cents = Int in 0..=1_000_000` | runtime `if (n < 0) throw` everywhere |
 | `machine` + `View(Msg)` | `useState` / `useEffect` / `useRef` |

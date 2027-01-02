@@ -530,14 +530,14 @@ try {
     const rtNone = await fetch(`${started.url}/api/x/hey`);
     const jtNone = (await rtNone.json()) as any;
     check(
-      rtNone.status === 200 && jtNone.id === "hey" && jtNone.opt?.tag === "None",
-      `GAP-024 GET /api/x/hey -> 200 opt:None, got ${rtNone.status} ${JSON.stringify(jtNone)}`,
+      rtNone.status === 200 && jtNone.id === "hey" && jtNone.opt === null,
+      `GAP-024 GET /api/x/hey -> 200 opt:null, got ${rtNone.status} ${JSON.stringify(jtNone)}`,
     );
     const rtSome = await fetch(`${started.url}/api/x/hey?q=1&zz=2`);
     const jtSome = (await rtSome.json()) as any;
     check(
-      rtSome.status === 200 && jtSome.id === "hey" && jtSome.opt?.tag === "Some" && jtSome.opt?.value === "1",
-      `GAP-024 GET /api/x/hey?q=1&zz=2 -> 200 opt:Some("1"), got ${rtSome.status} ${JSON.stringify(jtSome)}`,
+      rtSome.status === 200 && jtSome.id === "hey" && jtSome.opt === "1",
+      `GAP-024 GET /api/x/hey?q=1&zz=2 -> 200 opt:"1", got ${rtSome.status} ${JSON.stringify(jtSome)}`,
     );
 
     // Typed client round-trip for Option(Text) & Option(Int)

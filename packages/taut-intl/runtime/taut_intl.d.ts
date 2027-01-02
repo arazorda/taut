@@ -17,3 +17,10 @@ export declare function sim_format_number(locale: string, style: string, currenc
 export declare function sim_select_plural(locale: string, ruleType: string, n: number): number;
 export declare function sim_format_relative(locale: string, style: string, value: number, unit: string): RawIntlText;
 export declare function sim_compare(locale: string, sensitivity: string, a: string, b: string): number;
+
+export declare function show_money(locale: string, currency: string, digits: number, minor: number): string;
+export declare function show_money_with(locale: string, symbol: string, digits: number, minor: number): string;
+export declare function show_time(locale: string, zone: string, at: number): string;
+export declare function day_in_zone(zone: string, at: number): string;
+export declare function local_zone_name(): string;
+export declare function show_day(locale: string, style: string, day: string): string;

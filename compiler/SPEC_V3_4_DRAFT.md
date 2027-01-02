@@ -501,6 +501,7 @@ A type `T` is **schema-eligible** iff every transitively contained field/variant
 - **`Option(a)`:**
   - When `a`'s wire representation cannot be `null` (most types): JSON `null` for `None`, bare wire encoding of `a` for `Some(v)`.
   - When `a` can serialize to `null` (`Unit` or nested `Option(b)`): canonical tagged object `{"tag":"None"}` / `{"tag":"Some","value":...}` (preventing `Some(None)` / `None` ambiguity; emitted as `oneOf` in OpenAPI 3.1).
+  - **HTTP routes** (`remote fn` with `http`) use the same JSON for parameters, results and errors. There, a field or body parameter of an `Option` type may also be absent, which means `None`; the OpenAPI schema does not list it in `required`. Calls without an `http` clause, `export fn` and `.d.ts` types keep `{"tag":...}`.
 - **`Map(k, v)` / `Set(k)`:** Sorted JSON arrays `[[k, v], ...]` / `[k, ...]` rejecting duplicate keys/elements on ingress (eliminating `__proto__` pollution).
 - **`struct` / anonymous record / `type` (ADT):** Prototype-safe single-read JSON object rejecting duplicate keys and unknown extra properties (`additionalProperties: false` unless explicitly opted in); ADTs use tagged `{"tag":"Variant", ...}`.
 - **Fallible `Json.decode_string` contract:**
@@ -510,6 +511,20 @@ A type `T` is **schema-eligible** iff every transitively contained field/variant
   Enforces all `SPEC.md` §5.3 ingress caps (max depth `32`, max nodes `250_000`, max payload `32 MiB`, max array length `1_000_000`, max single string `2^24` UTF-16 units) **during parsing before materialization**, preserves numeric lexemes, validates all nominal `domain`/`struct`/`opaque` invariants on the completed private copy, and accumulates structured `Schema.DecodeError { kind, message, path, suggestions? }` failures returned via `fails` (handleable via `?` / `try ... catch`, never an uncatchable throw).
 - **Zero-cost pruning:** Synthesized `<Type>.schema` codecs are emitted only when reachable in the shared `TypeEnv` `DefId` reachability graph (`0 B` when unused).
 - **Lockfile & Wire Compatibility:** For any type with `@derive(Schema)` or referenced by `export fn` / `remote fn` / `app` `Flags`, `taut.contracts.lock` records its canonical structural wire fingerprint and `@version(n)`; breaking wire changes emit `WireIncompatible` (`compiler/pkg/taut_audit/src/wire_compat.blood`).
+
+---
+
+## §F. Passing an Error on from `catch`
+
+```ebnf
+CatchArm ::= Pattern "=>" (Expr | "?")
+```
+
+- `T => ?` stands for one arm `T.V(x..) => fail T.V(x..)` for each variant `V` of the error type `T` that no arm above it matches with every payload. `T.V => ?` passes one variant on. Alternatives may be joined with `|`.
+- The left side names an error type or a variant, without a payload. Anything else is `UnknownType`. An arm with nothing left to pass on is `UnreachablePattern`.
+- The errors that it passes on are failures of the enclosing function: each must be in `fails` or in an outer `catch`. Zero-wildcard exhaustiveness (`SPEC.md` §2.2.6) stays: the type is named, and a caller sees every variant.
+- The expansion takes place before bodies are checked. The checker, the verifier and every backend only see ordinary arms.
+- A `catch` with a single arm `name => Expr` binds the whole error, as `Fail(name)` does for an `Outcome`. The body must raise exactly one error type, `name` must not start with `_`, and the function must not have a `fails` row: a caller's error is never caught. Whoever handles `name` still lists every variant.
 
 ---
 

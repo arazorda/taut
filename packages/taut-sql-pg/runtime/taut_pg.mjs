@@ -188,7 +188,16 @@ export function validatePgReadLiteral(sql, requireLeadingReadKw = true) {
   return "SqlAsync.read Postgres query must start with SELECT, VALUES, TABLE, EXPLAIN, or read-only WITH ... SELECT";
 }
 
-export function rewritePgPlaceholders(sql) {
+// `$1::jsonb`. Bun sends a text there as a JSON string, pg as JSON. Written `$1::text::jsonb`, both send JSON.
+const JSON_CAST = /\s*::\s*jsonb?\b(?!\s*\[)/iy;
+const JSON_CAST_CALL = /\s+as\s+jsonb?\s*\)/iy;
+
+function isJsonCast(sql, at, before) {
+  JSON_CAST.lastIndex = JSON_CAST_CALL.lastIndex = at;
+  return JSON_CAST.test(sql) || (JSON_CAST_CALL.test(sql) && /\bcast\s*\(\s*$/i.test(before));
+}
+
+export function rewritePgPlaceholders(sql, jsonAsText = false) {
   let out = "", pnum = 0, sawDollarParam = false;
   for (let i = 0; i < sql.length;) {
     const c = sql.charCodeAt(i);
@@ -230,14 +239,19 @@ export function rewritePgPlaceholders(sql) {
         const start = i++;
         while (i < sql.length && isDigit(sql.charCodeAt(i))) i++;
         sawDollarParam = true;
-        out += sql.slice(start, i);
+        const cast = jsonAsText && isJsonCast(sql, i, out) ? "::text" : "";
+        out += sql.slice(start, i) + cast;
       } else {
         out += "$";
         i++;
       }
     } else if (c === 63) {
       if (next === 63) { out += "?"; i += 2; }
-      else { out += `$${++pnum}`; i++; }
+      else {
+        i++;
+        const cast = jsonAsText && isJsonCast(sql, i, out) ? "::text" : "";
+        out += `$${++pnum}${cast}`;
+      }
     } else {
       out += sql[i++];
     }
@@ -293,8 +307,27 @@ function convertParam(p, mode) {
   }
 }
 
-const bindParams = (params, boolAsInt) =>
-  Array.isArray(params) && params.length > 0 ? params.map((p) => convertParam(p, boolAsInt ? "sqlite" : "pg")) : [];
+// Which values of a list for Postgres are JSON. Bun needs them as objects, or a `jsonb` column gets a JSON string.
+const jsonPositions = new WeakMap();
+
+function bindParams(params, boolAsInt) {
+  if (!Array.isArray(params) || params.length === 0) return [];
+  const bound = params.map((p) => convertParam(p, boolAsInt ? "sqlite" : "pg"));
+  const json = params.flatMap((p, i) => (p != null && sqlParamTag(p) === "JsonArray" ? [i] : []));
+  if (json.length > 0) jsonPositions.set(bound, json);
+  return bound;
+}
+
+function bunParams(params) {
+  const json = jsonPositions.get(params);
+  if (!json) return params;
+  const out = [...params];
+  for (const i of json) {
+    const value = JSON.parse(params[i]);
+    out[i] = { toJSON: () => value };
+  }
+  return out;
+}
 
 function checkSafeBigInt(bi, colName, rawText) {
   if (bi < MIN_SAFE_BIG || bi > MAX_SAFE_BIG) {
@@ -834,7 +867,7 @@ export function wrapBunSql(bunSql) {
       const reserved = typeof bunSql.reserve === "function" ? await bunSql.reserve() : bunSql;
       return {
         async query(sql, params) {
-          const rows = await reserved.unsafe(sql, params);
+          const rows = await reserved.unsafe(sql, bunParams(params));
           const arr = Array.isArray(rows) ? rows : [];
           const fields = Array.isArray(rows?.fields)
             ? rows.fields
@@ -975,7 +1008,7 @@ async function runAutocommit(signal, handleId, sql, fragments, params, mode) {
     const verr = validateReadFragmentsAndQuery(sql, fragments);
     if (verr) return rowsErr(PG_ERR.ReadOnlyViolation, verr);
   }
-  const rw = rewritePgPlaceholders(sql);
+  const rw = rewritePgPlaceholders(sql, true);
   if (!rw.ok) return mkErr(PG_ERR.SyntaxError, rw.error);
   const bound = bindParams(params, false);
   if (mode === "read" && rw.paramCount !== bound.length) {
@@ -1172,7 +1205,7 @@ async function runTxQuery(signal, handleId, txId, sql, fragments, params, mode) 
     const verr = validateReadFragmentsAndQuery(sql, fragments);
     if (verr) return rowsErr(PG_ERR.ReadOnlyViolation, verr);
   }
-  const rw = rewritePgPlaceholders(sql);
+  const rw = rewritePgPlaceholders(sql, true);
   if (!rw.ok) return mkErr(PG_ERR.SyntaxError, rw.error);
   const onAbort = () => {
     tx.failed = tx.poisoned = true;
@@ -1229,7 +1262,7 @@ export async function pg_open_stream(signal, handleId, sql, fragments, params, m
 
   const verr = validateReadFragmentsAndQuery(sql, fragments);
   if (verr) return mkErr(PG_ERR.ReadOnlyViolation, verr);
-  const rw = rewritePgPlaceholders(sql);
+  const rw = rewritePgPlaceholders(sql, true);
   if (!rw.ok) return mkErr(PG_ERR.SyntaxError, rw.error);
   const bound = bindParams(params, false);
   if (rw.paramCount !== bound.length) return mkErr(PG_ERR.SyntaxError, `Parameter count mismatch (${rw.paramCount} vs ${bound.length})`);

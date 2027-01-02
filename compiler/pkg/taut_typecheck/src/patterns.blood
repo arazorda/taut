@@ -660,10 +660,12 @@ fn MatchChecker.validate_or(
     for i in 0..alts.len() {
         m.validate(mut pool, alts[i], ty, inside_adt)
         let binds: Vec<PatBind> = std.mem.take(mut m.binds)
+        // `_name` only says what an alternative leaves out, so the others need not have it.
+        if alts.len() > 1u64 { binds.retain({ b => !b.name.starts_with("_") }) }
         if i == 0u64 {
             first = binds
         } else if binds.len() != first.len() {
-            m.report("OrPatternBindingMismatch", alts[i].line, alts[i].col, "The alternatives of 'A | B' must bind the same names. A name that starts with '_' counts too. Move the variants that differ to arms of their own")
+            m.report("OrPatternBindingMismatch", alts[i].line, alts[i].col, "The alternatives of 'A | B' must bind the same names. Call a value that only one of them has '_name', or move the variants that differ to arms of their own")
         } else {
             for want in first {
                 if binds.find_index({ b => b.name == want.name }) is .Some(j) {
@@ -947,6 +949,38 @@ fn MatchChecker.missing_case(m: MatchChecker, mut pool: TypePool, ty: TypeId, ro
     .None
 }
 
+/// How to replace a catch-all arm for `ty` after the arms in `rows`: the variants that are left, with names for their values.
+fn MatchChecker.uncovered_hint(m: MatchChecker, mut pool: TypePool, ty: TypeId, rows: [Vec<u32>]) -> Option<str> {
+    if !(pool.kind(ty) is TypeKind.Adt { .. } | TypeKind.Error { .. } | TypeKind.ErrorSet { .. }) { return .None }
+    let owners = m.variant_owners(pool, ty)?
+    let left: Vec<str> = Vec.new()
+    let types: Vec<str> = Vec.new()
+    for v in m.variants {
+        if !owners.contains(v.owner_def.raw) { continue }
+        let arg_tys = inst_variant_payload_tys(mut pool, m.payloads, true, v, ty)
+        let matrix = m.specialize(rows, 0u64, 0u64, ctor_head(v), arg_tys.len())
+        matrix.push([ANY for _ in 0..arg_tys.len()])
+        let fuel: u32 = MAX_DECISION_TREE_NODES
+        if !m.useful(mut pool, arg_tys.view_of(), matrix.view_of(), mut fuel) { continue }
+        let (_, owner) = split_ctor_name(pool.def_name(v.owner_def))
+        if !types.contains(owner) { types.push(owner.to_owned()) }
+        let values: str = if v.is_record {
+            " { ${std.text.join(["${f}: _${f}" for f in v.field_names], ", ")} }"
+        } else if v.is_tuple {
+            "(${std.text.join(["_${i + 1u64}" for i in 0..arg_tys.len()], ", ")})"
+        } else {
+            ""
+        }
+        left.push("${owner}.${v.name}${values}")
+    }
+    if left.is_empty() { return .None }
+    let more: str = if left.len() > 8u64 { " and ${left.len() - 8u64} more" } else { "" }
+    left.truncate(8u64)
+    let is_error: bool = pool.kind(ty) is TypeKind.Error { .. } | TypeKind.ErrorSet { .. }
+    let pass: str = if is_error { ". In a 'catch', ${std.text.join(["'${t} => ?'" for t in types], " and ")} passes on what is left" } else { "" }
+    .Some("No arm may stand for every variant of a closed type. Write out what is left: ${std.text.join(left, ", ")}${more}${pass}")
+}
+
 fn MatchChecker.node_text(m: MatchChecker, pool: TypePool, id: u32) -> str {
     let node = m.nodes[id.to_u64()]
     let name: view str = match node.head {
@@ -1034,7 +1068,14 @@ fn MatchChecker.check_arm(mut m: MatchChecker, mut pool: TypePool, arm: SimplePa
         return
     }
     m.binds.clear()
+    let old_diags: u64 = m.diags.len()
     m.validate(mut pool, arm, ty, false)
+    if arm.kind is SimplePatKind.Wildcard | SimplePatKind.Var { .. } && m.diags.len() > old_diags {
+        let d: PatDiagnostic = m.diags[old_diags]
+        if d.code == "WildcardOnAdtForbidden" && m.uncovered_hint(mut pool, ty, seen.rows.view_of()) is .Some(hint) {
+            m.diags[old_diags].message = hint
+        }
+    }
     let alts = m.lower(mut pool, arm, ty, false)
     let keys: Vec<TopKey> = Vec.new()
     let wild = m.top_keys(mut pool, arm, ty, mut keys)

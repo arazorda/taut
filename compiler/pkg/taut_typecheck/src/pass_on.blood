@@ -1,0 +1,178 @@
+namespace taut_typecheck
+
+// `catch { Net.Offline => 0, Std.Sql.SqlError => ? }` passes an error on. Before bodies are checked, such an arm
+// becomes one arm for each variant that no arm above it handles: `Std.Sql.SqlError.Busy => fail Std.Sql.SqlError.Busy`.
+// Nothing after this step has to know about `=> ?`, and a variant still cannot be forgotten: it must be in `fails`.
+
+/// A variant that an arm seen so far always matches, as written: with its type, or only its name.
+struct HandledVariant {
+    owner: str,
+    name: str,
+}
+
+/// Writes out the `=> ?` arms of every `catch` in a module. Reports an arm that passes nothing on.
+fn write_out_pass_on(mut env: TypeEnv, mut ast: taut_syntax.Ast, mod_idx: u32, file: view str) {
+    if !ast.exprs.any({ e => e.kind is taut_syntax.ExprKind.PassOn }) { return }
+    for i in 0..ast.exprs.len() {
+        let taut_syntax.ExprKind.TryCatch { body, arms } = ast.exprs[i].kind else { continue }
+        let written: Vec<taut_syntax.MatchArm> = slice_of(ast.match_arms, arms).to_vec()
+        if !written.any({ arm => is_pass_on(ast, arm) }) { continue }
+        let handled: Vec<HandledVariant> = Vec.new()
+        let out: Vec<taut_syntax.MatchArm> = Vec.new()
+        for arm in written {
+            let alternatives: Vec<u32> = match ast.pats[arm.pat.to_u64()].kind {
+                taut_syntax.PatKind.Or { alts } => slice_of(ast.id_pool, alts).to_vec(),
+                _ => [arm.pat],
+            }
+            for alt in alternatives {
+                if is_pass_on(ast, arm) {
+                    pass_arms(mut env, mut ast, PassArm { mod_idx, file, pat: alt, arm: arm.clone() }, mut handled, mut out)
+                } else {
+                    note_handled(ast, alt, mut handled)
+                }
+            }
+            if !is_pass_on(ast, arm) { out.push(arm.clone()) }
+        }
+        let range = taut_syntax.SliceRange { start: ast.match_arms.len().to_u32(), len: out.len().to_u32() }
+        ast.match_arms.append_move(move out)
+        ast.exprs[i].kind = taut_syntax.ExprKind.TryCatch { body, arms: range }
+    }
+}
+
+fn is_pass_on(ast: taut_syntax.Ast, arm: taut_syntax.MatchArm) -> bool {
+    ast.exprs[arm.body.to_u64()].kind is taut_syntax.ExprKind.PassOn
+}
+
+/// The error type that `path` names. Like a pattern, it may leave out the module: `SqlError` for `Std.Sql.SqlError`.
+fn error_named(env: TypeEnv, mod_idx: u32, path: view str) -> Option<DefId> {
+    if lookup_error(env, mod_idx, path) is Option.Some(def) { return Option.Some(def) }
+    let found: Option<DefId> = Option.None
+    for name in env.modules[mod_idx.to_u64()].imports {
+        let Option.Some(mi) = env.mod_name_to_idx.get_view(name) else { continue }
+        for i in env.modules[mi.to_u64()].error_ids {
+            let e: view ErrorInfo = env.errors[i.to_u64()]
+            if !e.is_pub || !ctor_qual_matches_owner(env.pool, path, e.def) { continue }
+            if found is Option.Some(_) { return Option.None }
+            found = Option.Some(e.def)
+        }
+    }
+    found
+}
+
+/// The error type and the variant that a constructor path names; the type alone has no variant.
+fn error_of_path(env: TypeEnv, mod_idx: u32, path: view str) -> Option<(DefId, str)> {
+    if error_named(env, mod_idx, path) is Option.Some(def) { return Option.Some((def, "")) }
+    let (owner, variant) = split_ctor_name(path)
+    if owner.is_empty() { return Option.None }
+    let def: DefId = error_named(env, mod_idx, owner)?
+    Option.Some((def, variant.to_owned()))
+}
+
+fn takes_all(ast: taut_syntax.Ast, pat: u32) -> bool {
+    ast.pats[pat.to_u64()].kind is taut_syntax.PatKind.Var { .. } | taut_syntax.PatKind.Wildcard
+}
+
+/// Records the variant that `pat` matches whatever its values are.
+fn note_handled(ast: taut_syntax.Ast, pat: u32, mut handled: Vec<HandledVariant>) {
+    let taut_syntax.PatKind.Ctor { path, args, fields, .. } = ast.pats[pat.to_u64()].kind else { return }
+    if !slice_of(ast.id_pool, args).all({ p => takes_all(ast, p) }) { return }
+    if !slice_of(ast.field_pats, fields).all({ f => f.shorthand || takes_all(ast, f.pat) }) { return }
+    let text: str = ast.path_str(path)
+    let (owner, name) = split_ctor_name(text)
+    handled.push(HandledVariant { owner: owner.to_owned(), name: name.to_owned() })
+}
+
+/// One alternative of a `=> ?` arm.
+struct PassArm {
+    mod_idx: u32,
+    file: view str,
+    pat: u32,
+    arm: taut_syntax.MatchArm,
+}
+
+/// Adds the arms that `=> ?` stands for.
+fn pass_arms(
+    mut env: TypeEnv, mut ast: taut_syntax.Ast, at: PassArm, mut handled: Vec<HandledVariant>, mut out: Vec<taut_syntax.MatchArm>,
+) {
+    let sp: taut_syntax.NodeSpan = ast.pats[at.pat.to_u64()].span
+    let target: Option<(DefId, str)> = match ast.pats[at.pat.to_u64()].kind {
+        taut_syntax.PatKind.Ctor { path, is_tuple: false, is_record: false, .. } => error_of_path(env, at.mod_idx, ast.path_str(path)),
+        _ => Option.None,
+    }
+    let Option.Some((def, only)) = target else {
+        return env.push_diag("UnknownType", at.file, sp.line, sp.col, "'=> ?' passes on an error type, as in 'Std.Sql.SqlError => ?'. Write the type on the left, without values, and import its module")
+    }
+    let Option.Some(ei) = env.error_by_def.get_view(def.raw) else { return }
+    let variants: Vec<VariantInfo> = env.errors[ei.to_u64()].variants.clone()
+    let left: Vec<VariantInfo> = [
+        v.clone() for v in variants
+        if (only.is_empty() || v.name == only) && !handled.any({ h => h.name == v.name && (h.owner.is_empty() || ctor_qual_matches_owner(env.pool, h.owner, def)) })
+    ]
+    if left.is_empty() {
+        let what: str = if only.is_empty() || variants.any({ v => v.name == only }) { "The arms above already handle it" } else { "'${env.pool.def_name(def)}' has no variant '${only}'" }
+        return env.push_diag("UnreachablePattern", at.file, sp.line, sp.col, "'=> ?' has nothing to pass on. ${what}")
+    }
+    let error: view ErrorInfo = env.errors[ei.to_u64()]
+    let owner: str = if error.mod_idx == at.mod_idx { error.name.clone() } else { env.pool.def_name(def).to_owned() }
+    for v in left {
+        let full: u32 = add_path(mut ast, "${owner}.${v.name}", sp)
+        let (pat, error) = passed_value(mut ast, v, full, sp, ast.exprs[at.arm.body.to_u64()].span)
+        let body: u32 = add_node(mut ast, taut_syntax.ExprKind.Fail { error }, ast.exprs[at.arm.body.to_u64()].span)
+        out.push(taut_syntax.MatchArm { pat, body, span: at.arm.span })
+        handled.push(HandledVariant { owner: owner.clone(), name: v.name.clone() })
+    }
+}
+
+fn add_node(mut ast: taut_syntax.Ast, move kind: taut_syntax.ExprKind, span: taut_syntax.NodeSpan) -> u32 {
+    ast.exprs.push(taut_syntax.ExprNode { kind, span })
+    ast.exprs.len().to_u32() - 1u32
+}
+
+fn add_path(mut ast: taut_syntax.Ast, text: view str, span: taut_syntax.NodeSpan) -> u32 {
+    let start: u32 = ast.idents.len().to_u32()
+    for name in split_dot_path(text) { ast.idents.push(taut_syntax.Ident { name: name.clone(), span }) }
+    let segs = taut_syntax.SliceRange { start, len: ast.idents.len().to_u32() - start }
+    ast.paths.push(taut_syntax.Path { segs, span })
+    ast.paths.len().to_u32() - 1u32
+}
+
+/// The pattern that takes variant `v` apart, and the expression that puts it together again.
+fn passed_value(mut ast: taut_syntax.Ast, v: VariantInfo, path: u32, pat_span: taut_syntax.NodeSpan, span: taut_syntax.NodeSpan) -> (u32, u32) {
+    let count: u64 = if v.is_record { v.field_names.len() } else { v.tuple_types.len() }
+    let pats: Vec<u32> = Vec.new()
+    let values: Vec<u32> = Vec.new()
+    for i in 0..count {
+        // No source file can contain this name.
+        ast.idents.push(taut_syntax.Ident { name: "$$passed${i}", span })
+        let name: u32 = ast.idents.len().to_u32() - 1u32
+        ast.pats.push(taut_syntax.PatNode { kind: taut_syntax.PatKind.Var { name }, span: pat_span })
+        pats.push(ast.pats.len().to_u32() - 1u32)
+        values.push(add_node(mut ast, taut_syntax.ExprKind.Var { name }, span))
+    }
+    let args = taut_syntax.SliceRange.empty()
+    let fields = taut_syntax.SliceRange.empty()
+    let value: taut_syntax.ExprKind = taut_syntax.ExprKind.PathExpr { path }
+    if v.is_record {
+        fields = taut_syntax.SliceRange { start: ast.field_pats.len().to_u32(), len: count.to_u32() }
+        let inits = taut_syntax.SliceRange { start: ast.field_inits.len().to_u32(), len: count.to_u32() }
+        for i in 0..count {
+            ast.idents.push(taut_syntax.Ident { name: v.field_names[i].clone(), span })
+            let name: u32 = ast.idents.len().to_u32() - 1u32
+            ast.field_pats.push(taut_syntax.FieldPat { name, pat: pats[i], shorthand: false, span: pat_span })
+            ast.field_inits.push(taut_syntax.FieldInit { name, value: values[i], span })
+        }
+        value = taut_syntax.ExprKind.StructLit { path, spread: taut_syntax.NO_ID, fields: inits }
+    } else if v.is_tuple {
+        args = taut_syntax.SliceRange { start: ast.id_pool.len().to_u32(), len: count.to_u32() }
+        ast.id_pool.append_cloned(pats)
+        let given = taut_syntax.SliceRange { start: ast.call_args.len().to_u32(), len: count.to_u32() }
+        for arg in values {
+            ast.call_args.push(taut_syntax.CallArg { kind: 0u8, label: taut_syntax.NO_ID, inv_params: taut_syntax.SliceRange.empty(), value: arg, span })
+        }
+        let callee: u32 = add_node(mut ast, taut_syntax.ExprKind.PathExpr { path }, span)
+        value = taut_syntax.ExprKind.Call { callee, args: given, trailing_block: taut_syntax.NO_ID }
+    }
+    let kind = taut_syntax.PatKind.Ctor { path, is_tuple: v.is_tuple, is_record: v.is_record, args, fields, has_rest: false }
+    ast.pats.push(taut_syntax.PatNode { kind, span: pat_span })
+    (ast.pats.len().to_u32() - 1u32, add_node(mut ast, move value, span))
+}

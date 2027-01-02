@@ -373,3 +373,82 @@ export function sim_compare(_locale, sensitivity, a, b) {
   if (sa > sb) return 1;
   return 0;
 }
+
+// ===========================================================================
+// 3. Show: text for a page, from formatters that are made once
+// ===========================================================================
+
+const made = new Map();
+
+function once(key, make) {
+  let f = made.get(key);
+  if (f === undefined) {
+    // A page needs a few formatters. The limit only matters to a server that gets locales from visitors.
+    if (made.size >= 500) made.clear();
+    f = make();
+    made.set(key, f);
+  }
+  return f;
+}
+
+// An unknown locale reads as English, and an unknown currency as its code.
+function orEnglish(locale, make) {
+  try {
+    return make(locale);
+  } catch {
+    return make("en-US");
+  }
+}
+
+export function show_money(locale, currency, digits, minor) {
+  const known = /^[A-Za-z]{3}$/.test(currency);
+  const f = once(`m ${locale} ${currency} ${digits}`, () =>
+    orEnglish(locale, (tag) =>
+      new Intl.NumberFormat(tag, {
+        style: known ? "currency" : "decimal",
+        currency: known ? currency : undefined,
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits,
+      })));
+  return f.format(minor / 10 ** digits);
+}
+
+export function show_money_with(locale, symbol, digits, minor) {
+  return show_money(locale, "EUR", digits, minor).replace("€", () => symbol);
+}
+
+export function show_day(locale, style, day) {
+  const f = once(`d ${locale} ${style}`, () =>
+    orEnglish(locale, (tag) => new Intl.DateTimeFormat(tag, { dateStyle: style, timeZone: "UTC" })));
+  const at = Date.parse(`${day}T00:00:00Z`);
+  return Number.isNaN(at) ? day : f.format(at);
+}
+
+function inZone(zone, make) {
+  try {
+    return make(zone);
+  } catch {
+    return make("UTC");
+  }
+}
+
+export function show_time(locale, zone, at) {
+  const f = once(`t ${locale} ${zone}`, () =>
+    orEnglish(locale, (tag) =>
+      inZone(zone, (timeZone) => new Intl.DateTimeFormat(tag, { timeStyle: "short", timeZone }))));
+  return Math.abs(at) <= 8.64e15 ? f.format(at).replace(/\u202f/g, " ") : "";
+}
+
+export function day_in_zone(zone, at) {
+  const f = once(`z ${zone}`, () =>
+    inZone(zone, (timeZone) =>
+      new Intl.DateTimeFormat("en-US", { year: "numeric", month: "2-digit", day: "2-digit", timeZone })));
+  if (!(Math.abs(at) <= 8.64e15)) return "";
+  const part = {};
+  for (const { type, value } of f.formatToParts(at)) part[type] = value;
+  return `${part.year.padStart(4, "0")}-${part.month}-${part.day}`;
+}
+
+export function local_zone_name() {
+  return new Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}

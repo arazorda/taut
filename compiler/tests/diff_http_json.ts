@@ -118,7 +118,7 @@ const tautc = (...args: string[]) => {
   const r = run(bin, args);
   assert(r.status === 0, `tautc ${args.join(" ")}: ${r.stdout}${r.stderr}`);
 };
-const point = { station: "s", at: { lat: 41.5, lon: -0.25 }, value: 1.5e-7, wind: { tag: "Some", value: 2.5 } as unknown, past: [0.1, 2, 1e3], count: 3 };
+const point = { station: "s", at: { lat: 41.5, lon: -0.25 }, value: 1.5e-7, wind: 2.5 as unknown, past: [0.1, 2, 1e3], count: 3 };
 const change = (path: string, value: unknown) => {
   const copy = structuredClone(point) as Record<string, unknown>;
   const keys = path.split(".");
@@ -143,7 +143,8 @@ for (const flags of [["--opt", "--no-sourcemap"], ["--no-opt"]]) {
       is([got.body.issues?.[0]?.path, got.body.issues?.[0]?.message], [at, message], body);
     };
     is(await post("points", JSON.stringify(point)), { status: 200, body: point }, "a struct with fractions");
-    is(await post("points", change("wind", { tag: "None" })), { status: 200, body: { ...point, wind: { tag: "None" } } }, "no wind");
+    is(await post("points", change("wind", null)), { status: 200, body: { ...point, wind: null } }, "no wind");
+    is(await post("points", change("wind", undefined)), { status: 200, body: { ...point, wind: null } }, "wind left out");
     is(await post("pairs", '{"x":0.1,"y":0}'), { status: 200, body: 0.1 }, "a fraction among several parameters");
     is(await post("pairs", '{"y":1,"x":-1.25E+2}'), { status: 200, body: -250 }, "an exponent");
     is(await post("pairs", '{"x":7,"y":0}'), { status: 200, body: 7 }, "a whole number");
@@ -155,7 +156,7 @@ for (const flags of [["--opt", "--no-sourcemap"], ["--no-opt"]]) {
     await refused("pairs", '{"x":1.5,"y":0,"z":1}', ["z"], "unexpected body field");
     await refused("points", change("at.lon", "west"), ["at", "lon"], "Expected Float64");
     await refused("points", change("past.1", "x"), ["past", "1"], "Expected Float64");
-    await refused("points", change("wind.value", "x"), ["wind", "value"], "Expected FiniteFloat");
+    await refused("points", change("wind", "x"), ["wind"], "Expected FiniteFloat");
     await refused("points", change("count", 1.5), ["count"], "Expected Int");
     await refused("points", change("station", undefined), ["station"], "Missing required field 'station'");
 
@@ -235,10 +236,12 @@ pub remote fn look(grade: Api.Grade, sky: Api.Sky, both: (Int, Text), small: Api
 
   const fits = (v: any, s: Schema): boolean => {
     if (s.$ref) return fits(v, doc.components.schemas[s.$ref.split("/").at(-1)]);
+    if (s.anyOf) return s.anyOf.some((one: Schema) => fits(v, one));
     if (s.oneOf) return s.oneOf.filter((one: Schema) => fits(v, one)).length === 1;
     if ("const" in s) return v === s.const;
     if (s.enum && !s.enum.includes(v)) return false;
     switch (s.type) {
+      case "null": return v === null;
       case "string": return typeof v === "string" && (!s.pattern || new RegExp(s.pattern).test(v));
       case "integer": return Number.isInteger(v) && v >= (s.minimum ?? v) && v <= (s.maximum ?? v);
       case "number": return typeof v === "number";
@@ -251,15 +254,15 @@ pub remote fn look(grade: Api.Grade, sky: Api.Sky, both: (Int, Text), small: Api
   const { look_route } = await import(join(dir, "dist/Server.mjs"));
   const operation = doc.paths["/look"].post;
   const json = (holder: Schema) => holder.content["application/json"].schema;
-  const base = { grade: "Good", sky: { tag: "Rain", value: 1.5 }, both: [1, "a"], small: 3, none: { tag: "Some", value: "Good" }, rec: { a: 0 }, price: "1.50" };
+  const base = { grade: "Good", sky: { tag: "Rain", value: 1.5 }, both: [1, "a"], small: 3, none: "Good", rec: { a: 0 }, price: "1.50" };
   const requests: [object, number][] = [
-    [{}, 200], [{ sky: { tag: "Clear" } }, 200], [{ sky: { tag: "Snow", depth: 2 } }, 200], [{ sky: { tag: "Both", values: [1, "b"] } }, 200], [{ none: { tag: "None" } }, 200], [{ price: "-0.05" }, 200],
+    [{}, 200], [{ sky: { tag: "Clear" } }, 200], [{ sky: { tag: "Snow", depth: 2 } }, 200], [{ sky: { tag: "Both", values: [1, "b"] } }, 200], [{ none: null }, 200], [{ none: undefined }, 200], [{ price: "-0.05" }, 200],
     [{ sky: "Clear" }, 422], [{ sky: { tag: "Snow", value: { depth: 2 } } }, 422], [{ sky: { tag: "Both", value: [1, "b"] } }, 422], [{ grade: { tag: "Good" } }, 422], [{ grade: "Best" }, 422],
-    [{ none: "None" }, 422], [{ none: null }, 422], [{ price: "1.5" }, 422], [{ price: "1.555" }, 422], [{ price: 1.5 }, 422], [{ small: 10 }, 422], [{ small: 1.5 }, 422], [{ both: [1] }, 422], [{ more: 1 }, 422],
+    [{ none: "None" }, 422], [{ none: { tag: "None" } }, 422], [{ none: { tag: "Some", value: "Good" } }, 422], [{ price: "1.5" }, 422], [{ price: "1.555" }, 422], [{ price: 1.5 }, 422], [{ small: 10 }, 422], [{ small: 1.5 }, 422], [{ both: [1] }, 422], [{ more: 1 }, 422],
     [{ rec: { a: 1 } }, 400], [{ rec: { a: 2 } }, 400], [{ rec: { a: 3 } }, 400], [{ rec: { a: 4 } }, 404], [{ rec: { a: 5 } }, 400],
   ];
   for (const [change, status] of requests) {
-    const body = { ...base, ...change };
+    const body = JSON.parse(JSON.stringify({ ...base, ...change }));
     const answer = await look_route.handler({ body });
     const what = JSON.stringify(change);
     check(answer.status === status, `${what}: ${JSON.stringify(answer)}`);
@@ -272,4 +275,98 @@ pub remote fn look(grade: Api.Grade, sky: Api.Sky, both: (Int, Text), small: Api
   writeFiles(dir, { "src/Api.tt": "module Api\nrealm shared\npub fn f() -> Int = true\n" });
   const broken = run(bin, ["openapi", dir]);
   check(broken.status === 1 && broken.stdout === "" && broken.stderr.includes("[UnknownType] src/Server.tt:5:27"), `a broken project: ${broken.status} ${broken.stdout} ${broken.stderr}`);
+}
+
+// ---- An Option is null or the bare value, in every shape of type, between all clients and servers ----
+{
+  const dir = mkTmp("taut_null_");
+  const types = `pub opaque type Name = Text
+  invariant Text.utf16_len(self) > 0
+pub struct Page(a) { next: Option(a), list: Array(Option(a)) }
+pub struct Tree { label: Option(Text), left: Option(Tree), rest: Array(Tree) }
+pub type Shape = | Dot | Box { title: Option(Text) } | One(Option(Int)) | Two(Option(Int), Text)
+pub error Bad = | Why { at: Option(Int) }
+pub struct All { name: Option(Name), deep: Option(Option(Int)), none: Option(Unit), page: Page(Decimal53(2)), tree: Tree, shapes: Array(Shape), pair: Option((Int, Text)), map: Core.Map.Map(Text, Option(Int)), set: Core.Set.Set(Int), unit: Unit, toString: Option(Int) }
+`;
+  const route = (q: string) => `pub remote fn send(all: ${q}All) -> ${q}All
+  fails { ${q}Bad }
+  uses { Async, Write }
+  http POST "/send"
+  auth public
+  status { ok: 200, ${q}Bad: 400 }
+  idempotent true
+`;
+  const route2 = (q: string) => `pub remote fn pick(id: Option(Int), shape: Option(${q}Shape)) -> Option(${q}Shape)
+  fails { ${q}Bad }
+  uses { Async, Write }
+  http POST "/pick"
+  auth public
+  status { ok: 200, ${q}Bad: 400 }
+  idempotent true
+`;
+  writeFiles(dir, {
+    "src/Api.tt": `module Api\nrealm shared\nimport Core.Option\nimport Core.Map\nimport Core.Set\nimport Core.Text\n${types}${route("")}${route2("")}`,
+    "src/Server.tt": `module Server\nrealm server\nimport Api\nimport Core.Option\n${route("Api.")}= all\n${route2("Api.")}= match id { None => shape, Some(at) => fail Api.Bad.Why { at: if at == 0 { None } else { Some(at) } } }\n`,
+  });
+  tautc("build", "--js", "--no-cache", "--out", join(dir, "dist"), dir);
+  const load = (file: string) => import(join(dir, "dist", file));
+  const [{ send_route, pick_route }, api, raw] = await Promise.all([load("Server.mjs"), load("Api.mjs"), load("_internal/Api.mjs")]);
+  const some = (value: unknown) => ({ tag: "Some", value });
+  const none = { tag: "None" };
+  const tree = (label: unknown, left: unknown, rest: unknown[]) => ({ label, left, rest });
+  const json = {
+    name: "a", deep: some(null), none: some(null), page: { next: "1.50", list: [null, "2.00"] }, tree: tree("x", tree(null, null, []), [tree("y", null, [])]),
+    shapes: ["Dot", { tag: "Box", title: null }, { tag: "Box", title: "t" }, { tag: "One", value: null }, { tag: "Two", values: [3, "x"] }].map((s) => (s === "Dot" ? { tag: "Dot" } : s)),
+    pair: [1, "b"], map: [["a", null], ["b", 2]], set: [1, 5], unit: null, toString: null,
+  };
+  const js = {
+    name: some("a"), deep: some(none), none: some(undefined), page: { next: some("1.50"), list: [none, some("2.00")] }, tree: tree(some("x"), some(tree(none, none, [])), [tree(some("y"), none, [])]),
+    shapes: [{ tag: "Dot" }, { tag: "Box", title: none }, { tag: "Box", title: some("t") }, { tag: "One", value: none }, { tag: "Two", values: [some(3), "x"] }],
+    pair: some([1, "b"]), map: new Map([["a", none], ["b", some(2)]]), set: new Set([1, 5]), unit: undefined, toString: none,
+  };
+  const same = (got: unknown, want: unknown, what: string) => check(JSON.stringify(got) === JSON.stringify(want), `${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+  const reply = async (r: any, body: string) => {
+    const answer = await r.handler({ body: JSON.parse(body) });
+    return new Response(JSON.stringify(answer.ok ? answer.value : { error: answer.error }), { status: answer.status });
+  };
+  const sent: string[] = [];
+  const fetch = (r: any) => async (_url: string, init: any) => {
+    sent.push(init.body);
+    return reply(r, init.body);
+  };
+  const served = await send_route.handler({ body: json });
+  same(served.value ?? served, json, "the server");
+  const sparse = { ...json, page: { list: [] }, tree: { rest: [] }, shapes: [{ tag: "Box" }] } as Record<string, unknown>;
+  for (const key of ["name", "pair", "toString"]) delete sparse[key];
+  const filled = { ...json, name: null, page: { next: null, list: [] }, tree: tree(null, null, []), shapes: [{ tag: "Box", title: null }], pair: null };
+  const short = await send_route.handler({ body: sparse });
+  same(short.value ?? short, filled, "fields left out");
+  for (const key of ["deep", "none", "map"]) check((await send_route.handler({ body: { ...json, [key]: undefined } })).status === 422, `${key} may not be undefined`);
+  for (const change of [{ name: some("a") }, { name: "" }, { deep: null }, { deep: 1 }, { shapes: [{ tag: "One" }] }, { shapes: [{ tag: "Two", values: ["x"] }] }]) {
+    check((await send_route.handler({ body: { ...json, ...change } })).status === 422, `${JSON.stringify(change)} is accepted`);
+  }
+
+  const inside = await raw["_fn$Api$send$raw"]({}, served.ok && send_route.decodeBody(json).value.all, { fetch: fetch(send_route) });
+  same(JSON.parse(sent.pop()!), json, "what the typed client sends");
+  same(send_route.encodeResponse(inside), json, "what the typed client reads");
+  const read = await api.send(js, { fetch: fetch(send_route) });
+  const plain = (v: any) => ({ ...v, map: [...v.map], set: [...v.set] });
+  same(plain(read), plain(js), "what the public client reads");
+  same(JSON.parse(sent.pop()!), json, "what the public client sends");
+  same(await api.pick(none, some({ tag: "One", value: some(2) }), { fetch: fetch(pick_route) }), some({ tag: "One", value: some(2) }), "an optional result");
+  same(JSON.parse(sent.pop()!), { id: null, shape: { tag: "One", value: 2 } }, "optional parameters");
+  same((await pick_route.handler({ body: {} })).value, null, "parameters left out");
+  for (const [id, at] of [[0, null], [7, 7]]) same((await pick_route.handler({ body: { id } })).error.details, { at }, "an error");
+  const failure = await raw["_fn$Api$pick$raw"]({}, pick_route.decodeBody({ id: 7 }).value.id, pick_route.decodeBody({}).value.shape, { fetch: fetch(pick_route) });
+  check(failure.error.at._0 === 7, `the typed client reads an error: ${JSON.stringify(failure)}`);
+  const refused = await api.send({ ...js, name: "a" }, { fetch: fetch(send_route) }).then(() => null, (e: any) => e.boundaryError);
+  check(refused?.details?.path === ".name", `a wrong argument: ${JSON.stringify(refused)}`);
+  check(sent.length === 1, "a wrong argument is not sent");
+
+  const exported = run(bin, ["openapi", dir]);
+  const all = JSON.parse(exported.stdout).components.schemas["Api.All"];
+  same(all.required, ["deep", "none", "page", "tree", "shapes", "map", "set", "unit"], "what the description requires");
+  const nullable = (schema: unknown) => ({ anyOf: [schema, { type: "null" }] });
+  same(all.properties.map, { type: "array", items: { type: "array", prefixItems: [{ type: "string" }, nullable({ type: "integer" })] } }, "a described map");
+  same(all.properties.deep, { oneOf: [{ type: "object", properties: { tag: { const: "None" } }, required: ["tag"], additionalProperties: false }, { type: "object", properties: { tag: { const: "Some" }, value: nullable({ type: "integer" }) }, required: ["tag", "value"], additionalProperties: false }] }, "a described nested option");
 }

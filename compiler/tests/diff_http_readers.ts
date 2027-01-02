@@ -29,8 +29,9 @@ try {
     assert.equal(js.split("function " + helper).length, 2);
   }
   const person = { id: 1, name: "Zoë" };
-  const valid = { people: [person], note: { tag: "Some", value: "yes" }, count: 5, ratio: 1.25 };
+  const valid = { people: [person], note: "yes" as unknown, count: 5, ratio: 1.25 };
   const text = JSON.stringify(valid);
+  const shown = JSON.stringify({ ...valid, note: { tag: "Some", value: "yes" } });
   const fetch =
     (value: unknown, status = 200) =>
     async () => ({
@@ -50,7 +51,7 @@ try {
 
   for (const fn of [api.fetch_info, api.fetch_more]) {
     const value = await fn({ fetch: wire(text) });
-    assert.equal(JSON.stringify(value), text);
+    assert.equal(JSON.stringify(value), shown);
     assert.ok(Object.isFrozen(value) && Object.isFrozen(value.people[0]));
     const max = await fn({ fetch: wire(text.replace('"count":5', '"count":9007199254740991')) });
     assert.equal(max.count, Number.MAX_SAFE_INTEGER);
@@ -87,7 +88,7 @@ try {
       c.close();
     },
   });
-  assert.equal(JSON.stringify(await api.fetch_info({ fetch: () => new Response(chunks) })), text);
+  assert.equal(JSON.stringify(await api.fetch_info({ fetch: () => new Response(chunks) })), shown);
   assert.equal(chunks.locked, false);
   let cancelled = false;
   const block = new Uint8Array(1024 * 1024).fill(32);
@@ -116,14 +117,15 @@ try {
     await assert.rejects(internal(fetch({ ...valid, people })), defect());
   }
   let reads = 0;
-  const note = {
-    get tag() {
-      reads++;
-      return "Some";
-    },
-    value: "yes",
-  };
-  const result = await internal(fetch({ ...valid, note }));
+  const result = await internal(
+    fetch({
+      ...valid,
+      get note() {
+        reads++;
+        return "yes";
+      },
+    }),
+  );
   assert.equal(reads, 1);
   assert.equal(result.count, 5);
   assert.notEqual(result.people[0], person);

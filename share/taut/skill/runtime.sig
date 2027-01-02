@@ -5,9 +5,11 @@
 [compiler] app (_taut_app.mjs) :: appRoute
 [compiler] app (_taut_app.mjs) :: appSubs
 [compiler] app (_taut_app.mjs) :: patchActive
+[compiler] app (_taut_app.mjs) :: const patchFocus: (el: HTMLElement, on: boolean) => void
 [compiler] app (_taut_app.mjs) :: patchModal
 [compiler] app (_taut_app.mjs) :: pickedFiles
 [compiler] app (_taut_app.mjs) :: pressedKey
+[compiler] app (_taut_app.mjs) :: const selectOnFocus: (el: HTMLInputElement | HTMLTextAreaElement) => void
 [compiler] async (_taut_async.mjs) :: FiberContext
 [compiler] async (_taut_async.mjs) :: TautDefect
 [compiler] async (_taut_async.mjs) :: TautInterruptError
@@ -315,6 +317,7 @@
 [compiler] pool (_taut_pool.mjs) :: pool_stats
 [compiler] pool (_taut_pool.mjs) :: pool_with_resource
 [host] router (_taut_router.mjs) :: function browserNavigate(action: "push" | "replace" | "back" | "forward", path: string): boolean
+[host] router (_taut_router.mjs) :: function browserOrigin(): string
 [host] router (_taut_router.mjs) :: function browserPath(): string
 [host] router (_taut_router.mjs) :: function createRouter(opts?: RouterOptions): TautRouter
 [host] rpc (_taut_rpc.mjs) :: TautDefect

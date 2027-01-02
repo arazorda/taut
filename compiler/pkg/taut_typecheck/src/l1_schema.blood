@@ -124,8 +124,9 @@ fn json_object(members: Vec<(str, str)>) -> str {
 }
 
 /// The schema of an object that has exactly the members `props`. `extra` follows the other keywords.
-fn object_schema(props: Vec<(str, str)>, extra: view str) -> str {
-    let required: str = json_list([quoted(p.0) for p in props])
+/// The members named in `optional` may be absent.
+fn object_schema(props: Vec<(str, str)>, extra: view str, optional: Vec<str> = []) -> str {
+    let required: str = json_list([quoted(p.0) for p in props if !optional.contains(p.0)])
     "{\"type\":\"object\",\"properties\":${json_object(props)},\"required\":${required},\"additionalProperties\":false${extra}}"
 }
 
@@ -165,40 +166,46 @@ fn opaque_schema(o: view OpaqueInfo) -> str {
     "{\"x-taut-opaque\":true${base}${invariants_keyword(o.invariants_desc)}}"
 }
 
-fn struct_schema(env: TypeEnv, s: view StructInfo) -> str {
-    object_schema(field_schemas(env, s.field_names, s.field_types), invariants_keyword(s.invariants_desc))
+fn struct_schema(env: TypeEnv, nulls: bool, s: view StructInfo) -> str {
+    let optional: Vec<str> = optional_fields(env, nulls, s.field_names, s.field_types)
+    object_schema(field_schemas(env, nulls, s.field_names, s.field_types), invariants_keyword(s.invariants_desc), optional)
 }
 
-fn field_schemas(env: TypeEnv, names: Vec<str>, types: Vec<TypeId>) -> Vec<(str, str)> {
-    [(names[i].clone(), type_schema(env, types[i], 0u32)) for i in 0..names.len()]
+fn field_schemas(env: TypeEnv, nulls: bool, names: Vec<str>, types: Vec<TypeId>) -> Vec<(str, str)> {
+    [(names[i].clone(), type_schema(env, nulls, types[i], 0u32)) for i in 0..names.len()]
 }
 
-fn tagged_schema(env: TypeEnv, v: view VariantInfo) -> str {
+/// The fields that the JSON of an HTTP route may leave out. `nulls` selects that JSON.
+fn optional_fields(env: TypeEnv, nulls: bool, names: Vec<str>, types: Vec<TypeId>) -> Vec<str> {
+    [names[i].clone() for i in 0..names.len() if nulls && is_null_option(env, env.pool, types[i])]
+}
+
+fn tagged_schema(env: TypeEnv, nulls: bool, v: view VariantInfo) -> str {
     let props: Vec<(str, str)> = [("tag", "{\"const\":${quoted(v.name)}}")]
     if v.is_record {
-        for field in field_schemas(env, v.field_names, v.field_types) { props.push(field.clone()) }
+        for field in field_schemas(env, nulls, v.field_names, v.field_types) { props.push(field.clone()) }
     } else if v.tuple_types.len() == 1u64 {
-        props.push(("value", type_schema(env, v.tuple_types[0u64], 0u32)))
+        props.push(("value", type_schema(env, nulls, v.tuple_types[0u64], 0u32)))
     } else if v.is_tuple {
-        props.push(("values", tuple_schema(env, v.tuple_types, 0u32)))
+        props.push(("values", tuple_schema(env, nulls, v.tuple_types, 0u32)))
     }
-    object_schema(props, "")
+    object_schema(props, "", if v.is_record { optional_fields(env, nulls, v.field_names, v.field_types) } else { [] })
 }
 
 /// A type without payloads is sent as the name of its variant.
-fn adt_schema(env: TypeEnv, a: view AdtInfo) -> str {
+fn adt_schema(env: TypeEnv, nulls: bool, a: view AdtInfo) -> str {
     if a.variants.any({ v => v.is_tuple || v.is_record }) {
-        one_of_schema([tagged_schema(env, v) for v in a.variants])
+        one_of_schema([tagged_schema(env, nulls, v) for v in a.variants])
     } else {
         "{\"type\":\"string\",\"enum\":${json_list([quoted(v.name) for v in a.variants])}}"
     }
 }
 
-fn error_variant_schema(env: TypeEnv, e: view ErrorInfo, v: view VariantInfo) -> str {
+fn error_variant_schema(env: TypeEnv, nulls: bool, e: view ErrorInfo, v: view VariantInfo) -> str {
     let details: str = if v.is_record {
-        object_schema(field_schemas(env, v.field_names, v.field_types), "")
+        object_schema(field_schemas(env, nulls, v.field_names, v.field_types), "", optional_fields(env, nulls, v.field_names, v.field_types))
     } else if v.is_tuple {
-        tuple_schema(env, v.tuple_types, 0u32)
+        tuple_schema(env, nulls, v.tuple_types, 0u32)
     } else {
         "{\"type\":\"object\"}"
     }
@@ -206,17 +213,18 @@ fn error_variant_schema(env: TypeEnv, e: view ErrorInfo, v: view VariantInfo) ->
     object_schema([("kind", "{\"const\":${kind}}"), ("message", "{\"type\":\"string\"}"), ("details", details)], "")
 }
 
-fn error_schema(env: TypeEnv, e: view ErrorInfo) -> str {
-    if e.variants.len() == 1u64 { return error_variant_schema(env, e, e.variants[0u64]) }
-    one_of_schema([error_variant_schema(env, e, v) for v in e.variants])
+fn error_schema(env: TypeEnv, nulls: bool, e: view ErrorInfo) -> str {
+    if e.variants.len() == 1u64 { return error_variant_schema(env, nulls, e, e.variants[0u64]) }
+    one_of_schema([error_variant_schema(env, nulls, e, v) for v in e.variants])
 }
 
-fn tuple_schema(env: TypeEnv, elems: Vec<TypeId>, depth: u32) -> str {
-    "{\"type\":\"array\",\"prefixItems\":${json_list([type_schema(env, t, depth) for t in elems])}}"
+fn tuple_schema(env: TypeEnv, nulls: bool, elems: Vec<TypeId>, depth: u32) -> str {
+    "{\"type\":\"array\",\"prefixItems\":${json_list([type_schema(env, nulls, t, depth) for t in elems])}}"
 }
 
+/// `nulls` describes the JSON of an HTTP route, where `None` is `null`. Elsewhere every `Option` has a tag.
 /// `depth` counts the types around `ty`. Below 16 of them the schema accepts any value.
-fn type_schema(env: TypeEnv, ty: TypeId, depth: u32) -> str {
+fn type_schema(env: TypeEnv, nulls: bool, ty: TypeId, depth: u32) -> str {
     if depth > 16u32 { return "{}" }
     match env.pool.kind(ty) {
         TypeKind.Int => "{\"type\":\"integer\"}",
@@ -229,45 +237,68 @@ fn type_schema(env: TypeEnv, ty: TypeId, depth: u32) -> str {
         TypeKind.Text | TypeKind.StaticText => "{\"type\":\"string\"}",
         TypeKind.Unit => "{\"type\":\"null\"}",
         TypeKind.Secret { inner } => {
-            "{\"writeOnly\":true,\"x-taut-secret\":true,\"x-taut-inner\":${type_schema(env, inner, depth + 1u32)}}"
+            "{\"writeOnly\":true,\"x-taut-secret\":true,\"x-taut-inner\":${type_schema(env, nulls, inner, depth + 1u32)}}"
         },
-        TypeKind.Array { elem } => "{\"type\":\"array\",\"items\":${type_schema(env, elem, depth + 1u32)}}",
-        TypeKind.Tuple { .. } => tuple_schema(env, env.pool.parts(ty), depth + 1u32),
+        TypeKind.Array { elem } => "{\"type\":\"array\",\"items\":${type_schema(env, nulls, elem, depth + 1u32)}}",
+        TypeKind.Tuple { .. } => tuple_schema(env, nulls, env.pool.parts(ty), depth + 1u32),
         TypeKind.Record { fields } => {
             let props: Vec<(str, str)> = []
+            let optional: Vec<str> = []
             for i in 0..fields.len {
                 let field: FieldEntry = env.pool.field_at(fields, i)
-                props.push((env.interner.resolve(field.name).to_owned(), type_schema(env, field.ty, depth + 1u32)))
+                let name: view str = env.interner.resolve(field.name)
+                props.push((name.to_owned(), type_schema(env, nulls, field.ty, depth + 1u32)))
+                if nulls && is_null_option(env, env.pool, field.ty) { optional.push(name.to_owned()) }
             }
-            object_schema(props, "")
+            object_schema(props, "", optional)
         },
-        TypeKind.Schema { inner, .. } => type_schema(env, inner, depth + 1u32),
+        TypeKind.Schema { inner, .. } => type_schema(env, nulls, inner, depth + 1u32),
         TypeKind.Domain { def, .. } => {
             let Option.Some(idx) = env.domain_by_def.get_view(def.raw) else { return "{}" }
             let d: view DomainInfo = env.domains[idx.to_u64()]
             if d.is_pub { component_ref(env, d.mod_idx, d.name) } else { domain_schema(d) }
         },
         TypeKind.Opaque { def, .. } => {
+            if nulls && collection_schema(env, ty, depth) is Option.Some(schema) { return schema }
             let Option.Some(idx) = env.opaque_by_def.get_view(def.raw) else { return "{}" }
             let o: view OpaqueInfo = env.opaques[idx.to_u64()]
             if o.is_pub { component_ref(env, o.mod_idx, o.name) } else { opaque_schema(o) }
         },
         TypeKind.Struct { def, .. } => {
             let Option.Some(idx) = env.struct_by_def.get_view(def.raw) else { return "{}" }
+            if nulls && collection_schema(env, ty, depth) is Option.Some(schema) { return schema }
             let s: view StructInfo = env.structs[idx.to_u64()]
-            if s.is_pub { component_ref(env, s.mod_idx, s.name) } else { struct_schema(env, s) }
+            if s.is_pub { component_ref(env, s.mod_idx, s.name) } else { struct_schema(env, nulls, s) }
         },
         TypeKind.Adt { def, .. } => {
             let Option.Some(idx) = env.adt_by_def.get_view(def.raw) else { return "{}" }
+            if nulls && collection_schema(env, ty, depth) is Option.Some(schema) { return schema }
             let a: view AdtInfo = env.adts[idx.to_u64()]
             if option_inner_type(env, ty) is Option.Some(inner) {
                 // The component of `Option` knows nothing of its payload.
-                let value: str = type_schema(env, inner, depth + 1u32)
+                let value: str = type_schema(env, nulls, inner, depth + 1u32)
+                if nulls && is_null_option(env, env.pool, ty) { return "{\"anyOf\":[${value},{\"type\":\"null\"}]}" }
                 one_of_schema([object_schema([("tag", "{\"const\":\"None\"}")], ""), object_schema([("tag", "{\"const\":\"Some\"}"), ("value", value)], "")])
-            } else if a.is_pub { component_ref(env, a.mod_idx, a.name) } else { adt_schema(env, a) }
+            } else if a.is_pub { component_ref(env, a.mod_idx, a.name) } else { adt_schema(env, nulls, a) }
         },
         _ => "{}",
     }
+}
+
+/// The schema of a `Map`, a list of pairs, or a `Set`, a list, in the JSON of an HTTP route.
+fn collection_schema(env: TypeEnv, ty: TypeId, depth: u32) -> Option<str> {
+    let parts: Vec<TypeId> = env.pool.parts(ty)
+    let name: view str = match env.pool.kind(ty) {
+        TypeKind.Struct { def, .. } | TypeKind.Adt { def, .. } | TypeKind.Opaque { def, .. } => env.pool.def_name(def),
+        _ => return Option.None,
+    }
+    if parts.len() == 2u64 && is_map_def_name(name) {
+        return Option.Some("{\"type\":\"array\",\"items\":${tuple_schema(env, true, parts, depth + 1u32)}}")
+    }
+    if parts.len() == 1u64 && is_set_def_name(name) {
+        return Option.Some("{\"type\":\"array\",\"items\":${type_schema(env, true, parts[0u64], depth + 1u32)},\"uniqueItems\":true}")
+    }
+    Option.None
 }
 
 fn http_method_name(m: taut_syntax.HttpMethod) -> str {
@@ -295,7 +326,7 @@ fn json_content(media: view str, schema: view str) -> str {
 }
 
 /// The `parameters` and `requestBody` keywords of an HTTP operation.
-fn http_inputs(env: TypeEnv, f: view FnInfo) -> str {
+fn http_inputs(env: TypeEnv, nulls: bool, f: view FnInfo) -> str {
     let is_named_auth: bool = f.has_remote_auth && !f.remote_auth_is_public && f.remote_auth_policy_idx != NO_DEF
     let has_body: bool = !(f.remote_http_method is taut_syntax.HttpMethod.Get | taut_syntax.HttpMethod.Head | taut_syntax.HttpMethod.Delete)
     let params: Vec<str> = []
@@ -306,12 +337,12 @@ fn http_inputs(env: TypeEnv, f: view FnInfo) -> str {
         let name: str = quoted(f.param_names[i])
         let ty: TypeId = f.param_types[i]
         if f.remote_path_params.contains(f.param_names[i]) {
-            params.push("{\"name\":${name},\"in\":\"path\",\"required\":true,\"schema\":${type_schema(env, ty, 0u32)}}")
+            params.push("{\"name\":${name},\"in\":\"path\",\"required\":true,\"schema\":${type_schema(env, nulls, ty, 0u32)}}")
         } else if has_body {
             body.push(i)
         } else {
             let inner: Option<TypeId> = option_inner_type(env, ty)
-            let schema: str = type_schema(env, inner ?? ty, 0u32)
+            let schema: str = type_schema(env, nulls, inner ?? ty, 0u32)
             params.push("{\"name\":${name},\"in\":\"query\",\"required\":${inner is Option.None},\"schema\":${schema}}")
         }
     }
@@ -319,30 +350,31 @@ fn http_inputs(env: TypeEnv, f: view FnInfo) -> str {
     if body.is_empty() { return out }
     let is_whole_body: bool = body.len() == 1u64 && env.pool.kind(f.param_types[body[0u64]]) is TypeKind.Struct { .. } | TypeKind.Record { .. }
     let schema: str = if is_whole_body {
-        type_schema(env, f.param_types[body[0u64]], 0u32)
+        type_schema(env, nulls, f.param_types[body[0u64]], 0u32)
     } else {
-        object_schema([(f.param_names[i].clone(), type_schema(env, f.param_types[i], 0u32)) for i in body], "")
+        let optional: Vec<str> = [f.param_names[i].clone() for i in body if is_null_option(env, env.pool, f.param_types[i])]
+        object_schema([(f.param_names[i].clone(), type_schema(env, nulls, f.param_types[i], 0u32)) for i in body], "", optional)
     }
     "${out},\"requestBody\":{\"required\":true,${json_content("application/json", schema)}}"
 }
 
-fn status_schema(env: TypeEnv, status: view RemoteStatusInfo) -> str {
+fn status_schema(env: TypeEnv, nulls: bool, status: view RemoteStatusInfo) -> str {
     let Option.Some(idx) = env.error_by_def.get_view(status.error_def.raw) else { return "{\"type\":\"object\"}" }
     let e: view ErrorInfo = env.errors[idx.to_u64()]
     if status.variant_name.is_empty() && e.is_pub { return component_ref(env, e.mod_idx, e.name) }
     for v in e.variants {
-        if v.name == status.variant_name { return error_variant_schema(env, e, v) }
+        if v.name == status.variant_name { return error_variant_schema(env, nulls, e, v) }
     }
-    error_schema(env, e)
+    error_schema(env, nulls, e)
 }
 
-fn http_responses(env: TypeEnv, f: view FnInfo) -> str {
+fn http_responses(env: TypeEnv, nulls: bool, f: view FnInfo) -> str {
     let ok: str = if f.remote_ok_status == 204u32 {
         "\"description\":\"No Content\""
     } else if f.remote_is_stream {
-        "\"description\":\"SSE stream\",${json_content("text/event-stream", type_schema(env, f.remote_stream_elem_ty, 0u32))}"
+        "\"description\":\"SSE stream\",${json_content("text/event-stream", type_schema(env, nulls, f.remote_stream_elem_ty, 0u32))}"
     } else {
-        "\"description\":\"ok\",${json_content("application/json", type_schema(env, f.ret_type, 0u32))}"
+        "\"description\":\"ok\",${json_content("application/json", type_schema(env, nulls, f.ret_type, 0u32))}"
     }
     let out: Vec<str> = ["\"${f.remote_ok_status}\":{${ok}}"]
     let codes: Vec<u32> = [e.code for e in f.remote_status_entries if !e.is_ok]
@@ -350,7 +382,7 @@ fn http_responses(env: TypeEnv, f: view FnInfo) -> str {
     codes.dedup()
     for code in codes {
         let paths: Vec<str> = [e.error_path.clone() for e in f.remote_status_entries if !e.is_ok && e.code == code]
-        let schemas: Vec<str> = [status_schema(env, e) for e in f.remote_status_entries if !e.is_ok && e.code == code]
+        let schemas: Vec<str> = [status_schema(env, nulls, e) for e in f.remote_status_entries if !e.is_ok && e.code == code]
         let schema: str = if schemas.len() == 1u64 { schemas[0u64].clone() } else { one_of_schema(schemas) }
         let body: str = object_schema([("error", schema)], "")
         out.push("\"${code}\":{\"description\":${quoted(std.text.join(paths, " | "))},${json_content("application/json", body)}}")
@@ -359,7 +391,7 @@ fn http_responses(env: TypeEnv, f: view FnInfo) -> str {
 }
 
 /// The OpenAPI operation of a `remote fn` with an HTTP route.
-fn http_operation(env: TypeEnv, f: view FnInfo) -> str {
+fn http_operation(env: TypeEnv, nulls: bool, f: view FnInfo) -> str {
     let id: str = quoted("${env.modules[f.mod_idx.to_u64()].name}.${f.name}")
     let stream: view str = if f.remote_is_stream { ",\"x-taut-stream\":true" } else { "" }
     let security: str = if !f.has_remote_auth {
@@ -370,7 +402,7 @@ fn http_operation(env: TypeEnv, f: view FnInfo) -> str {
         ",\"security\":[{${quoted(env.auths[f.remote_auth_policy_idx.to_u64()].name)}:[]}]"
     }
     let head: str = "\"operationId\":${id},\"x-taut-idempotent\":${f.remote_idempotent}${stream}${security}"
-    "{${head}${http_inputs(env, f)},\"responses\":${http_responses(env, f)}}"
+    "{${head}${http_inputs(env, nulls, f)},\"responses\":${http_responses(env, nulls, f)}}"
 }
 
 const FAILURE_SCHEMA_PROPS: str = "\"kind\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"suggestions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
@@ -379,10 +411,10 @@ const FAILURE_SCHEMA_PROPS: str = "\"kind\":{\"type\":\"string\"},\"message\":{\
 fn rpc_operation(env: TypeEnv, m: view ModuleEnv, f: view FnInfo) -> str {
     let has_secret: bool = contains_secret(env.pool, env.payloads, f.ret_type)
         || (f.param_types.any({ ty => contains_secret(env.pool, env.payloads, ty) }))
-    let args: str = object_schema(field_schemas(env, f.param_names, f.param_types), "")
+    let args: str = object_schema(field_schemas(env, false, f.param_names, f.param_types), "")
     let redacted: view str = if has_secret { ",\"x-taut-redacted\":true" } else { "" }
     let failure: str = "{\"type\":\"object\",\"properties\":{${FAILURE_SCHEMA_PROPS}},\"required\":[\"kind\",\"message\",\"path\"],\"additionalProperties\":false${redacted}}"
-    let ok: str = "{\"description\":\"ok\",${json_content("application/json", type_schema(env, f.ret_type, 0u32))}}"
+    let ok: str = "{\"description\":\"ok\",${json_content("application/json", type_schema(env, false, f.ret_type, 0u32))}}"
     let failed: str = "{\"description\":\"error\",${json_content("application/json", failure)}}"
     let id: str = quoted("${m.name}.${f.name}")
     let request: str = "{${json_content("application/json", args)}}"
@@ -405,7 +437,7 @@ fn api_paths(env: TypeEnv, only_routes: bool) -> Vec<(str, str)> {
             if !f.is_remote_stub && env.remote_contract_bindings.contains("${m.name}.${f.name}") { continue }
             let method: str = http_method_name(f.remote_http_method)
             if seen.insert("${method} ${f.remote_http_path}") {
-                routes.push_entry(f.remote_http_path.clone(), (method, http_operation(env, f)))
+                routes.push_entry(f.remote_http_path.clone(), (method, http_operation(env, only_routes, f)))
             }
         }
     }
@@ -414,7 +446,7 @@ fn api_paths(env: TypeEnv, only_routes: bool) -> Vec<(str, str)> {
     out
 }
 
-fn api_components(env: TypeEnv) -> Vec<(str, str)> {
+fn api_components(env: TypeEnv, nulls: bool) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for m in env.modules {
         for i in m.domain_ids {
@@ -427,15 +459,15 @@ fn api_components(env: TypeEnv) -> Vec<(str, str)> {
         }
         for i in m.struct_ids {
             let s: view StructInfo = env.structs[i.to_u64()]
-            if s.is_pub { out.push(("${m.name}.${s.name}", struct_schema(env, s))) }
+            if s.is_pub { out.push(("${m.name}.${s.name}", struct_schema(env, nulls, s))) }
         }
         for i in m.adt_ids {
             let a: view AdtInfo = env.adts[i.to_u64()]
-            if a.is_pub { out.push(("${m.name}.${a.name}", adt_schema(env, a))) }
+            if a.is_pub { out.push(("${m.name}.${a.name}", adt_schema(env, nulls, a))) }
         }
         for i in m.error_ids {
             let e: view ErrorInfo = env.errors[i.to_u64()]
-            if e.is_pub { out.push(("${m.name}.${e.name}", error_schema(env, e))) }
+            if e.is_pub { out.push(("${m.name}.${e.name}", error_schema(env, nulls, e))) }
         }
     }
     out
@@ -476,12 +508,12 @@ fn openapi_json(env: TypeEnv, title: view str, version: view str, paths: view st
 pub fn dump_openapi_json(res: TypecheckResult) -> str {
     let env: view TypeEnv = res.env
     let title: view str = if env.modules.is_empty() { "taut-api" } else { env.modules[0u64].name }
-    openapi_json(env, title, "0.1.0", json_object(api_paths(env, false)), api_components(env))
+    openapi_json(env, title, "0.1.0", json_object(api_paths(env, false)), api_components(env, false))
 }
 
 /// Returns the OpenAPI document of the HTTP routes in the program, with the types that they use.
 pub fn dump_routes_openapi_json(res: TypecheckResult, title: view str, version: view str) -> str {
     let env: view TypeEnv = res.env
     let paths: str = json_object(api_paths(env, true))
-    openapi_json(env, title, version, paths, used_schemas(paths, api_components(env)))
+    openapi_json(env, title, version, paths, used_schemas(paths, api_components(env, true)))
 }

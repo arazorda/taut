@@ -254,10 +254,66 @@ fn spa_remove_stale(path: view str) needs { std.sys.Fs } fails { std.sys.IoError
     if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
 }
 
+/// Plans the JavaScript files that the modules at `paths`, those for the browser, name with `foreign npm`.
+fn spa_shim_plan(
+    roots: view Vec<taut_cache.ShimPackageRoot>,
+    paths: view Vec<str>,
+    res: view taut_js.JsBuildResult,
+) -> taut_cache.FfiShimPlan needs { std.sys.Fs } {
+    let kept: std.Set<str> = std.Set.new()
+    for path in paths { kept.insert_str_view(path) }
+    let for_browser: Vec<taut_cache.ShimPackageRoot> = Vec.new()
+    for package in roots {
+        let own = package.clone()
+        own.mod_rel_paths = Vec.new()
+        own.mod_contents = Vec.new()
+        for i in 0..package.mod_rel_paths.len() {
+            if !kept.contains_str(package.mod_rel_paths[i]) { continue }
+            own.mod_rel_paths.push(package.mod_rel_paths[i].clone())
+            own.mod_contents.push(package.mod_contents[i].clone())
+        }
+        for_browser.push(own)
+    }
+    let names = [f.module_name.clone() for f in res.files]
+    taut_cache.collect_ffi_shim_plan(for_browser, names)
+}
+
+/// The JavaScript files of `foreign npm` that `sources` import, directly or through one another, as they were
+/// written. Their text joins `sources`, because they can import the std runtime too.
+@inline(never)
+fn spa_foreign_files(
+    shims: view taut_cache.FfiShimPlan,
+    out_dir: view str,
+    mut sources: Vec<str>,
+) -> Vec<SpaFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<SpaFile> = Vec.new()
+    let waiting = [copy.clone() for copy in shims.copies if copy.dest_rel.ends_with(".mjs")]
+    let found = true
+    while found {
+        found = false
+        let rest: Vec<taut_cache.FfiShimCopy> = Vec.new()
+        for copy in waiting {
+            let name = copy.dest_rel.strip_prefix("_internal/") ?? copy.dest_rel
+            if !sources.any({ src => js_imports_file(src, name) }) {
+                rest.push(copy.clone())
+                continue
+            }
+            let text = std.text.from_utf8_lossy(std.sys.Fs.read(copy.src_path)?)
+            sources.push(text.clone())
+            files.push(SpaFile { path: copy.dest_rel.clone(), kind: "foreign_js", text })
+            found = true
+        }
+        waiting = rest
+    }
+    for copy in waiting { spa_remove_stale("${out_dir}/${copy.dest_rel}")? }
+    files
+}
+
 /// Emits the modules of `res` for the browser and returns the JSON summary of the build.
 @inline(never)
 fn spa_write_bundle(
     res: view taut_js.JsBuildResult,
+    shims: view taut_cache.FfiShimPlan,
     entry: view SpaEntry,
     options: view SpaOptions,
     std_snap: view Option<taut_core.StdSnapshot>,
@@ -353,6 +409,8 @@ fn spa_write_bundle(
         }
     }
     if renamed_facade.is_empty() { spa_remove_stale("${out_dir}/_taut_app_facade.mjs")? }
+
+    for file in spa_foreign_files(shims, out_dir, mut sources)? { files.push(file.clone()) }
 
     let included: Vec<str> = Vec.new()
     let unused: Vec<str> = Vec.new()

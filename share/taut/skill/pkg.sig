@@ -215,6 +215,7 @@
 [taut-errors] TautErrors.Policy.is_sensitive_header :: pub fn is_sensitive_header(header_lower: Text) -> Bool
 [taut-errors] TautErrors.Policy.reporter_failure_fails_business_request :: pub fn reporter_failure_fails_business_request(is_queue_full: Bool, is_network_down: Bool) -> Bool
 [taut-errors] TautErrors.Policy.vlq_from_unsigned :: pub fn vlq_from_unsigned(raw: Int) -> Int
+[taut-intl] TautIntl.Browser.time_zone :: pub fn time_zone() -> Text uses { Host }
 [taut-intl] TautIntl.Intl.CollatorSensitivity :: pub type CollatorSensitivity = | Base | Accent | Case | Variant
 [taut-intl] TautIntl.Intl.CurrencyCode :: pub opaque type CurrencyCode = CurrencyInner
 [taut-intl] TautIntl.Intl.DateStyle :: pub type DateStyle = | Full | Long | Medium | Short | None
@@ -245,6 +246,13 @@
 [taut-intl] TautIntl.Locale.is_valid_timezone_scalars :: pub fn is_valid_timezone_scalars(cps: Array(Int)) -> Bool
 [taut-intl] TautIntl.Locale.select_cardinal_plural :: pub fn select_cardinal_plural(lang_family: Int, n: Int) -> PluralCategory
 [taut-intl] TautIntl.Locale.select_en_ordinal_plural :: pub fn select_en_ordinal_plural(n: Int) -> PluralCategory
+[taut-intl] TautIntl.Show.DayStyle :: pub type DayStyle = | Full | Long | Medium | Short
+[taut-intl] TautIntl.Show.Digits :: pub domain Digits = Int in 0..=4
+[taut-intl] TautIntl.Show.day :: pub fn day(locale: Text, style: DayStyle, iso: Text) -> Text
+[taut-intl] TautIntl.Show.day_at :: pub fn day_at(zone: Text, at: Int) -> Text
+[taut-intl] TautIntl.Show.money :: pub fn money(locale: Text, currency: Text, digits: Digits, minor: Int) -> Text
+[taut-intl] TautIntl.Show.money_with :: pub fn money_with(locale: Text, symbol: Text, digits: Digits, minor: Int) -> Text
+[taut-intl] TautIntl.Show.time :: pub fn time(locale: Text, zone: Text, at: Int) -> Text
 [taut-local] Local.Outbox.OutboxEntry :: pub struct OutboxEntry { install_id: Text, payload_json: Text, }
 [taut-local] Local.Outbox.OutboxOutcome :: pub type OutboxOutcome = | Applied | Conflict | Evicted
 [taut-local] Local.Outbox.OutboxState :: pub struct OutboxState { install_id: Text, ack_seq: Int, next_seq: Int, max_retries: Int, head_attempts: Int, status: OutboxStatus, last_outcome: OutboxOutcome, entries: Array(OutboxEntry), }

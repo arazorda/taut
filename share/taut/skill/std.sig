@@ -589,6 +589,7 @@ Std.RateLimiter.valid_state :: pub fn valid_state(_ state: State, cfg: Config) -
 Std.Router.back :: pub fn back() -> Outcome(Unit, Text) uses { Host, Write, NonIdempotent }
 Std.Router.current_path :: pub fn current_path() -> Outcome(Text, Text) uses { Host }
 Std.Router.forward :: pub fn forward() -> Outcome(Unit, Text) uses { Host, Write, NonIdempotent }
+Std.Router.origin :: pub fn origin() -> Text uses { Host }
 Std.Router.push :: pub fn push(path: Text) -> Outcome(Unit, Text) uses { Host, Write, NonIdempotent }
 Std.Router.replace :: pub fn replace(path: Text) -> Outcome(Unit, Text) uses { Host, Write, NonIdempotent }
 Std.Schedule.BoundedDelay :: pub struct BoundedDelay { delay_ms: Int, }
@@ -678,6 +679,7 @@ Std.Sql.configure_durable_object :: pub fn configure_durable_object(binding_name
 Std.Sql.configure_file_path :: pub fn configure_file_path(path: Text) -> Unit uses { Host }
 Std.Sql.configure_sim_key :: pub fn configure_sim_key(db_key: Text) -> Unit
 Std.Sql.durable_object :: pub fn durable_object(binding_name: Text, body: fn() -> a fails { SqlError, ..x } uses { Db, ..e }) -> a fails { SqlError, ..x } uses { Host, ..e }
+Std.Sql.error_text :: pub fn error_text(_ why: SqlError) -> Text
 Std.Sql.execute :: pub fn execute(q: Sql(SqlWrite)) -> Int fails SqlError uses { Db, Write }
 Std.Sql.file :: pub fn file(path: Text, body: fn() -> a fails { SqlError, ..x } uses { Db, ..e }) -> a fails { SqlError, ..x } uses { Host, ..e }
 Std.Sql.maybe_one :: pub fn maybe_one(q: Sql(SqlRead), row: Schema(a, rd, re)) -> Core.Option.Option(a) fails SqlError uses { Db }
@@ -944,6 +946,7 @@ Std.Ui.Sub.Signal :: pub struct Signal { text: Text, flag: Bool, number: Int, pr
 Std.Ui.Sub.Sub :: pub struct Sub(m) { key: Text, kind: Text, arg: Text, on_signal: fn(Signal) -> m, }
 Std.Ui.Sub.every :: pub fn every(_ key: Text, ms: IntervalMs, msg: fn(Int) -> m) -> Sub(m)
 Std.Ui.Sub.history :: pub fn history(_ key: Text, msg: fn(Text) -> m) -> Sub(m)
+Std.Ui.Sub.in_view :: pub fn in_view(_ key: Text, id: Text, msg: fn(Bool) -> m) -> Sub(m)
 Std.Ui.Sub.key_down :: pub fn key_down(_ key: Text, msg: fn(KeyPress) -> m) -> Sub(m)
 Std.Ui.Sub.media :: pub fn media(_ key: Text, query: Text, msg: fn(Bool) -> m) -> Sub(m)
 Std.Ui.Sub.online :: pub fn online(_ key: Text, msg: fn(Bool) -> m) -> Sub(m)

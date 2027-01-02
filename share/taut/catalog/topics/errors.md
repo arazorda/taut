@@ -5,9 +5,9 @@ Most messages say what to write. These need more than one line.
 | Code | What to do |
 |---|---|
 | `MissingCapability` | Add the named capability to `uses`. `tautc check --fix` does this for private functions. If the message says a callback cannot have it, call the function before, and pass the result in |
-| `UnhandledFailure` | Write `f()?` and declare the error in `fails`, or handle it: `try { f()? } catch { E.A => … }` |
+| `UnhandledFailure` | Write `f()?` and declare the error in `fails`, or handle it: `try { f()? } catch { E.A => …, E => ? }`. `E => ?` passes on the variants of `E` that are left |
 | `NonExhaustiveMatch` | Add an arm for the named variant. For an error, the message names the line that raises it |
-| `WildcardOnAdtForbidden` | `_` cannot stand for the variants of a closed type. List them: `A \| B => …`. Inside a variant, name the value: `Because(_problem)` |
+| `WildcardOnAdtForbidden` | `_` cannot stand for the variants of a closed type. Write the ones in the message: `A \| B => …`. In a `catch`, `E => ?` passes them on, and a single arm `why => f(why)` takes the whole error |
 | `DomainMismatch` | A domain and its number are different types: `Qty.to_int(q)`, `Qty.from_int(n)`, `Price.to_decimal(p)`, `Price.from_decimal(d)`. `from_*` has to be proved in range |
 | `MissingArgumentLabel` | Write `name: value`. Only a parameter declared as `_ name` goes without |
 | `OverlappingErrorRow` | The callback raises an error that the called function also raises. Handle it in the callback, or declare it there: `body: fn() -> a fails { E, ..x }` |
@@ -25,6 +25,6 @@ Most messages say what to write. These need more than one line.
 - **Narrowing**: `from_int`, or a value given where a domain is expected, needs a proof that it fits. Test it first: `if n >= 0 && n <= 100 { Qty.from_int(n) } else { … }`.
 
 ## Catching every error at once
-`catch { why => … }` is refused for an error with several variants. Take the value instead: `match Outcome.attempt(fn() => f()?) { Ok(x) => …, Fail(why) => … }`. Or give the error one variant: `pub error Problem = | Refused(Reason)`.
+To pass errors on, write `E => ?` with the error type. To treat all alike, take the value: `match Outcome.attempt(fn() => f()?) { Ok(x) => …, Fail(why) => … }`. Or give the error one variant: `pub error Problem = | Refused(Reason)`.
 
 The same text for one code: `tautc docs <Code>`.

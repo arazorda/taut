@@ -23,6 +23,7 @@ const pg = await load("App.Pg.mjs") as {
   rewrite(sql: string): Result<{ ok: true; value: [string, number] } | { ok: false }>;
   migrate: Op<[], void>;
   insert: Op<[ids: number[]], void>;
+  add_docs: Op<[text: string], void>;
   items: Op<[], Item[]>;
   wide: Op<[], object[]>;
   lookup: Op<[ids: number[]], Item[]>;
@@ -131,6 +132,15 @@ const placeholders = [
 for (const { sql, expected, count } of placeholders) {
   same(outcome(pg.rewrite(sql)), { ok: true, value: [expected, count] }, "Taut placeholders");
   same(driver.rewritePgPlaceholders(sql), { ok: true, sql: expected, paramCount: count }, "driver placeholders");
+}
+// A parameter that is cast to JSON goes through text, so that Bun and pg both send JSON and not a JSON string.
+for (const [sql, expected] of [
+  ["SELECT ?::jsonb, ? :: JSON, CAST(? AS jsonb), cast( $$?::jsonb$$ as jsonb)", "SELECT $1::text::jsonb, $2::text :: JSON, CAST($3::text AS jsonb), cast( $$?::jsonb$$ as jsonb)"],
+  ["SELECT ?::jsonb[], ?::jsonpath, ?::int, ? AS json, '?::json'", "SELECT $1::jsonb[], $2::jsonpath, $3::int, $4 AS json, '?::json'"],
+  ["SELECT $1::json, $12::text::jsonb", "SELECT $1::text::json, $12::text::jsonb"],
+]) {
+  const r = driver.rewritePgPlaceholders(sql, true);
+  check(r.ok && r.sql === expected, `JSON parameters: ${JSON.stringify(r)}`);
 }
 const mixed = "SELECT * FROM t WHERE a = $1 AND b = ?";
 const mixedResult = pg.rewrite(mixed);
@@ -423,6 +433,10 @@ else if (ENGINE === "bun") {
       const values = (row: typeof filled | typeof empty) => [row.id, row.note, row.score, row.done, row.big, Buffer.from(row.raw.data), `{${row.tags}}`, row.at, JSON.stringify(row.doc)];
       for (const row of [filled, empty]) await sql.unsafe("INSERT INTO wide VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, ($9::text)::jsonb)", values(row));
       same(outcome(await pg.wide("live_server")), [shown(filled), shown(empty)], "columns of every kind");
+      await sql.unsafe("CREATE TABLE docs (id INT GENERATED ALWAYS AS IDENTITY, doc JSONB, note JSON, raw TEXT)");
+      await pg.add_docs("live_server", '{"a":[1,"?"]}');
+      same((await sql.unsafe("SELECT jsonb_typeof(doc) AS doc, json_typeof(note) AS note, raw FROM docs ORDER BY id")).map((row: Record<string, string>) => [row.doc, row.note, row.raw]),
+        [["object", "object", '{"a":[1,"?"]}'], ["array", "array", '[1,"x",["y"]]']], "JSON parameters are JSON in Postgres");
       await sql.unsafe("UPDATE wide SET score = 'NaN'");
       same(outcome(await pg.wide("live_server")), "Decode", "a stored NaN");
     } finally {

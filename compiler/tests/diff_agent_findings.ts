@@ -215,6 +215,20 @@ says("end of the file", { "App/M.tt": M + "pub fn f(a: Int" }, ["found the end o
 says("a broken module is not missing", { "App/A.tt": "module App.A\nrealm shared\npub fn f( -> Int = 1\n", "App/M.tt": M + "import App.A\nimport App.Gone\npub fn g() -> Int = App.A.f()\n" }, ["src/App/A.tt:3", "'App.Gone' not found"], ["'App.A' not found"]);
 says("name for an unused value", { "App/M.tt": M + "pub type In = | A | B\npub type R = | Good | Because(In)\npub fn f(_ r: R) -> Int = match r { Good => 1, Because(_) => 2 }\n" }, ["'Variant(_problem)'"]);
 check(taut(["check"], project({ "App/M.tt": M + "pub type In = | A | B\npub type R = | Good | Because(In)\npub fn f(_ r: R) -> Int = match r { Good => 1, Because(_problem) => 2 }\n" })).ok, "a named unused value is accepted");
+// Messages name what to write.
+const KIND = "pub type Kind = | Kept | Sent(Int, Text) | Lost { at: Int }\n";
+says("a catch-all arm", { "App/M.tt": M + KIND + "pub fn f(k: Kind) -> Int = match k { Kind.Kept => 1, _ => 2 }\n" }, ["Write out what is left: Kind.Sent(_1, _2), Kind.Lost { at: _at }"], ["Kind.Kept", "catch"]);
+says("a variant without its type", { "App/K.tt": "module App.K\nrealm shared\n" + KIND, "App/M.tt": M + "import App.K\npub fn f() -> App.K.Kind = { let k = Lost\n  k }\n" }, ["Unknown identifier 'Lost'. Did you mean 'App.K.Kind.Lost'?"]);
+says("a type of another module", { "App/K.tt": "module App.K\nrealm shared\n" + KIND, "App/M.tt": M + "pub fn f(k: App.L.Kind) -> Int = 1\n" }, ["Unknown type 'App.L.Kind'. Did you mean 'App.K.Kind'? (add 'import App.K')"]);
+says("a name that is taken", { "App/M.tt": M + "fn total(x: Int) -> Int = x\npub fn f(x: Int) -> Int = {\n  let total = total(x: x)\n  total\n}\n" }, ["Variable 'total' shadows", "for example 'the_total'"]);
+says("the order of arguments", { "App/M.tt": M + "pub fn f(a: Int, _ b: Text, c: Int) -> Int = a\npub fn g() -> Int = f(c: 1, \"b\", a: 2)\n" }, ["'f(a:, _, c:)'"]);
+says("a pattern of another type", { "App/M.tt": M + KIND + "pub fn f(k: Kind) -> Int = match k { Some(x) => x }\n" }, ["Unknown constructor 'Some'. The value is of type 'App.M.Kind'"]);
+// An error may hold any generic type, but still no function or builder.
+check(taut(["check"], project({ "App/M.tt": M + "import Core.Map\nimport Core.Option\npub struct Two(a) { one: Option(a), rest: Array(Two(a)) }\npub error Bad = | Why { at: Option(Int), two: Two(Text) } | Map(Core.Map.Map(Text, Option(Int)))\npub fn f(x: Int) -> Int fails Bad = if x == 0 { fail Bad.Why { at: Some(x), two: Two { one: None, rest: [] } } } else { x }\n" })).ok, "a generic type in an error");
+says("a variant with a value, as a function", { "App/M.tt": M + "import Core.Array\n" + KIND + "pub type Box = | Box(Int)\npub fn f(xs: Array(Int)) -> Array(Box) = Array.map(xs, Box.Box)\n" }, ["'fn(x) => Box.Box(x)' where a function is expected"]);
+says("names that differ between alternatives", { "App/M.tt": M + "pub type S = | A(Int) | B(Int, Int)\npub fn f(s: S) -> Int = match s { S.A(n) | S.B(n, m) => n }\n" }, ["'_name'"]);
+check(taut(["check"], project({ "App/M.tt": M + "pub type S = | A(Int) | B(Int, Int)\npub fn f(s: S) -> Int = match s { S.A(n) | S.B(n, _m) => n }\n" })).ok, "an unused name in one alternative");
+check(taut(["check"], project({ "App/M.tt": M + "import Core.Array\nimport Core.Text\npub fn f(xs: Array(Text)) -> (Int, Text) = Array.fold(xs, init: (0, \"\"), step: fn(acc, x) => (acc.0 + 1, acc.1 ++ x))\n" })).ok, "a literal in the start value of a fold");
 says("which call raises an uncaught error", { "App/M.tt": TRY + "pub fn t() -> Int = try {\n  let a = wrap(body: fn() => 1)?\n  a + inner()?\n} catch { Outer.Worse => 1 }\n" }, ["'Bad' of App.M.Inner, raised on line 17"]);
 
 const SUMMARY = M + "fn f(_ n: Int) -> Int = n\nsummary rule \"first\" for f { result == n }\n";
@@ -504,7 +518,7 @@ pub type Shape = | Dot(Int) | Line(Int, Int) | Gap
 fn wait(n: Int) -> Int fails E1 uses { Async } = if n == 0 { fail E1.A } else { n }
 fn later() -> Bool uses { Async } = match Outcome.attempt(fn() => wait(n: 1).await?) { Ok(_x) => true, Fail(_e) => false }
 fn ok(o: Outcome(Int, E1)) -> Bool = Outcome.is_ok(o)
-fn names(s: Shape) -> Int = match s { Dot(n) | Line(n, _m) => n, Gap => 0 }
+fn names(s: Shape) -> Int = match s { Dot(n) | Line(n, m) => n, Gap => 0 }
 fn ghost(s: Shape) -> Int = match missing(s) { Blob(total) => total, _ => 0 }
 fn typo(s: Shape) -> Int = match s { Dto(total) => total + 1, Dot(n) => n, Line(n, m) => n + m, Gap => 0 }
 `;

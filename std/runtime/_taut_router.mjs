@@ -134,6 +134,10 @@ export function createRouter(opts = {}) {
   };
 }
 
+export function browserOrigin() {
+  return globalThis.location?.origin ?? "";
+}
+
 export function browserPath() {
   try {
     const { pathname, search, hash } = globalThis.location;

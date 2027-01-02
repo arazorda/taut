@@ -40,7 +40,8 @@ pub remote fn watch_items(scope: Scope(r), id: Int) -> Stream(r, ItemEvent)
 | `Decimal53(2)` | text with all its decimals: `"7.50"` |
 | a type whose variants have no values | text: `"Paid"` |
 | other variants | `{"tag":"Paid","value":3}`, `{"tag":"Move","values":[1,2]}` or `{"tag":"Sent","by":"Ann"}` |
-| `Option` | `{"tag":"None"}` or `{"tag":"Some","value":3}`, never `null` |
+| `Option` | `null` or the value itself. A missing field is `None`. `Option(Option(a))` has tags: `{"tag":"Some","value":null}` |
+| `Map`, `Set`, `Unit` | `[["a",1],["b",2]]`, `[1,2]`, `null` |
 
 An error is `{"error":{"kind":"App.Api.ItemErr.Missing","message":…,"details":…}}`. A body that does not fit gets 422 and `{"error":"DecodeError","issues":[{"kind":…,"message":…,"path":["temperature"]}]}`. `tautc openapi <proj>` describes all routes.
 

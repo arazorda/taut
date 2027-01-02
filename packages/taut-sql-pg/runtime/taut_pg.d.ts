@@ -17,7 +17,7 @@ export interface PgAdapter {
 }
 
 export function validatePgReadLiteral(sql: string, requireLeadingReadKw?: boolean): string | null;
-export function rewritePgPlaceholders(sql: string): { ok: true; sql: string; paramCount: number } | { ok: false; error: string };
+export function rewritePgPlaceholders(sql: string, jsonAsText?: boolean): { ok: true; sql: string; paramCount: number } | { ok: false; error: string };
 export function registerPgAdapter(name: string, adapter: PgAdapter): void;
 export function unregisterPgAdapter(name: string): void;
 export function wrapNodePgPool(pgPool: unknown): PgAdapter;

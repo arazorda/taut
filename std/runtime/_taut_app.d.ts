@@ -70,5 +70,7 @@ export interface PickedFile {
 }
 export function pickedFiles(input: HTMLInputElement): PickedFile[];
 export function patchModal(el: HTMLDialogElement, open: boolean): void;
+export declare const patchFocus: (el: HTMLElement, on: boolean) => void;
+export declare const selectOnFocus: (el: HTMLInputElement | HTMLTextAreaElement) => void;
 export function patchActive(el: Element, name: string, id: string): void;
 export function pressedKey(event: KeyboardEvent, el: HTMLElement): string;

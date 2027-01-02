@@ -28,6 +28,11 @@ pub struct FacadeGen {
     pub uses_map_boundary: bool,
     pub json_mode: bool,
     pub http: bool,
+    /// Decoders read the JSON of an HTTP route: an `Option` is `null`, absent or the bare value, `Unit` is `null`
+    /// and a `Map` is a list of pairs.
+    pub route_in: bool,
+    /// Encoders write the JSON of an HTTP route.
+    pub route_out: bool,
     /// Writes into `<Mod>.mjs`, whose decoders also take a `Uint8Array` as a `Core.Bytes.Bytes`.
     pub public: bool,
 }
@@ -47,6 +52,8 @@ fn FacadeGen.in_module(env: taut_typecheck.TypeEnv, helper_ns: view str, mod_idx
         uses_map_boundary: false,
         json_mode: false,
         http: false,
+        route_in: false,
+        route_out: false,
         public: false,
     }
 }
@@ -495,6 +502,16 @@ fn fg_is_recursive_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, mu
     false
 }
 
+/// Returns whether a value of type `ty` can hold an `Option` that JSON writes as `null` or the bare value.
+@inline(never)
+fn fg_holds_null_option(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, mut seen: std.Set<u32>) -> bool {
+    if taut_typecheck.is_null_option(env, env.pool, ty) { return true }
+    if !seen.insert(ty.raw) { return false }
+    for t in inner_tys(env.pool, ty) { if fg_holds_null_option(env, t, mut seen) { return true } }
+    for t in fg_declared_tys(env, env.pool.kind(ty)) { if fg_holds_null_option(env, t, mut seen) { return true } }
+    false
+}
+
 const FLAT_MAX_LEAVES: u32 = 32u32
 const FLAT_MAX_BYTES: u64 = 33554432u64
 
@@ -597,11 +614,11 @@ fn fg_emit_ingress_call(
     if ty.raw == taut_typecheck.NO_TYPE { return raw_js.to_owned() }
     let args = "${raw_js}, ${depth_js}, ${budget_js}, ${secret_js}"
     if wire_map_type_args(fg.pool, ty) is .Some((k_ty, v_ty)) {
-        let fn_nm = if fg.json_mode { ensure_map_json_ingress(mut fg, env, k_ty, v_ty, ty) } else { ensure_map_ingress(mut fg, env, k_ty, v_ty, ty) }
+        let fn_nm = if fg.json_mode || fg.route_in { ensure_map_json_ingress(mut fg, env, k_ty, v_ty, ty) } else { ensure_map_ingress(mut fg, env, k_ty, v_ty, ty) }
         return "${fn_nm}(${args})"
     }
     if wire_set_type_arg(fg.pool, ty) is .Some(k_ty) {
-        let fn_nm = if fg.json_mode { ensure_set_json_ingress(mut fg, env, k_ty, ty) } else { ensure_set_ingress(mut fg, env, k_ty, ty) }
+        let fn_nm = if fg.json_mode || fg.route_in { ensure_set_json_ingress(mut fg, env, k_ty, ty) } else { ensure_set_ingress(mut fg, env, k_ty, ty) }
         return "${fn_nm}(${args})"
     }
     let float_js = if fg.http { "_httpFloat(${raw_js})" } else { raw_js.to_owned() }
@@ -615,7 +632,7 @@ fn fg_emit_ingress_call(
         taut_typecheck.TypeKind.Bool => "_inBool(${raw_js}, ${secret_js})",
         taut_typecheck.TypeKind.Text | taut_typecheck.TypeKind.StaticText => "_inText(${raw_js}, ${budget_js}, ${secret_js})",
         taut_typecheck.TypeKind.Unit => {
-            "((${raw_js} === ${if fg.json_mode { "null" } else { "undefined" }}) ? undefined : _bfType(\"Unit\", ${secret_js}))"
+            "((${raw_js} ${if fg.route_in { "== null" } else if fg.json_mode { "=== null" } else { "=== undefined" }}) ? undefined : _bfType(\"Unit\", ${secret_js}))"
         }
         taut_typecheck.TypeKind.Decimal53 { scale } => "_inDec53(${raw_js}, ${scale}, -9007199254740991, 9007199254740991, \"Decimal53(${scale})\", ${budget_js}, ${secret_js})",
         taut_typecheck.TypeKind.DecimalBig { scale } => "_inDecBig(${raw_js}, ${scale}, null, null, \"DecimalBig(${scale})\", ${budget_js}, ${secret_js})",
@@ -974,11 +991,19 @@ fn slot_present_js(at: SlotLayout, part: Part, n: view str, secret: view str) ->
     }
 }
 
+/// Returns whether an object without the field `part` means `None`.
+fn may_be_absent(fg: FacadeGen, env: taut_typecheck.TypeEnv, part: Part, shared: Option<SharedGeneric>) -> bool {
+    fg.route_in && !part.name.is_empty() && shared is .None && taut_typecheck.is_null_option(env, fg.pool, part.ty)
+}
+
 /// Decodes one part into `const <out><n>` or returns its failure.
 @inline(never)
 fn slot_decode_js(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, at: SlotLayout, part: Part, n: view str, shared: Option<SharedGeneric>) -> str {
     let (src, step) = if part.name.is_empty() {
         ("${at.from}[${n}]", "idx(${n})")
+    } else if may_be_absent(fg, env, part, shared) {
+        let key = fg_json_str(part.name)
+        ("Object.hasOwn(${at.from}, ${key}) ? ${fg_prop_access(at.from, part.name)} : null", "field(${key})")
     } else {
         (fg_prop_access(at.from, part.name), "field(${fg_json_str(part.name)})")
     }
@@ -1004,7 +1029,7 @@ fn slots_js(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, at: SlotLayout, part
     for i in 0..parts.len() {
         let part = parts[i]
         let (inner, secret) = slot_ty(fg.pool, part.ty, shared)
-        out.push(slot_present_js(at, part, "${i}", secret))
+        if !may_be_absent(fg, env, part, shared) { out.push(slot_present_js(at, part, "${i}", secret)) }
         if at.counted && shared is .None && !fg_is_container_ty(env, fg.pool, inner) {
             let label = if part.name.is_empty() { at.label.clone() } else { fg_json_str(part.name) }
             out.push("${at.indent}${node_cap_js("b", label, secret)};\n")
@@ -1143,16 +1168,17 @@ fn ensure_adt_ingress(
         && env.pool.def_name(a.def) == "Core.Option.Option"
         && (mod_name_of_idx(env, a.mod_idx) != "Core.Option" || !sc_mod_is_reachable(env, fg.mod_idx, a.mod_idx))
     let label = fg_json_str(a.name)
+    let is_bare = (fg.json_mode || fg.route_in) && taut_typecheck.is_null_option(env, fg.pool, ty)
     if fg.http && is_option && !is_unlinked_option && mod_name_of_idx(env, a.mod_idx) == "Core.Option" {
         let field = http_field(mut fg, env, args[0], "value")
         let some = def_sym(env, fg.mod_idx, a.mod_idx, "_A", "Option$$Some")
-        return http_plan(mut fg, fn_nm, a.name, 3u64, field, some, def_sym(env, fg.mod_idx, a.mod_idx, "_V", "Option$$None"))
+        return http_plan(mut fg, fn_nm, a.name, if is_bare { 4u64 } else { 3u64 }, field, some, def_sym(env, fg.mod_idx, a.mod_idx, "_V", "Option$$None"))
     }
     let b = in_fn_start(fn_nm, "", label)
     if has_only_unit_variants(a) {
         if fg.http { return http_plan(mut fg, fn_nm, a.name, 2u64, quoted_variant_names(a.variants, ","), "null", "null") }
         b.push(in_unit_variants_js(a))
-    } else if fg.json_mode && is_option && !taut_typecheck.option_inner_can_be_null(env, args[0]) {
+    } else if is_bare {
         // JSON writes such an option as `null` or the bare value.
         let call = fg_emit_ingress_call(mut fg, env, args[0], "raw", "d + 1", "b", "secret")
         b.push("""
@@ -1660,11 +1686,18 @@ fn fg_emit_egress_call(
     ty: taut_typecheck.TypeId,
     val_js: view str,
 ) -> str {
-    if wire_map_type_args(fg.pool, ty) is .Some((k_ty, v_ty)) { return "${ensure_map_egress(mut fg, env, k_ty, v_ty, ty)}(${val_js})" }
-    if wire_set_type_arg(fg.pool, ty) is .Some(k_ty) { return "${ensure_set_egress(mut fg, env, k_ty, ty)}(${val_js})" }
+    if wire_map_type_args(fg.pool, ty) is .Some((k_ty, v_ty)) {
+        let call = "${ensure_map_egress(mut fg, env, k_ty, v_ty, ty)}(${val_js})"
+        return if fg.route_out { "Object.freeze([...${call}])" } else { call }
+    }
+    if wire_set_type_arg(fg.pool, ty) is .Some(k_ty) {
+        let call = "${ensure_set_egress(mut fg, env, k_ty, ty)}(${val_js})"
+        return if fg.route_out { "Object.freeze([...${call}])" } else { call }
+    }
     let helper: str = match fg.pool.kind(ty) {
         taut_typecheck.TypeKind.Decimal53 { scale } => return "_fmtDec53(${val_js}, ${scale})",
         taut_typecheck.TypeKind.DecimalBig { scale } => return "_fmtDecBig(${val_js}, ${scale})",
+        taut_typecheck.TypeKind.Unit if fg.route_out => return "null",
         taut_typecheck.TypeKind.RoundingMode => return "(${val_js} === 0 ? \"HalfEven\" : ${val_js} === 1 ? \"Floor\" : ${val_js} === 2 ? \"Ceil\" : \"Trunc\")",
         taut_typecheck.TypeKind.Secret { .. } => return "\"[REDACTED]\"",
         taut_typecheck.TypeKind.Domain { .. } => return fg_emit_egress_call(mut fg, env, fg_unwrap_rep_ty(env, fg.pool, ty), val_js),
@@ -2199,6 +2232,11 @@ fn ensure_adt_egress(
     }
     let args = fg_collect_args(fg.pool, ty)
     let b = "function ${fn_nm}(v) {\n"
+    if fg.route_out && taut_typecheck.is_null_option(env, fg.pool, ty) {
+        b.push("  return v._tag === ${variant_index(a, "None")} ? null : ${fg_emit_egress_call(mut fg, env, args[0], "v._0")};\n}\n")
+        fg.egress_fns.push(b)
+        return fn_nm
+    }
     for vi in 0..a.variants.len() {
         let v = a.variants[vi]
         let name = fg_json_str(v.name)
@@ -2219,6 +2257,11 @@ fn ensure_adt_egress(
     b.push("  }\n  _trapUnreachable();\n}\n")
     fg.egress_fns.push(b)
     fn_nm
+}
+
+fn variant_index(a: taut_typecheck.AdtInfo, name: view str) -> u64 {
+    for i in 0..a.variants.len() { if a.variants[i].name == name { return i } }
+    0u64
 }
 
 /// The numeric id at the end of a helper's JS name.
@@ -2343,6 +2386,10 @@ fn emit_iter_case(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typec
             let a = env.adts[ai]
             if has_only_unit_variants(a) {
                 "    _assign(_p, _k, [${quoted_variant_names(a.variants, ", ")}][_v]);\n"
+            } else if fg.route_out && taut_typecheck.is_null_option(env, fg.pool, ty) {
+                let slot = IterSlot { object: "_p", key: "_k", access: "[_k]" }
+                let store = iter_store_js(mut fg, env, args[0], "_v._0", slot, mut gen)
+                "    if (_v._tag === ${variant_index(a, "None")}) _assign(_p, _k, null);\n    else ${store}"
             } else {
                 let b: str = ""
                 for vi in 0..a.variants.len() {
@@ -3188,6 +3235,7 @@ fn http_field(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck
     let (inner, _) = unwrap_secret(fg.pool, ty)
     let flags: u64 = if inner.raw == ty.raw { 0u64 } else { 1u64 }
     if !fg_is_container_ty(env, fg.pool, inner) { flags = flags + 2u64 }
+    if fg.route_in && taut_typecheck.is_null_option(env, fg.pool, ty) { flags = flags + 4u64 }
     "[${fg_json_str(label)},${flags},(v,d,b,s)=>${fg_emit_ingress_call(mut fg, env, inner, "v", "d", "b", "s")}]"
 }
 
@@ -3205,6 +3253,11 @@ fn http_plan(mut fg: FacadeGen, name: view str, label: view str, kind: u64, fiel
       if(typeof raw!=="string")return _bfType(name,secret);
       const index=fields.indexOf(raw);
       return index<0?_bfEnum(name,secret,fields):index;
+    }
+    if(kind===4){
+      if(raw===null)return check;
+      const value=fields[0][2](raw,d+1,b,!!(fields[0][1]&1)||secret);
+      return value!==null&&typeof value==="object"&&value._bf===true?value:new C(value);
     }
     const arr=kind===1;
     let len=fields.length;
@@ -3227,10 +3280,11 @@ fn http_plan(mut fg: FacadeGen, name: view str, label: view str, kind: u64, fiel
     const out=[];
     for(let i=0;i<len;i++){
       const [key,flags,decode]=fields[arr?0:i],s=!!(flags&1)||secret;
-      if(!arr&&!Object.hasOwn(raw,key))return _bfMiss(key,kind===3?"Some":name,s);
+      const absent=!arr&&!Object.hasOwn(raw,key);
+      if(absent&&(kind===3||!(flags&4)))return _bfMiss(key,kind===3?"Some":name,s);
       if(flags&2){const limit=nodes(key,s);if(limit)return limit}
       if(arr&&!Object.hasOwn(raw,i))return _bfSparse(i,name,s);
-      const value=decode(raw[arr?i:key],d+1,b,s);
+      const value=decode(absent?null:raw[arr?i:key],d+1,b,s);
       if(value!==null&&typeof value==="object"&&value._bf===true)return arr?value.idx(i):value.field(key);
       out.push(value);
     }
