@@ -1211,9 +1211,12 @@ function buildReader(dir) {
     if (stat) {
       try {
         const text = await fs.readFile(at("spa_manifest.json"), "utf8");
-        const files = new Map(JSON.parse(text).files.filter((file) => file.sha256).map((file) => [file.path, file.sha256]));
+        const made = JSON.parse(text).files.filter((file) => file.sha256);
+        const files = new Map(made.map((file) => [file.path, file.sha256]));
+        // The views marked `@lazy`, each with the file of its code.
+        const views = new Map(made.filter((file) => file.view).map((file) => [file.view, file.path]));
         const { createHash } = await import("node:crypto");
-        build = { files, prefix: `${BUILD_PATH}${createHash("sha256").update(text).digest("hex").slice(0, 16)}/`, modules: new Map() };
+        build = { files, views, prefix: `${BUILD_PATH}${createHash("sha256").update(text).digest("hex").slice(0, 16)}/`, modules: new Map() };
       } catch {
         // Not the manifest of a browser build. Its files keep their plain addresses.
       }
@@ -1248,6 +1251,15 @@ async function modulesOf(dir, build, entry) {
   return build.modules.get(entry);
 }
 
+/** Names the code of the views in `names`, so that a browser loads it together with the app. `head` can name some of it. */
+async function viewLinks(names, dir, build, head) {
+  const files = Array.from(names, (name) => build?.views.get(name)).filter(Boolean);
+  const all = new Set((await Promise.all(files.map(async (file) => [file, ...(await modulesOf(dir, build, file))]))).flat());
+  return Array.from(all, (file) => preloadLink(build, file)).filter((link) => !head.includes(link)).join("");
+}
+
+const preloadLink = (build, name) => `<link rel="modulepreload" href="${build.prefix}${name}">\n`;
+
 /** Puts the address of the build into the `<script>` and `<link>` tags of a page, and names the modules that follow. */
 async function withBuildPaths(html, dir, build) {
   if (!build) return html;
@@ -1259,7 +1271,7 @@ async function withBuildPaths(html, dir, build) {
   });
   const later = new Set();
   for (const entry of entries) for (const name of await modulesOf(dir, build, entry)) later.add(name);
-  const links = Array.from(later, (name) => `<link rel="modulepreload" href="${build.prefix}${name}">\n`).join("");
+  const links = Array.from(later, (name) => preloadLink(build, name)).join("");
   return out.replace(/<\/head>/i, (end) => links + end);
 }
 
@@ -1548,6 +1560,18 @@ const assertJson = (value, path) => {
 
 const escapeHtml = (text) => text.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 
+/** What `render` returns, and the names of the views marked `@lazy` in it. */
+function withLazyViews(render) {
+  const views = (globalThis._tautLazyViews = new Set());
+  try {
+    return [render(), views];
+  } finally {
+    globalThis._tautLazyViews = undefined;
+  }
+}
+
+const escapeAttribute = (text) => escapeHtml(text).replaceAll('"', "&quot;");
+
 /** Renders `<Module>.<App>` into the `index.html` of its browser build, which adopts the page and starts from `flags`. */
 async function appGetRoute(mods, root, staticDir, mod, { path, handler, app }) {
   const run = Object.hasOwn(mod, handler) ? mod[handler] : undefined;
@@ -1585,12 +1609,16 @@ async function appGetRoute(mods, root, staticDir, mod, { path, handler, app }) {
       if (tag !== "Show" && tag !== "Missing") throw new Error("An app page handler returns Std.HttpServer.AppPage");
       if (value !== undefined) assertJson(value, "flags");
       const address = request.url.pathname + request.url.search;
-      const { html, title, language } = render(value, address);
+      const [{ html, title, language }, views] = withLazyViews(() => render(value, address));
       const { before, after, rest } = await readShell();
       let head = title === null ? before : before.replace(/<title>[^<]*<\/title>/i, () => `<title>${escapeHtml(title)}</title>`);
       if (language) head = head.replace(/<html\b([^>]*)>/i, (_tag, rest) => inLanguage(rest, language));
+      const links = views.size ? await viewLinks(views, buildDir, await readBuild(), head) : "";
+      if (links) head = head.replace(/<\/head>/i, (end) => links + end);
       const flags = value === undefined ? "" : escapeScriptText(JSON.stringify(value));
-      const script = flags && `\n<script type="application/json" id="taut-flags" data-address="${escapeHtml(address).replaceAll('"', "&quot;")}">${flags}</script>`;
+      const names = views.size ? ` data-views="${escapeAttribute([...views].join(" "))}"` : "";
+      const script = (flags || names) &&
+        `\n<script type="application/json" id="taut-flags" data-address="${escapeAttribute(address)}"${names}>${flags || "null"}</script>`;
       return new Response(head + html + after + script + rest, {
         status: tag === "Show" ? 200 : 404,
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },

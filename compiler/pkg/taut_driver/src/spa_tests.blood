@@ -15,7 +15,8 @@ test "hydration code goes only from client-only apps, never from strings or keye
     let dom = r#"export function _dom$Demo$v() {
 let s,_el0;const _hq2=[];
 const _ru=()=>{for(const _f of _u)_f();_hq2.length=0;};
-const _rff=_it=>{if(_hq2.length){return _hq2.shift();}const _row={get nodes(){return [_el0];},_ru(){}};return _row;};
+const _rff=(_it,_ix,_hc,_ht)=>{if(_hq2.length&&!_hc){return _hq2.shift();}let a;if(_hc){if(!(()=>{a=_hE(_hc);return true;})()){return null;}}else{a=make(_it);}const _row={get nodes(){return [_el0];},_ru(){}};_hc||_row.patch(_it);return _row;};
+const _mf=[(_p,_anc,_hc,_scr)=>{if(_hc){_hc.r=[_hE(_hc)];}else{make(_p);}return{}}];
 return{
 get el(){return _el0;},
 get nodes(){return _el0?[_el0]:[];},
@@ -32,9 +33,10 @@ destroy(){_el0?.remove();}
     let internals = ["function _hE(c){return null;}\n${dom}"].to_vec()
     let import_dom = "import { _dom$$Demo$$v } from \"./_internal/Demo.mjs\";\n"
     let client = spa_shake_modules(names, internals, ["${import_dom}export const mount = (r) => _dom$$Demo$$v().create(r);\n"].to_vec())[0]
-    let gone = ["_hE", "hydrate(_r){return _hE", "_seed(_va0)", "const _ru", "_hq2", "get el()", "?[_el0]:[]", "patchSame"]
+    let gone = ["_hE", "hydrate(_r){return _hE", "_seed(_va0)", "const _ru", "_hq2", "get el()", "?[_el0]:[]", "patchSame", "_hc", "_ht"]
     assert !js_contains_any(client, gone)
     assert client.contains("if(_dm&2)_dom_patchText(_el0,f(_va0));")
+    assert client.contains("{let a;{a=make(_it);}const _row=") && client.contains("_row.patch(_it);") && client.contains("{{make(_p);}return{}}")
     assert client.contains("get nodes(){return [_el0];}")
     assert client.contains("\"hydrate(_r){return 1}, _seed(x){}, _ru\"")
     for entry in ["${import_dom}export const mount = (r) => _dom$$Demo$$v().hydrate(r);\n", "import \"./_taut_hydrate.mjs\";\n${import_dom}export const d = _dom$$Demo$$v;\n"] {
@@ -111,7 +113,7 @@ test "a declaration that only makes values can be left out" {
     for src in [
         "const a=1", "let a", "const a=\"x\",b=[1,2]", "const a={b:1,c:()=>f(1)}", "const a=(b,c)=>f(b)", "const a=b=>f(b),c=2",
         "const a=(b={})=>{f(b)}", "const a=function(b){f(b)}", "const a=[{name:\"t\",fn:()=>{f()}}]", "const a=new Map()",
-        "const a=b===c", "const a=1n,b=-a", "let a=b.c,d=x=>!!x&&f(x)",
+        "const a=b===c", "const a=1n,b=-a", "let a=b.c,d=x=>!!x&&f(x)", "const a=_dom_tpl(\"<p></p>\")",
     ] { assert (if pure_statement(src) { "" } else { src }) == "" }
     for src in [
         "const a=f()", "const a=b.c()", "const a=new Foo()", "const a=[f(1)]", "const a=b=>1,c=f()", "const a=(()=>{f()})()",
@@ -122,7 +124,7 @@ test "a declaration that only makes values can be left out" {
 fn linked(app: view str, modules: [(str, str)]) -> str {
     let files: Vec<SpaFile> = [SpaFile { path: "app.mjs", kind: "entry_js", text: app.to_owned() }].to_vec()
     for (name, text) in modules { files.push(SpaFile { path: "_internal/${name}.mjs", kind: "internal_js", text: text.clone() }) }
-    try { spa_link(files)? } catch { NotLinkable { file } => "not linkable: ${file}" }
+    try { spa_link(files)?.app } catch { NotLinkable { file } => "not linkable: ${file}" }
 }
 
 /// How often `part` occurs in `text`.
@@ -163,6 +165,39 @@ test "functions stay apart when something could tell them apart" {
     }
     let lists = "export const NAME=[];"
     assert occurrences(linked("${app}show(one,two);", [("A", lists.replace("NAME", "one")), ("B", lists.replace("NAME", "two"))]), "[]") == 2
+}
+
+/// The main script and those of the lazy views, one on each line.
+fn linked_views(app: view str, modules: [(str, str)]) -> Vec<str> {
+    let files: Vec<SpaFile> = [SpaFile { path: "app.mjs", kind: "entry_js", text: app.to_owned() }].to_vec()
+    for (name, text) in modules { files.push(SpaFile { path: "_internal/${name}.mjs", kind: "internal_js", text: text.clone() }) }
+    try {
+        let out = spa_link(files)?
+        let texts: Vec<str> = [out.app]
+        for file in out.views { texts.push(file.text.clone()) }
+        texts
+    } catch { NotLinkable { file } => ["not linkable: ${file}"].to_vec() }
+}
+
+test "a lazy view takes along what only it needs" {
+    let app = "import{both,one,two}from\"./_internal/A.mjs\";const _lazyView=f(),first=_lazyView(\"A.one\",()=>one),second=_lazyView(\"A.two\",()=>two);both();show(first,second);"
+    let module = "
+        const shared=\"in two views\",mine=\"in one view\";let count=0;
+        export function both(){count=count+1}
+        function reads(){return count+\"reads a variable\"}
+        export function one(){both();return[shared,mine,reads()]}
+        export function two(){return[shared]}
+        "
+    let texts = linked_views(app, [("A", module.clone())])
+    assert texts.len() == 3
+    for (what, script) in [("in two views", 0u64), ("in one view", 1u64), ("reads a variable", 0u64)] {
+        for i in 0..texts.len() { assert (if texts[i].contains(what) == (i == script) { "" } else { "${what}: ${texts[i]}" }) == "" }
+    }
+    assert occurrences(texts[0], "import(\"./view-") == 2
+    assert texts[1].starts_with("export default(") && texts[2].starts_with("export default(")
+    // A view that the app also uses at once stays where it is.
+    let direct = linked_views("${app}one();", [("A", module.clone())])
+    assert direct.len() == 2 && direct[0].contains("in one view") && occurrences(direct[0], "import(\"./view-") == 1
 }
 
 test "what an app does not use is left out of a declaration list" {

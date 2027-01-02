@@ -184,6 +184,177 @@ pub export widget ExtraBadge { tag: "extra-badge", app: BadgeApp }
   }
 }
 
+// ---- Views marked `@lazy`: their code is a file of its own ----
+{
+  const dir = mkTmp("taut_lazy_views_");
+  // `?save` keeps the browser from loading the other views ahead of time.
+  const before = `sessionStorage.opened = Number(sessionStorage.opened ?? 0) + 1;
+    if (location.search === "?save") Object.defineProperty(navigator, "connection", { value: { saveData: true } });
+    globalThis.served = document.getElementById("figures");`;
+  writeFiles(dir, {
+    "taut.toml": '[package]\nname = "lazy"\nversion = "0.1.0"\n\n[build]\nmain = "Main"\n',
+    "index.html": early('<!doctype html><head><title>lazy</title></head><body><main id="app"></main><script type="module" src="./dist/app.mjs"></script></body>', before),
+    "src/Main.tt": main.replaceAll("Note.", ""),
+    "src/Model.tt": `module Model
+realm shared
+import Core.Int
+pub type At = | Home | Figures | Notes
+pub struct Start { at: At, n: Int }
+pub type Msg = | Go(At) | Inc
+pub fn shown(_ n: Int) -> Text = "shown " ++ Int.to_text(n)
+`,
+    "src/Figures.tt": `module Figures
+realm shared
+import Core.Array
+import Core.Int
+import Model
+import Notes
+let widths: Array(Int) = [3, 5, 8]
+fn only_here(_ n: Int) -> Text = "only the figures need this " ++ Int.to_text(n)
+@lazy
+pub view figures(n: Int, title: Text) -> View(Model.Msg) content { Flow, Phrasing, Interactive } = {
+  div(id: "figures") {
+    strong() { text(title) }
+    if n > 0 { i_list(n: n) }
+    button(kind: Button, id: "more", on_click: Model.Msg.Inc) { text(Model.shown(n)) }
+    Notes.notes(n: n)
+  }
+}
+view i_list(n: Int) -> View(Model.Msg) content { Flow, Phrasing } = {
+  for width in widths key width { span() { text(only_here(width * n)) } }
+}
+`,
+    "src/Notes.tt": `module Notes
+realm shared
+import Core.Int
+import Model
+@lazy
+pub view notes(n: Int) -> View(Model.Msg) content { Flow, Phrasing } = {
+  em(id: "notes") { text("only the notes need this " ++ Model.shown(n)) }
+}
+`,
+    "src/Client.tt": `module Client
+realm client
+import Core.Array
+import Core.Int
+import Figures
+import Model
+import Notes
+pub struct State { at: Model.At, n: Int }
+fn init(start: Model.Start) -> (State, Array(Never)) = (State { at: start.at, n: start.n }, [])
+fn update(s: State, msg: Model.Msg) -> (State, Array(Never)) = match msg {
+  Model.Msg.Go(at) => (State { ..s, at: at }, []),
+  Model.Msg.Inc => (State { ..s, n: s.n + 1 }, []),
+}
+fn server(s: State, _m: Never) -> (State, Array(Never)) = (s, [])
+machine Pages { state: State, flags: Model.Start, ui_msg: Model.Msg, server_msg: Never, cmd: Never, init: init, on_ui: update, on_server: server }
+view screen(s: State) -> View(Model.Msg) content { Flow, Phrasing, Interactive } = {
+  button(kind: Button, id: "home", on_click: Model.Msg.Go(Model.At.Home)) { text("home") }
+  button(kind: Button, id: "go", on_click: Model.Msg.Go(Model.At.Figures)) { text("figures") }
+  button(kind: Button, id: "inc", on_click: Model.Msg.Inc) { text(Int.to_text(s.n)) }
+  match s.at {
+    Model.At.Home => p(id: "at-home") { text(Model.shown(s.n)) },
+    Model.At.Figures => Figures.figures(n: s.n, title: "Figures"),
+    Model.At.Notes => Notes.notes(n: s.n),
+  }
+  p(id: "end") { text("end") }
+}
+fn defect(_e: Text) -> Never = unreachable
+pub export app Main { machine: Pages, view: screen, on_defect: defect }
+`,
+    "src/Server.tt": `module Server
+realm server
+import Std.HttpServer
+import Model
+pub export fn taut_get_routes() -> Array(Std.HttpServer.GetRoute) = [
+  Std.HttpServer.GetRoute.App { path: "/", handler: "home", app: "Client.Main" },
+  Std.HttpServer.GetRoute.App { path: "/figures", handler: "figures", app: "Client.Main" },
+]
+pub export fn home(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(Model.Start) = Std.HttpServer.AppPage.Show(Model.Start { at: Model.At.Home, n: 1 })
+pub export fn figures(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(Model.Start) = Std.HttpServer.AppPage.Show(Model.Start { at: Model.At.Figures, n: 1 })
+`,
+  });
+  const out = join(dir, "dist/web");
+  tautc("build", "--js", "--no-cache", dir);
+  tautc("build", "--spa", "--opt", "--no-sourcemap", "--out", out, dir);
+  const views = JSON.parse(readFileSync(join(out, "spa_manifest.json"), "utf8")).files.filter((f: { view?: string }) => f.view) as { path: string; view: string }[];
+  const fileOf = (view: string) => views.find((f) => f.view === view)!.path;
+  check(views.map((f) => f.view).sort().join() === "Figures.figures,Notes.notes", `a file for each lazy view: ${JSON.stringify(views)}`);
+  const code = (path: string) => readFileSync(join(out, path), "utf8");
+  for (const [only, view] of [["only the figures need this", "Figures.figures"], ["only the notes need this", "Notes.notes"]] as const) {
+    const having = ["app.mjs", ...views.map((f) => f.path)].filter((path) => code(path).includes(only));
+    check(having.join() === fileOf(view), `the code of ${view} is in ${having}`);
+  }
+  check(["app.mjs", ...views.map((f) => f.path)].filter((path) => code(path).includes('"shown "')).join() === "app.mjs", "what two files need is in the main one");
+
+  const served = '<div id="figures"><strong>Figures</strong>';
+  const grown = `document.getElementById("figures")?.textContent === "Figures" + [6, 10, 16].map((n) => "only the figures need this " + n).join("") + "shown 2only the notes need this shown 2"`;
+  // The app starts as soon as the code of its views is there.
+  const firstClick = `(document.getElementById("more").textContent === "shown 1" && document.getElementById("more").click(), ${grown})`;
+  await serving(dir, async (url) => {
+    const html = await (await fetch(`${url}/figures`)).text();
+    check(html.includes(served) && html.includes('data-views="Figures.figures Notes.notes"'), `the page names its lazy views: ${html}`);
+    for (const { path } of views) check(new RegExp(`<link rel="modulepreload" href="/_taut/build/[0-9a-f]{16}/${path}">`).test(html), `the page names ${path}: ${html}`);
+    check(!/view-|data-views/.test(await (await fetch(`${url}/`)).text()), "a page without a lazy view names none");
+
+    await inChrome(url, async (page) => {
+      await page.open("/figures");
+      await page.until(firstClick);
+      check(await page.run(() => (globalThis as unknown as { served: Element }).served === document.getElementById("figures")), "the browser takes over what the server rendered");
+
+      // The rest is loaded ahead of time, so the view is there at once.
+      await page.open("/");
+      const loaded = (path: string) => `performance.getEntriesByType("resource").some((r) => r.name.endsWith("${path}"))`;
+      for (const { path } of views) await page.until(loaded(path));
+      await page.run(() => document.getElementById("inc")!.click());
+      await page.until(`(document.getElementById("home").click(), document.getElementById("go").click(), ${grown})`);
+
+      // It comes when it is asked for, with the state of that moment, and leaves without a trace.
+      await page.open("/?save");
+      await page.until(`!document.getElementById("taut-flags")`);
+      check(!(await page.run((path) => performance.getEntriesByType("resource").some((r) => r.name.endsWith(path)), fileOf("Figures.figures"))), "nothing is loaded ahead of time to save data");
+      await page.run(() => { for (const id of ["go", "inc"]) document.getElementById(id)!.click(); });
+      await page.until(grown);
+      check(await page.run(() => document.getElementById("figures")!.nextElementSibling?.id === "end"), "a view that came late is in its place");
+      await page.run(() => document.getElementById("more")!.click());
+      check((await text(page, "#more")) === "shown 3", "a view that came late is alive");
+      await page.run(() => document.getElementById("home")!.click());
+      check((await text(page, "#app")) === "homefigures3shown 3end", `the view is gone: ${await text(page, "#app")}`);
+      await page.open("/?save");
+      await page.until(`!document.getElementById("taut-flags")`);
+      await page.run(() => { for (const id of ["go", "home"]) document.getElementById(id)!.click(); });
+      await page.until(loaded(fileOf("Figures.figures")));
+      await page.run(() => new Promise((done) => setTimeout(done, 100)));
+      check((await text(page, "#app")) === "homefigures1shown 1end", `a view that is not wanted any more stays away: ${await text(page, "#app")}`);
+    });
+    // The file of a replaced build is gone: the page is loaded again, once.
+    await inChrome(url, async (page) => {
+      await page.open("/?save");
+      await page.until(`!document.getElementById("taut-flags")`);
+      const opened = Number(await page.run(() => sessionStorage.opened));
+      for (const { path } of views) rmSync(join(out, path));
+      await page.run(() => document.getElementById("go")!.click());
+      await page.until(`Number(sessionStorage.opened) === ${opened + 1} && !document.getElementById("taut-flags")`);
+      await page.run(() => document.getElementById("go")!.click());
+      await page.run(() => new Promise((done) => setTimeout(done, 300)));
+      check(Number(await page.run(() => sessionStorage.opened)) === opened + 1, "the page is not loaded again and again");
+      await page.run(() => document.getElementById("home")!.click());
+      check((await text(page, "#at-home")) === "shown 1", "the rest of the app goes on");
+    }, /Failed to fetch dynamically imported module|404/);
+  });
+
+  // Without linking, the views are part of their modules.
+  rmSync(out, { recursive: true });
+  tautc("build", "--spa", "--no-opt", "--out", out, dir);
+  check(!readdirSync(out).some((file) => file.startsWith("view-")), "only a linked build has files for views");
+  await serving(dir, async (url) => {
+    await inChrome(url, async (page) => {
+      await page.open("/figures");
+      await page.until(firstClick);
+    });
+  });
+}
+
 // ---- The template ----
 {
   const dir = mkTmp("taut_fullstack_");

@@ -4,12 +4,14 @@
 [compiler] app (_taut_app.mjs) :: appNeeds
 [compiler] app (_taut_app.mjs) :: appRoute
 [compiler] app (_taut_app.mjs) :: appSubs
+[compiler] app (_taut_app.mjs) :: lazyView
 [compiler] app (_taut_app.mjs) :: patchActive
 [compiler] app (_taut_app.mjs) :: const patchFocus: (el: HTMLElement, on: boolean) => void
 [compiler] app (_taut_app.mjs) :: patchModal
 [compiler] app (_taut_app.mjs) :: pickedFiles
 [compiler] app (_taut_app.mjs) :: pressedKey
 [compiler] app (_taut_app.mjs) :: const selectOnFocus: (el: HTMLInputElement | HTMLTextAreaElement) => void
+[compiler] app (_taut_app.mjs) :: startWithViews
 [compiler] async (_taut_async.mjs) :: FiberContext
 [compiler] async (_taut_async.mjs) :: TautDefect
 [compiler] async (_taut_async.mjs) :: TautInterruptError

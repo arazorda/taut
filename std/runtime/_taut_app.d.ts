@@ -74,3 +74,10 @@ export declare const patchFocus: (el: HTMLElement, on: boolean) => void;
 export declare const selectOnFocus: (el: HTMLInputElement | HTMLTextAreaElement) => void;
 export function patchActive(el: Element, name: string, id: string): void;
 export function pressedKey(event: KeyboardEvent, el: HTMLElement): string;
+
+/** What makes the block of a view. */
+export type MakeBlock = () => unknown;
+/** A view marked `@lazy`, whose code `get` returns or loads. */
+export function lazyView(name: string, get: () => MakeBlock | Promise<MakeBlock>): MakeBlock;
+/** Runs `start` once the code of the lazy views in `names`, which are separated by spaces, is there. */
+export function startWithViews(names: string | undefined, start: () => void): void;

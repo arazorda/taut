@@ -29,11 +29,13 @@ export async function serving(dir: string, use: (url: string, log: () => string)
   }
 }
 
-export async function inChrome(url: string, use: (page: Page) => Promise<void>): Promise<void> {
+/** Opens the app in Chrome. An error of the page that does not match `expected` fails the suite. */
+export async function inChrome(url: string, use: (page: Page) => Promise<void>, expected?: RegExp): Promise<void> {
   const browser = await CdpBrowser.launch();
   try {
     await use(new Page(browser, { url, port: 0, close: async () => {} }));
-    check(browser.getErrors().length === 0, `page errors: ${browser.getErrors().join(" | ")}`);
+    const errors = browser.getErrors().filter((error) => !expected?.test(error));
+    check(errors.length === 0, `page errors: ${errors.join(" | ")}`);
   } finally {
     await browser.close();
   }

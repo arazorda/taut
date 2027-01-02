@@ -35,6 +35,8 @@ pub struct DomEmitState {
     pub hyd_helpers_emitted: bool,
     pub hpush_helper_emitted: bool,
     pub memo_helper_emitted: bool,
+    /// The functions of the `@lazy` views that this module uses, by the name of the view.
+    pub lazy_views: std.Map<str, str>,
     layout_active: bool,
     layout_param: str,
     layout_fields: Vec<str>,
@@ -152,6 +154,7 @@ pub fn DomEmitState.new() -> DomEmitState {
     DomEmitState {
         tpl_decls: std.bytes.Bytes.new(), tpl_counter: 0u32, node_counter: 0u32, used_mask: 0u32,
         is_never_msg: false, hydrate: true, hyd_helpers_emitted: false, hpush_helper_emitted: false, memo_helper_emitted: false,
+        lazy_views: std.Map.new(),
         layout_active: false, layout_param: "", layout_fields: Vec.new(), layout_fields_js: Vec.new(),
         layout_fields_float: Vec.new(), layout_fields_ty: Vec.new(), layout_all_mask: 0u32, layout_used_mask: 0u32,
         dm_var: "", used_dm: false, used_sdm: false, local_masks: std.Map.new(),
@@ -163,6 +166,17 @@ fn dom_ensure_hyd_helpers(mut st: DomEmitState) {
     if st.hyd_helpers_emitted { return }
     st.hyd_helpers_emitted = true
     jw(mut st.tpl_decls, "function _hSp(n,k){let r;if(typeof n.splitText===\"function\")r=n.splitText(k);else{r=document.createTextNode(n.data.slice(k));n.data=n.data.slice(0,k);n.parentNode?.insertBefore(r,n.nextSibling);}r.__tautSplitFrom=n;return r;}\nfunction _hE(c,t){let n=c.n;while(n&&(n.nodeType===8||(n.nodeType===3&&!n.data.trim())))n=n.nextSibling;if(!n||n.nodeType!==1||n.tagName.toLowerCase()!==t)return null;c.n=n.nextSibling;return n;}\nfunction _hS(c,t){const n=_hE(c,t);if(!n||(n.namespaceURI&&n.namespaceURI!==\"http://www.w3.org/2000/svg\"))return null;return n;}\nfunction _hT(p,c){const n=c.n;if(n&&n.nodeType===3){c.n=n.nextSibling;return n;}const t=document.createTextNode(\"\");p?.insertBefore(t,n||null);return t;}\nfunction _hDT(p,c,v){const s=v==null?\"\":String(v),n=c.n;if(!s){const t=document.createTextNode(\"\");p?.insertBefore(t,n||null);return t;}if(!n||n.nodeType!==3)return null;if(n.data===s){c.n=n.nextSibling;return n;}if(n.data.startsWith(s)){c.n=_hSp(n,s.length);return n;}return null;}\nfunction _hST(c,s){if(!s)return true;const n=c.n;if(!n||n.nodeType!==3)return false;if(n.data===s){c.n=n.nextSibling;return true;}if(n.data.startsWith(s)){c.n=_hSp(n,s.length);return true;}return false;}\nfunction _hSTN(c,s){const n=c.n;if(!n||n.nodeType!==3)return null;if(n.data===s){c.n=n.nextSibling;return n;}if(n.data.startsWith(s)){c.n=_hSp(n,s.length);return n;}return null;}\nfunction _hC(c){if(c.n&&c.n.nodeType===8)c.n=c.n.nextSibling;}\nfunction _hA(p,c,a){if(a&&c.n&&c.n.nodeType===8){const x=c.n;c.n=x.nextSibling;return x;}const x=document.createComment(\"\");p?.insertBefore(x,c.n||null);return x;}\nfunction _hAttrs(e,a){return !e.getAttributeNames||e.getAttributeNames().every(k=>a.includes(k));}\nfunction _hAttr(e,k,v){return e.getAttribute(k)===v;}\nfunction _hBool(e,k){return e.hasAttribute(k);}\nfunction _hDone(c,w){let n=c.n;while(n){if(n.nodeType===8&&(!n.data||n.data.startsWith(\"taut-hole:\")||n.data.startsWith(\"/taut-hole:\")))n=n.nextSibling;else if(w&&n.nodeType===3&&!n.data.trim())n=n.nextSibling;else return false;}c.n=null;return true;}\nfunction _hEmpty(e){return _hDone({n:e.firstChild},0);}\n")
+}
+
+/// The function that makes the block of a view marked `@lazy`, which may have to wait for its code.
+@inline(never)
+fn dom_lazy_view(mut ctx: JsEmitCtx, mut st: DomEmitState, view_name: view str, sym: view str) -> str {
+    if st.lazy_views.lookup_str(view_name) is .Some(known) { return known }
+    ctx.app_fns.push("lazyView")
+    let make = "_lazy$$${st.lazy_views.len()}"
+    jw(mut st.tpl_decls, "const ${make}=_lazyView(${fg_json_str(view_name)},()=>${sym});\n")
+    st.lazy_views.insert_str_view(view_name, make.clone())
+    make
 }
 
 @inline(never)
@@ -1262,23 +1276,15 @@ fn dom_emit_subblock_factory_js(
     }
     jw(mut out, "return{")
     if emit_nodes { dom_emit_nodes_getter(mut out, sub_blk, false) }
-    jw(mut out, "create(_p,_anc,_disp){_d=_disp;")
+    let make = std.mem.take(mut sub_blk.create)
+    if !sub_blk.roots_attached { for rv in sub_blk.root_vars { jw3(mut make, "_p?.insertBefore(", rv, ",_anc||null);") } }
+    jw(mut out, if st.hydrate { "create(_p,_anc,_disp,_hc){_d=_disp;" } else { "create(_p,_anc,_disp){_d=_disp;" })
     if sub_blk.has_top_dyn { jw2(mut out, hp_var, "=_p;") }
-    dom_pb(mut out, sub_blk.create)
-    if !sub_blk.roots_attached {
-        for rv in sub_blk.root_vars { jw3(mut out, "_p?.insertBefore(", rv, ",_anc||null);") }
-    }
+    if st.hydrate { dom_emit_take_or_make(mut out, std.bytes.Bytes.new(), sub_blk.hydrate, "_ru();return false;", if emit_sdm { "_bi=1;" } else { "" }, make) }
+    else { dom_pb(mut out, make) }
     dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut out)
     dom_emit_return_roots(mut out, sub_blk.root_vars.view_of(), false)
-    if st.hydrate {
-        jw(mut out, "},hydrate(_p,_hc,_disp){_d=_disp;")
-        if sub_blk.has_top_dyn { jw2(mut out, hp_var, "=_p;") }
-        jw(mut out, "const _ok=(()=>{"); dom_pb(mut out, sub_blk.hydrate)
-        jw(mut out, "return true;})();if(!_ok){_ru();return false;}")
-        if emit_sdm { jw(mut out, "_bi=1;") }
-        dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut out)
-        dom_emit_return_roots(mut out, sub_blk.root_vars.view_of(), false)
-    }
+    if st.hydrate { jw(mut out, "},hydrate(_p,_hc,_disp){return this.create(_p,0,_disp,_hc);") }
     jw3(mut out, if st.hydrate { "},_ru,patch(" } else { "},patch(" }, extra_params, "){")
     if emit_sdm { jw(mut out, "const _sdm=_bi?_dm:-1;_bi=1;") }
     dom_pb(mut out, sub_blk.patch)
@@ -1325,6 +1331,19 @@ fn dom_emit_delegated_events_setup(
     }
 }
 
+// A block is made in one of two ways: from a template, or from the page that the server rendered, whose nodes the cursor
+// `_hc` walks. Both are in one function, so that the rest of the block is there once. For an app that never takes over a
+// page, `spa_hydration_end` in the driver removes the second.
+
+/// `if(_hc){...}else{...}`: `fail` runs when the page does not fit, and `took` when it does.
+fn dom_emit_take_or_make(
+    mut out: std.bytes.Bytes, before: view std.bytes.Bytes, take: view std.bytes.Bytes, fail: view str, took: view str, make: view std.bytes.Bytes,
+) {
+    jw(mut out, "if(_hc){"); dom_pb(mut out, before)
+    jw(mut out, "if(!(()=>{"); dom_pb(mut out, take)
+    jw5(mut out, "return true;})()){", fail, "}", took, "}else{"); dom_pb(mut out, make); jw(mut out, "}")
+}
+
 @inline(never)
 fn dom_emit_match_arm_obj_tail(
     mut out: std.bytes.Bytes, sub_blk: view DomBlockBuf, pat_patch: view std.bytes.Bytes, emit_sdm: bool, collect_top: bool, with_ru: bool,
@@ -1335,7 +1354,7 @@ fn dom_emit_match_arm_obj_tail(
     dom_pb(mut out, pat_patch); dom_pb(mut out, sub_blk.patch)
     jw(mut out, "},destroy(){")
     dom_emit_destroy_body(mut out, sub_blk, false)
-    jw(mut out, if with_ru { "},_ru},n:[" } else { "}};}" })
+    jw(mut out, if with_ru { "},_ru};}" } else { "}};}" })
 }
 
 @inline(never)
@@ -1355,7 +1374,6 @@ fn dom_emit_match_slot(
     jw5(mut blk.patch, "const ", scr_var, "=", scr_js, ";\n")
     let arm_conds: Vec<str> = Vec.with_capacity(arms.len.to_u64())
     let arm_facs: Vec<str> = Vec.with_capacity(arms.len.to_u64())
-    let arm_hyd_facs: Vec<str> = Vec.with_capacity(arms.len.to_u64())
     let is_seq_enum = arms.len > 0u32; let any_pure_static = false
     let saved_dm_m = st.dm_var.clone(); let saved_usdm_m = st.used_sdm
     let use_sub_dm_m = st.layout_active && !saved_dm_m.is_empty()
@@ -1378,56 +1396,45 @@ fn dom_emit_match_slot(
         let is_pure_static_arm = pat_decls.len() == 0u64 && sub_blk.decls.len() == 0u64 && sub_blk.events.is_empty()
             && pat_patch.len() == 0u64 && sub_blk.patch.len() == 0u64 && sub_blk.destroy.len() == 0u64
             && sub_blk.root_vars.len() == 1u64 && !sub_blk.roots_attached
-        let fb = std.bytes.Bytes.new(); let hb = std.bytes.Bytes.new()
+        let fb = std.bytes.Bytes.new()
+        let roots = std.text.join(sub_blk.root_vars, ",")
         if is_pure_static_arm {
             any_pure_static = true
-            jw(mut fb, "()=>{"); dom_push_let_vars(mut fb, sub_blk.let_vars.view_of()); dom_pb(mut fb, sub_blk.create)
+            jw(mut fb, if st.hydrate { "(_p,_anc,_hc)=>{" } else { "()=>{" }); dom_push_let_vars(mut fb, sub_blk.let_vars.view_of())
+            if st.hydrate { dom_emit_take_or_make(mut fb, std.bytes.Bytes.new(), sub_blk.hydrate, "return null;", "_hc.r=[${roots}];", sub_blk.create) }
+            else { dom_pb(mut fb, sub_blk.create) }
             jw3(mut fb, "return ", sub_blk.root_vars[0], "}")
-            jw(mut hb, "(_p,_hc)=>{"); dom_push_let_vars(mut hb, sub_blk.let_vars.view_of())
-            jw(mut hb, "const _ok=(()=>{"); dom_pb(mut hb, sub_blk.hydrate)
-            jw5(mut hb, "return true;})();if(!_ok)return null;return{b:", sub_blk.root_vars[0], ",n:[", sub_blk.root_vars[0], "]};}")
         } else {
-            let head = std.bytes.Bytes.new()
-            dom_pb(mut head, pat_decls); dom_push_let_vars(mut head, sub_blk.let_vars.view_of()); dom_pb(mut head, sub_blk.decls)
-            if emit_sdm_a { jw(mut head, "let _bi=0;") }
-            if !sub_blk.events.is_empty() { jw(mut head, "let _u=[];") }
-
-            jw(mut fb, "(_p,_anc)=>{"); dom_pb(mut fb, head); dom_pb(mut fb, sub_blk.create)
-            if !sub_blk.roots_attached { for rv in sub_blk.root_vars { jw3(mut fb, "_p?.insertBefore(", rv, ",_anc||null);") } }
+            jw(mut fb, if st.hydrate { "(_p,_anc,_hc,_scr)=>{" } else { "(_p,_anc)=>{" })
+            dom_pb(mut fb, pat_decls); dom_push_let_vars(mut fb, sub_blk.let_vars.view_of()); dom_pb(mut fb, sub_blk.decls)
+            if emit_sdm_a { jw(mut fb, "let _bi=0;") }
+            if !sub_blk.events.is_empty() { jw(mut fb, "let _u=[];") }
+            let make = std.mem.take(mut sub_blk.create)
+            if !sub_blk.roots_attached { for rv in sub_blk.root_vars { jw3(mut make, "_p?.insertBefore(", rv, ",_anc||null);") } }
+            if st.hydrate {
+                jw(mut fb, "const _ru=()=>{"); dom_emit_ev_teardown(mut fb, !sub_blk.events.is_empty(), false); dom_pb(mut fb, sub_blk.reset); jw(mut fb, "};")
+                dom_emit_take_or_make(mut fb, pat_patch, sub_blk.hydrate, "_ru();return null;", "${if emit_sdm_a { "_bi=1;" } else { "" }}_hc.r=[${roots}];", make)
+            } else { dom_pb(mut fb, make) }
             dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut fb)
             jw(mut fb, "return{")
-            dom_emit_match_arm_obj_tail(mut fb, sub_blk, pat_patch, emit_sdm_a, collect_top, false)
-
-            jw(mut hb, "(_p,_hc,_scr)=>{"); dom_pb(mut hb, head)
-            jw(mut hb, "const _ru=()=>{"); dom_emit_ev_teardown(mut hb, !sub_blk.events.is_empty(), false); dom_pb(mut hb, sub_blk.reset); jw(mut hb, "};")
-            dom_pb(mut hb, pat_patch); jw(mut hb, "const _ok=(()=>{"); dom_pb(mut hb, sub_blk.hydrate)
-            jw(mut hb, "return true;})();if(!_ok){_ru();return null;}")
-            if emit_sdm_a { jw(mut hb, "_bi=1;") }
-            dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut hb)
-            jw(mut hb, "return{b:{")
-            dom_emit_match_arm_obj_tail(mut hb, sub_blk, pat_patch, emit_sdm_a, collect_top, true)
-            dom_emit_root_vars_list(mut hb, sub_blk.root_vars.view_of()); jw(mut hb, "]};}")
+            dom_emit_match_arm_obj_tail(mut fb, sub_blk, pat_patch, emit_sdm_a, collect_top, st.hydrate)
         }
         arm_facs.push(std.bytes.Bytes.into_str(move fb) ?? "null")
-        arm_hyd_facs.push(std.bytes.Bytes.into_str(move hb) ?? "null")
     }
     if !is_seq_enum { dom_emit_arm_cond_chain(mut blk.patch, bidx_var, arm_conds.view_of()) }
     let idx_arg: view str = if is_seq_enum { scr_var } else { bidx_var }
     jw5(mut blk.patch, "_dom_patchCond(", patch_parent, ",", anchor_var, ",")
-    jw4(mut blk.patch, slot_var, ",", idx_arg, ",[")
-    dom_emit_root_vars_list(mut blk.patch, arm_facs.view_of())
-    jw3(mut blk.patch, "])?.patch?.(", scr_var, ");\n")
+    let arms_var = dom_fresh_var(mut st, "_mf")
+    jw3(mut blk.decls, "const ", arms_var, "=["); dom_emit_root_vars_list(mut blk.decls, arm_facs.view_of()); jw(mut blk.decls, "];\n")
+    jw5(mut blk.patch, slot_var, ",", idx_arg, ",", arms_var)
+    jw3(mut blk.patch, ")?.patch?.(", scr_var, ");\n")
     dom_end_guard(mut blk.patch, g)
 
     jw5(mut blk.hydrate, "{const ", scr_var, "=", scr_js, ";")
     if !is_seq_enum { dom_emit_arm_cond_chain(mut blk.hydrate, bidx_var, arm_conds.view_of()) }
-    jw(mut blk.hydrate, "const _mh=[")
-    dom_emit_root_vars_list(mut blk.hydrate, arm_hyd_facs.view_of())
-    jw5(mut blk.hydrate, "][", idx_arg, "];if(!_mh)return false;const _mr=_mh(", hyd_parent, ",")
-    jw5(mut blk.hydrate, hyd_cur_var, ",", scr_var, ");if(!_mr)return false;", anchor_var)
-    jw5(mut blk.hydrate, "=_hA(", hyd_parent, ",", hyd_cur_var, if parent_allow_cmt { ",1);" } else { ",0);" })
-    jw5(mut blk.hydrate, slot_var, ".i=", idx_arg, ";", slot_var)
-    jw3(mut blk.hydrate, ".b=_mr.b;", slot_var, ".n=_mr.n;}\n")
+    jw(mut blk.hydrate, "const _mr=${arms_var}[${idx_arg}]?.(${hyd_parent},0,${hyd_cur_var},${scr_var});if(!_mr)return false;")
+    jw(mut blk.hydrate, "${anchor_var}=_hA(${hyd_parent},${hyd_cur_var},${if parent_allow_cmt { "1" } else { "0" }});")
+    jw(mut blk.hydrate, "${slot_var}.i=${idx_arg};${slot_var}.b=_mr;${slot_var}.n=${hyd_cur_var}.r;}\n")
     jw4(mut blk.reset, slot_var, ".b?._ru?.();", slot_var, "={};\n")
     if any_pure_static { jw3(mut blk.destroy, "_dom_patchCond(0,0,", slot_var, ",-1);\n") }
     else { jw4(mut blk.destroy, slot_var, ".b?.destroy?.();", slot_var, "={};\n") }
@@ -1491,7 +1498,7 @@ fn dom_emit_for_slot(
     dom_emit_pat_bindings_hoisted(mut ctx, mut st, pat, "_it", elem_ty, mut rpat_decls, mut rpat_patch, 0u32, true)
     let row_blk = DomBlockBuf.new()
     let rf_var = dom_fresh_var(mut st, "_rf"); let rs_var = dom_fresh_var(mut st, "_rs"); let re_var = dom_fresh_var(mut st, "_re")
-    dom_emit_top_children(mut ctx, mut st, mut row_blk, body, rf_var, "", true, hyd_parent, "_hc", parent_allow_cmt, false)
+    dom_emit_top_children(mut ctx, mut st, mut row_blk, body, rf_var, "", true, "_ht", "_hc", parent_allow_cmt, false)
     st.dm_var = saved_dm_f; st.local_masks = saved_lm_f
     ctx.pop_scope()
 
@@ -1571,35 +1578,45 @@ fn dom_emit_for_slot(
     if need_row_u { jw(mut row_head_b, "let _u=[];") }
 
     let rb = std.bytes.Bytes.new()
-    if st.hydrate { jw5(mut rb, "_it=>{if(", hq_var, ".length){const _hr=", hq_var, ".shift();_hr.patch(_it);return _hr;}") }
-    else { jw(mut rb, "_it=>{") }
-    dom_pb(mut rb, row_head_b)
-    if row_has_top_dyn { jw(mut rb, "const ${rf_var}=document.createDocumentFragment(),${rs_var}=document.createComment(\"\"),${re_var}=document.createComment(\"\");${rf_var}.appendChild(${rs_var});") }
-    dom_pb(mut rb, row_blk.create)
-    if row_has_top_dyn { jw4(mut rb, rf_var, ".appendChild(", re_var, ");") }
+    let rows = row_blk.events.view_of(); let row_roots = row_blk.root_vars.view_of()
+    let (take, make) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    if row_has_top_dyn { jw(mut make, "${rf_var}=document.createDocumentFragment();${rs_var}=document.createComment(\"\");${re_var}=document.createComment(\"\");${rf_var}.appendChild(${rs_var});") }
+    dom_pb(mut make, row_blk.create)
+    if row_has_top_dyn { jw4(mut make, rf_var, ".appendChild(", re_var, ");") }
+    // The events of several nodes go to their parent, which differs.
+    let splits_events = !can_hoist_ev && row_roots.len() != 1u64
+    if !st.hydrate {
+        jw(mut rb, "_it=>{"); dom_pb(mut rb, row_head_b)
+        if row_has_top_dyn { jw(mut rb, "let ${rf_var},${rs_var},${re_var};") }
+        dom_pb(mut rb, make)
+    } else {
+        jw(mut rb, "(_it,_ix,_hc,_ht)=>{if(${hq_var}.length&&!_hc){const _hr=${hq_var}.shift();_hr.patch(_it);return _hr;}"); dom_pb(mut rb, row_head_b)
+        let fail = std.bytes.Bytes.new(); let took = std.bytes.Bytes.new()
+        dom_pb(mut take, rpat_patch)
+        if row_has_top_dyn {
+            jw(mut rb, "let ${rf_var},${rs_var},${re_var};")
+            jw(mut take, "${rs_var}=document.createComment(\"\");_ht?.insertBefore(${rs_var},_hc.n||null);")
+            jw2(mut fail, rs_var, ".remove();")
+            jw(mut took, "${re_var}=document.createComment(\"\");_ht?.insertBefore(${re_var},_hc.n||null);")
+        }
+        dom_emit_ev_teardown(mut fail, need_row_u, false)
+        dom_pb(mut fail, row_blk.reset); jw(mut fail, "return null;")
+        if splits_events {
+            dom_emit_delegated_events_setup(mut st, rows, row_roots, "_ht", mut took)
+            dom_emit_delegated_events_setup(mut st, rows, row_roots, create_parent, mut make)
+        }
+        dom_emit_take_or_make(mut rb, take, row_blk.hydrate, bytes_to_str_lossy(fail), bytes_to_str_lossy(took), make)
+    }
     if can_hoist_ev { dom_pb(mut rb, hoist_reg_b) }
-    else { dom_emit_delegated_events_setup(mut st, row_blk.events.view_of(), row_blk.root_vars.view_of(), create_parent, mut rb) }
-    dom_pb(mut rb, row_obj_b); jw(mut rb, "_row.patch(_it);return _row;}")
+    else if !st.hydrate || !splits_events { dom_emit_delegated_events_setup(mut st, rows, row_roots, create_parent, mut rb) }
+    dom_pb(mut rb, row_obj_b); jw(mut rb, if st.hydrate { "_hc||_row.patch(_it);return _row;}" } else { "_row.patch(_it);return _row;}" })
 
     let kf_var = dom_fresh_var(mut st, "_kf"); let rff_var = dom_fresh_var(mut st, "_rff")
     jw5(mut blk.decls, "const ", kf_var, "=", key_fn_js, ";\n")
     jw3(mut blk.decls, "const ", rff_var, "="); dom_pb(mut blk.decls, rb); jw(mut blk.decls, ";\n")
 
     if st.hydrate {
-        let rh = std.bytes.Bytes.new()
-        jw(mut rh, "(_it,_hc)=>{"); dom_pb(mut rh, row_head_b); dom_pb(mut rh, rpat_patch)
-        if row_has_top_dyn { jw(mut rh, "const ${rs_var}=document.createComment(\"\");${hyd_parent}?.insertBefore(${rs_var},_hc.n||null);") }
-        jw(mut rh, "const _ok=(()=>{"); dom_pb(mut rh, row_blk.hydrate); jw(mut rh, "return true;})();if(!_ok){")
-        if row_has_top_dyn { jw2(mut rh, rs_var, ".remove();") }
-        dom_emit_ev_teardown(mut rh, need_row_u, false)
-        dom_pb(mut rh, row_blk.reset); jw(mut rh, "return null;}")
-        if row_has_top_dyn { jw(mut rh, "const ${re_var}=document.createComment(\"\");${hyd_parent}?.insertBefore(${re_var},_hc.n||null);") }
-        if can_hoist_ev { dom_pb(mut rh, hoist_reg_b) }
-        else { dom_emit_delegated_events_setup(mut st, row_blk.events.view_of(), row_blk.root_vars.view_of(), hyd_parent, mut rh) }
-        dom_pb(mut rh, row_obj_b); jw(mut rh, "return _row;}")
-
-        jw3(mut blk.hydrate, "{const _hl=", iter_js, ",_rh="); dom_pb(mut blk.hydrate, rh)
-        jw(mut blk.hydrate, ";for(let _hi=0;_hi<_hl.length;_hi++){const _hr=_rh(_hl[_hi],${hyd_cur_var});if(!_hr)return false;${hq_var}.push(_hr);}${anchor_var}=_hA(${hyd_parent},${hyd_cur_var},0);_dom_patchKeyed(${patch_parent},${anchor_var},${map_var},_hl,${kf_var},${rff_var});")
+        jw(mut blk.hydrate, "{const _hl=${iter_js};for(let _hi=0;_hi<_hl.length;_hi++){const _hr=${rff_var}(_hl[_hi],_hi,${hyd_cur_var},${hyd_parent});if(!_hr)return false;${hq_var}.push(_hr);}${anchor_var}=_hA(${hyd_parent},${hyd_cur_var},0);_dom_patchKeyed(${patch_parent},${anchor_var},${map_var},_hl,${kf_var},${rff_var});")
         if ksel.found { jw(mut blk.hydrate, "${ko_var}=1;${kr_var}=_hl;${ks_var}=${sel_expr_outer};") }
         jw(mut blk.hydrate, "}\n")
         jw(mut blk.reset, "${hq_var}.length=0;${map_var}.forEach(_rb=>_rb?._ru?.());${map_var}=new Map();\n")
@@ -1874,7 +1891,9 @@ fn dom_emit_dynamic_slot_at(
             if lookup_view_info(ctx, pre, nm) is .Some(vi) {
                 let (nv_m, nv_u) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
                 let vinfo = ctx.type_env.views[vi.to_u64()]
-                let dsym = qualify_mod_sym(ctx, vinfo.mod_idx, dom_view_sym(mod_name_of_idx(ctx.type_env, vinfo.mod_idx), vinfo.name))
+                let owner = mod_name_of_idx(ctx.type_env, vinfo.mod_idx)
+                let dsym = qualify_mod_sym(ctx, vinfo.mod_idx, dom_view_sym(owner, vinfo.name))
+                if vinfo.is_lazy { dsym = dom_lazy_view(mut ctx, mut st, "${owner}.${vinfo.name}", dsym) }
                 let ordered = collect_ordered_arg_ids(ctx.ast, args, taut_syntax.NO_ID, vinfo.param_names.view_of())
                 let cv = dom_fresh_var(mut st, "_vb"); blk.let_vars.push(cv.clone())
                 jw(mut blk.create, "${cv}=${dsym}();\n${cv}.create(${create_parent},_d,${anchor_var});\n")
@@ -2236,19 +2255,20 @@ pub fn emit_dom_view_decl_js(mut me: ModuleEmit, vinfo: taut_typecheck.ViewInfo,
     } else { jw(mut fn_b, ";\n") }
     jw(mut fn_b, "return{\n")
     dom_emit_nodes_getter(mut fn_b, blk, true)
-    jw3(mut fn_b, "create(_r,_dp,_anc){\n_d=_dp;", if need_root { "_root=_r;" } else { "" }, "\n")
-    dom_pb(mut fn_b, blk.create)
-    if !blk.roots_attached { for rv in blk.root_vars { jw3(mut fn_b, "_r?.insertBefore(", rv, ",_anc||null);\n") } }
+    let make = std.mem.take(mut blk.create)
+    if !blk.roots_attached { for rv in blk.root_vars { jw3(mut make, "_r?.insertBefore(", rv, ",_anc||null);\n") } }
+    jw3(mut fn_b, if me.dom.hydrate { "create(_r,_dp,_anc,_hc,_args){\n_d=_dp;" } else { "create(_r,_dp,_anc){\n_d=_dp;" }, if need_root { "_root=_r;" } else { "" }, "\n")
+    if me.dom.hydrate {
+        jw(mut blk.hydrate, if blk.ends_with_text { "if(!_args&&!_hDone(_hc,0))return false;\n" } else { "if(!_args&&!_hDone(_hc,1))return false;\n" })
+        dom_emit_take_or_make(mut fn_b, std.bytes.Bytes.new(), blk.hydrate, "_reset();return false;", "", make)
+    } else { dom_pb(mut fn_b, make) }
     dom_emit_delegated_events_setup(mut me.dom, blk.events.view_of(), blk.root_vars.view_of(), "_root", mut fn_b)
     dom_emit_return_roots(mut fn_b, blk.root_vars.view_of(), true)
     if me.dom.hydrate {
-        jw3(mut fn_b, "},\nhydrate(_r,_dp,_va0,_cur,_args){\n_d=_dp;", if need_root { "_root=_r;" } else { "" }, "\n")
+        jw(mut fn_b, "},\nhydrate(_r,_dp,_va0,_cur,_args){\n")
         dom_pb(mut fn_b, hyd_assigns_b)
-        jw(mut fn_b, "const _hc={n:_cur?(\"n\" in _cur?_cur.n:_cur.current):(_r?_r.firstChild:null)};\nconst _ok=(()=>{\n")
-        dom_pb(mut fn_b, blk.hydrate)
-        jw(mut fn_b, if blk.ends_with_text { "if(!_args&&!_hDone(_hc,0))return false;\nreturn true;\n})();\n" } else { "if(!_args&&!_hDone(_hc,1))return false;\nreturn true;\n})();\n" })
-        jw(mut fn_b, "if(!_ok){_reset();return false;}\nif(_cur){if(\"n\" in _cur)_cur.n=_hc.n;else if(typeof _cur.next===\"function\"){while(_cur.current&&_cur.current!==_hc.n)_cur.next();}}\n")
-        dom_emit_delegated_events_setup(mut me.dom, blk.events.view_of(), blk.root_vars.view_of(), "_root", mut fn_b)
+        jw(mut fn_b, "const _hc={n:_cur?(\"n\" in _cur?_cur.n:_cur.current):(_r?_r.firstChild:null)};\nif(this.create(_r,_dp,0,_hc,_args)===false)return false;\n")
+        jw(mut fn_b, "if(_cur){if(\"n\" in _cur)_cur.n=_hc.n;else if(typeof _cur.next===\"function\"){while(_cur.current&&_cur.current!==_hc.n)_cur.next();}}\n")
         jw3(mut fn_b, if emit_dm || has_single_param { "return true;\n},\n_seed(_va0){_prev=_va0;},\n_ru,\npatch(" } else { "return true;\n},\n_seed(){},\n_ru,\npatch(" }, params_s, "){\n")
     } else { jw3(mut fn_b, "},\npatch(", params_s, "){\n") }
     if has_single_param {

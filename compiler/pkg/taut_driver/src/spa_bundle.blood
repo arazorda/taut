@@ -357,7 +357,8 @@ fn js_imports_file(src: view str, file: view str) -> bool {
 fn spa_text(js: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(js.clone()) }
 
 /// A file of the bundle: `text`, or for an asset the bytes of `source`.
-struct SpaFile { path: str, kind: str, text: str, source: str = "" }
+/// `view_name` is the view marked `@lazy` whose code the file has.
+struct SpaFile { path: str, kind: str, text: str, source: str = "", view_name: str = "" }
 
 struct SpaOptions {
     root: str,
@@ -445,6 +446,14 @@ fn spa_foreign_files(
 /// Linking puts every other file into `app.mjs`.
 fn spa_stays_beside_app(file: view SpaFile) -> bool { file.path == "app.mjs" || file.kind == "foreign_js" }
 
+const IMPORT_START_WITH_VIEWS: str = "import { startWithViews as _P } from \"./_taut_app.mjs\";\n"
+
+/// An `app.mjs` that first loads the code of the lazy views which the page of the server shows.
+fn spa_start_with_views(app: view str, hydrates: bool) -> str {
+    let start = if hydrates { "_P(start?.dataset.views, ()" } else { "_P(\"\", ()" }
+    "${IMPORT_START_WITH_VIEWS}${app.to_owned().replace("queueMicrotask(()", start)}"
+}
+
 /// Emits the modules of `res` for the browser and returns the JSON summary of the build.
 @inline(never)
 fn spa_write_bundle(
@@ -507,9 +516,12 @@ fn spa_write_bundle(
         kept.push(keep)
     }
 
+    let has_lazy_views = internals.any { internal => internal.contains("=_lazyView(") }
+    if has_lazy_views && !direct.is_empty() { direct = spa_start_with_views(direct, options.hydrates) }
+
     // What the runtime files have to serve, before names are shortened.
     let sources = [facades[i].clone() for i in 0..facades.len() if kept[i]]
-    if !direct.is_empty() { sources.push(direct.clone()) }
+    if !direct.is_empty() { sources.push(direct.clone()) } else if has_lazy_views { sources.push(IMPORT_START_WITH_VIEWS.clone()) }
     if full { internals = spa_shake_modules(names, internals, sources) }
     for i in 0..internals.len() {
         if full { internals[i] = spa_prune_p1_init(internals[i]) }
@@ -581,6 +593,7 @@ fn spa_write_bundle(
     if files[0].text.is_empty() {
         let facade: view str = if !renamed_facade.is_empty() && renamed_facade == entry.module { "_taut_app_facade" } else { entry.module }
         let app = spa_facade_app(facade, entry, options.hydrates, has_flags)
+        if has_lazy_views { app = spa_start_with_views(app, options.hydrates) }
         files[0].text = if full { spa_minify_js(app) } else if options.optimize { spa_trim_lines(app, false) } else { app }
     }
     // A kept facade can be imported on its own. Without one, everything fits in `app.mjs`. So does the facade of an
@@ -591,11 +604,12 @@ fn spa_write_bundle(
         if kept[i] && names[i] != entry.module { others_kept = true }
     }
     if full && entry.is_app && !others_kept && (!entry_kept || (options.hydrates && !has_js_callers)) {
-        let linked = try { spa_link(files)? } catch { NotLinkable { .. } => "" }
-        if !linked.is_empty() {
-            files[0].text = linked
+        let linked = try { spa_link(files)? } catch { NotLinkable { .. } => LinkedApp { app: "", views: Vec.new() } }
+        if !linked.app.is_empty() {
+            files[0].text = std.mem.take(mut linked.app)
             for file in files { if !spa_stays_beside_app(file) { spa_remove_stale("${out_dir}/${file.path}")? } }
             files.retain { file => spa_stays_beside_app(file) }
+            for file in linked.views { files.push(file.clone()) }
             renamed_facade = ""
         }
     }
@@ -693,7 +707,8 @@ fn spa_write_files(
             js_raw = js_raw + size
             js_gzip = js_gzip + packed
         }
-        rows.push("    {\"path\": ${taut_audit.json_str(file.path)}, \"kind\": \"${file.kind}\", \"raw_bytes\": ${size}, \"gzip_bytes\": ${packed}}")
+        let view_name = if file.view_name.is_empty() { "" } else { "\"view\": ${taut_audit.json_str(file.view_name)}, " }
+        rows.push("    {\"path\": ${taut_audit.json_str(file.path)}, \"kind\": \"${file.kind}\", ${view_name}\"raw_bytes\": ${size}, \"gzip_bytes\": ${packed}}")
     }
     let module = taut_audit.json_str(entry.module)
     let app = taut_audit.json_str(entry.name)

@@ -295,3 +295,92 @@ export const pressedKey = (event, el) => {
   if (isPlain && el.dataset.preventKeys?.split(" ").includes(event.key === " " ? "Space" : event.key)) event.preventDefault();
   return event.key;
 };
+
+// ---- Views marked `@lazy` ----
+// A linked build gives each of them a file of its own, which `get` then loads. Elsewhere `get` returns the view at once.
+
+const lazyViews = new Map();
+
+const loadView = (lazy) => {
+  if (lazy.make || lazy.loading) return lazy.loading;
+  const got = lazy.get();
+  if (typeof got === "function") {
+    lazy.make = got;
+    return null;
+  }
+  const loaded = (make) => { lazy.make = make; };
+  const failed = (error) => { lazy.loading = null; throw error; };
+  return (lazy.loading = got.then(loaded, failed));
+};
+
+const LAST_RELOAD = "taut-view-reload";
+
+/** A new version of the site may have replaced the file. Its own page names the right one, so this loads that page once. */
+const reloadForView = (error) => {
+  const reload = () => location.reload();
+  if (navigator.onLine === false) return addEventListener("online", reload, { once: true });
+  if (Date.now() - Number(sessionStorage.getItem(LAST_RELOAD)) < 10_000) throw error;
+  sessionStorage.setItem(LAST_RELOAD, String(Date.now()));
+  reload();
+};
+
+/** Stands in for a view until its code is there. */
+const waitingBlock = (lazy) => {
+  const mark = document.createComment("");
+  let dispatch, args, block;
+  let isOver = false;
+  const show = () => {
+    if (isOver || !lazy.make) return;
+    block = lazy.make();
+    block.create(mark.parentNode, dispatch, mark);
+    if (args) block.patch(...args);
+  };
+  return {
+    get el() { return block?.el ?? mark; },
+    get nodes() { return block ? [...block.nodes, mark] : [mark]; },
+    create(parent, send, anchor) {
+      dispatch = send;
+      parent?.insertBefore(mark, anchor || null);
+      loadView(lazy).catch(reloadForView).then(show);
+      return mark;
+    },
+    hydrate: () => false,
+    _seed() {},
+    _ru() { block?._ru?.(); },
+    patch(...values) {
+      args = values;
+      block?.patch(...values);
+    },
+    destroy() {
+      isOver = true;
+      block?.destroy();
+      mark.remove();
+    },
+  };
+};
+
+/** The view `name`, whose code `get` returns or loads. The result makes a block, as the function of any other view does. */
+export const lazyView = (name, get) => {
+  const lazy = lazyViews.get(name) ?? { get, make: null, loading: null };
+  lazyViews.set(name, lazy);
+  return () => {
+    // A failure shows up where the view is used.
+    loadView(lazy)?.catch(() => {});
+    return lazy.make ? lazy.make() : waitingBlock(lazy);
+  };
+};
+
+/**
+ * Runs `start` once the code of the views in `names` is there, which the page of the server shows. The code of the other
+ * views follows when the browser has nothing else to do, unless the visitor wants to save data.
+ */
+export const startWithViews = (names, start) => {
+  const shown = (names ?? "").split(" ").map((name) => lazyViews.has(name) && loadView(lazyViews.get(name))).filter(Boolean);
+  const loadRest = () => { for (const lazy of lazyViews.values()) loadView(lazy)?.catch(() => {}); };
+  const run = () => {
+    start();
+    if (!navigator.connection?.saveData) (globalThis.requestIdleCallback ?? setTimeout)(loadRest);
+  };
+  if (shown.length) Promise.allSettled(shown).then(run);
+  else queueMicrotask(run);
+};
