@@ -1,7 +1,7 @@
 # Browser Routing, Forms, Storage & Sync
 
 ## An `app`'s browser parts, without JavaScript (`tautc docs recipe.router`)
-- **`route: Std.Ui.Route.app_route(codec:, current:, go:, title:)`:** links, back button, address bar and title. `Std.Ui.Route.href(url)` makes the `href`; `parse_url`, `print_url`, `encode`, `decode`.
+- **`route: Std.Ui.Route.app_route(codec:, current:, go:, title:)`:** links, back button, address bar and title. For several languages, pipe it into `Std.Ui.Route.with_language(language: fn(state) => "pt-BR")`, which keeps the document's `lang` and `dir`. `Std.Ui.Route.href(url)` makes the `href`; `parse_url`, `print_url`, `encode`, `decode`.
 - **`subscriptions: fn(State) -> Array(Std.Ui.Sub.Sub(m))`:** `every`, `visible`, `in_view(id:)`, `online`, `media`, `key_down`, `shortcut("save", combo: "mod+s", msg: ...)`, `storage`, `server_events`, `history`. A source runs while its key is listed.
 - **Files:** `input(kind: "file", on_files: Msg.Picked)` gives `Array(Std.File.File)`. Pass the files to a `remote fn` (`tautc docs recipe.ssr`).
 - **Elements:** `dialog(modal_open: state.open, on_close: ...)` opens a modal dialog. On an element with `on_keydown`, `data_prevent_keys: "ArrowDown Enter"` stops what the browser does with those keys (the space bar is `Space`). `autofocus: true` also focuses a field that appears later; `data_select_on_focus: "true"` marks its text. `aria_activedescendant` also scrolls to the option.

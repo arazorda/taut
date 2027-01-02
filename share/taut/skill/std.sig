@@ -300,7 +300,7 @@ Std.CircuitBreaker.on_success :: pub fn on_success(_ state: State, cfg: Config, 
 Std.CircuitBreaker.remaining_cooldown_ms :: pub fn remaining_cooldown_ms(_ state: State, cfg: Config, now_ms: Int) -> Int
 Std.CircuitBreaker.valid_state :: pub fn valid_state(_ state: State, cfg: Config) -> Bool
 Std.Clipboard.read_text :: pub fn read_text() -> Outcome(Text, Text) uses { Host, Async }
-Std.Clipboard.write_text :: pub fn write_text(value: Text) -> Outcome(Unit, Text) uses { Host, Async, Write, NonIdempotent }
+Std.Clipboard.write_text :: pub fn write_text(value: Text) -> Outcome(Unit, Text) uses { Host, Async, Write }
 Std.Clock.Clock :: pub cap Clock in realm shared
 Std.Clock.SimClock :: pub layer SimClock provides { Clock } = provide { Clock: { now: fn() => Core.Time.instant_from_ms(epoch_ms: Services.sim_clock_now()), monotonic: fn() => Core.Time.mono_from_ms(monotonic_ms: Services.sim_clock_monoton...
 Std.Clock.elapsed_since :: pub fn elapsed_since(start: Core.Time.MonoTime) -> Core.Time.Duration uses { Clock }
@@ -457,7 +457,7 @@ Std.HttpServer.Field :: pub struct Field { name: Text, value: Text, }
 Std.HttpServer.FileResponse :: pub type FileResponse = | Send { dir: Text, file: Text, download: Core.Option.Option(Text), headers: Array(Field) } | Missing
 Std.HttpServer.GetRoute :: pub type GetRoute = | Raw { path: Text, handler: Text } | File { path: Text, handler: Text } | Page { path: Text, handler: Text, view_name: Text } | App { path: Text, handler: Text, app: Text }
 Std.HttpServer.MultipartLimits :: pub struct MultipartLimits { max_file_bytes: Int, max_files: Int, max_field_bytes: Int, }
-Std.HttpServer.PageRequest :: pub struct PageRequest { path: Text, params: Array(Field), query: Array(Field), cookies: Array(Field), }
+Std.HttpServer.PageRequest :: pub struct PageRequest { path: Text, params: Array(Field), query: Array(Field), cookies: Array(Field), languages: Array(Text), }
 Std.HttpServer.RunningServer :: pub struct RunningServer { handle_id: Int, port: Int, url: Text, }
 Std.HttpServer.ServeOptions :: pub struct ServeOptions { hostname: Text, port: Int, allowed_origin: Text, max_body_bytes: Int, keep_alive_ms: Int, static_dir: Core.Option.Option(Text), spa_fallback: Core.Option.Option(Text), health_path: Core.Optio...
 Std.HttpServer.ServerConfig :: pub struct ServerConfig { hostname: Text, port: Int, allowed_origin: Text, max_body_bytes: Int, keep_alive_ms: Int, }
@@ -465,6 +465,7 @@ Std.HttpServer.ServerError :: pub type ServerError = | NotFound | MethodNotAllow
 Std.HttpServer.SseFrame :: pub type SseFrame = | Meta { instance_id: Text } | Event { id: Text, data: Text } | KeepAlive | StreamError(Text) | StreamDefect { trace_id: Text }
 Std.HttpServer.StatusCode :: pub domain StatusCode = Int in 100..=599
 Std.HttpServer.TextResponse :: pub struct TextResponse { status: Int, headers: Array(Field), body: Text, }
+Std.HttpServer.best_language :: pub fn best_language(_ wanted: Array(Text), offered: Array(Text), default: Text) -> Text
 Std.HttpServer.check_csrf :: pub fn check_csrf(method: Text, has_cookie: Bool, origin: Core.Option.Option(Text), sec_fetch_site: Core.Option.Option(Text), allowed_origin: Text) -> CsrfVerdict
 Std.HttpServer.close :: pub fn close(srv: RunningServer) -> Unit uses { Host, Async }
 Std.HttpServer.close_server :: pub fn close_server(srv: RunningServer) -> Unit uses { Host, Async }
@@ -876,13 +877,14 @@ Std.Ui.Resource.map :: pub fn map(_ r: Resource(a, e), _ f: fn(a) -> b fails x u
 Std.Ui.Resource.start_refresh :: pub fn start_refresh(_ r: Resource(a, e)) -> Resource(a, e)
 Std.Ui.Resource.unavailable :: pub fn unavailable(_ err: e) -> Resource(a, e)
 Std.Ui.Resource.value_or :: pub fn value_or(_ r: Resource(a, e), _ fallback: a) -> a
-Std.Ui.Route.AppRoute :: pub struct AppRoute(s, m) { enter: fn(Text) -> Array(m), address: fn(s) -> Text, title: fn(s) -> Text, }
+Std.Ui.Route.AppRoute :: pub struct AppRoute(s, m) { enter: fn(Text) -> Array(m), address: fn(s) -> Text, title: fn(s) -> Text, language: fn(s) -> Text, }
 Std.Ui.Route.app_route :: pub fn app_route(codec: Std.Ui.Router.RouteCodec(r), current: fn(s) -> r, go: fn(r) -> m, title: fn(s) -> Text) -> AppRoute(s, m)
 Std.Ui.Route.decode :: pub fn decode(_ raw: Text) -> Text
 Std.Ui.Route.encode :: pub fn encode(_ raw: Text, keep: Text) -> Text
 Std.Ui.Route.href :: pub fn href(_ url: Std.Ui.Router.UrlPath) -> Url
 Std.Ui.Route.parse_url :: pub fn parse_url(_ address: Text) -> Std.Ui.Router.UrlPath
 Std.Ui.Route.print_url :: pub fn print_url(_ url: Std.Ui.Router.UrlPath) -> Text
+Std.Ui.Route.with_language :: pub fn with_language(_ route: AppRoute(s, m), language: fn(s) -> Text) -> AppRoute(s, m)
 Std.Ui.Router.NavOutcome :: pub type NavOutcome(r, e) = | Succeeded(r) | Denied(e) | Missing | Failed(e) | TimedOut
 Std.Ui.Router.NavState :: pub struct NavState(r) { displayed: r, requested: Core.Option.Option(r), gen: Int, }
 Std.Ui.Router.RouteCodec :: pub struct RouteCodec(r) { parse: fn(UrlPath) -> Core.Option.Option(r), print: fn(r) -> UrlPath, }

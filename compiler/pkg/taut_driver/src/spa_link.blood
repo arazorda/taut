@@ -3,7 +3,7 @@ namespace taut_driver
 // Links an app and everything it imports into one script. Only the emitter's own static
 // ESM dialect is eligible.
 
-/// The modules use other syntax, a cycle or a foreign import, so they stay separate files.
+/// The modules use other syntax or a cycle, so they stay separate files.
 struct NotLinkable { file: str }
 
 struct LinkToken {
@@ -12,6 +12,8 @@ struct LinkToken {
     depth: u64,
     /// Directly inside an object literal or pattern.
     in_object: bool,
+    /// Directly inside the body of a class.
+    in_class: bool,
     /// The matching bracket.
     mate: u64,
 }
@@ -21,6 +23,8 @@ struct LinkPart { lo: u64, hi: u64, live: bool, refs: Vec<u64>, code: std.bytes.
 
 struct LinkModule {
     path: str,
+    /// The name for everything in a package's own JS, which stays a file. Empty for other modules.
+    import_name: str,
     parts: Vec<LinkPart>,
     imports: Vec<(u64, u64)>,
     bindings: std.Map<str, u64>,
@@ -39,19 +43,31 @@ struct LinkGraph {
     next: u64,
 }
 
-const LINKABLE_RUNTIMES: [str; 9] = [
+const LINKABLE_RUNTIMES: [str; 11] = [
     "_runtime.mjs", "_taut_async.mjs", "_taut_dom.mjs", "_taut_ui.mjs", "_taut_router.mjs", "_taut_storage.mjs",
-    "_taut_http.mjs", "_taut_rpc.mjs", "_taut_app.mjs",
+    "_taut_http.mjs", "_taut_rpc.mjs", "_taut_app.mjs", "_taut_bytes.mjs", "_taut_services.mjs",
 ]
 
 fn link_word(ts: view Vec<LinkToken>, i: u64) -> view str from { ts } { if i < ts.len() { ts[i].word } else { "" } }
 
 fn link_is_name(word: view str) -> bool { !word.is_empty() && js_is_ident_start(word.byte(0)) }
 
+fn link_declares(word: view str) -> bool { word == "let" || word == "const" || word == "var" }
+
+/// Whether `word` can only be the end of an operand or the start of one: a name that is no operator or keyword.
+fn link_is_operand(word: view str) -> bool {
+    if !link_is_name(word) || link_declares(word) { return false }
+    match word {
+        "return" | "typeof" | "new" | "await" | "yield" | "case" | "in" | "instanceof" | "delete" | "void" | "throw" | "else"
+            | "do" | "of" => false,
+        _ => true,
+    }
+}
+
 fn LinkGraph.unlinkable(g: LinkGraph, m: u64) -> NotLinkable { NotLinkable { file: g.mods[m].path.clone() } }
 
 /// Tokens with the whitespace before them, which the minifier kept for a reason. None when the
-/// source has a template, a comment or unbalanced brackets.
+/// source has a comment, a name that is not ASCII or unbalanced brackets.
 @inline(never)
 fn link_tokens(src: view str, mut reserved: std.Set<str>) -> Option<Vec<LinkToken>> {
     let b: [u8] = src
@@ -59,10 +75,16 @@ fn link_tokens(src: view str, mut reserved: std.Set<str>) -> Option<Vec<LinkToke
     let open: Vec<u64> = Vec.new()
     let l = JsLexer.new(src)
     let space_from: u64 = 0
+    // The `{` of class bodies, and the `:` that ends a `case`. A `{` after that is a block.
+    let classes: std.Set<u64> = std.Set.new()
+    let cases: std.Set<u64> = std.Set.new()
+    // Where the last `class` and `case` are open, as a depth plus one.
+    let class_depth: u64 = 0
+    let case_depth: u64 = 0
     while l.next() {
         let c = b[l.lo]
         if l.tok == .Byte && js_is_space(c) { continue }
-        if l.tok == .Template || l.tok == .Skip || c >= 128 { return .None }
+        if l.tok == .Skip || c >= 128 { return .None }
         if l.tok == .Word && js_is_ident_start(c) { let _ = reserved.insert_str_view(l.text()) }
         if js_starts_at(b, l.lo, "...") { l.hi = l.lo + 3 }
         let i = ts.len()
@@ -74,14 +96,34 @@ fn link_tokens(src: view str, mut reserved: std.Set<str>) -> Option<Vec<LinkToke
             ts[mate].mate = i
         }
         let in_object = false
+        let in_class = false
         if open.len() > 0 && open[open.len() - 1] > 0 {
             let at = open[open.len() - 1]
-            in_object = ts[at].word == "{" && match ts[at - 1].word {
-                "=" | "(" | "," | "[" | "return" | ":" | "?" | "|" | "&" | "..." => true,
+            in_class = classes.contains(at)
+            in_object = ts[at].word == "{" && !in_class && match ts[at - 1].word {
+                "=" | "(" | "," | "[" | "return" | "?" | "|" | "&" | "..." | "let" | "const" | "var" => true,
+                ":" => !cases.contains(at - 1),
                 _ => false,
             }
         }
-        ts.push(LinkToken { word: l.text().to_owned(), space: src[space_from..l.lo].clone(), depth: open.len(), in_object, mate })
+        let depth = open.len() + 1
+        let is_name = i == 0 || (ts[i - 1].word != "." && !in_object)
+        match l.text() {
+            "class" if is_name => { class_depth = depth },
+            "case" | "default" if is_name => { case_depth = depth },
+            "{" if class_depth == depth => {
+                let _ = classes.insert(i)
+                class_depth = 0
+            },
+            ":" if case_depth == depth => {
+                let _ = cases.insert(i)
+                case_depth = 0
+            },
+            _ => {},
+        }
+        ts.push(LinkToken {
+            word: l.text().to_owned(), space: src[space_from..l.lo].clone(), depth: open.len(), in_object, in_class, mate,
+        })
         if l.tok == .Byte && js_one_of(c, "([{") { open.push(i) }
         space_from = l.hi
     }
@@ -125,11 +167,69 @@ fn LinkGraph.define(mut g: LinkGraph, m: u64, name: view str) fails { NotLinkabl
     g.owners.push((m, g.mods[m].parts.len()))
 }
 
-fn LinkGraph.binding(g: LinkGraph, m: u64, name: view str) -> u64 fails { NotLinkable } {
+fn LinkGraph.binding(mut g: LinkGraph, m: u64, name: view str) -> u64 fails { NotLinkable } {
+    if !g.mods[m].import_name.is_empty() && !g.mods[m].bindings.contains_str(name) {
+        g.mods[m].bindings.insert_str_view(name, g.names.len())
+        g.names.push("${g.mods[m].import_name}.${name}")
+        g.owners.push((m, 0))
+    }
     match g.mods[m].bindings.lookup_str(name) {
         .Some(symbol) => symbol,
         .None => fail g.unlinkable(m),
     }
+}
+
+/// Whether the declarations at `lo..hi` only make values: outside of function bodies they call and assign nothing. They
+/// may make the collections of the language.
+@inline(never)
+fn link_is_pure(ts: view Vec<LinkToken>, lo: u64, hi: u64) -> bool {
+    let i = lo + 2
+    while i < hi {
+        let prev: view str = ts[i - 1].word
+        let made = link_word(ts, i - 2) == "new" && match prev {
+            "Map" | "Set" | "WeakMap" | "WeakSet" | "Uint8Array" | "TextEncoder" | "TextDecoder" => true,
+            _ => false,
+        }
+        match ts[i].word {
+            "function" => {
+                while i < hi && ts[i].word != "(" { i = i + 1 }
+                if i < hi { i = ts[i].mate + 1 }
+                if link_word(ts, i) != "{" { return false }
+                i = ts[i].mate
+            },
+            // The parameters before `=>` look like a group, and their defaults like assignments.
+            "(" => {
+                if link_word(ts, ts[i].mate + 1) == "=" && link_word(ts, ts[i].mate + 2) == ">" {
+                    i = ts[i].mate
+                } else if !made && (link_is_operand(prev) || prev == ")" || prev == "]") {
+                    return false
+                }
+            },
+            ">" if prev == "=" => {
+                if link_word(ts, i + 1) == "{" {
+                    i = ts[i + 1].mate
+                } else {
+                    let depth = ts[i].depth
+                    while i + 1 < hi && !(ts[i + 1].depth <= depth && (ts[i + 1].word == "," || ts[i + 1].mate < i + 1)) { i = i + 1 }
+                }
+            },
+            "=" => {
+                // A declaration, `==` or `=>`.
+                let declares = ts[i].depth == 0 && (i == lo + 2 || link_word(ts, i - 2) == ",")
+                if !declares && prev != "=" && link_word(ts, i + 1) != "=" && link_word(ts, i + 1) != ">" { return false }
+            },
+            "await" | "yield" | "delete" | "throw" => return false,
+            "new" => {
+                let ends = link_word(ts, i + 2)
+                if ends != "(" { return false }
+            },
+            "+" | "-" if prev == ts[i].word => return false,
+            word if word.starts_with("`") && (link_is_operand(prev) || prev == ")" || prev == "]") => return false,
+            _ => {},
+        }
+        i = i + 1
+    }
+    true
 }
 
 /// Splits a module into its imports and its top-level statements, and names what it declares.
@@ -169,9 +269,10 @@ fn LinkGraph.scan(mut g: LinkGraph, m: u64, ts: view Vec<LinkToken>) fails { Not
                 i = i + 1
             }
         }
-        // Initializers, class bodies and prototype writes can have effects.
+        // Class bodies and prototype writes can have effects.
+        let is_unused = is_function || ((head == "let" || head == "const") && link_is_pure(ts, start, i))
         g.mods[m].parts.push(LinkPart {
-            lo: start, hi: i, live: m == 0 || !is_function, refs: Vec.new(), code: std.bytes.Bytes.new(),
+            lo: start, hi: i, live: m == 0 || !is_unused, refs: Vec.new(), code: std.bytes.Bytes.new(),
         })
     }
 }
@@ -253,7 +354,7 @@ fn LinkGraph.local_names(g: LinkGraph, m: u64, ts: view Vec<LinkToken>, lo: u64,
 
 /// Writes the code of a part with its new names and records the symbols it uses.
 @inline(never)
-fn LinkGraph.write(g: LinkGraph, m: u64, ts: view Vec<LinkToken>, mut part: LinkPart) fails { NotLinkable } {
+fn LinkGraph.write(mut g: LinkGraph, m: u64, ts: view Vec<LinkToken>, mut part: LinkPart) fails { NotLinkable } {
     let locals = g.local_names(m, ts, part.lo, part.hi)
     let i = part.lo
     while i < part.hi {
@@ -286,10 +387,19 @@ fn LinkGraph.write(g: LinkGraph, m: u64, ts: view Vec<LinkToken>, mut part: Link
         }
         if i > part.lo { part.code.push_str(ts[i].space) }
         let is_field = ts[i].in_object && (prev == "{" || prev == ",")
-        let is_method = next == "(" && (prev == "get" || prev == "set" || prev == "async"
-            || (is_field && ts[i + 1].mate + 1 < part.hi && ts[ts[i + 1].mate + 1].word == "{"))
+        let is_method = prev != "function" && next == "(" && ts[i + 1].mate + 1 < part.hi && ts[ts[i + 1].mate + 1].word == "{"
+        let is_member = ts[i].in_class && match prev {
+            "{" | "}" | ";" | "static" => true,
+            _ => false,
+        }
+        // `of` in a loop and `get`, `set` and `static` before a member are not names there.
+        let is_keyword = match word {
+            "of" => link_is_operand(prev) || prev == "]" || (prev == "}" && ts[i - 1].mate > part.lo && link_declares(ts[ts[i - 1].mate - 1].word)),
+            "get" | "set" | "static" => (ts[i].in_object || ts[i].in_class) && link_is_operand(next),
+            _ => false,
+        }
         i = i + 1
-        if prev == "." || is_method || (is_field && next == ":") || !link_is_name(word) {
+        if is_keyword || prev == "." || prev == "#" || is_method || is_member || (is_field && next == ":") || !link_is_name(word) {
             part.code.push_str(word)
             continue
         }
@@ -308,7 +418,7 @@ fn LinkGraph.write(g: LinkGraph, m: u64, ts: view Vec<LinkToken>, mut part: Link
                 name = g.names[id]
             }
         }
-        if is_field && name != word && (next == "," || next == "}") { part.code.push_str("${word}:") }
+        if is_field && name != word && (next == "," || next == "}" || next == "=") { part.code.push_str("${word}:") }
         part.code.push_str(name)
     }
     part.code.push_byte(';')
@@ -328,7 +438,17 @@ fn LinkGraph.visit(g: LinkGraph, m: u64, mut state: Vec<LinkVisit>, mut order: V
     order.push(m)
 }
 
-/// The script for `files`, whose first entry is the app.
+/// Whether a script imports nothing, so loading it cannot load a second copy of a linked module.
+@inline(never)
+fn link_stands_alone(src: view str) -> bool {
+    let l = JsLexer.new(src)
+    while l.next() {
+        if l.tok == .Word && (l.text() == "import" || l.text() == "from") && l.prev != '.' { return false }
+    }
+    true
+}
+
+/// The script for `files`, whose first entry is the app. It still imports their foreign scripts.
 @inline(never)
 fn spa_link(files: view Vec<SpaFile>) -> str fails { NotLinkable } {
     let g = LinkGraph {
@@ -339,16 +459,26 @@ fn spa_link(files: view Vec<SpaFile>) -> str fails { NotLinkable } {
         let path: view str = files[m].path
         let emitted = files[m].kind.ends_with("_js") && files[m].kind != "runtime_js" && files[m].kind != "foreign_js"
         let known = emitted || LINKABLE_RUNTIMES.any { runtime => runtime == path }
-        let found: Option<Vec<LinkToken>> = if known { link_tokens(files[m].text, mut g.reserved) } else { Option.None }
+        let foreign_js = files[m].kind == "foreign_js" && link_stands_alone(files[m].text)
+        let found: Option<Vec<LinkToken>> = if known {
+            link_tokens(files[m].text, mut g.reserved)
+        } else if foreign_js {
+            .Some(Vec.new())
+        } else {
+            .None
+        }
         let .Some(ts) = found else { fail NotLinkable { file: path.to_owned() } }
         tokens.push(ts)
         g.paths.insert_str_view(path, m)
         g.mods.push(LinkModule {
-            path: path.to_owned(), parts: Vec.new(), imports: Vec.new(), bindings: std.Map.new(), namespaces: std.Map.new(),
+            path: path.to_owned(), import_name: "", parts: Vec.new(), imports: Vec.new(), bindings: std.Map.new(), namespaces: std.Map.new(),
             deps: Vec.new(),
         })
     }
-    for m in 0..files.len() { g.scan(m, tokens[m])? }
+    for m in 0..files.len() {
+        if files[m].kind == "foreign_js" { g.mods[m].import_name = link_name(mut g.next, true, g.reserved) }
+        g.scan(m, tokens[m])?
+    }
     for m in 0..files.len() {
         for (lo, hi) in std.mem.take(mut g.mods[m].imports) { g.bind_import(m, tokens[m], lo, hi)? }
     }
@@ -371,12 +501,16 @@ fn spa_link(files: view Vec<SpaFile>) -> str fails { NotLinkable } {
         head = head + 1
         for r in 0..g.mods[m].parts[p].refs.len() {
             let (used_m, used_p) = g.owners[g.mods[m].parts[p].refs[r]]
-            if g.mods[used_m].parts[used_p].live { continue }
+            if !g.mods[used_m].import_name.is_empty() || g.mods[used_m].parts[used_p].live { continue }
             g.mods[used_m].parts[used_p].live = true
             queue.push((used_m, used_p))
         }
     }
     let out = std.bytes.Bytes.new()
+    for m in order {
+        let name: view str = g.mods[m].import_name
+        if !name.is_empty() { out.push_str("import*as ${name} from\"./${g.mods[m].path}\";") }
+    }
     for m in order {
         for part in g.mods[m].parts { if part.live { out.push_bytes(part.code.view_of()) } }
     }

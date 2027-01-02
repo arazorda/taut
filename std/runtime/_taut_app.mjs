@@ -158,7 +158,9 @@ const showTop = () => {
   else scrollTo(0, 0);
 };
 
-/** Keeps the address bar, the title and the state in step, and turns link clicks into messages. */
+const RIGHT_TO_LEFT = /^(ar|arc|ckb|dv|fa|he|ps|sd|ug|ur|yi)\b/i;
+
+/** Keeps the address bar, the title, the language and the state in step, and turns link clicks into messages. */
 export function appRoute(host, route) {
   let address = route.address(host.state());
   // The navigation that is being entered: a link adds a history entry, the back button must not.
@@ -207,6 +209,12 @@ export function appRoute(host, route) {
       const state = host.state();
       const title = route.title(state);
       if (document.title !== title) document.title = title;
+      const language = route.language(state);
+      const root = document.documentElement;
+      if (language && root.lang !== language) {
+        root.lang = language;
+        root.dir = RIGHT_TO_LEFT.test(language) ? "rtl" : "ltr";
+      }
       const next = route.address(state);
       if (next === address) return;
       address = next;

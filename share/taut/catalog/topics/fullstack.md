@@ -28,8 +28,8 @@ PORT=3000 ORIGIN=https://example.com node dist/start.mjs   # or bun; both variab
 
 - **Start:** `[build] main = "App.Main"` in `taut.toml` makes `build --js` write `dist/start.mjs`. It runs `main()`, prints the address, and drains on SIGTERM.
 - **Pages:** `GetRoute.App { path: "/*", handler: "site_page", app: "App.Client.Site" }` renders the app. The handler gets a `PageRequest` and returns `AppPage.Show(flags)`, `Missing(flags)` (status 404) or `Redirect(address)`. The flags are in the page, so they must not hold secrets.
-- **Document:** your `index.html`. The server fills `<div id="app">`, the title and the flags. The browser keeps the rendered elements and what a person already typed.
-- **Files:** `public/` is copied next to the browser build. Link it as `/styles.css`. `static_dir: Some("client")` serves it with its `.br` and `.gz` copies.
+- **Document:** your `index.html`. The server fills `<div id="app">`, the title, the flags, and `lang` and `dir` if the route has a `with_language`. The browser keeps the rendered elements and what a person already typed.
+- **Files:** `public/` is copied next to the browser build. Link it as `/styles.css`. `static_dir: Some("client")` serves it with its `.br` and `.gz` copies. The page names scripts and styles under `/_taut/build/<digest>/`, which browsers keep until the next build. A service worker can do the same: cache what has `immutable` in `cache-control`.
 - **Loading:** `needs: fn(State) -> Array(Need)` lists what the screen needs now, as values of your own type. `load: fn(Need) -> ServerMsg` runs once for each new one, and reads only. When a need leaves the list, its load stops and its answer is dropped, so an old answer never replaces a newer one. To load again, change the need, for example with a counter in it. Use `perform` for writes.
 - **Calls:** `perform` calls a `remote fn` from `Api.tt` like a function. `build` writes the client and the server side.
 

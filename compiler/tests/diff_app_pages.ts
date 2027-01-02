@@ -5,7 +5,7 @@
 import { assert, check, ENGINE, mkTmp, parseBin, run, writeFiles } from "./helpers/harness.ts";
 import { inChrome, serving } from "./helpers/app_server.ts";
 import type { Page } from "./helpers/ui_project.ts";
-import { existsSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const bin = parseBin();
@@ -19,6 +19,40 @@ const text = (page: Page, selector: string) => page.run((s) => document.querySel
 // Runs before the app, so it can keep what the server rendered.
 const early = (html: string, script: string) => html.replace('<script type="module"', `<script>${script}</script>\n  <script type="module"`);
 
+// A package's own JS: what the linker does not read, so it stays a file.
+const own = `// not ASCII: é
+export const same = (count, { ms } = {}, limit = \`\${1}\`) => (/^\\d+$/.test(limit) ? count : ms)
+export function isLate(ms) { return ms > 1.7e12 }
+`;
+const ownClient = (client: string) => client
+  .replace("import ShopApp.Api\n", "import Core.Time\nimport ShopApp.Api\n")
+  .replace("import Std.Ui.Route\n", `import Std.Clock\nimport Std.Host.Client\nimport Std.Ui.Route\n`)
+  .replace("fn perform(", `foreign npm "../runtime/own.mjs" as Own
+
+@pure_foreign
+foreign fn Own.same(
+  count: ShopApp.Domain.Count,
+) -> ShopApp.Domain.Count
+
+@pure_foreign
+foreign fn Own.isLate(
+  ms: Int,
+) -> Bool
+
+fn checked(
+  _ count: ShopApp.Domain.Count,
+) -> ShopApp.Domain.Count
+  uses { Host }
+= {
+  let ms = with_layer(Std.Host.Client.LiveClock, fn() => Core.Time.instant_to_ms(t: Std.Clock.Clock.now()))
+  if Own.isLate(ms: ms) { Own.same(count: count) } else { 0 }
+}
+
+fn perform(`)
+  .replace("uses { Async, Write }", "uses { Async, Host, Write }")
+  .replace("save_count(count: count)", "save_count(count: checked(count))")
+  .replace("title: fn(state) => ShopApp.Routes.title(state.route)),", "title: fn(state) => ShopApp.Routes.title(state.route)) |> Std.Ui.Route.with_language(language: fn(state) => if state.route == ShopApp.Routes.Route.About { \"ar\" } else { \"en-GB\" }),");
+
 // ---- The template ----
 {
   const dir = mkTmp("taut_fullstack_");
@@ -31,11 +65,16 @@ const early = (html: string, script: string) => html.replace('<script type="modu
   writeFiles(dir, { "index.html": early(index, 'globalThis.served = document.querySelector("main")') });
   tautc("build", "--js", "--no-cache", dir);
 
-  for (const [name, flags] of [["linked", ["--opt", "--no-sourcemap"]], ["separate files", ["--no-opt"]]] as const) {
+  for (const [name, flags, files] of [["linked", ["--opt", "--no-sourcemap"], "app.mjs"], ["separate files", ["--no-opt"], ""], ["with its own script", ["--opt", "--no-sourcemap"], "app.mjs,runtime/own.mjs"]] as const) {
     const client = join(dir, "dist/client");
+    if (name === "with its own script") {
+      const at = join(dir, "src/ShopApp/Client.tt");
+      writeFiles(dir, { "src/ShopApp/Client.tt": ownClient(readFileSync(at, "utf8")), "src/runtime/own.mjs": own });
+      tautc("build", "--js", "--no-cache", dir);
+    }
     tautc("build", "--spa", ...flags, "--out", client, dir);
-    const scripts = readdirSync(client).filter((file) => file.endsWith(".mjs"));
-    check((scripts.join() === "app.mjs") === (name === "linked"), `${name}: ${scripts}`);
+    const scripts = (readdirSync(client, { recursive: true }) as string[]).filter((file) => file.endsWith(".mjs")).sort();
+    check(files === "" ? scripts.length > 2 : scripts.join() === files, `${name}: ${scripts}`);
 
     await serving(dir, async (url, log) => {
       const home = await fetch(url);
@@ -44,10 +83,43 @@ const early = (html: string, script: string) => html.replace('<script type="modu
       check(html.includes('<script type="application/json" id="taut-flags">{"count":3}</script>'), `${name}: start values: ${html}`);
       const about = await (await fetch(`${url}/about`)).text();
       check(about.includes("<h1>About</h1>") && about.includes("<title>About</title>") && !about.includes("Count:"), `${name}: second page: ${about}`);
+      const tags = [html, about].map((page) => /<html[^>]*>/.exec(page)![0]);
+      const wanted = files === "app.mjs,runtime/own.mjs" ? ['<html lang="en-GB" dir="ltr">', '<html lang="ar" dir="rtl">'] : ['<html lang="en">', '<html lang="en">'];
+      check(tags.join() === wanted.join(), `${name}: the language of the pages: ${tags}`);
       const missing = await fetch(`${url}/a/b`);
       check(missing.status === 404 && (await missing.text()).includes("<h1>Not found</h1>"), `${name}: unknown page: ${missing.status}`);
       const css = await fetch(`${url}/styles.css`);
       check(css.status === 200 && (css.headers.get("content-type") ?? "").startsWith("text/css"), `${name}: css: ${css.status}`);
+      // The page names its files at an address of this build, so browsers can keep them. A build for development has no digests.
+      const [, build = ""] = /<link rel="stylesheet" href="(\/_taut\/build\/[0-9a-f]{16}\/)styles\.css"/.exec(html) ?? [];
+      const ahead = [...html.matchAll(/<link rel="modulepreload" href="([^"]+)">/g)].map((found) => found[1]);
+      const lifetime = async (path: string) => {
+        const answer = await fetch(url + path);
+        await answer.arrayBuffer();
+        return `${answer.status} ${answer.headers.get("cache-control")}`;
+      };
+      check((await lifetime("/styles.css")) === "200 no-cache", `${name}: the plain address: ${await lifetime("/styles.css")}`);
+      if (files === "") {
+        check(html.includes('src="/app.mjs"') && build + ahead === "", `${name}: plain addresses: ${html}`);
+      } else {
+        check(build !== "" && html.includes(`<script type="module" src="${build}app.mjs">`), `${name}: files of this build: ${html}`);
+        check(ahead.join() === (files === "app.mjs" ? "" : `${build}runtime/own.mjs`), `${name}: scripts to load ahead: ${ahead}`);
+        for (const path of [`${build}styles.css`, `${build}app.mjs`, ...ahead]) {
+          check((await lifetime(path)) === "200 public, max-age=31536000, immutable", `${name}: ${path}: ${await lifetime(path)}`);
+        }
+        const older = build.replace(/[0-9a-f]{16}/, "0".repeat(16));
+        check((await lifetime(`${older}styles.css`)) === "200 no-cache", `${name}: a page of an older build: ${await lifetime(`${older}styles.css`)}`);
+        check((await lifetime(`${build}..%2f..%2fstart.mjs`)).startsWith("403"), `${name}: a way out of the directory`);
+        for (const path of [`${build}nothing.css`, "/_taut/build/", "/_taut/build/x/styles.css"]) {
+          check((await lifetime(path)).startsWith("404"), `${name}: ${path}: ${await lifetime(path)}`);
+        }
+        // A file that changes without a build must not be kept.
+        const sheet = join(client, "styles.css");
+        const before = readFileSync(sheet);
+        writeFileSync(sheet, "main { color: red }");
+        check((await lifetime(`${build}styles.css`)) === "200 no-cache", `${name}: a changed file: ${await lifetime(`${build}styles.css`)}`);
+        writeFileSync(sheet, before);
+      }
       check((await fetch(`${url}/index.html`)).status === 404, `${name}: the empty page is not served`);
       check((await fetch(url, { method: "POST" })).status === 404, `${name}: POST to a page`);
       const rpc = (args: unknown, headers: Record<string, string>) =>
@@ -62,6 +134,9 @@ const early = (html: string, script: string) => html.replace('<script type="modu
         const isSame = () => page.run(() => document.querySelector("main") === (globalThis as unknown as { served: Element }).served);
         const button = (label: string) => page.run((l) => [...document.querySelectorAll("button")].find((b) => b.textContent === l)?.click(), label);
         await page.until(`getComputedStyle(document.querySelector(".controls")).display === "flex"`);
+        const loaded = await page.run(() => performance.getEntriesByType("resource").map((entry) => new URL(entry.name).pathname));
+        const code = loaded.filter((path) => /\.(mjs|css)$/.test(path));
+        check(code.every((path) => path.startsWith(build)) && new Set(code).size === code.length, `${name}: every file once: ${code}`);
         await button("+");
         check((await text(page, "h1")) === "Count: 4", `${name}: the app is live: ${await text(page, "h1")}`);
         check(await isSame(), `${name}: the served elements stay`);
@@ -72,6 +147,7 @@ const early = (html: string, script: string) => html.replace('<script type="modu
         check((await text(page, "h1")) === "About", `${name}: a link changes the page: ${await text(page, "h1")}`);
         check((await page.run(() => `${location.pathname} ${document.title}`)) === "/about About", `${name}: address and title`);
         check(await isSame(), `${name}: without a reload`);
+        check((await page.run(() => document.documentElement.outerHTML.split(">")[0] + ">")) === wanted[1], `${name}: the language follows`);
         await page.open("/about");
         check((await text(page, "h1")) === "About" && (await isSame()), `${name}: a deep link is taken over too`);
         await page.run(() => document.querySelector<HTMLElement>('nav a[href="/"]')?.click());
@@ -134,12 +210,14 @@ const server = (path: string) => `module Note.Server
 realm server
 import Core.Array
 import Core.Option
+import Core.Text
 import Note.Page
 import Std.HttpServer
 
 pub export fn taut_get_routes() -> Array(Std.HttpServer.GetRoute) = [
   Std.HttpServer.GetRoute.App { path: "${path}", handler: "note", app: "Note.Client.Main" },
   Std.HttpServer.GetRoute.Raw { path: "/whoami", handler: "whoami" },
+  Std.HttpServer.GetRoute.Raw { path: "/language", handler: "language" },
 ]
 
 fn named(_ fields: Array(Std.HttpServer.Field), name: Text) -> Text
@@ -147,6 +225,9 @@ fn named(_ fields: Array(Std.HttpServer.Field), name: Text) -> Text
 
 pub export fn whoami(r: Std.HttpServer.PageRequest) -> Std.HttpServer.TextResponse
 = Std.HttpServer.TextResponse { status: 200, headers: [], body: named(r.cookies, name: "user") }
+
+pub export fn language(r: Std.HttpServer.PageRequest) -> Std.HttpServer.TextResponse
+= Std.HttpServer.TextResponse { status: 200, headers: [], body: Text.join(r.languages, ",") ++ " " ++ Std.HttpServer.best_language(r.languages, offered: ["en-US", "de-DE", "pt-BR", "pt", "zh-CN", "zh-TW"], default: "en-US") }
 
 pub export fn note(r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(Note.Page.Start) = {
   let id = named(r.params, name: "id")
@@ -203,6 +284,13 @@ const notes = (extra: Record<string, string> = {}, path = "/notes/{id}") => {
     const moved = await fetch(`${url}/notes/old`, { redirect: "manual" });
     check(moved.status === 303 && moved.headers.get("location") === "/notes/n%C3%ABw%20x", `Redirect: ${moved.status} ${moved.headers.get("location")}`);
     check((await (await fetch(`${url}/whoami`, { headers: { cookie: "a=1; user=ana" } })).text()) === "ana", "cookies reach a handler");
+    for (const [asked, answer] of [
+      ["de-AT;q=0.5, *, fr ;q=0.9", "fr,de-AT de-DE"], ["pt-PT", "pt-PT pt"], ["PT-br,en", "PT-br,en pt-BR"], ["zh-HK", "zh-HK zh-TW"], ["zh-Hans,zh", "zh-Hans,zh zh-CN"],
+      ["nl,en;q=0", "nl en-US"], ["<x>,,;q=1", " en-US"],
+    ]) {
+      const got = await (await fetch(`${url}/language`, { headers: { "accept-language": asked } })).text();
+      check(got === answer, `accept-language ${asked}: ${got}`);
+    }
     check((await fetch(`${url}/nowhere`)).status === 404, "an address without a route");
 
     await inChrome(url, async (page) => {

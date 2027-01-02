@@ -1,6 +1,7 @@
 /** What agents tripped over when they built apps with Taut: each case was a false error, a wrong hint or a silent failure. */
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { check, mkTmp, parseBin, run, writeFiles } from "./helpers/harness.ts";
 
 const bin = parseBin();
@@ -910,3 +911,24 @@ check(endless.stdout.includes('"kind":"StackOverflow"') && endless.status !== nu
 check(taut(["check"], project({ "App/Y.tt": "module App.Y\nrealm shared\npub error Bad = | A\npub remote fn load(id: Int) -> Int\n  fails { Bad }\n  uses { Async }\n" })).ok, "a remote fn named load");
 const named = taut(["check"], project({ "App/Z.tt": `module App.Z\nrealm shared\nview card(body: View(Never)) -> View(Never) content { Flow, Phrasing } = {\n  div() {\n    {\n      body\n    }\n  }\n}\nview summary(n: Text) -> View(Never) content { Flow, Phrasing } = {\n  p() {\n    text(n)\n  }\n}\npub view page() -> View(Never) content { Flow, Phrasing } = {\n  card(body: summary(n: "x"))\n}\n` }));
 check(!named.ok && named.out.includes("View 'summary' has the name of an HTML element"), `a view named like an element, as a value: ${named.out}`);
+
+// A contract that calls a function of another module which passes effects on. It used to call a function that was not there.
+const CONTRACTS = `module App.C
+realm shared
+import Core.Option
+pub struct Box { n: Int }
+pub fn is_seven(a: Option(Int)) -> Bool = Option.map(a, f: fn(x) => x + 1) == Some(8)
+pub export fn inside(b: Box) -> Int requires Option.map(Some(b.n), f: fn(x) => x + 1) == Some(8) = b.n
+pub export fn through(b: Box) -> Int requires is_seven(a: Some(b.n)) = b.n
+`;
+const contractDir = project({ "App/C.tt": CONTRACTS });
+check(taut(["build", "--js"], contractDir).ok, "contracts over Option.map build");
+const C = await import(pathToFileURL(join(contractDir, "dist/App.C.mjs")).href);
+for (const name of ["inside", "through"]) {
+  const [good, bad] = [C[name]({ n: 7 }), C[name]({ n: 2 })];
+  check(good.value === 7 && bad.error?.kind === "Taut.Boundary.PreconditionViolation", `${name}: ${JSON.stringify([good, bad])}`);
+}
+
+// Writing the same text to the clipboard twice does no harm, so an app needs no `OpKey` for it.
+const copies = taut(["check"], project({ "App/K.tt": "module App.K\nrealm client\nimport Core.Outcome\nimport Std.Clipboard\npub fn copy(link: Text) -> Outcome(Unit, Text) uses { Host, Async, Write } = Std.Clipboard.write_text(value: link).await\n" }));
+check(copies.ok, `a copy to the clipboard: ${copies.out}`);

@@ -183,8 +183,9 @@ pub export fn download(_req: Std.HttpServer.PageRequest) -> Std.HttpServer.TextR
 }
 ```
 
-`PageRequest` contains the URL path, decoded path `params` and repeated `query`
-fields. A page handler returns the single input for a compiled public view.
+`PageRequest` contains the URL path, decoded path `params`, repeated `query`
+fields, `cookies`, and the `languages` that the browser prefers, best first:
+`Std.HttpServer.best_language(request.languages, offered: ["en-US", "de-DE"], default: "en-US")`. A page handler returns the single input for a compiled public view.
 The server sends its escaped HTML fragment directly. Add a streaming document
 shell or client boot code separately if needed.
 

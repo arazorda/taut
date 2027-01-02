@@ -1101,9 +1101,80 @@ function staticEncodings(header) {
   return ["br", "gzip", "identity"].filter(k => weight(k) > 0).sort((a, b) => weight(b) - weight(a));
 }
 
+// The files of a browser build, at an address that changes with them. Modules name each other by relative paths, so one
+// address in the page is enough for all of them.
+const BUILD_PATH = "/_taut/build/";
+
+/** Returns a function that reads the manifest of the browser build in `dir`, or gives null without one. */
+function buildReader(dir) {
+  let seen;
+  let build = null;
+  return async () => {
+    const { fs, path } = await loadFs();
+    const at = (name) => path.join(dir, name);
+    const stat = await fs.stat(at("spa_manifest.json")).catch(() => null);
+    const key = stat && [stat.dev, stat.ino, stat.ctimeMs, stat.mtimeMs, stat.size].join("/");
+    if (key === seen) return build;
+    build = null;
+    if (stat) {
+      try {
+        const text = await fs.readFile(at("spa_manifest.json"), "utf8");
+        const files = new Map(JSON.parse(text).files.filter((file) => file.sha256).map((file) => [file.path, file.sha256]));
+        const { createHash } = await import("node:crypto");
+        build = { files, prefix: `${BUILD_PATH}${createHash("sha256").update(text).digest("hex").slice(0, 16)}/`, modules: new Map() };
+      } catch {
+        // Not the manifest of a browser build. Its files keep their plain addresses.
+      }
+    }
+    seen = key;
+    return build;
+  };
+}
+
+const RIGHT_TO_LEFT = /^(ar|arc|ckb|dv|fa|he|ps|sd|ug|ur|yi)\b/i;
+
+/** The `<html>` tag for a page in `language`, with the other attributes that it has. */
+const inLanguage = (attributes, language) =>
+  `<html lang="${language.replace(/[^a-z0-9-]/gi, "")}" dir="${RIGHT_TO_LEFT.test(language) ? "rtl" : "ltr"}"` +
+  attributes.replace(/\s(?:lang|dir)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+)/gi, "") + ">";
+
+/** The modules that `entry` loads, in the order in which it finds them, without itself. */
+async function modulesOf(dir, build, entry) {
+  if (!build.modules.has(entry)) {
+    const { fs, path } = await loadFs();
+    const found = new Set([entry]);
+    for (const name of found) {
+      const code = await fs.readFile(path.join(dir, name), "utf8").catch(() => "");
+      for (const [, target] of code.matchAll(/\b(?:from|import)\s*"(\.{1,2}\/[^"\s]+\.m?js)"/g)) {
+        const next = path.posix.join(path.posix.dirname(name), target);
+        if (build.files.has(next)) found.add(next);
+      }
+    }
+    found.delete(entry);
+    build.modules.set(entry, [...found]);
+  }
+  return build.modules.get(entry);
+}
+
+/** Puts the address of the build into the `<script>` and `<link>` tags of a page, and names the modules that follow. */
+async function withBuildPaths(html, dir, build) {
+  if (!build) return html;
+  const entries = [];
+  const out = html.replace(/(<(script|link)\b[^>]*\s(?:src|href)=")\/([^"?#]+\.(?:m?js|css))(?=")/gi, (whole, tag, kind, name) => {
+    if (!build.files.has(name)) return whole;
+    if (kind.toLowerCase() === "script" && /\stype="module"/i.test(tag)) entries.push(name);
+    return tag + build.prefix + name;
+  });
+  const later = new Set();
+  for (const entry of entries) for (const name of await modulesOf(dir, build, entry)) later.add(name);
+  const links = Array.from(later, (name) => `<link rel="modulepreload" href="${build.prefix}${name}">\n`).join("");
+  return out.replace(/<\/head>/i, (end) => links + end);
+}
+
 /**
- * Returns `(target, req, own) => Response | null`; null means that `target` is not a file under `dir`.
- * `own` has the headers of a `GetRoute.File`, which sends exactly the named file.
+ * Returns `(target, req, own, pinned) => Response | null`; null means that `target` is not a file under `dir`.
+ * `own` has the headers of a `GetRoute.File`, which sends exactly the named file. A file whose digest is `pinned` is at an
+ * address of its own, so browsers may keep it.
  */
 function createStaticFiles(dir) {
   let root;
@@ -1140,7 +1211,7 @@ function createStaticFiles(dir) {
     return null;
   }
 
-  return async function serveFile(target, req, own = null) {
+  return async function serveFile(target, req, own = null, pinned = null) {
     const mods = await loadFs();
     const { fs, path } = mods;
     root ??= await fs.realpath(dir).catch(() => null);
@@ -1163,6 +1234,7 @@ function createStaticFiles(dir) {
       "cache-control": "no-cache",
     });
     own?.forEach((value, name) => headers.set(name, value));
+    if (pinned && await digestOf(file, stat) === pinned) headers.set("cache-control", "public, max-age=31536000, immutable");
     // Somebody may have uploaded this file. Its scripts must not run as part of the site.
     if (own && /^(?:text\/html|[^;]*xml)/i.test(headers.get("content-type")) && !own.has("content-security-policy")) {
       headers.set("content-security-policy", "sandbox");
@@ -1208,10 +1280,21 @@ export function createTautHttpServer({
   const dir = staticDir?.trim();
   const fallbackFile = spaFallback?.trim();
   let serveFile;
+  let readBuild;
   const openStaticFiles = async () => {
     const { path } = await loadFs();
-    return createStaticFiles(path.resolve(baseDir ?? "", dir));
+    const root = path.resolve(baseDir ?? "", dir);
+    readBuild = buildReader(root);
+    return createStaticFiles(root);
   };
+
+  /** A page of an older build gets the files of today, which its browser asks for again next time. */
+  async function buildFile(serve, pathname, req) {
+    const [, version, name] = /^([0-9a-f]{16}\/)(.+)$/.exec(pathname.slice(BUILD_PATH.length)) ?? [];
+    if (!name) return null;
+    const build = await readBuild();
+    return serve(name, req, null, build?.prefix === BUILD_PATH + version ? build.files.get(name) : null);
+  }
 
   const inFlight = new Set();
   let isDraining = false;
@@ -1221,6 +1304,7 @@ export function createTautHttpServer({
     if (routed) return routed;
     if (req.method !== "GET" && req.method !== "HEAD") return notFound();
     const serve = dir ? await (serveFile ??= openStaticFiles()) : async () => null;
+    if (dir && url.pathname.startsWith(BUILD_PATH)) return (await buildFile(serve, decodeURIComponent(url.pathname), req)) ?? notFound();
     // A page of an app stands in for the empty `index.html` that it is rendered into.
     const isPage = routes.catchAll && /(?:^|\/)(?:index\.html)?$/.test(url.pathname);
     const file = isPage ? null : await serve(decodeURIComponent(url.pathname), req);
@@ -1342,11 +1426,23 @@ async function fileResponse(folders, answer, req) {
 
 const publicFields = (entries) => Array.from(entries, ([name, value]) => ({ name, value }));
 
-const pageRequest = ({ url, params, cookies }) => ({
+/** The tags of an `Accept-Language` header, the most wanted first. */
+const wantedLanguages = (header) =>
+  (header ?? "").slice(0, 1000).split(",").map((item) => {
+    const [tag, ...rest] = item.split(";").map((part) => part.trim());
+    const weight = rest.find((part) => part.startsWith("q="));
+    return { tag, weight: weight ? Number(weight.slice(2)) : 1 };
+  })
+    .filter(({ tag, weight }) => weight > 0 && /^[a-z]{1,8}(-[a-z0-9]{1,8})*$/i.test(tag))
+    .sort((a, b) => b.weight - a.weight)
+    .map(({ tag }) => tag);
+
+const pageRequest = ({ url, params, cookies, req }) => ({
   path: url.pathname,
   params: publicFields(Object.entries(params)),
   query: publicFields(url.searchParams),
   cookies: publicFields(Object.entries(cookies)),
+  languages: wantedLanguages(req.headers.get("accept-language")),
 });
 
 /** Start values have to survive JSON, because the browser starts the app again from them. */
@@ -1371,11 +1467,14 @@ async function appGetRoute(mods, root, staticDir, mod, { path, handler, app }) {
   const render = appModule[`render${app.slice(dot + 1)}`];
   if (!Object.hasOwn(appModule, `render${app.slice(dot + 1)}`)) throw new Error(`'${app}' is not an exported app with a view`);
   if (!staticDir) throw new Error(`GetRoute.App needs 'static_dir': the directory of the browser build of '${app}'`);
-  const shellFile = mods.path.resolve(root, staticDir, "index.html");
+  const buildDir = mods.path.resolve(root, staticDir);
+  const shellFile = mods.path.join(buildDir, "index.html");
+  const readBuild = buildReader(buildDir);
   const readShell = async () => {
-    const html = await mods.fs.readFile(shellFile, "utf8").catch(() => {
+    const text = await mods.fs.readFile(shellFile, "utf8").catch(() => {
       throw new Error(`GetRoute.App needs the browser build of '${app}', but there is no '${shellFile}'`);
     });
+    const html = await withBuildPaths(text, buildDir, await readBuild());
     const at = /(<([a-z]+)\b[^>]*\sid="app"[^>]*>)\s*(<\/\2>)/i.exec(html);
     if (!at) throw new Error(`'${shellFile}' has no empty element with id="app"`);
     const before = html.slice(0, at.index) + at[1];
@@ -1392,9 +1491,10 @@ async function appGetRoute(mods, root, staticDir, mod, { path, handler, app }) {
       if (tag === "Redirect") return new Response(null, { status: 303, headers: { location: value.replace(/[^\x21-\x7e]/gu, encodeURIComponent) } });
       if (tag !== "Show" && tag !== "Missing") throw new Error("An app page handler returns Std.HttpServer.AppPage");
       if (value !== undefined) assertJson(value, "flags");
-      const { html, title } = render(value, request.url.pathname + request.url.search);
+      const { html, title, language } = render(value, request.url.pathname + request.url.search);
       const { before, after, rest } = await readShell();
-      const head = title === null ? before : before.replace(/<title>[^<]*<\/title>/i, () => `<title>${escapeHtml(title)}</title>`);
+      let head = title === null ? before : before.replace(/<title>[^<]*<\/title>/i, () => `<title>${escapeHtml(title)}</title>`);
+      if (language) head = head.replace(/<html\b([^>]*)>/i, (_tag, rest) => inLanguage(rest, language));
       const flags = value === undefined ? "" : escapeScriptText(JSON.stringify(value));
       const script = flags && `\n<script type="application/json" id="taut-flags">${flags}</script>`;
       return new Response(head + html + after + script + rest, {
