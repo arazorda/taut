@@ -94,3 +94,55 @@ test "a declaration that only makes values can be left out" {
         "let a=b=1", "const a=b++", "const a=f`x`", "const a=(f)(1)",
     ] { assert (if pure_statement(src) { src } else { "" }) == "" }
 }
+
+fn linked(app: view str, modules: [(str, str)]) -> str {
+    let files: Vec<SpaFile> = [SpaFile { path: "app.mjs", kind: "entry_js", text: app.to_owned() }].to_vec()
+    for (name, text) in modules { files.push(SpaFile { path: "_internal/${name}.mjs", kind: "internal_js", text: text.clone() }) }
+    try { spa_link(files)? } catch { NotLinkable { file } => "not linkable: ${file}" }
+}
+
+/// How often `part` occurs in `text`.
+fn occurrences(text: view str, part: view str) -> u64 { text.to_owned().split(part).len() - 1 }
+
+test "equal functions of two modules become one" {
+    let app = "import{one}from\"./_internal/A.mjs\";import{two}from\"./_internal/B.mjs\";one(1);two(2);"
+    // They are equal because what they call is equal, and they call each other.
+    let a = "const text=\"same\";function even(n){return n?odd(n-1):text}function odd(n){return n?0:even(n-1)}export function one(n){return even(n)}"
+    let b = "const label=\"same\";function pair(n){return n?single(n-1):label}function single(n){return n?0:pair(n-1)}export function two(n){return pair(n)}"
+    let out = linked(app, [("A", a.clone()), ("B", b.clone())])
+    assert occurrences(out, "function ") == 3
+    assert occurrences(out, "\"same\"") == 1
+    // A different text keeps everything apart that leads to it.
+    let other = linked(app, [("A", a), ("B", b.replace("same", "other"))])
+    assert occurrences(other, "function ") == 6
+}
+
+test "functions stay apart when something could tell them apart" {
+    let app = "import{one}from\"./_internal/A.mjs\";import{two}from\"./_internal/B.mjs\";"
+    let module = "export function NAME(n){return n+1}"
+    for (uses, functions) in [
+        ("one(1);two(2);", 1u64), ("one(two);", 2u64), ("one(1)===two;", 2u64), ("new one(1);two(2);", 2u64), ("one.x=1;two(2);", 2u64),
+    ] {
+        let out = linked("${app}${uses}", [("A", module.replace("NAME", "one")), ("B", module.replace("NAME", "two"))])
+        assert (if occurrences(out, "function ") == functions { "" } else { out }) == ""
+    }
+    // A decoder is only handed to what calls it.
+    let decoders = "import{$$_a}from\"./_internal/A.mjs\";import{$$_b}from\"./_internal/B.mjs\";read([$$_a,$$_b]);"
+    assert occurrences(linked(decoders, [("A", module.replace("NAME", "$$_a")), ("B", module.replace("NAME", "$$_b"))]), "function ") == 1
+    // A variable that changes is not a constant, and neither are two lists.
+    let texts = "export let NAME=\"x\";export function set_NAME(v){NAME=v}"
+    let changes = "import{one,set_one}from\"./_internal/A.mjs\";import{two,set_two}from\"./_internal/B.mjs\";set_one(1);set_two(2);show(one,two);"
+    assert occurrences(linked(changes, [("A", texts.replace("NAME", "one")), ("B", texts.replace("NAME", "two"))]), "\"x\"") == 2
+    for assign in ["[NAME]=[v]", "({a:NAME=1}=v)", "for([NAME]of v);", "for(NAME of v);", "for(NAME in v);"] {
+        let pattern = texts.replace("NAME=v", assign)
+        assert occurrences(linked(changes, [("A", pattern.replace("NAME", "one")), ("B", pattern.replace("NAME", "two"))]), "\"x\"") == 2
+    }
+    let lists = "export const NAME=[];"
+    assert occurrences(linked("${app}show(one,two);", [("A", lists.replace("NAME", "one")), ("B", lists.replace("NAME", "two"))]), "[]") == 2
+}
+
+test "what an app does not use is left out of a declaration list" {
+    let app = "import{one}from\"./_internal/A.mjs\";show(one);"
+    let out = linked(app, [("A", "const big=\"unused\",made=f(),small=2;export const one=3;")])
+    assert !out.contains("unused") && !out.contains("=2") && out.contains("=f()") && out.contains("=3")
+}

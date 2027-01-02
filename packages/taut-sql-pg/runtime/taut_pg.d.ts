@@ -1,4 +1,6 @@
 export interface PgAdapterClient {
+  /** Runs a query in its own read-only transaction. Absent when the driver cannot send COMMIT along with the query. */
+  queryRead?: PgAdapterClient["query"];
   query(
     sql: string,
     params: unknown[],

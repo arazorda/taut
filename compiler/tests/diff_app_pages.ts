@@ -5,8 +5,9 @@
 import { assert, check, ENGINE, mkTmp, parseBin, run, writeFiles } from "./helpers/harness.ts";
 import { inChrome, serving } from "./helpers/app_server.ts";
 import type { Page } from "./helpers/ui_project.ts";
-import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const bin = parseBin();
 const tautc = (...args: string[]) => {
@@ -53,6 +54,119 @@ fn perform(`)
   .replace("save_count(count: count)", "save_count(count: checked(count))")
   .replace("title: fn(state) => ShopApp.Routes.title(state.route)),", "title: fn(state) => ShopApp.Routes.title(state.route)) |> Std.Ui.Route.with_language(language: fn(state) => if state.route == ShopApp.Routes.Route.About { \"ar\" } else { \"en-GB\" }),");
 
+// Starts the server of the apps below.
+const main = `module Note.Main
+realm server
+import Core.Option
+import Std.HttpServer
+pub export fn main() -> Outcome(Std.HttpServer.RunningServer, Text) uses { Host, Async }
+= Std.HttpServer.serve_modules(base_dir: "", route_modules: ["Note.Server"], opts: Std.HttpServer.ServeOptions { ..Std.HttpServer.default_serve_options(allowed_origin: ""), static_dir: Some("web"), install_signal_handlers: true }).await
+`;
+
+// ---- An app in a module called `App`, whose files must not be taken for the entry `app.mjs` ----
+{
+  const dir = mkTmp("taut_app_module_");
+  writeFiles(dir, {
+    "taut.toml": '[package]\nname = "counter"\nversion = "0.1.0"\nedition = "2026"\n\n[build]\nmain = "Main"\n',
+    "src/Main.tt": main.replaceAll("Note.", ""),
+    "src/Model.tt": "module Model\nrealm shared\npub struct Start { n: Int }\n",
+    "src/App.tt": `module App
+realm client
+import Core.Array
+import Core.Int
+import Model
+pub struct State { n: Int }
+pub type Msg = | Inc
+fn init(start: Model.Start) -> (State, Array(Never)) = (State { n: start.n }, [])
+fn update(s: State, _msg: Msg) -> (State, Array(Never)) = (State { n: s.n + 1 }, [])
+fn server(s: State, _m: Never) -> (State, Array(Never)) = (s, [])
+machine Counter { state: State, flags: Model.Start, ui_msg: Msg, server_msg: Never, cmd: Never, init: init, on_ui: update, on_server: server }
+view screen(s: State) -> View(Msg) content { Flow, Phrasing, Interactive } = {
+  button(kind: Button, on_click: Msg.Inc) { text(Int.to_text(s.n)) }
+}
+fn defect(_e: Text) -> Never = unreachable
+pub export app CounterApp { machine: Counter, view: screen, on_defect: defect }
+`,
+    "src/Server.tt": `module Server
+realm server
+import Std.HttpServer
+import Model
+pub export fn taut_get_routes() -> Array(Std.HttpServer.GetRoute) = [Std.HttpServer.GetRoute.App { path: "/", handler: "start", app: "App.CounterApp" }]
+pub export fn start(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(Model.Start) = Std.HttpServer.AppPage.Show(Model.Start { n: 41 })
+`,
+  });
+  const out = join(dir, "client");
+  tautc("build", "--spa", "--opt", "--no-sourcemap", "--out", out, dir);
+  const scripts = readdirSync(out).filter((file) => file.endsWith(".mjs"));
+  check(scripts.join() === "app.mjs", `an app in App.tt: ${scripts}`);
+  const names = Object.keys(await import(pathToFileURL(join(out, "app.mjs")).href)).sort();
+  check(names.join() === "appSpec,mountSpa", `an app in App.tt exports: ${names}`);
+
+  tautc("build", "--js", "--no-cache", dir);
+  tautc("build", "--spa", "--opt", "--no-sourcemap", "--out", join(dir, "dist/web"), dir);
+  await serving(dir, async (url) => {
+    await inChrome(url, async (page) => {
+      await page.open("/");
+      await page.until(`document.querySelector("button")?.textContent === "41" && !document.getElementById("taut-flags")`);
+      await page.run(() => document.querySelector("button")!.click());
+      await page.until(`document.querySelector("button").textContent === "42"`);
+    });
+  });
+
+  // JavaScript can start an app with a map.
+  writeFiles(dir, {
+    "src/Mapped.tt": `module Mapped
+realm client
+import Core.Array
+import Core.Int
+import Core.Map
+pub struct Start { seen: Map.Map(Text, Int) }
+pub struct State { n: Int }
+pub type Msg = | Inc
+fn init(start: Start) -> (State, Array(Never)) = (State { n: Map.size(start.seen) }, [])
+fn update(s: State, _msg: Msg) -> (State, Array(Never)) = (State { n: s.n + 1 }, [])
+fn server(s: State, _m: Never) -> (State, Array(Never)) = (s, [])
+machine Counter { state: State, flags: Start, ui_msg: Msg, server_msg: Never, cmd: Never, init: init, on_ui: update, on_server: server }
+view screen(s: State) -> View(Msg) content { Flow, Phrasing } = { text(Int.to_text(s.n)) }
+fn defect(_e: Text) -> Never = unreachable
+pub export app MapApp { machine: Counter, view: screen, on_defect: defect }
+`,
+  });
+  tautc("build", "--js", "--no-cache", dir);
+  const { MapApp } = await import(pathToFileURL(join(dir, "dist/Mapped.mjs")).href);
+  const started = MapApp.createController({ seen: new Map([["a", 1], ["b", 2]]) });
+  check(started.getSnapshot().n === 2, `an app that starts with a map: ${JSON.stringify(started.getSnapshot())}`);
+  rmSync(join(dir, "src/Mapped.tt"));
+
+  // A widget beside the app is a file of its own, whether or not the app starts with values.
+  writeFiles(dir, {
+    "src/Extra.tt": `module Extra
+realm client
+import Core.Array
+pub struct State { n: Int }
+pub type Msg = | Tap
+fn init() -> (State, Array(Never)) = (State { n: 0 }, [])
+fn update(s: State, _msg: Msg) -> (State, Array(Never)) = (s, [])
+fn server(s: State, _m: Never) -> (State, Array(Never)) = (s, [])
+machine Badge { state: State, ui_msg: Msg, server_msg: Never, cmd: Never, init: init, on_ui: update, on_server: server }
+view shown(_s: State) -> View(Msg) content { Flow, Phrasing } = { span() { text("badge") } }
+fn defect(_e: Text) -> Never = unreachable
+pub app BadgeApp { machine: Badge, view: shown, on_defect: defect }
+pub export widget ExtraBadge { tag: "extra-badge", app: BadgeApp }
+`,
+  });
+  for (const starts of ["with", "without"]) {
+    if (starts === "without") {
+      writeFiles(dir, {
+        "src/App.tt": readFileSync(join(dir, "src/App.tt"), "utf8").replace("init(start: Model.Start)", "init()").replace("start.n", "1").replace("flags: Model.Start, ", "").replace(/import Model\n/g, ""),
+        "src/Server.tt": readFileSync(join(dir, "src/Server.tt"), "utf8").replace(/Model\.Start \{.*\}\)/, "())").replace("AppPage(Model.Start)", "AppPage(Unit)").replace(/import Model\n/g, ""),
+      });
+    }
+    tautc("build", "--spa", "--opt", "--no-sourcemap", "--out", out, dir);
+    check(existsSync(join(out, "Extra.mjs")) && readFileSync(join(out, "Extra.mjs"), "utf8").includes("extra-badge"), `a widget beside an app ${starts} start values: ${readdirSync(out)}`);
+  }
+}
+
 // ---- The template ----
 {
   const dir = mkTmp("taut_fullstack_");
@@ -75,6 +189,9 @@ fn perform(`)
     tautc("build", "--spa", ...flags, "--out", client, dir);
     const scripts = (readdirSync(client, { recursive: true }) as string[]).filter((file) => file.endsWith(".mjs")).sort();
     check(files === "" ? scripts.length > 2 : scripts.join() === files, `${name}: ${scripts}`);
+    // What JS callers may read of the state is not part of an app that has none.
+    const copies = (file: string) => /constructor: ?\{ ?value:/.test(readFileSync(join(dir, file), "utf8"));
+    check(copies("dist/ShopApp.Client.mjs") && (files === "" || !copies("dist/client/app.mjs")), `${name}: copies of the state for JS callers`);
 
     await serving(dir, async (url, log) => {
       const home = await fetch(url);
@@ -218,6 +335,8 @@ pub export fn taut_get_routes() -> Array(Std.HttpServer.GetRoute) = [
   Std.HttpServer.GetRoute.App { path: "${path}", handler: "note", app: "Note.Client.Main" },
   Std.HttpServer.GetRoute.Raw { path: "/whoami", handler: "whoami" },
   Std.HttpServer.GetRoute.Raw { path: "/language", handler: "language" },
+  Std.HttpServer.GetRoute.Raw { path: "/sent", handler: "sent" },
+  Std.HttpServer.GetRoute.Raw { path: "/long", handler: "long" },
 ]
 
 fn named(_ fields: Array(Std.HttpServer.Field), name: Text) -> Text
@@ -225,6 +344,12 @@ fn named(_ fields: Array(Std.HttpServer.Field), name: Text) -> Text
 
 pub export fn whoami(r: Std.HttpServer.PageRequest) -> Std.HttpServer.TextResponse
 = Std.HttpServer.TextResponse { status: 200, headers: [], body: named(r.cookies, name: "user") }
+
+pub export fn sent(r: Std.HttpServer.PageRequest) -> Std.HttpServer.TextResponse
+= Std.HttpServer.TextResponse { status: 200, headers: [], body: named(r.headers, name: "x-note") ++ named(r.headers, name: "cookie") }
+
+pub export fn long(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.TextResponse
+= Std.HttpServer.TextResponse { status: 200, headers: [Std.HttpServer.Field { name: "Content-Type", value: "text/csv; charset=utf-8" }], body: Text.repeat("Zürich,1\\n", 500) }
 
 pub export fn language(r: Std.HttpServer.PageRequest) -> Std.HttpServer.TextResponse
 = Std.HttpServer.TextResponse { status: 200, headers: [], body: Text.join(r.languages, ",") ++ " " ++ Std.HttpServer.best_language(r.languages, offered: ["en-US", "de-DE", "pt-BR", "pt", "zh-CN", "zh-TW"], default: "en-US") }
@@ -240,13 +365,6 @@ pub export fn note(r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(Note
     Std.HttpServer.AppPage.Show(start)
   }
 }
-`;
-const main = `module Note.Main
-realm server
-import Core.Option
-import Std.HttpServer
-pub export fn main() -> Outcome(Std.HttpServer.RunningServer, Text) uses { Host, Async }
-= Std.HttpServer.serve_modules(base_dir: "", route_modules: ["Note.Server"], opts: Std.HttpServer.ServeOptions { ..Std.HttpServer.default_serve_options(allowed_origin: ""), static_dir: Some("web"), install_signal_handlers: true }).await
 `;
 const notes = (extra: Record<string, string> = {}, path = "/notes/{id}") => {
   const dir = mkTmp("taut_notes_");
@@ -291,6 +409,13 @@ const notes = (extra: Record<string, string> = {}, path = "/notes/{id}") => {
       const got = await (await fetch(`${url}/language`, { headers: { "accept-language": asked } })).text();
       check(got === answer, `accept-language ${asked}: ${got}`);
     }
+    check((await (await fetch(`${url}/sent`, { headers: { "X-Note": "hi", cookie: "a=1" } })).text()) === "hi", "headers reach a handler, and the cookies do not come twice");
+    for (const [asked, given] of [["gzip, br", "br"], ["gzip", "gzip"], ["identity", null], ["br;q=0, *;q=0.1", "gzip"]] as const) {
+      const long = await fetch(`${url}/long`, { headers: { "accept-encoding": asked } });
+      const isSame = (await long.text()) === "Zürich,1\n".repeat(500);
+      check(isSame && long.headers.get("content-encoding") === given && long.headers.get("vary") === "Accept-Encoding", `accept-encoding ${asked}: ${long.headers.get("content-encoding")}`);
+    }
+    check((await fetch(`${url}/language`, { headers: { "accept-encoding": "br" } })).headers.get("content-encoding") === null, "a short answer stays as it is");
     check((await fetch(`${url}/nowhere`)).status === 404, "an address without a route");
 
     await inChrome(url, async (page) => {

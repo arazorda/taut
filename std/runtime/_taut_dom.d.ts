@@ -105,6 +105,9 @@ export interface WidgetSpec<S = unknown, UM = unknown, Flags = Record<string, un
 
 export type DragAxis = "x" | "y" | "both" | "X" | "Y" | "Both";
 
+/** 0 when `args` are those of the last patch, `prev`. Otherwise a number that changes when a form field is set. */
+export declare function patchSame(prev: readonly unknown[] | undefined, args: readonly unknown[]): number;
+
 export declare function tpl(html: string): () => DocumentFragment;
 export declare function elNS(ns: string, tag: string): Element;
 export declare function patchText(node: Node, val: unknown): void;

@@ -491,17 +491,16 @@ fn mach_prepare_flags(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, minfo: vie
     }
 }
 
-fn mach_emit_flags_init(mut b: std.bytes.Bytes, fl: view MachFlagsInfo, dst_var: view str, init_sym: view str) {
-    if !fl.has_flags {
-        jw5(mut b, "  const ", dst_var, " = ", init_sym, "();\n")
-        return
-    }
+/// Statements that decode `rawFlags` into `_flags` or throw.
+@inline(never)
+fn mach_flags_js(fl: view MachFlagsInfo) -> str {
+    let b = std.bytes.Bytes.new()
     jw(mut b, "  let _flags;\n  try {\n")
     if fl.needs_budget { jw(mut b, "    const _fb = new _Budget();\n") }
     jw3(mut b, "    const _fd = ", fl.in_call, ";\n")
     jw3(mut b, "    if (", fl.fail_gd, ") { const _be = _toBndErr(_fd.root(\"flags\")); const _e = new TypeError(_be.error.message); _e.boundaryError = _be.error; throw _e; }\n")
     jw(mut b, "    _flags = _fd;\n  } catch (_fe) {\n    if (_fe && _fe.boundaryError) throw _fe;\n    const _be = _toBndErr(_bfType(\"valid flags\", false)); const _e = new TypeError(_be.error.message); _e.boundaryError = _be.error; throw _e;\n  }\n")
-    jw5(mut b, "  const ", dst_var, " = ", init_sym, "(_flags);\n")
+    bytes_to_str_lossy(b)
 }
 
 /// Emits public factory `create<Name>(rawFlags)` and `export const <Name> = Object.freeze({ create: create<Name> });`
@@ -528,7 +527,8 @@ pub fn emit_machine_facade(
 
     let b = std.bytes.Bytes.new()
     jw4(mut b, "export function create", minfo.name, if fl.has_flags { "(rawFlags)" } else { "()" }, " {\n")
-    mach_emit_flags_init(mut b, fl, "_initPair", mach_sym)
+    if fl.has_flags { jw(mut b, mach_flags_js(fl)) }
+    jw(mut b, "  const _initPair = ${mach_sym}(${if fl.has_flags { "_flags" } else { "" }});\n")
     jw(mut b, "  const _onUi = _initPair[1];\n  const _wm = new WeakMap();\n")
     if !minfo.is_split && init_is_pair {
         jw(mut b, "  let _state = _initPair[0][0];\n")
@@ -550,7 +550,7 @@ pub fn emit_machine_facade(
     jw(mut b, "      _msg = _d;\n    } catch {\n      return _toBndErr(_bfType(\"valid input\", false));\n    }\n    if (_dispatching) {\n      _msgQueue.push(_msg);\n      return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: Object.freeze([]) })));\n    }\n    _dispatching = true;\n    let _allCmds;\n    try {\n      _cmdQueue.length = 0;\n      _applyUi(_msg);\n      while (_msgQueue.length > 0 && !_destroyed) {\n        _applyUi(_msgQueue.shift());\n      }\n      _allCmds = Object.freeze(_cmdQueue.slice());\n      _cmdQueue.length = 0;\n    } finally {\n      _dispatching = false;\n      _msgQueue.length = 0;\n      _cmdQueue.length = 0;\n    }\n    return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: _allCmds })));\n  }\n  return Object.freeze({ getSnapshot, getServerSnapshot, dispatch, subscribe, destroy });\n}\n")
     jw5(mut b, "export const ", minfo.name, " = Object.freeze({ create: create", minfo.name, " });\n\n")
 
-    fg.flush_helpers(mut ctx)
+    fg.flush(mut ctx)
     for f in snap_fns { ctx.emit_str(f) }
     dom_pb(mut ctx.out, b)
 }
@@ -728,6 +728,7 @@ pub fn emit_app_facade(
     }
     let minfo = ctx.type_env.machines[ainfo.machine_idx.to_u64()].clone()
     let fg = FacadeGen.in_public(ctx.type_env, "app$$${ainfo.name}", ctx.mod_idx)
+    fg.compact = true
     let needs_budget = fg_needs_budget(ctx.type_env, minfo.msg_ty, 0u32)
     let msg_in_call = fg_emit_ingress_call(mut fg, ctx.type_env, minfo.msg_ty, "rawMsg", "0", if needs_budget { "_b" } else { "null" }, "false")
     let msg_fail_gd = fg_ingress_fail_guard(ctx.type_env, fg.pool, minfo.msg_ty, "_d")
@@ -772,8 +773,10 @@ pub fn emit_app_facade(
 
     let b = std.bytes.Bytes.new()
     pub_dom_mask = pub_dom_mask | DOM_USE_MOUNT_DIRECT
-    jw3(mut b, "function _create", ainfo.name, "Internal(rawFlags) {\n")
-    mach_emit_flags_init(mut b, fl, "_spec", app_sym)
+    let flags_js = if fl.has_flags { "_flags$$${ainfo.name}(rawFlags)" } else { "" }
+    // `build --spa` can start an app with this and the internal module alone.
+    if fl.has_flags { jw(mut b, "function _flags$$${ainfo.name}(rawFlags) {\n${mach_flags_js(fl)}  return _flags;\n}\n") }
+    jw(mut b, "function _create${ainfo.name}Internal(rawFlags) {\n  const _spec = ${app_sym}(${flags_js});\n")
     if is_pure_client {
         jw5(mut b, "  let _wm=new WeakMap,F=Object.freeze,sb=[],q=[],_state=_spec.initState,_dm=-1,_rev=0,sv=", state_snap_expr, ",cs=sv,dp=0,dd=0,ok=()=>F(new _Ok(F({state:cs,commands:F([])}))),st=m=>{let n=_spec.onUi(_state,m)[0];if(n!==_state){let w=_spec.uiWmask?_spec.uiWmask(m):-1;_dm=_dm<0||w<0?-1:(_dm|w);_state=n;_rev++;cs=", state_snap_expr, ";for(let e of sb.slice())if(e.a)try{e.f()}catch{}}},en=m=>{if(dd)return ok();if(dp)return q.push(m),ok();dp=1;try{st(m);while(q.length&&!dd)st(q.shift())}finally{dp=0;q.length=0}return ok()},sub=f=>{if(typeof f!=\"function\")throw TypeError(\"subscribe listener must be a function\");if(dd)return()=>{};let e={f,a:1};sb.push(e);return()=>{if(e.a){e.a=0;let i=sb.indexOf(e);i!=-1&&sb.splice(i,1)}}},des=()=>{dd=1;sb.forEach(e=>e.a=0);sb.length=q.length=0},dsp=rawMsg=>{if(dd)return ok();let m;try{")
         if needs_budget { jw(mut b, "const _b=new _Budget();") }
@@ -814,10 +817,7 @@ pub fn emit_app_facade(
     jw4(mut b, ainfo.name, ", hydrate: hydrate", ainfo.name, " });\n")
     if app_has_page(ainfo) {
         // On one line, for `spa_strip_ssr_exports`.
-        let start = std.bytes.Bytes.new()
-        mach_emit_flags_init(mut start, fl, "_page", "_ssr$$app$$${mprefix}$$${ainfo.name}")
-        let lines = bytes_to_str_lossy(start).replace("\n", " ")
-        jw(mut b, "export function render${ainfo.name}(rawFlags, address) { ${lines}return _page(address); }\n")
+        jw(mut b, "export function render${ainfo.name}(rawFlags, address) { return _ssr$$app$$${mprefix}$$${ainfo.name}(${flags_js})(address); }\n")
     }
     if emit_top_aliases {
         jw3(mut b, "export const createController = create", ainfo.name, "Controller;\n")
@@ -826,7 +826,7 @@ pub fn emit_app_facade(
     }
     jw(mut b, "\n")
 
-    fg.flush_helpers(mut ctx)
+    fg.flush(mut ctx)
     for f in snap_fns { ctx.emit_str(f) }
     dom_pb(mut ctx.out, b)
 }

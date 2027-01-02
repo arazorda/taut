@@ -932,3 +932,18 @@ for (const name of ["inside", "through"]) {
 // Writing the same text to the clipboard twice does no harm, so an app needs no `OpKey` for it.
 const copies = taut(["check"], project({ "App/K.tt": "module App.K\nrealm client\nimport Core.Outcome\nimport Std.Clipboard\npub fn copy(link: Text) -> Outcome(Unit, Text) uses { Host, Async, Write } = Std.Clipboard.write_text(value: link).await\n" }));
 check(copies.ok, `a copy to the clipboard: ${copies.out}`);
+
+// The words of a list of literals compare with any text, also in a generic function.
+const WORDS = `module App.L
+realm shared
+import Core.Array
+fn place(_ xs: Array(a), of: a) -> Int = Array.len(Array.push(xs, value: of))
+pub export fn main() -> Bool = {
+  let word = Array.get(["yes", "no"], 0) ++ ""
+  Array.contains(["yes", "no"], word) && !Array.contains(["a"], word) && place(["a"], of: word) == 2 && (["yes"] |> Array.contains(word))
+}
+test "words" = main()
+`;
+const wordDir = project({ "App/L.tt": WORDS });
+const words = taut(["test"], wordDir);
+check(words.ok && words.out.includes("PASS App.L.words"), `literal words and a text: ${words.out}`);

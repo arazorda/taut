@@ -20,29 +20,52 @@ import Std.Ui.Sub
 import TautIntl.Show
 import Std.Http
 import Core.Float64
-pub struct State { is_open: Bool, word: Text, count: Int, rows: Int }
+pub struct State { is_open: Bool, word: Text, count: Int, rows: Int, digits: Text, nick: Text }
 @derive(Schema)
 struct Rate { rate: Float64 }
 pub type Seen = | Seen(Bool)
-pub type Msg = | Open | Typed(Text)
+pub type Msg = | Open | Typed(Text) | Dialled(Text) | Named(Text)
 fn upto(n: Int, _ done: Array(Int)) -> Array(Int) requires 0 <= Array.len(done) && Array.len(done) <= n decreases n - Array.len(done) = if Array.len(done) == n { done } else { upto(n: n, Array.push(done, value: Array.len(done))) }
 let words: Schema(Array(Text)) = Array.schema(Text.schema)
-fn init() -> (State, Array(Never)) = (State { is_open: false, word: "first", count: 0, rows: 10 }, [])
+fn init() -> (State, Array(Never)) = (State { is_open: false, word: "first", count: 0, rows: 10, digits: "12", nick: "B" }, [])
 fn update(s: State, msg: Msg) -> (State, Array(Never)) = match msg {
   Msg.Open => (State { ..s, is_open: !s.is_open }, []),
   Msg.Typed(word) => (State { ..s, word: word, count: s.count + 1 }, []),
+  Msg.Dialled(word) => (State { ..s, digits: Text.from_scalars(Array.filter(Text.scalars(word), fn(c) => c >= 48 && c <= 57)), count: s.count + 1 }, []),
+  Msg.Named(word) => (State { ..s, nick: word, count: s.count + 1 }, []),
 }
 fn server(s: State, m: Seen) -> (State, Array(Never)) = match m {
   Seen.Seen(is_in) => (if is_in && s.rows < 90 { State { ..s, rows: s.rows + 10 } } else { s }, []),
 }
 fn subs(s: State) -> Array(Std.Ui.Sub.Sub(Seen)) = if s.rows < 90 { [Std.Ui.Sub.in_view("end " ++ Int.to_text(s.rows), id: "end", msg: fn(v) => Seen.Seen(v))] } else { [] }
 machine Shop { state: State, ui_msg: Msg, server_msg: Seen, cmd: Never, init: init, on_ui: update, on_server: server }
+-- Patched only when an argument changes.
+view badge(name: Text, n: Int) -> View(Msg) content { Flow } = { p(class: "badge") { text(name ++ Int.to_text(n)) } }
+-- A field puts back what the state says after every message, also inside a component that gets the same arguments.
+view digits_field(name: Text, value: Text) -> View(Msg) content { Flow, Interactive, Label } = {
+  div() {
+    label(html_for: name) { text(name) }
+    input(id: name, kind: "text", value: value, on_input: Msg.Dialled)
+  }
+}
+-- Without an element around both, every such component listens on the same parent.
+view free_field(name: Text, value: Text) -> View(Msg) content { Flow, Phrasing, Interactive, Label } = {
+  label(html_for: name) { text(name) }
+  input(id: name, kind: "text", value: value, on_input: Msg.Named)
+}
 view screen(s: State) -> View(Msg) content { Flow, Phrasing, Interactive, Label } = {
   div() {
     p(id: "price") { text(TautIntl.Show.money(locale: "en-US", currency: "USD", digits: 2, minor: 123456)) }
     p(id: "words") { text(match Json.parse(words, "[\\"a\\",\\"b\\"]") { Some(xs) => Text.join(xs, "+"), None => "none" }) }
     p(id: "rate") { text(match Std.Http.decode_json(schema: Rate.schema, raw: "{\\"base\\":\\"EUR\\",\\"rate\\":0.0000001}") { Ok(r) => Float64.to_text(r.rate), Fail(_why) => "none" }) }
     p(id: "near") { text(Int.to_text(Shop.Near.twice(21))) }
+    badge(name: "typed ", n: s.count)
+    badge(name: "word ", n: Text.utf16_len(s.word))
+    digits_field(name: "digits", value: s.digits)
+    section() {
+      free_field(name: "fixed", value: "A")
+      free_field(name: "nick", value: s.nick)
+    }
     button(kind: Button, id: "open", on_click: Msg.Open) { text("Open") }
     if s.is_open {
       label(html_for: "word") { text("Word") }
@@ -116,6 +139,31 @@ for (const flags of [["--opt", "--no-sourcemap"], ["--no-opt"]]) {
       field.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await page.until(`document.activeElement?.id === "other"`);
+    const dial = (value: string) => page.run((to) => {
+      const field = document.querySelector<HTMLInputElement>("#digits")!;
+      field.value = to;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }, value);
+    const badges = () => page.run(() => Array.from(document.querySelectorAll(".badge"), (el) => el.textContent).join());
+    check((await badges()) === "typed 1,word 5", `${flags}: every component shows its arguments: ${await badges()}`);
+    // What somebody else writes into an unchanged component stays, because it is not patched.
+    await page.run(() => { document.querySelectorAll(".badge")[1]!.firstChild!.nodeValue = "untouched"; });
+    for (const [typed, shown] of [["12a", "12"], ["12b", "12"], ["123", "123"], ["x", ""]]) {
+      await dial(typed!);
+      await page.until(`document.querySelector("#digits").value === ${JSON.stringify(shown)}`);
+    }
+    check((await badges()) === "typed 5,untouched", `${flags}: only a component with new arguments is patched: ${await badges()}`);
+    const nick = await page.run(() => {
+      const field = document.querySelector<HTMLInputElement>("#nick")!;
+      const shown = [];
+      for (const typed of ["Be", "Bee"]) {
+        field.value = typed;
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        shown.push(field.value);
+      }
+      return shown.join();
+    });
+    check(nick === "Be,Bee", `${flags}: the field of one component does not touch that of another: ${nick}`);
   });
 }
 

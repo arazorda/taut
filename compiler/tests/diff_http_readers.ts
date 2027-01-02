@@ -1,7 +1,7 @@
 // Exercise both sides of the generated HTTP boundary on Node and Bun.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -25,9 +25,11 @@ try {
   const raw = await load("_internal/Api.mjs");
   const { _Fail } = await load("_runtime.mjs");
   const js = readFileSync(join(tmp, "_internal/Api.mjs"), "utf8");
-  for (const helper of ["_httpPlan", "_httpRead", "_httpErrors"]) {
-    assert.equal(js.split("function " + helper).length, 2);
+  // Two functions answer with the same types, which are read by one set of readers.
+  for (const helper of ["_httpRead", "_httpErrors", "_in$Api$httpstub$object(", "_in$Api$httpstub$cap("]) {
+    assert.equal(js.split("function " + helper).length, 2, helper);
   }
+  assert.equal(js.split("function _in$Api$httpstub$S$").length, 3);
   const person = { id: 1, name: "Zoë" };
   const valid = { people: [person], note: "yes" as unknown, count: 5, ratio: 1.25 };
   const text = JSON.stringify(valid);
@@ -189,6 +191,26 @@ try {
         if (r.ok) assert.equal(r.value, year * 10000 + m * 100 + d, s);
       }
   }
+
+  // Every wrapped value counts twice towards the limit of 250,000, as the option and as its content.
+  mkdirSync(join(tmp, "options/src"), { recursive: true });
+  writeFileSync(join(tmp, "options/taut.toml"), '[package]\nname = "options"\nversion = "0.1.0"\nedition = "2026"\n');
+  writeFileSync(join(tmp, "options/src/Opts.tt"), `module Opts
+realm shared
+import Core.Array
+import Core.Option
+pub remote fn items() -> Array(Option(Unit))
+  uses { Async }
+  http GET "/api/items"
+  auth public
+  status { ok: 200 }
+`);
+  const std = resolve(import.meta.dirname, "../../std");
+  execFileSync(bin, ["--std-dir", std, "build", "--js", "--no-cache", "--out", join(tmp, "options/dist"), join(tmp, "options")]);
+  const { _fn$Opts$items$raw: items } = await load("options/dist/_internal/Opts.mjs");
+  const answer = (n: number) => items({}, { fetch: async () => ({ ok: true, status: 200, json: async () => Array(n).fill({ tag: "Some", value: null }) }) });
+  assert.equal((await answer(124999)).length, 124999);
+  await assert.rejects(answer(125000), defect());
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

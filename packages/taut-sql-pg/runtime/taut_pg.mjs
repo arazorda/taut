@@ -805,7 +805,7 @@ export async function pg_register_pool_from_url(key, urlSecret, maxConns) {
       return { err_code: 2, message: `Loaded 'pg' module does not export Pool constructor (pool '${poolKey}')` };
     }
     try {
-      const pgPool = new PoolCtor({ connectionString: rawUrl, max: nConns, connectionTimeoutMillis: 3000 });
+      const pgPool = new PoolCtor({ connectionString: rawUrl, max: nConns, connectionTimeoutMillis: 3000, pipeline: true });
       pgPool.on?.("error", () => {});
       adapter = wrapNodePgPool(pgPool);
     } catch (e) {
@@ -840,20 +840,33 @@ export async function pg_close_registered_pool(key) {
   try { await target?.end?.(); } catch {}
 }
 
+const BEGIN_READ = "BEGIN TRANSACTION READ ONLY";
+
+// A read in its own transaction. COMMIT is sent with the query, so the database is asked twice and not three times. When the
+// query fails, its COMMIT rolls back. The query has to wait for BEGIN: after a BEGIN that failed, it would be free to write.
+async function readTogether(begin, query, commit) {
+  await begin();
+  const [found, ended] = await Promise.allSettled([query, commit].map(async (send) => send()));
+  for (const one of [found, ended]) if (one.status === "rejected") throw one.reason;
+  return found.value;
+}
+
 export function wrapNodePgPool(pgPool) {
   return {
     async connect() {
       const client = await pgPool.connect();
+      const plain = (r) => ({
+        rows: Array.isArray(r?.rows) ? r.rows : [],
+        rowCount: Number(r?.rowCount ?? 0),
+        command: typeof r?.command === "string" ? r.command : undefined,
+        fields: Array.isArray(r?.fields) ? r.fields : undefined,
+      });
       return {
-        async query(sql, params) {
-          const r = await client.query(sql, params);
-          return {
-            rows: Array.isArray(r?.rows) ? r.rows : [],
-            rowCount: Number(r?.rowCount ?? 0),
-            command: typeof r?.command === "string" ? r.command : undefined,
-            fields: Array.isArray(r?.fields) ? r.fields : undefined,
-          };
-        },
+        query: async (sql, params) => plain(await client.query(sql, params)),
+        // Older versions of `pg` cannot send a statement before the one before it is answered.
+        queryRead: client.pipeline === true
+          ? async (sql, params) => plain(await readTogether(() => client.query(BEGIN_READ), () => client.query(sql, params), () => client.query("COMMIT")))
+          : undefined,
         release: (destroy = false) => client.release(destroy ? new Error("Quarantined connection") : undefined),
       };
     },
@@ -865,23 +878,27 @@ export function wrapBunSql(bunSql) {
   return {
     async connect() {
       const reserved = typeof bunSql.reserve === "function" ? await bunSql.reserve() : bunSql;
+      const plain = (rows) => {
+        const arr = Array.isArray(rows) ? rows : [];
+        const fields = Array.isArray(rows?.fields)
+          ? rows.fields
+          : Array.isArray(rows?.columns)
+          ? rows.columns.map((c) => ({ name: c?.name, dataTypeID: Number(c?.dataTypeID ?? c?.type ?? 0) }))
+          : undefined;
+        return {
+          rows: arr,
+          rowCount: Number(rows?.count ?? arr.length),
+          command: typeof rows?.command === "string" ? rows.command : undefined,
+          fields,
+          int8StringFallback: fields === undefined,
+        };
+      };
       return {
-        async query(sql, params) {
-          const rows = await reserved.unsafe(sql, bunParams(params));
-          const arr = Array.isArray(rows) ? rows : [];
-          const fields = Array.isArray(rows?.fields)
-            ? rows.fields
-            : Array.isArray(rows?.columns)
-            ? rows.columns.map((c) => ({ name: c?.name, dataTypeID: Number(c?.dataTypeID ?? c?.type ?? 0) }))
-            : undefined;
-          return {
-            rows: arr,
-            rowCount: Number(rows?.count ?? arr.length),
-            command: typeof rows?.command === "string" ? rows.command : undefined,
-            fields,
-            int8StringFallback: fields === undefined,
-          };
-        },
+        query: async (sql, params) => plain(await reserved.unsafe(sql, bunParams(params))),
+        // Bun only sends statements together when they are prepared, as those in a template are.
+        queryRead: reserved !== bunSql && typeof reserved === "function"
+          ? async (sql, params) => plain(await readTogether(() => reserved`BEGIN TRANSACTION READ ONLY`, () => reserved.unsafe(sql, bunParams(params)), () => reserved`COMMIT`))
+          : undefined,
         async release(destroy = false) {
           if (destroy) {
             if (typeof reserved.close === "function") return reserved.close();
@@ -1019,7 +1036,8 @@ async function runAutocommit(signal, handleId, sql, fragments, params, mode) {
     h.adapter, signal, mkErr,
     { rollbackOnErr: mode === "read", alwaysPoisonOnErr: mode === "read" },
     async (client, onAbort) => {
-      if (mode === "read") await raceWithSignal(signal, client.query("BEGIN TRANSACTION READ ONLY", []), onAbort);
+      if (mode === "read" && client.queryRead) return rowsOk(resultRows(await raceWithSignal(signal, client.queryRead(rw.sql, bound), onAbort)));
+      if (mode === "read") await raceWithSignal(signal, client.query(BEGIN_READ, []), onAbort);
       const r = await raceWithSignal(signal, client.query(rw.sql, bound), onAbort);
       if (mode === "read") await raceWithSignal(signal, client.query("COMMIT", []), onAbort);
       if (isExec) return { err_code: PG_ERR.Ok, message: "", changes: Number(r?.rowCount ?? 0) };
@@ -1064,9 +1082,8 @@ export async function pg_begin_tx(signal, handleId, readOnly) {
   try {
     client = await h.adapter.connect();
     if (signal?.aborted) { try { await client.release(false); } catch {} return mkErr(PG_ERR.DriverError, "Transaction begin aborted"); }
-    await client.query("BEGIN", []);
+    await client.query(readOnly ? BEGIN_READ : "BEGIN", []);
     beganOnServer = true;
-    if (readOnly) await client.query("SET TRANSACTION READ ONLY", []);
     if (signal?.aborted) {
       try { await client.query("ROLLBACK", []); } catch {}
       try { await client.release(true); } catch {}

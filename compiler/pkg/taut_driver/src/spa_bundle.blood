@@ -139,8 +139,7 @@ fn spa_direct_app(module: view str, symbol: view str, has_commands: bool, has_ro
 
 /// Takes over a page that the server rendered, with the start values that the server left in it. What the user
 /// typed or chose before the script ran is entered again, so that the app hears of it.
-const HYDRATED_APP: str = r#"export const appSpec = APP;
-export function mountSpa(root, flags) {
+const HYDRATED_APP: str = r#"export function mountSpa(root, flags) {
   if (!root.firstElementChild) return APP.mount(rootCOMMAFLAGS);
   const fieldOf = (el) => ({ checkbox: "checked", radio: "checked", file: "files" })[el.type] ?? "value";
   const defaults = { checked: "defaultChecked", value: "defaultValue" };
@@ -168,6 +167,121 @@ start?.remove();
 if (el) mountSpa(el, JSON.parse(start?.textContent ?? "null") ?? undefined);
 "#
 
+/// The `APP` of a page that the server rendered, without the public facade: nobody asks it for public copies of its state,
+/// so it makes none.
+const HYDRATED_DIRECT_APP: str = r#"const begin = (raw) => {
+  const spec = _A(START), heard = [], waiting = [];
+  let state = spec.initState, dirty = -1, busy = false, over = false, runs = false, roles = [];
+  const server = (m) => { if (spec.onServer) enter(true, m); };
+  const failed = (e, c, n) => { if (!over && spec.onDefect) try { server(spec.onDefect(String(e?.message || e), c, n)); } catch {} };
+  const perform = (c) => {
+    if (over || !spec.perform) return;
+    try {
+      const r = spec.performHasCtx ? _R((x) => spec.perform(x, c)) : spec.perform(c);
+      if (r && typeof r.then === "function") r.then((m) => server(_U(m)), (e) => failed(e, c)); else server(_U(r));
+    } catch (e) { failed(e, c); }
+  };
+  const sync = () => { for (const r of roles) try { r.sync(); } catch (e) { failed(e); } };
+  const step = (fromServer, m) => {
+    const handle = fromServer ? spec.onServer : spec.onUi;
+    if (!handle) return;
+    const [next, commands] = handle(state, m);
+    if (next !== state) {
+      const mask = fromServer ? spec.srvWmask : spec.uiWmask, changed = mask ? mask(m) : -1;
+      dirty = dirty < 0 || changed < 0 ? -1 : dirty | changed;
+      state = next;
+      sync();
+      for (const e of heard.slice()) if (e.on) try { e.f(); } catch {}
+    }
+    if (runs) for (const c of commands) perform(c);
+  };
+  const enter = (fromServer, m) => {
+    if (over) return;
+    if (busy) { waiting.push([fromServer, m]); return; }
+    busy = true;
+    try {
+      step(fromServer, m);
+      while (waiting.length && !over) step(...waiting.shift());
+    } finally { busy = false; waiting.length = 0; }
+  };
+  const dispatch = (m) => enter(false, m);
+  const controller = {
+    getState: () => state,
+    getSnapshot: () => ({ state }),
+    dispatch,
+    subscribe(f) {
+      const e = { f, on: !over };
+      heard.push(e);
+      return () => { e.on = false; const i = heard.indexOf(e); if (i >= 0) heard.splice(i, 1); };
+    },
+    start() {
+      if (runs || over) return;
+      runs = true;
+      for (const c of spec.initCmds || []) perform(c);
+      if (spec.attach) {
+        const run = async (f, signal) => _U(await _R(f, { signal }));
+        roles = spec.attach({ state: () => state, ui: dispatch, server, defect: failed, run });
+      }
+      sync();
+    },
+    destroy() {
+      over = true;
+      for (const r of roles) r.stop();
+      for (const e of heard) e.on = false;
+      heard.length = 0;
+      waiting.length = 0;
+    },
+  };
+  const view = spec.domView();
+  const patch = () => { const changed = dirty; dirty = 0; view.patch(state, changed); };
+  return { controller, view, patch };
+};
+export const appSpec = {
+  mount(root, flags) {
+    const { controller, view, patch } = begin(flags);
+    const mounted = _M(root, controller, () => ({ create: (r, dp) => view.create(r, dp), patch, destroy: () => view.destroy() }));
+    return { controller, unmount() { mounted.destroy(); controller.destroy(); } };
+  },
+  hydrate(root, flags) {
+    const { controller, view, patch } = begin(flags);
+    controller.start();
+    const adoptedInPlace = !!root.firstChild && view.hydrate(root, controller.dispatch, controller.getState()) !== false;
+    if (!adoptedInPlace) { root.textContent = ""; view.create(root, controller.dispatch); }
+    patch();
+    const off = controller.subscribe(patch), unmount = () => { off(); view.destroy(); controller.destroy(); };
+    return { controller, adoptedInPlace, patch, unmount, destroy: unmount };
+  },
+};
+"#
+
+/// The file of a facade. `App.mjs` and the entry file `app.mjs` are one file on a case-folding volume, and some module
+/// loaders mix them up elsewhere. So that facade always gets another name, and the entry exports it again.
+fn spa_facade_path(file_name: view str) -> str {
+    let path = file_name.to_owned()
+    if std.text.ascii_lower_str(path) == "app.mjs" { "_taut_app_facade.mjs" } else { path }
+}
+
+/// An `app.mjs` that takes over a rendered page with the internal module and, for the values the page starts with, the
+/// facade's decoder.
+fn spa_hydrated_direct_app(module: view str, facade: view str, symbol: view str, name: view str, has_flags: bool) -> str {
+    let (decoder, start): (str, str) = if has_flags {
+        ("import { _flags$$${name} as _F } from \"./${facade}\";\n", "_F(raw)")
+    } else {
+        ("", "")
+    }
+    let app = "${HYDRATED_DIRECT_APP.replace("START", start)}${spa_hydrated_js(has_flags)}".replace("APP", "appSpec")
+    """
+        import { mountDirect as _M } from "./_taut_dom.mjs";
+        import { runAsync as _R, _tautUnbox as _U } from "./_taut_async.mjs";
+        import { ${symbol} as _A } from "./_internal/${module}.mjs";
+        ${decoder}${app}
+        """
+}
+
+fn spa_hydrated_js(has_flags: bool) -> str {
+    HYDRATED_APP.replace("FLAGS", if has_flags { "flags" } else { "" }).replace("COMMA", if has_flags { ", " } else { "" })
+}
+
 /// An `app.mjs` that goes through the public facade.
 fn spa_facade_app(facade: view str, entry: view SpaEntry, hydrates: bool, has_flags: bool) -> str {
     let name = entry.name
@@ -176,8 +290,7 @@ fn spa_facade_app(facade: view str, entry: view SpaEntry, hydrates: bool, has_fl
         return "import * as _Mod from \"./${facade}.mjs\";\nexport const entry = _Mod.${name};\nexport function mountSpa(root) { return { entry, root }; }\n"
     }
     if hydrates {
-        let start = HYDRATED_APP.replace("APP", name).replace("FLAGS", if has_flags { "flags" } else { "" }).replace("COMMA", if has_flags { ", " } else { "" })
-        return "import { ${name} } from \"./${facade}.mjs\";\n${start}"
+        return "import { ${name} } from \"./${facade}.mjs\";\nexport const appSpec = ${name};\n${spa_hydrated_js(has_flags).replace("APP", name)}"
     }
     "import { ${name} } from \"./${facade}.mjs\";\nexport const appSpec = ${name};\nexport function mountSpa(root, flags) { return ${name}.mount(root, flags); }\nif (typeof document !== \"undefined\") {\n  const _el = document.getElementById(\"app\");\n  if (_el) mountSpa(_el);\n}\n"
 }
@@ -355,6 +468,19 @@ fn spa_write_bundle(
             direct = spa_direct_app(entry.module, symbol, has_commands, internal.contains("    attach: (h) => ["))
             keep = false
         }
+        if full && entry.is_app && is_entry && !has_js_callers && options.hydrates
+            && spa_direct_app_symbol(internal, entry.name) is .Some(symbol)
+        {
+            direct = spa_hydrated_direct_app(entry.module, spa_facade_path(f.file_name), symbol, entry.name, has_flags)
+            keep = has_flags
+            if has_flags {
+                let decoder = "_flags$$${entry.name}"
+                let roots: std.Set<str> = std.Set.new()
+                let _ = roots.insert(decoder.clone())
+                facade = spa_shake_runtime(facade.replace("function ${decoder}(", "export function ${decoder}("), roots)
+                facade = spa_prune_imports(facade, false)
+            }
+        }
         names.push(f.module_name.clone())
         facades.push(facade)
         internals.push(internal)
@@ -385,20 +511,14 @@ fn spa_write_bundle(
         direct = spa_minify_js(modules[names.len() * 2])
     }
 
-    // `App.mjs` and the entry file `app.mjs` are one file on a case-folding volume, and some module
-    // loaders mix them up elsewhere. So that facade always gets another name, and the entry exports
-    // it again.
     let renamed_facade = ""
     let files: Vec<SpaFile> = Vec.new()
     files.push(SpaFile { path: "app.mjs", kind: "entry_js", text: direct })
     for i in 0..names.len() {
         let f: view taut_js.EmittedJsFile = res.files[i]
         if kept[i] {
-            let path = f.file_name.clone()
-            if std.text.ascii_lower_str(path) == "app.mjs" {
-                renamed_facade = names[i].clone()
-                path = "_taut_app_facade.mjs"
-            }
+            let path = spa_facade_path(f.file_name)
+            if path != f.file_name { renamed_facade = names[i].clone() }
             files.push(SpaFile { path, kind: "module_js", text: facades[i].clone() })
         } else {
             spa_remove_stale("${out_dir}/${f.file_name}")?
@@ -445,8 +565,12 @@ fn spa_write_bundle(
     }
     // A kept facade can be imported on its own. Without one, everything fits in `app.mjs`. So does the facade of an
     // app that only ever takes over a page of its server.
-    let facades_kept = [1u64 for keep in kept if keep].len()
-    if full && entry.is_app && (facades_kept == 0 || (options.hydrates && facades_kept == 1 && !has_js_callers)) {
+    let (entry_kept, others_kept) = (false, false)
+    for i in 0..names.len() {
+        if kept[i] && names[i] == entry.module { entry_kept = true }
+        if kept[i] && names[i] != entry.module { others_kept = true }
+    }
+    if full && entry.is_app && !others_kept && (!entry_kept || (options.hydrates && !has_js_callers)) {
         let linked = try { spa_link(files)? } catch { NotLinkable { .. } => "" }
         if !linked.is_empty() {
             files[0].text = linked

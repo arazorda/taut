@@ -2,6 +2,8 @@
 
 `Std.Ui.Form` separates browser-owned editing buffers (`DraftField`) from parsed domain inputs (`ModelField(a)`), and proves `Decimal53` inputs NEVER emit `type="number"`.
 
+A field with `value:` shows what the state says after every message. When `update` refuses a character, the field drops it.
+
 ## 1. Pure Form State & Validation (`src/App/ExpenseForm.tt` — Taut)
 ```taut
 module App.ExpenseForm

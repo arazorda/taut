@@ -7,7 +7,7 @@ and `Std.SqlAsync` (PostgreSQL).
 ## Modules
 - **`TautPg.Lexer`** (`realm shared`) — Postgres keyword/function denylists, dollar-quote tag character classes, and read-statement lead validation.
 - **`TautPg.Validator`** (`realm shared`) — Pure `.tt` Postgres read-only SQL lexer (`$$...$$`, `$tag$...$tag$`, nested `/* /* */ */`, `E'...'`) and canonical `?` -> `$1, $2, ...` placeholder rewriter.
-- **`TautPg.Driver`** (`realm server`) — `LivePg` (`uses { Host }`, pluggable `pg` / `bun:sql` adapter) and deterministic in-process `SimPg` (`uses {}`) with pool lifecycle quarantine, `SET TRANSACTION READ ONLY`, pinned-connection transactions, 3-way `CommitOutcome` (`Committed | RolledBack | CommitUnknown`), and bounded `SqlAsync.stream`.
+- **`TautPg.Driver`** (`realm server`) — `LivePg` (`uses { Host }`, pluggable `pg` / `bun:sql` adapter) and deterministic in-process `SimPg` (`uses {}`) with pool lifecycle quarantine, `SET TRANSACTION READ ONLY`, pinned-connection transactions, 3-way `CommitOutcome` (`Committed | RolledBack | CommitUnknown`), and bounded `SqlAsync.stream`. A single read waits for `BEGIN TRANSACTION READ ONLY` and then sends the query and `COMMIT` together, so it waits for the database twice (Bun, and `pg` 8.23 or newer on Node).
 - **`TautPg.Outbox`** (`realm server`) — Transactional Outbox helpers over SQLite (`Std.Sql`) and PostgreSQL (`Std.SqlAsync`) backed by `Std.Outbox`.
 
 ## Upgrading outbox workers

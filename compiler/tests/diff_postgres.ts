@@ -251,6 +251,23 @@ const UNSAFE = "9007199254740992";
   same(outcome(await pg.insert_returning(unsafe.target, 1)), "Decode", "a BIGINT outside the safe range");
   check(unsafe.log.includes("ROLLBACK") && !unsafe.log.includes("COMMIT"), `an undecodable row rolls back: ${unsafe.log}`);
 }
+// A read sends its COMMIT along, but only once its transaction is open.
+{
+  const read = async (answer: (sql: string) => unknown) => {
+    const log: string[] = [];
+    const client = { pipeline: true, release() {}, query: (sql: string) => { log.push(sql); return answer(sql) as Promise<unknown>; } };
+    const { queryRead } = await driver.wrapNodePgPool({ connect: async () => client }).connect();
+    const got = await queryRead!("SELECT 1", []).then((r: { rows: unknown[] }) => r.rows, (e: Error) => e.message);
+    return [got, log];
+  };
+  const fine = async () => ({ rows: [1] });
+  const refuse = async (sql: string) => { throw new Error(`no ${sql}`); };
+  const begin = "BEGIN TRANSACTION READ ONLY";
+  same(await read(fine), [[1], [begin, "SELECT 1", "COMMIT"]], "a read in its own transaction");
+  same(await read(refuse), [`no ${begin}`, [begin]], "a transaction that does not open");
+  same(await read((sql) => sql.startsWith("SELECT") ? refuse(sql) : fine()), ["no SELECT 1", [begin, "SELECT 1", "COMMIT"]], "a query that fails");
+  same(await read((sql) => { if (sql.startsWith("SELECT")) throw new Error("not sent"); return fine(); }), ["not sent", [begin, "SELECT 1", "COMMIT"]], "a query that the driver refuses");
+}
 // Rows reach the schema as the driver made them, without JSON text in between.
 const AT = "2026-01-02T03:04:05.000Z";
 const filled = { id: 1, note: "n", score: 1.5, done: true, big: 7, raw: { data: [0, 255] }, tags: ["a", "b"], at: AT, doc: { status: { tag: "Closed", value: 2 }, count: 2, note: "d" } };

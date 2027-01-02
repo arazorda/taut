@@ -185,7 +185,9 @@ pub export fn download(_req: Std.HttpServer.PageRequest) -> Std.HttpServer.TextR
 
 `PageRequest` contains the URL path, decoded path `params`, repeated `query`
 fields, `cookies`, and the `languages` that the browser prefers, best first:
-`Std.HttpServer.best_language(request.languages, offered: ["en-US", "de-DE"], default: "en-US")`. A page handler returns the single input for a compiled public view.
+`Std.HttpServer.best_language(request.languages, offered: ["en-US", "de-DE"], default: "en-US")`.
+`headers` holds the other headers in lower case, for example `authorization` of a
+scheduled call: compare a secret with `Std.Crypto.equal_constant_time`. A page handler returns the single input for a compiled public view.
 The server sends its escaped HTML fragment directly. Add a streaming document
 shell or client boot code separately if needed.
 
@@ -193,5 +195,7 @@ Raw handlers return UTF-8 text. Use status 200–599 and an empty body for
 204, 205 or 304. Header names must be unique HTTP tokens. Values allow visible
 ASCII, spaces and tabs. CR/LF and transport headers such as `Content-Length`
 are rejected. Validate user data for the intended format before writing it.
-An invalid response produces an opaque 500. Existing `remote fn` clients
+An invalid response produces an opaque 500. The server compresses
+pages, JSON and other text with Brotli or gzip, except when `cache-control` has
+`no-transform`. Existing `remote fn` clients
 continue to use their typed JSON protocol.

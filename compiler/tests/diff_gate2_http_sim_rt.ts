@@ -569,6 +569,49 @@ pub fn sample_csrf_null_blocked() -> Int
       `Direct Fetch handler decoded param + query: ${JSON.stringify(cfJson)}`,
     );
 
+    // Compressed answers: their length, and a body that is still being made
+    {
+      const plain = { "content-type": "text/plain" };
+      let goOn = () => {};
+      let cancelled = false;
+      const srv = await serveHttp(async (req: Request) => {
+        if (req.url.endsWith("/known")) return new Response("x".repeat(4096), { headers: { ...plain, "content-length": "4096" } });
+        if (req.url.endsWith("/short")) return new Response("short", { headers: plain });
+        const waiting = new Promise<void>((resolve) => { goOn = resolve; });
+        let sent = 0;
+        return new Response(new ReadableStream({
+          async pull(out) {
+            if (sent === 1) await waiting;
+            if (sent === 2) out.close(); else out.enqueue(new TextEncoder().encode(`part ${++sent};`));
+          },
+          cancel() { cancelled = true; },
+        }), { headers: plain });
+      }, { port: 0, hostname: "127.0.0.1" });
+      const ask = (path: string, encoding: string, signal?: AbortSignal) =>
+        fetch(`http://127.0.0.1:${srv.port}${path}`, { headers: { "accept-encoding": encoding }, signal });
+      for (const encoding of ["gzip", "br", "identity"]) {
+        const known = await ask("/known", encoding);
+        check((await known.text()).length === 4096, `a body of known length as ${encoding}`);
+        check((known.headers.get("content-encoding") ?? "identity") === encoding, `encoding ${encoding}: ${known.headers.get("content-encoding")}`);
+        const made = await ask("/made", encoding);
+        const reader = made.body!.getReader();
+        const first = new TextDecoder().decode((await reader.read()).value);
+        check(first === "part 1;", `the first part as ${encoding} does not wait for the second: ${first}`);
+        goOn();
+        const second = new TextDecoder().decode((await reader.read()).value);
+        check(second === "part 2;" && (await reader.read()).done, `the second part as ${encoding}: ${second}`);
+      }
+      const short = await ask("/short", "gzip, identity;q=0");
+      check(short.headers.get("content-encoding") === "gzip" && (await short.text()) === "short", "a short answer for a client that only takes gzip");
+      const abort = new AbortController();
+      const left = await ask("/made", "br", abort.signal);
+      await left.body!.getReader().read();
+      abort.abort();
+      for (let i = 0; i < 100 && !cancelled; i++) { await new Promise((resolve) => setTimeout(resolve, 10)); goOn(); }
+      check(cancelled, "a visitor who leaves ends the body");
+      await srv.close();
+    }
+
     // 2b. Real localhost server via serveHttp (Bun.serve on Bun, node:http on Node)
     const srv = await serveHttp(handler, { port: 0, hostname: "127.0.0.1" });
     openServers.push(srv);

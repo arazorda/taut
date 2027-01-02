@@ -261,6 +261,7 @@
 [host] dom (_taut_dom.mjs) :: function patchKeyed<T, B extends BlockReturn<T> = BlockReturn<T>>(parent: Element, anchor: Node | null | undefined, stateMap: Map<string, B>, nextItems: readonly T[], keyFn: (item: T, index: number) => unknown, createRow: (item: T, index: number) => B, patchRow?: (block: B, item: T, index: number) => void): void
 [host] dom (_taut_dom.mjs) :: function patchKeyedSelect<T, B extends BlockReturn<T> = BlockReturn<T>>(stateMap: Map<string, B>, prevSelKey: unknown, nextSelKey: unknown, patchRow?: (block: B, item: T, index: number) => void): number
 [host] dom (_taut_dom.mjs) :: function patchProp(el: Element, name: string, val: unknown): void
+[host] dom (_taut_dom.mjs) :: function patchSame(prev: readonly unknown[] | undefined, args: readonly unknown[]): number
 [host] dom (_taut_dom.mjs) :: function patchStyleVars(el: HTMLElement | SVGElement, vars: Record<string, string | number | null | undefined> | null | undefined): void
 [host] dom (_taut_dom.mjs) :: function patchText(node: Node, val: unknown): void
 [host] dom (_taut_dom.mjs) :: function tpl(html: string): () => DocumentFragment

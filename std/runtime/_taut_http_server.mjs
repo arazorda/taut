@@ -922,10 +922,102 @@ async function pipeToNode(body, nodeRes) {
   }
 }
 
-/** Serves a Fetch handler on Bun or Node. On Workers, call the handler directly. */
+// Shorter answers fit into one packet either way.
+const WORTH_COMPRESSING = 1024;
+// A body of this size is sent in parts, so that it does not have to be in memory as a whole.
+const PARTS_FROM = 1 << 20;
+
+/** What `reader` has without waiting, and whether that is everything. */
+async function readAtHand(reader) {
+  const chunks = [];
+  let size = 0;
+  let next;
+  while (size < PARTS_FROM) {
+    next = reader.read();
+    const got = await Promise.race([next, new Promise((resolve) => setImmediate(resolve))]);
+    if (!got) break;
+    if (got.done) return { chunks, size, isAll: true };
+    next = undefined;
+    chunks.push(typeof got.value === "string" ? Buffer.from(got.value) : got.value);
+    size += chunks.at(-1).length;
+  }
+  return { chunks, size, next, isAll: false };
+}
+
+/** Compresses a body that is still being made. Every chunk leaves as soon as it is there. */
+function compressParts(coder, reader, { chunks, next }) {
+  const parts = async () => {
+    if (chunks.length) return { value: chunks.shift() };
+    const got = next ?? reader.read();
+    next = undefined;
+    return got;
+  };
+  return new ReadableStream({
+    start(out) {
+      coder.on("data", (bytes) => out.enqueue(new Uint8Array(bytes)));
+      coder.on("error", (error) => out.error(error));
+    },
+    async pull(out) {
+      try {
+        let got;
+        do got = await parts(); while (!got.done && !got.value.length);
+        if (got.done) {
+          await new Promise((resolve) => coder.on("end", resolve).end());
+          out.close();
+        } else {
+          await new Promise((resolve) => { coder.write(got.value); coder.flush(resolve); });
+        }
+      } catch (error) {
+        coder.destroy();
+        throw error;
+      }
+    },
+    cancel(reason) {
+      coder.destroy();
+      return reader.cancel(reason);
+    },
+  });
+}
+
+/** Compresses pages, JSON and other text. Files have their own encodings and an event stream has to arrive at once. */
+async function compressed(zlib, req, response) {
+  const type = response.headers.get("content-type") ?? "";
+  const isText = /^(text\/(?!event-stream)|application\/(json|javascript|xml)\b|[^;]*\+(json|xml)\b)/i.test(type);
+  const isDone = ["content-encoding", "content-range", "etag"].some((name) => response.headers.has(name));
+  if (!isText || isDone || !response.body || /\bno-transform\b/i.test(response.headers.get("cache-control") ?? "")) return response;
+  const { status, statusText } = response;
+  const headers = new Headers(response.headers);
+  headers.append("vary", "Accept-Encoding");
+  const wanted = wantedEncodings(req.headers.get("accept-encoding"));
+  const [encoding] = wanted;
+  if (!encoding || encoding === "identity") return new Response(response.body, { status, statusText, headers });
+  const reader = response.body.getReader();
+  const found = await readAtHand(reader);
+  if (found.isAll && found.size < WORTH_COMPRESSING && wanted.includes("identity")) {
+    return new Response(Buffer.concat(found.chunks), { status, statusText, headers });
+  }
+  headers.delete("content-length");
+  headers.set("content-encoding", encoding);
+  const { BROTLI_PARAM_QUALITY, BROTLI_PARAM_SIZE_HINT } = zlib.constants;
+  const params = { [BROTLI_PARAM_QUALITY]: 4 };
+  if (!found.isAll) {
+    const coder = encoding === "br" ? zlib.createBrotliCompress({ params }) : zlib.createGzip();
+    return new Response(compressParts(coder, reader, found), { status, statusText, headers });
+  }
+  const plain = Buffer.concat(found.chunks);
+  const body = await new Promise((resolve, reject) => {
+    const done = (error, bytes) => (error ? reject(error) : resolve(bytes));
+    if (encoding === "br") zlib.brotliCompress(plain, { params: { ...params, [BROTLI_PARAM_SIZE_HINT]: plain.length } }, done);
+    else zlib.gzip(plain, done);
+  });
+  return new Response(body, { status, statusText, headers });
+}
+
+/** Serves a Fetch handler on Bun or Node. On Workers, call the handler directly: they compress by themselves. */
 export async function serveHttp(handler, { port = 0, hostname = "127.0.0.1", signal, preferNodeHttp = false } = {}) {
   const listen = globalThis.Bun && !preferNodeHttp ? listenBun : listenNode;
-  const server = await listen(handler, port, hostname);
+  const zlib = await import("node:zlib");
+  const server = await listen(async (req) => compressed(zlib, req, await handler(req)), port, hostname);
   let stopping;
   const close = () => (stopping ??= server.stop());
   if (signal?.aborted) await close();
@@ -1088,7 +1180,7 @@ async function realpathInside({ fs, path }, root, target) {
 
 // Explicit preferences override '*'. Identity is acceptable by default, but
 // without an explicit q value it is the fallback after supported encodings.
-function staticEncodings(header) {
+function wantedEncodings(header) {
   const weights = new Map();
   for (const item of (header || "").toLowerCase().split(",")) {
     const [name, ...params] = item.trim().split(/\s*;\s*/);
@@ -1196,7 +1288,7 @@ function createStaticFiles(dir) {
   async function negotiate(fs, source, req) {
     // Sidecars are keyed by the exact source, so old builds can never shadow new bytes.
     const digest = await digestOf(source.file, source.stat);
-    for (const encoding of staticEncodings(req.headers.get("accept-encoding"))) {
+    for (const encoding of wantedEncodings(req.headers.get("accept-encoding"))) {
       if (encoding === "identity") return { ...source, encoding, digest };
       if (!/\.(?:m?js|html|css)$/i.test(source.file)) continue;
       const file = `${source.file}.${digest}.${encoding === "br" ? "br" : "gz"}`;
@@ -1443,6 +1535,7 @@ const pageRequest = ({ url, params, cookies, req }) => ({
   query: publicFields(url.searchParams),
   cookies: publicFields(Object.entries(cookies)),
   languages: wantedLanguages(req.headers.get("accept-language")),
+  headers: publicFields(req.headers).filter(({ name }) => name !== "cookie"),
 });
 
 /** Start values have to survive JSON, because the browser starts the app again from them. */

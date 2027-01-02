@@ -21,6 +21,7 @@ pub const DOM_USE_FOREIGN_SURF: u32 = 32768u32
 pub const DOM_USE_MOUNT_DIRECT: u32 = 65536u32
 pub const DOM_USE_DEFINE_WIDGET: u32 = 131072u32
 pub const DOM_USE_PATCH_KEYED_SELECT: u32 = 262144u32
+const DOM_USE_PATCH_SAME: u32 = 524288u32
 
 pub struct DomEmitState {
     pub tpl_decls: std.bytes.Bytes,
@@ -118,23 +119,26 @@ fn dom_emit_arm_cond_chain(mut out: std.bytes.Bytes, bidx_var: view str, arm_con
 
 @inline(never)
 fn dom_emit_ev_dispatch_cases(mut out: std.bytes.Bytes, events: [DomEventBinding], ev_nm: view str, use_ev_helper: bool) {
+    // After the handler of a field, `delegate` makes the field show the state again.
+    let handled = if ev_nm is "input" | "change" { " 1" } else { "" }
     for evb in events {
         if evb.ev_name != ev_nm { continue }
         // `close` comes late: a dialog that is open again by then has not closed.
         jw3(mut out, "if(_t===", evb.el_var, if ev_nm == "close" { "&&!_t.open){" } else { "){" })
         if evb.prevent_default { jw(mut out, "_e?.preventDefault?.();") }
         if evb.handler_var.starts_with("#") {
-            jw3(mut out, "_d(", evb.handler_var[1u64..], ");return}")
+            jw5(mut out, "_d(", evb.handler_var[1u64..], ");return", handled, "}")
         } else {
             let arg_s: view str = match evb.payload_kind {
                 1u8 => "_t.value??\"\"", 2u8 => "!!_t.checked", 3u8 => "_e?.key??\"\"", 4u8 => "_e", 5u8 => "_pickedFiles(_t)", 6u8 => "_pressedKey(_e,_t)", _ => "",
             }
             if use_ev_helper {
-                if !arg_s.is_empty() { jw5(mut out, "return _ev(", evb.handler_var, ",", arg_s, ")}") }
-                else { jw3(mut out, "return _ev(", evb.handler_var, ")}") }
+                jw2(mut out, "_ev(", evb.handler_var)
+                if !arg_s.is_empty() { jw2(mut out, ",", arg_s) }
+                jw3(mut out, ");return", handled, "}")
             } else {
                 jw5(mut out, "const _m=typeof ", evb.handler_var, "==\"function\"?", evb.handler_var, "(")
-                jw4(mut out, arg_s, "):", evb.handler_var, ";_m!==void 0&&_d(_m);return}")
+                jw5(mut out, arg_s, "):", evb.handler_var, ";_m!==void 0&&_d(_m);return", handled); jw(mut out, "}")
             }
         }
     }
@@ -173,7 +177,7 @@ pub fn dom_view_sym(mod_name: view str, name: view str) -> str {
     "_dom$$${mangle_mod_prefix(mod_name)}$$${name}"
 }
 
-const DOM_RT_IMPORTS: [(u32, str); 19] = [
+const DOM_RT_IMPORTS: [(u32, str); 20] = [
     (DOM_USE_TPL, "tpl as _dom_tpl"), (DOM_USE_EL_NS, "elNS as _dom_elNS"),
     (DOM_USE_PATCH_TEXT, "patchText as _dom_patchText"), (DOM_USE_PATCH_ATTR, "patchAttr as _dom_patchAttr"),
     (DOM_USE_PATCH_PROP, "patchProp as _dom_patchProp"), (DOM_USE_PATCH_BOOL, "patchBoolAttr as _dom_patchBoolAttr"),
@@ -183,7 +187,7 @@ const DOM_RT_IMPORTS: [(u32, str); 19] = [
     (DOM_USE_PATCH_COND, "patchCond as _dom_patchCond"), (DOM_USE_DELEGATE, "delegate as _dom_delegate"),
     (DOM_USE_GESTURE_DRAG, "bindGestureDrag as _dom_bindGestureDrag"), (DOM_USE_FOREIGN_EL, "mountForeignElement as _dom_mountForeignElement"),
     (DOM_USE_FOREIGN_SURF, "mountForeignSurface as _dom_mountForeignSurface"), (DOM_USE_MOUNT_DIRECT, "mountDirect as _dom_mountDirect"),
-    (DOM_USE_DEFINE_WIDGET, "defineWidget as _dom_defineWidget"),
+    (DOM_USE_DEFINE_WIDGET, "defineWidget as _dom_defineWidget"), (DOM_USE_PATCH_SAME, "patchSame as _dom_patchSame"),
 ]
 
 @inline(never)
@@ -191,7 +195,7 @@ pub fn emit_dom_runtime_imports(mut out: std.bytes.Bytes, path: view str, used_m
     if used_mask == 0u32 { return }
     jw(mut out, "import { ")
     let first = true
-    for i in 0..19u64 {
+    for i in 0..20u64 {
         if (used_mask & DOM_RT_IMPORTS[i].0) != 0u32 {
             if !first { jw(mut out, ", ") }
             jw(mut out, DOM_RT_IMPORTS[i].1)
@@ -404,6 +408,11 @@ fn dom_extract_children_ids(ast: taut_syntax.Ast, blk_id: u32) -> (Vec<u32>, Vec
 // Gate 3 Track 2: Static Field Read Bitmasks & O(1) Key-Selector Detection
 // ============================================================================
 
+fn dom_ty_is_float(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    let rep = unwrap_rep_ty(env, ty)
+    rep.raw == taut_typecheck.TY_FLOAT64.raw || env.pool.kind(rep) is .FiniteFloat
+}
+
 @inline(never)
 fn dom_init_view_layout(mut st: DomEmitState, env: taut_typecheck.TypeEnv, vinfo: view taut_typecheck.ViewInfo) {
     st.layout_active = false; st.layout_param = ""; st.layout_fields.clear(); st.layout_fields_js.clear()
@@ -415,10 +424,9 @@ fn dom_init_view_layout(mut st: DomEmitState, env: taut_typecheck.TypeEnv, vinfo
     let n = fnames.len()
     if n == 0u64 || n > 30u64 { return }
     for i in 0..n {
-        let urt = unwrap_rep_ty(env, ftys[i])
         st.layout_fields.push(fnames[i].clone())
         st.layout_fields_js.push(mangle_js_field(fnames[i]))
-        st.layout_fields_float.push(urt.raw == taut_typecheck.TY_FLOAT64.raw || env.pool.kind(urt) is .FiniteFloat)
+        st.layout_fields_float.push(dom_ty_is_float(env, ftys[i]))
         st.layout_fields_ty.push(ftys[i])
     }
     st.layout_active = true; st.layout_param = vinfo.param_names[0].clone()
@@ -2090,6 +2098,10 @@ pub fn emit_dom_view_decl_js(mut me: ModuleEmit, vinfo: taut_typecheck.ViewInfo,
         me.ctx.bind_local(vinfo.param_names[pi], mnm, vinfo.param_types[pi], false)
     }
     let has_single_param = vinfo.param_names.len() == 1u64 && !dom_ty_is_view(me.ctx, vinfo.param_types[0])
+    // A component of several arguments waits until one of them changes, as one of a single argument does.
+    let skips_same = vinfo.param_names.len() > 1u64
+    for ty in vinfo.param_types { if dom_ty_is_view(me.ctx, ty) { skips_same = false } }
+    let args_s = std.text.join(params_v, ",")
     if me.dom.layout_active { params_v.push("_wm") }
     let params_s = std.text.join(params_v, ",")
 
@@ -2105,10 +2117,10 @@ pub fn emit_dom_view_decl_js(mut me: ModuleEmit, vinfo: taut_typecheck.ViewInfo,
     jw(mut fn_b, "let _d")
     if need_root { jw(mut fn_b, ",_root") }
     if !blk.events.is_empty() { jw(mut fn_b, ",_u=[]") }
-    if emit_dm { jw(mut fn_b, ",_prev,_dm") } else if has_single_param { jw(mut fn_b, ",_prev") }
+    if emit_dm { jw(mut fn_b, ",_prev,_dm") } else if has_single_param || skips_same { jw(mut fn_b, ",_prev") }
     if me.dom.hydrate {
         jw(mut fn_b, ";\nconst _ru=()=>{"); dom_emit_ev_teardown(mut fn_b, !blk.events.is_empty(), false); dom_pb(mut fn_b, blk.reset)
-        jw3(mut fn_b, "};\nconst _reset=()=>{_ru();", if emit_dm || has_single_param { "_prev=void 0;" } else { "" }, "};\n")
+        jw3(mut fn_b, "};\nconst _reset=()=>{_ru();", if emit_dm || has_single_param || skips_same { "_prev=void 0;" } else { "" }, "};\n")
     } else { jw(mut fn_b, ";\n") }
     jw(mut fn_b, "return{\n")
     dom_emit_nodes_getter(mut fn_b, blk, true)
@@ -2127,7 +2139,15 @@ pub fn emit_dom_view_decl_js(mut me: ModuleEmit, vinfo: taut_typecheck.ViewInfo,
         dom_emit_delegated_events_setup(mut me.dom, blk.events.view_of(), blk.root_vars.view_of(), "_root", mut fn_b)
         jw3(mut fn_b, if emit_dm || has_single_param { "return true;\n},\n_seed(_va0){_prev=_va0;},\n_ru,\npatch(" } else { "return true;\n},\n_seed(){},\n_ru,\npatch(" }, params_s, "){\n")
     } else { jw3(mut fn_b, "},\npatch(", params_s, "){\n") }
-    if has_single_param { jw(mut fn_b, "if(_va0===_prev)return;\n") }
+    if has_single_param {
+        // 0 and -0 differ.
+        let is_float = dom_ty_is_float(me.ctx.type_env, vinfo.param_types[0])
+        jw(mut fn_b, if is_float { "if(Object.is(_va0,_prev))return;\n" } else { "if(_va0===_prev)return;\n" })
+    }
+    if skips_same {
+        me.dom.used_mask = me.dom.used_mask | DOM_USE_PATCH_SAME
+        jw3(mut fn_b, "const _pa=[", args_s, "],_ps=_dom_patchSame(_prev,_pa);\nif(!_ps)return;\n_prev=void 0;\n")
+    }
     dom_pb(mut fn_b, cell_assigns_b)
     if emit_dm {
         let p_js = mangle_js_ident(me.dom.layout_param)
@@ -2142,9 +2162,10 @@ pub fn emit_dom_view_decl_js(mut me: ModuleEmit, vinfo: taut_typecheck.ViewInfo,
     }
     dom_pb(mut fn_b, blk.patch)
     if has_single_param { jw(mut fn_b, "_prev=_va0;\n") }
+    if skips_same { jw(mut fn_b, "if(_dom_patchSame(void 0,_pa)===_ps)_prev=_pa;\n") }
     jw(mut fn_b, "},\ndestroy(){\n")
     dom_emit_destroy_body(mut fn_b, blk, true)
-    if emit_dm || has_single_param { jw(mut fn_b, "_prev=void 0;\n") }
+    if emit_dm || has_single_param || skips_same { jw(mut fn_b, "_prev=void 0;\n") }
     jw(mut fn_b, "}\n};\n}\n\n")
 
     dom_pb(mut me.ctx.out, fn_b)
@@ -2156,10 +2177,10 @@ pub fn emit_dom_view_decl_js(mut me: ModuleEmit, vinfo: taut_typecheck.ViewInfo,
         let argc = vinfo.param_types.len()
         let dispatch = "  const _wd = _dp => _dp;\n"
         if fg_view_map_msg_needed(me.ctx.type_env, vinfo.msg_ty) {
-            let bfg = FacadeGen.in_module(me.ctx.type_env, "${me.prefix}$$blk$$${vinfo.name}", me.pub_ctx.mod_idx)
+            let bfg = FacadeGen.take(mut me.pub_ctx, me.ctx.type_env, .Public)
             let bvp_fn = ensure_fg_vplain_fn(mut bfg)
             let beg_msg = fg_emit_egress_call(mut bfg, me.ctx.type_env, vinfo.msg_ty, "_m")
-            bfg.flush(mut me.pub_ctx)
+            bfg.give_back(mut me.pub_ctx, .Public)
             dispatch = "  const _wd = (_dp) => (typeof _dp === \"function\" ? (_m) => _dp(${bvp_fn}(${beg_msg})) : _dp);\n"
         }
         me.pub_ctx.emit_str("""

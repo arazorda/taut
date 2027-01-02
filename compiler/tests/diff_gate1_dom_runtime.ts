@@ -1372,6 +1372,13 @@ void checkAsyncApis;
   assert(!isProcessAlive(browserPid), `Orphan Chromium process still alive (pid=${browserPid})!`);
   assert(unhandledRejections === 0, `Detected ${unhandledRejections} unhandled Promise rejections!`);
 
+  const { patchClass, patchSame } = await import(pathToFileURL(join(RT_DIR, "_taut_dom.mjs")).href);
+  const classes = new Map<string, string>([["class", "old"]]);
+  const box = { getAttribute: (k: string) => classes.get(k) ?? null, setAttribute: (k: string, v: string) => classes.set(k, v), removeAttribute: (k: string) => classes.delete(k) };
+  patchClass(box, false);
+  assert(!classes.has("class"), "false is no class");
+  assert(patchSame(["a", NaN], ["a", NaN]) === 0, "equal arguments need no patch");
+  assert(patchSame(undefined, ["a"]) > 0 && patchSame(["a", 0], ["a", -0]) > 0, "the first arguments do, and so does -0 after 0");
 } finally {
   process.off("unhandledRejection", onUnhandled);
   for (const t of slowTimers) clearTimeout(t);

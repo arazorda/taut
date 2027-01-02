@@ -481,5 +481,6 @@ export function day_in_zone(zone, at) {
 }
 
 export function local_zone_name() {
-  return new Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  // The first `DateTimeFormat` of a page takes 40 ms on a slow phone.
+  return globalThis.Temporal?.Now?.timeZoneId?.() || new Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 }

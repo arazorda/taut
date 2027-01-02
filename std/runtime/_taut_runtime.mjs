@@ -288,7 +288,11 @@ export function _textScalarCount(s) {
   }
   return count;
 }
+// Units order texts as scalars do, unless both hold a unit at or above the surrogates.
+const HIGH_UNIT = /[\uD800-\uFFFF]/;
 export function _textCompareScalar(a, b) {
+  if (a === b) return 0;
+  if (!HIGH_UNIT.test(a) || !HIGH_UNIT.test(b)) return a < b ? -1 : 1;
   let i = 0, j = 0;
   const na = a.length, nb = b.length;
   while (i < na && j < nb) {
@@ -430,6 +434,8 @@ function _sameShape(x, y) {
   return Object.getPrototypeOf(x) === Object.getPrototypeOf(y) || (typeof x._tag === "number" && x._tag === y._tag);
 }
 export function _tautEq(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
   const stk = [a, b];
   while (stk.length > 0) {
     const y = stk.pop(), x = stk.pop();

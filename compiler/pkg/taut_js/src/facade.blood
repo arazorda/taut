@@ -28,6 +28,9 @@ pub struct FacadeGen {
     pub uses_map_boundary: bool,
     pub json_mode: bool,
     pub http: bool,
+    /// Decoders are tables that shared functions read. That takes a third of the space and is a little slower, so it is
+    /// for what browsers load.
+    pub compact: bool,
     /// Decoders read the JSON of an HTTP route: an `Option` is `null`, absent or the bare value, `Unit` is `null`
     /// and a `Map` is a list of pairs.
     pub route_in: bool,
@@ -35,7 +38,45 @@ pub struct FacadeGen {
     pub route_out: bool,
     /// Writes into `<Mod>.mjs`, whose decoders also take a `Uint8Array` as a `Core.Bytes.Bytes`.
     pub public: bool,
+    /// How many types the environment had when `pool` was copied from it.
+    pub env_types: u64,
 }
+
+/// What the codecs of one file are for. All codecs for the same purpose are shared, so each type is written once.
+@derive(Copy, Eq)
+pub enum CodecUse { Inner, Stub, Public, Json, Schema }
+
+/// The codecs for `purpose` that `ctx` has so far. They go back into `ctx.codecs` after use.
+@inline(never)
+fn FacadeGen.take(mut ctx: JsEmitCtx, env: taut_typecheck.TypeEnv, purpose: CodecUse) -> FacadeGen {
+    for i in 0..ctx.codecs.len() {
+        if ctx.codecs[i].purpose != purpose { continue }
+        let CodecSet { fg, .. } = try { ctx.codecs.remove(i)? } catch { std.NotFound { .. } => continue }
+        // Checking an expression can add types to the environment.
+        if fg.env_types != env.pool.kinds.len() {
+            fg.env_types = env.pool.kinds.len()
+            fg.pool = env.pool.clone()
+        }
+        return fg
+    }
+    // The number keeps two sets apart when one is taken while the other is out.
+    let id = ctx.codec_sets
+    ctx.codec_sets = id + 1u32
+    let name: view str = match purpose { .Inner => "c", .Stub => "r", .Public => "p", .Json => "jd", .Schema => "sc" }
+    let fg = FacadeGen.in_module(env, "${mangle_mod_prefix(ctx.mod_name)}$$${name}${id}", ctx.mod_idx)
+    fg.public = purpose == .Public
+    fg.json_mode = purpose == .Json
+    fg.compact = purpose == .Stub
+    fg
+}
+
+/// Writes the codecs that are new and keeps the set for the next use.
+fn FacadeGen.give_back(move fg: FacadeGen, mut ctx: JsEmitCtx, purpose: CodecUse) {
+    fg.flush(mut ctx)
+    ctx.codecs.push(CodecSet { purpose, fg })
+}
+
+pub struct CodecSet { pub purpose: CodecUse, pub fg: FacadeGen }
 
 @inline(never)
 fn FacadeGen.in_module(env: taut_typecheck.TypeEnv, helper_ns: view str, mod_idx: u32) -> FacadeGen {
@@ -52,9 +93,11 @@ fn FacadeGen.in_module(env: taut_typecheck.TypeEnv, helper_ns: view str, mod_idx
         uses_map_boundary: false,
         json_mode: false,
         http: false,
+        compact: false,
         route_in: false,
         route_out: false,
         public: false,
+        env_types: env.pool.kinds.len(),
     }
 }
 
@@ -62,17 +105,6 @@ fn FacadeGen.in_public(env: taut_typecheck.TypeEnv, helper_ns: view str, mod_idx
     let fg = FacadeGen.in_module(env, helper_ns, mod_idx)
     fg.public = true
     fg
-}
-
-pub fn FacadeGen.new(
-    env: taut_typecheck.TypeEnv,
-    _mod_name: view str,
-    _mod_prefix: view str,
-    helper_ns: view str,
-    mod_idx: u32,
-    _runtime_check_specs: bool,
-) -> FacadeGen {
-    FacadeGen.in_module(env, helper_ns, mod_idx)
 }
 
 /// The definition and type arguments of a nominal type that can take arguments.
@@ -235,10 +267,6 @@ fn FacadeGen.flush(mut fg: FacadeGen, mut ctx: JsEmitCtx) {
         ctx.emit_str(emit_map_boundary_runtime_js())
         ctx.emit_str("\n")
     }
-    fg.flush_helpers(mut ctx)
-}
-
-fn FacadeGen.flush_helpers(mut fg: FacadeGen, mut ctx: JsEmitCtx) {
     if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
     for f in std.mem.take(mut fg.ingress_fns) { ctx.emit_str(f) }
     for f in std.mem.take(mut fg.egress_fns) { ctx.emit_str(f) }
@@ -1078,15 +1106,13 @@ fn ensure_struct_ingress(
     let ctor = def_sym(env, fg.mod_idx, s.mod_idx, "_S", s.name)
     let check = if s.invariants_desc.is_empty() { "null" } else { def_sym(env, fg.mod_idx, s.mod_idx, "_checkStruct", s.name) }
     let rejected = undeclared_proto_keys(s.field_names)
-    // The shared plan only pays for itself once the module needs it anyway or the struct is large.
-    if fg.http && rejected.len() == 2u64 && (parts.len() > 2u64 || fg.generated_ingress.contains("__http_plan")) {
-        let fields: Vec<str> = Vec.new()
-        for p in parts { fields.push(http_field(mut fg, env, p.ty, p.name)) }
-        return http_plan(mut fg, fn_nm, s.name, 0u64, std.text.join(fields, ","), ctor, check)
+    let takes_u8 = fg.public && check != "null" && s.name == "Bytes" && mod_name_of_idx(env, s.mod_idx) == "Core.Bytes"
+    if fg.compact && rejected.len() == 2u64 && !takes_u8 {
+        compact_object(mut fg, env, fn_nm, s.name, parts, ctor, check)
+        return fn_nm
     }
     let label = fg_json_str(s.name)
     let made = "new ${ctor}(${numbered("_f", parts.len())})"
-    let takes_u8 = fg.public && check != "null" && s.name == "Bytes" && mod_name_of_idx(env, s.mod_idx) == "Core.Bytes"
     let shortcut = if takes_u8 {
         "if (raw instanceof Uint8Array) { try { return ${check}(raw); } catch { return _bfInv(${label}, secret); } } "
     } else {
@@ -1169,14 +1195,20 @@ fn ensure_adt_ingress(
         && (mod_name_of_idx(env, a.mod_idx) != "Core.Option" || !sc_mod_is_reachable(env, fg.mod_idx, a.mod_idx))
     let label = fg_json_str(a.name)
     let is_bare = (fg.json_mode || fg.route_in) && taut_typecheck.is_null_option(env, fg.pool, ty)
-    if fg.http && is_option && !is_unlinked_option && mod_name_of_idx(env, a.mod_idx) == "Core.Option" {
-        let field = http_field(mut fg, env, args[0], "value")
+    if fg.compact && is_option && !is_unlinked_option && mod_name_of_idx(env, a.mod_idx) == "Core.Option" {
+        let (item, flags) = compact_item(mut fg, env, args[0])
+        let reader = compact_reader(mut fg, if is_bare { "bare" } else { "opt" })
         let some = def_sym(env, fg.mod_idx, a.mod_idx, "_A", "Option$$Some")
-        return http_plan(mut fg, fn_nm, a.name, if is_bare { 4u64 } else { 3u64 }, field, some, def_sym(env, fg.mod_idx, a.mod_idx, "_V", "Option$$None"))
+        compact_decoder(mut fg, fn_nm, reader, "${flags}, ${item}, ${some}, ${variant_js(fg, env, a, "None", "", false)}")
+        return fn_nm
     }
     let b = in_fn_start(fn_nm, "", label)
     if has_only_unit_variants(a) {
-        if fg.http { return http_plan(mut fg, fn_nm, a.name, 2u64, quoted_variant_names(a.variants, ","), "null", "null") }
+        if fg.compact {
+            let reader = compact_reader(mut fg, "word")
+            compact_decoder(mut fg, fn_nm, reader, "${label}, [${quoted_variant_names(a.variants, ", ")}]")
+            return fn_nm
+        }
         b.push(in_unit_variants_js(a))
     } else if is_bare {
         // JSON writes such an option as `null` or the bare value.
@@ -1309,9 +1341,11 @@ fn ensure_array_ingress(
 ) -> str {
     let (fn_nm, fresh) = fg.claim(env, .In, "Arr", ty)
     if !fresh { return fn_nm }
-    if fg.http {
-        let field = http_field(mut fg, env, elem_ty, "Array")
-        return http_plan(mut fg, fn_nm, "Array", 1u64, field, "null", "null")
+    if fg.compact {
+        let (item, flags) = compact_item(mut fg, env, elem_ty)
+        let reader = compact_reader(mut fg, "list")
+        compact_decoder(mut fg, fn_nm, reader, "${flags}, ${item}")
+        return fn_nm
     }
     let el = in_loop_item(mut fg, env, elem_ty, "_el", "_dec", "\"Array\"")
     let b = in_fn_start(fn_nm, "", "\"Array\"")
@@ -2560,7 +2594,10 @@ fn error_object_js(
 ) -> str {
     let parts = variant_parts(mut fg.pool, v, [], [])
     let details = if v.is_record {
-        fg.egress_fns.push(out_class_js(details_cls, .None, v.field_names, .ByConstructor))
+        // Several functions of a file can fail with the same error.
+        if fg.generated_egress.insert(details_cls.to_owned()) {
+            fg.egress_fns.push(out_class_js(details_cls, .None, v.field_names, .ByConstructor))
+        }
         "Object.freeze(new ${details_cls}(${out_args(mut fg, env, parts, obj)}))"
     } else if v.is_tuple {
         "Object.freeze([${out_args(mut fg, env, parts, obj)}])"
@@ -2605,7 +2642,7 @@ fn emit_error_egress_js(
         let e = env.errors[ei]
         for vi in 0..e.variants.len() {
             let v = e.variants[vi]
-            let obj = error_object_js(mut fg, env, e, v, err_var, "_OutED$$${fg.helper_ns}$$${di}$$${vi}")
+            let obj = error_object_js(mut fg, env, e, v, err_var, "_OutED$$${fg.helper_ns}$$${err_defs[di].raw}$$${vi}")
             b.push("    if (${err_var} instanceof ${error_sym(fg, env, "_E", e, v)}) {\n      return Object.freeze(new _Err(${obj}));\n    }\n")
         }
     }
@@ -2838,7 +2875,7 @@ pub fn emit_public_facade(
 ) -> u32 {
     let pub_sym = mangle_js_ident(fn_info.name)
     let is_alias = pub_sym != fn_info.name
-    let fg = FacadeGen.in_public(ctx.type_env, "${mod_prefix}$$${fn_info.name}", ctx.mod_idx)
+    let fg = FacadeGen.take(mut ctx, ctx.type_env, .Public)
     let arity = fn_info.param_names.len()
     let is_flat = fn_is_statically_flat(ctx.type_env, fn_info)
 
@@ -2877,7 +2914,7 @@ pub fn emit_public_facade(
     if is_alias { b.push("export { ${pub_sym} as ${fn_info.name} };\n") }
     b.push("\n")
 
-    fg.flush(mut ctx)
+    fg.give_back(mut ctx, .Public)
     let export_line = count_newlines_u32(ctx.out.view_of())
     ctx.emit_str(b)
     export_line
@@ -2902,9 +2939,9 @@ fn ty_needs_pub_let_egress(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeI
 @inline(never)
 fn emit_pub_let_egress(mut pub_ctx: JsEmitCtx, mod_prefix: view str, let_name: view str, lsym: view str, l_ty: taut_typecheck.TypeId) -> bool {
     if !ty_needs_pub_let_egress(pub_ctx.type_env, l_ty) { return false }
-    let fg = FacadeGen.in_public(pub_ctx.type_env, "${mod_prefix}$$let$$${let_name}", pub_ctx.mod_idx)
+    let fg = FacadeGen.take(mut pub_ctx, pub_ctx.type_env, .Public)
     let value = fg_emit_egress_call(mut fg, pub_ctx.type_env, l_ty, lsym)
-    fg.flush(mut pub_ctx)
+    fg.give_back(mut pub_ctx, .Public)
     pub_ctx.emit_str("const _pubLet$$${lsym} = ${value};\nexport { _pubLet$$${lsym} as ${lsym} };\n")
     true
 }
@@ -2961,8 +2998,7 @@ pub fn emit_remote_stub_facade(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, 
     let connect_js = "  const _c = _rpc_createRemoteClient(${finfo.name}_endpoint, { transport: globalThis.__tautRemoteTransport });\n"
     let returns_flat = !fg_needs_budget(env, finfo.ret_type, 0u32)
 
-    let hns = "${me.prefix}$$rpcstub$$${finfo.name}"
-    let fg = FacadeGen.in_module(env, hns, me.ctx.mod_idx)
+    let fg = FacadeGen.take(mut me.ctx, env, .Stub)
     let wire_args: Vec<str> = Vec.new()
     for i in 0..params.len() {
         wire_args.push("${fg_json_str(finfo.param_names[i])}: ${fg_emit_egress_call(mut fg, env, finfo.param_types[i], params[i])}")
@@ -2970,13 +3006,13 @@ pub fn emit_remote_stub_facade(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, 
     let budget_js = if returns_flat && finfo.fails_defs.is_empty() { "null" } else { "_b" }
     let decode_js = remote_decode_js(mut fg, env, finfo, qname, budget_js)
     let fails_js = if finfo.fails_defs.is_empty() { "" } else { emit_error_ingress_js(mut fg, env, finfo.fails_defs, "_re.error", budget_js) }
-    fg.flush(mut me.ctx)
+    fg.give_back(mut me.ctx, .Stub)
     let raw_params: Vec<str> = ["_ctx"]
     raw_params.append_cloned(params)
     me.ctx.emit_str("""
         ${client_js}export async function ${raw_sym}(${std.text.join(raw_params, ", ")}) {
         ${connect_js}  const _wargs = {${std.text.join(wire_args, ", ")}};
-        ${remote_budget_js(budget_js)}${fg_emit_vnorm_fn("_vNorm$$${hns}")}  try {
+        ${remote_budget_js(budget_js)}  try {
             const _wire = await _c.call(${qname}, _wargs, { signal: _ctx?.signal });
         ${decode_js}    return _dr;
           } catch (_re) {
@@ -2992,18 +3028,17 @@ pub fn emit_remote_stub_facade(mut me: ModuleEmit, env: taut_typecheck.TypeEnv, 
     me.internal_exports.push(raw_sym)
     if !finfo.is_pub && !finfo.is_export { return }
 
-    let pub_hns = "${me.prefix}$$rpcstubpub$$${finfo.name}"
-    let pub_fg = FacadeGen.in_public(env, pub_hns, me.pub_ctx.mod_idx)
+    let pub_fg = FacadeGen.take(mut me.pub_ctx, env, .Public)
     let pub_budget_js = if returns_flat { "null" } else { "_b" }
     let pub_decode_js = remote_decode_js(mut pub_fg, env, finfo, qname, pub_budget_js)
     let value = fg_emit_egress_call(mut pub_fg, env, finfo.ret_type, "_dr")
-    pub_fg.flush(mut me.pub_ctx)
+    pub_fg.give_back(mut me.pub_ctx, .Public)
     let pub_sym = mangle_js_ident(finfo.name)
     let named_args = ["${fg_json_str(finfo.param_names[i])}: ${params[i]}" for i in 0..params.len()]
     me.pub_ctx.emit_str("""
         ${client_js}export async function ${pub_sym}(${std.text.join(params, ", ")}) {
         ${connect_js}  const _wire = await _c.call(${qname}, {${std.text.join(named_args, ", ")}});
-        ${remote_budget_js(pub_budget_js)}${fg_emit_vnorm_fn("_vNorm$$${pub_hns}")}  try {
+        ${remote_budget_js(pub_budget_js)}  try {
         ${pub_decode_js}    return ${value};
           } catch (_ve) {
             if (_ve && _ve._tautDefect) throw _ve;
@@ -3022,7 +3057,7 @@ fn remote_budget_js(budget_js: view str) -> view str { if budget_js == "_b" { " 
 /// Statements that decode the reply `_wire` of a remote function into `_dr`.
 @inline(never)
 fn remote_decode_js(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo, qname: view str, budget_js: view str) -> str {
-    let call = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "_vNorm$$${fg.helper_ns}(_wire)", "0", budget_js, "false")
+    let call = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "${ensure_fg_vnorm_fn(mut fg)}(_wire)", "0", budget_js, "false")
     let failed = fg_ingress_fail_guard(env, fg.pool, finfo.ret_type, "_dr")
     "    const _dr = ${call};\n    if (${failed}) throw new _rpc_TautDefect(\"InvalidResponse\", ${qname});\n"
 }
@@ -3051,7 +3086,7 @@ pub fn emit_remote_handler_facade(
     let qname = "${me.name}.${finfo.name}"
     let route = remote_contract_qname(env, me.pub_ctx.mod_idx, finfo.name)
     let has_alias = route != qname
-    let fg = FacadeGen.in_public(env, "${me.prefix}$$rpc$$${finfo.name}", me.pub_ctx.mod_idx)
+    let fg = FacadeGen.take(mut me.pub_ctx, env, .Public)
     let first = if takes_principal(finfo) { 1u64 } else { 0u64 }
     let arity = finfo.param_names.len()
     let needs_budget = finfo.param_types[first..].any { ty => fg_needs_budget(env, ty, 0u32) }
@@ -3107,7 +3142,7 @@ pub fn emit_remote_handler_facade(
 
 
         """)
-    fg.flush(mut me.pub_ctx)
+    fg.give_back(mut me.pub_ctx, .Public)
     me.pub_ctx.emit_str(b)
     me.remote_handlers.push("${fg_json_str(route)}: ${h_sym}")
     if has_alias { me.remote_handlers.push("${fg_json_str(qname)}: ${h_sym}") }
@@ -3187,7 +3222,7 @@ pub fn emit_view_facade(
 ) {
     let pub_sym = mangle_js_ident(vinfo.name)
     let hns = "${mprefix}$$view$$${vinfo.name}"
-    let fg = FacadeGen.in_public(env, hns, pub_ctx.mod_idx)
+    let fg = FacadeGen.take(mut pub_ctx, env, .Public)
     let needs_budget = vinfo.param_types.any { ty => !fg_view_passthrough_param(env, ty) && fg_needs_budget(env, ty, 0u32) }
     let norm = ensure_fg_vnorm_fn(mut fg)
     let maps_msg = fg_view_map_msg_needed(env, vinfo.msg_ty)
@@ -3222,82 +3257,163 @@ pub fn emit_view_facade(
         }
 
         """)
-    fg.flush(mut pub_ctx)
+    fg.give_back(mut pub_ctx, .Public)
     pub_ctx.emit_str(b)
     pub_exports.push(pub_sym)
 }
 
-// HTTP uses the same type cache and leaf decoders as the JS facade. Emit an
-// ordered, module-local plan per concrete type. Child references stay inside
-// callbacks so mutually recursive types do not observe uninitialized bindings.
+// ---- Compact decoders ----
+
+/// The functions that read the tables. Their checks, their order and their errors are those of the written-out decoders.
+/// A flag says how a part is read: 1 redacts it in errors, 2 counts it as a node, 4 takes an absent field as `null`.
+const COMPACT_CAP: str = r#"(d, b, n, s) {
+  if (d >= 32) return _bfCap("Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", n, s);
+  if (b !== null && ++b.nodes > 250000) return _bfCap("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded", n, s);
+  return null;
+}
+"#
+
+fn is_failure_of(v: view str) -> str { "${v} !== null && typeof ${v} === \"object\" && ${v}._bf === true" }
+
+/// Name of the shared function `reader`, which is written on first use.
 @inline(never)
-fn http_field(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, label: view str) -> str {
+fn compact_reader(mut fg: FacadeGen, reader: view str) -> str {
+    let name = "_in$$${fg.helper_ns}$$${reader}"
+    if !fg.generated_ingress.insert("__compact_${reader}") { return name }
+    if reader == "cap" {
+        fg.ingress_fns.push("function ${name}${COMPACT_CAP}")
+        return name
+    }
+    let cap = compact_reader(mut fg, "cap")
+    let body = match reader {
+        "plain" => """
+            (raw, d, b, secret, n) {
+              const c = ${cap}(d, b, n, secret);
+              if (c) return c;
+              if (raw === null || typeof raw !== "object") return _bfType(n, secret);
+              const p = Object.getPrototypeOf(raw);
+              if (p !== Object.prototype && p !== null && !${ensure_fg_plain_proto_fn(mut fg)}(raw, p)) return _bfType(n, secret);
+              return Object.hasOwn(raw, "__proto__") || Object.hasOwn(raw, "constructor") || Object.hasOwn(raw, "prototype") ? _bfProto(n, secret) : null;
+            }
+
+            """,
+        "object" => """
+            (raw, d, b, secret, n, keys, items, C, flags, check) {
+              const c = ${compact_reader(mut fg, "plain")}(raw, d, b, secret, n), out = [];
+              if (c) return c;
+              for (let i = 0; i < keys.length; i++) {
+                const k = keys[i], f = flags ? +flags[i] : 2, s = (f & 1) === 1 || secret, has = Object.hasOwn(raw, k);
+                if (!has && !(f & 4)) return _bfMiss(k, n, s);
+                const full = f & 2 ? ${cap}(0, b, k, s) : null;
+                if (full) return full;
+                const v = items[i](has ? raw[k] : null, d + 1, b, s);
+                if (${is_failure_of("v")}) return v.field(k);
+                out.push(v);
+              }
+              const made = new C(...out);
+              if (!check) return made;
+              try { return check(made); } catch { return _bfInv(n, secret); }
+            }
+
+            """,
+        "list" => """
+            (raw, d, b, secret, f, item) {
+              const c = ${cap}(d, b, "Array", secret), s = (f & 1) === 1 || secret, out = [];
+              if (c) return c;
+              if (!Array.isArray(raw)) return _bfType("Array", secret);
+              const len = raw.length;
+              if (!Number.isSafeInteger(len) || len < 0 || len > ${MAX_BOUNDARY_ARRAY_LEN}) return _bfCap("Taut.Boundary.ArrayLimitExceeded", "Array length exceeds 1000000 limit or is invalid", "Array", secret);
+              for (let i = 0; i < len; i++) {
+                const full = f & 2 ? ${cap}(0, b, "Array", s) : null;
+                if (full) return full;
+                if (!Object.hasOwn(raw, i)) return _bfSparse(i, "Array", s);
+                const v = item(raw[i], d + 1, b, s);
+                if (${is_failure_of("v")}) return v.idx(i);
+                out.push(v);
+              }
+              return out;
+            }
+
+            """,
+        "opt" => """
+            (raw, d, b, secret, f, item, Some, none) {
+              const c = ${compact_reader(mut fg, "plain")}(raw, d, b, secret, "Option"), s = (f & 1) === 1 || secret;
+              if (c) return c;
+              if (!Object.hasOwn(raw, "tag")) return _bfMiss("tag", "Option", secret);
+              const tag = raw.tag;
+              if (tag === "None") return none;
+              if (tag !== "Some") return _bfEnum("Option", secret, ["None", "Some"]).field("tag");
+              if (!Object.hasOwn(raw, "value")) return _bfMiss("value", "Some", s);
+              const full = f & 2 ? ${cap}(0, b, "value", s) : null;
+              if (full) return full;
+              const v = item(raw.value, d + 1, b, s);
+              return ${is_failure_of("v")} ? v.field("value") : new Some(v);
+            }
+
+            """,
+        "bare" => """
+            (raw, d, b, secret, f, item, Some, none) {
+              const c = ${cap}(d, b, "Option", secret);
+              if (c) return c;
+              if (raw === null) return none;
+              const v = item(raw, d + 1, b, (f & 1) === 1 || secret);
+              return ${is_failure_of("v")} ? v : new Some(v);
+            }
+
+            """,
+        _ => """
+            (raw, d, b, secret, n, words) {
+              const c = ${cap}(d, b, n, secret);
+              if (c) return c;
+              if (typeof raw !== "string") return _bfType(n, secret);
+              const i = words.indexOf(raw);
+              return i < 0 ? _bfEnum(n, secret, words) : i;
+            }
+
+            """,
+    }
+    fg.ingress_fns.push("function ${name}${body}")
+    name
+}
+
+fn compact_decoder(mut fg: FacadeGen, fn_nm: view str, reader: view str, table: view str) {
+    fg.ingress_fns.push("function ${fn_nm}(raw, d, b, secret) { return ${reader}(raw, d, b, secret, ${table}); }\n")
+}
+
+/// JS function that decodes one part, and the flags it is read with.
+@inline(never)
+fn compact_item(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> (str, u64) {
     let (inner, _) = unwrap_secret(fg.pool, ty)
     let flags: u64 = if inner.raw == ty.raw { 0u64 } else { 1u64 }
     if !fg_is_container_ty(env, fg.pool, inner) { flags = flags + 2u64 }
     if fg.route_in && taut_typecheck.is_null_option(env, fg.pool, ty) { flags = flags + 4u64 }
-    "[${fg_json_str(label)},${flags},(v,d,b,s)=>${fg_emit_ingress_call(mut fg, env, inner, "v", "d", "b", "s")}]"
+    let call = fg_emit_ingress_call(mut fg, env, inner, "raw", "d", "b", "secret")
+    let args = "(raw, d, b, secret)"
+    if call.ends_with(args) {
+        let name: view str = call[0..call.len() - args.len()]
+        if !name.contains("(") { return (name.to_owned(), flags) }
+    }
+    let key = "leaf:${call}"
+    let name = "_in$$${fg.helper_ns}$$L$$${fg.ty_key_id(key)}"
+    if fg.generated_ingress.insert(key) { fg.ingress_fns.push("function ${name}(raw, d, b, secret) { return ${call}; }\n") }
+    (name, flags)
 }
 
 @inline(never)
-fn http_plan(mut fg: FacadeGen, name: view str, label: view str, kind: u64, fields: view str, ctor: view str, check: view str) -> str {
-    if !fg.generated_ingress.contains("__http_plan") {
-        fg.generated_ingress.insert("__http_plan")
-        let prelude = r#"function _httpPlan(kind,name,fields,C,check,proto){
-  return (raw,d,b,secret)=>{
-    const nodes=(n,s)=>b!==null&&++b.nodes>250000?_bfCap("Taut.Boundary.NodeLimitExceeded","Maximum node count (250000) exceeded",n,s):null;
-    if(d>=32)return _bfCap("Taut.Boundary.DepthLimitExceeded","Maximum nesting depth (32) exceeded",name,secret);
-    const cap=nodes(name,secret);
-    if(cap)return cap;
-    if(kind===2){
-      if(typeof raw!=="string")return _bfType(name,secret);
-      const index=fields.indexOf(raw);
-      return index<0?_bfEnum(name,secret,fields):index;
+fn compact_object(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, fn_nm: view str, label: view str, parts: [Part], ctor: view str, check: view str) {
+    let names: Vec<str> = Vec.new()
+    let items: Vec<str> = Vec.new()
+    let all: str = ""
+    for p in parts {
+        let (item, flags) = compact_item(mut fg, env, p.ty)
+        names.push(fg_json_str(p.name))
+        items.push(item)
+        all.push("${flags}")
     }
-    if(kind===4){
-      if(raw===null)return check;
-      const value=fields[0][2](raw,d+1,b,!!(fields[0][1]&1)||secret);
-      return value!==null&&typeof value==="object"&&value._bf===true?value:new C(value);
-    }
-    const arr=kind===1;
-    let len=fields.length;
-    if(arr){
-      if(!Array.isArray(raw))return _bfType(name,secret);
-      len=raw.length;
-      if(!Number.isSafeInteger(len)||len<0||len>1000000)return _bfCap("Taut.Boundary.ArrayLimitExceeded","Array length exceeds 1000000 limit or is invalid",name,secret);
-    }else{
-      if(raw===null||typeof raw!=="object")return _bfType(name,secret);
-      const p=Object.getPrototypeOf(raw);
-      if(p!==Object.prototype&&p!==null&&!proto(raw,p))return _bfType(name,secret);
-      if(Object.hasOwn(raw,"__proto__")||Object.hasOwn(raw,"constructor")||Object.hasOwn(raw,"prototype"))return _bfProto(name,secret);
-      if(kind===3){
-        if(!Object.hasOwn(raw,"tag"))return _bfMiss("tag",name,secret);
-        const tag=raw.tag;
-        if(tag==="None")return check;
-        if(tag!=="Some")return _bfEnum(name,secret,["None","Some"]);
-      }
-    }
-    const out=[];
-    for(let i=0;i<len;i++){
-      const [key,flags,decode]=fields[arr?0:i],s=!!(flags&1)||secret;
-      const absent=!arr&&!Object.hasOwn(raw,key);
-      if(absent&&(kind===3||!(flags&4)))return _bfMiss(key,kind===3?"Some":name,s);
-      if(flags&2){const limit=nodes(key,s);if(limit)return limit}
-      if(arr&&!Object.hasOwn(raw,i))return _bfSparse(i,name,s);
-      const value=decode(absent?null:raw[arr?i:key],d+1,b,s);
-      if(value!==null&&typeof value==="object"&&value._bf===true)return arr?value.idx(i):value.field(key);
-      out.push(value);
-    }
-    if(arr)return out;
-    const result=new C(...out);
-    if(check&&kind===0){try{return check(result)}catch{return _bfInv(name,secret)}}
-    return result;
-  };
-}
-"#
-        fg.ingress_fns.push(prelude)
-    }
-    let proto = ensure_fg_plain_proto_fn(mut fg)
-    fg.ingress_fns.push("const ${name} = _httpPlan(${kind},${fg_json_str(label)},[${fields}],${ctor},${check},${proto});\n")
-    name.to_owned()
+    let plain = parts.len() == std.text.count(all, "2")
+    let table = "${fg_json_str(label)}, [${std.text.join(names, ", ")}], [${std.text.join(items, ", ")}], ${ctor}"
+    if !plain || check != "null" { table.push(if plain { ", \"\"" } else { ", \"${all}\"" }) }
+    if check != "null" { table.push(", ${check}") }
+    let reader = compact_reader(mut fg, "object")
+    compact_decoder(mut fg, fn_nm, reader, table)
 }

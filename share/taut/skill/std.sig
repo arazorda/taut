@@ -457,7 +457,7 @@ Std.HttpServer.Field :: pub struct Field { name: Text, value: Text, }
 Std.HttpServer.FileResponse :: pub type FileResponse = | Send { dir: Text, file: Text, download: Core.Option.Option(Text), headers: Array(Field) } | Missing
 Std.HttpServer.GetRoute :: pub type GetRoute = | Raw { path: Text, handler: Text } | File { path: Text, handler: Text } | Page { path: Text, handler: Text, view_name: Text } | App { path: Text, handler: Text, app: Text }
 Std.HttpServer.MultipartLimits :: pub struct MultipartLimits { max_file_bytes: Int, max_files: Int, max_field_bytes: Int, }
-Std.HttpServer.PageRequest :: pub struct PageRequest { path: Text, params: Array(Field), query: Array(Field), cookies: Array(Field), languages: Array(Text), }
+Std.HttpServer.PageRequest :: pub struct PageRequest { path: Text, params: Array(Field), query: Array(Field), cookies: Array(Field), languages: Array(Text), headers: Array(Field), }
 Std.HttpServer.RunningServer :: pub struct RunningServer { handle_id: Int, port: Int, url: Text, }
 Std.HttpServer.ServeOptions :: pub struct ServeOptions { hostname: Text, port: Int, allowed_origin: Text, max_body_bytes: Int, keep_alive_ms: Int, static_dir: Core.Option.Option(Text), spa_fallback: Core.Option.Option(Text), health_path: Core.Optio...
 Std.HttpServer.ServerConfig :: pub struct ServerConfig { hostname: Text, port: Int, allowed_origin: Text, max_body_bytes: Int, keep_alive_ms: Int, }

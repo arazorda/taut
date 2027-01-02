@@ -18,8 +18,29 @@ struct LinkToken {
     mate: u64,
 }
 
-/// A top-level statement, `lo..hi` in the module's tokens.
-struct LinkPart { lo: u64, hi: u64, live: bool, refs: Vec<u64>, code: std.bytes.Bytes }
+/// What two parts with the same code have to fulfil to become one.
+@derive(Copy, Eq)
+enum LinkMerge {
+    Never,
+    /// A function that is only ever called by name, or a decoder: nothing can tell which of two equal ones runs.
+    Function,
+    /// A text, or a function of the language taken from its global object, that is never assigned again.
+    Constant,
+}
+
+/// A top-level statement or one declaration of a list, `lo..hi` in the module's tokens.
+struct LinkPart {
+    lo: u64,
+    hi: u64,
+    live: bool,
+    /// `let`, `const` or `var` before a declaration. Empty for a whole statement.
+    head: str,
+    merge: LinkMerge,
+    /// The symbols the code uses, and where in `code` the name of each belongs.
+    refs: Vec<u64>,
+    gaps: Vec<u64>,
+    code: std.bytes.Bytes,
+}
 
 struct LinkModule {
     path: str,
@@ -37,9 +58,12 @@ struct LinkGraph {
     paths: std.Map<str, u64>,
     /// Every identifier in the sources. A new name must not capture one of them.
     reserved: std.Set<str>,
-    /// Per symbol: its new name, then its module and part.
+    /// Per symbol: its new name, then its module and part. Names of a package's own JS are fixed, others are chosen last.
     names: Vec<str>,
     owners: Vec<(u64, u64)>,
+    /// Symbols that are passed on, compared or given a property, and symbols that are assigned again.
+    values: std.Set<u64>,
+    assigned: std.Set<u64>,
     next: u64,
 }
 
@@ -161,9 +185,8 @@ fn link_name(mut next: u64, global: bool, reserved: view std.Set<str>) -> str {
 @inline(never)
 fn LinkGraph.define(mut g: LinkGraph, m: u64, name: view str) fails { NotLinkable } {
     if !link_is_name(name) || g.mods[m].bindings.contains_str(name) { fail g.unlinkable(m) }
-    let short = link_name(mut g.next, true, g.reserved)
     g.mods[m].bindings.insert_str_view(name, g.names.len())
-    g.names.push(short)
+    g.names.push("")
     g.owners.push((m, g.mods[m].parts.len()))
 }
 
@@ -180,7 +203,8 @@ fn LinkGraph.binding(mut g: LinkGraph, m: u64, name: view str) -> u64 fails { No
 }
 
 /// Whether the declarations at `lo..hi` only make values: outside of function bodies they call and assign nothing. They
-/// may make the collections of the language.
+/// may make the collections of the language. Reading a field counts as making a value: the code that is linked comes from
+/// the compiler and its runtime, whose getters change nothing.
 @inline(never)
 fn link_is_pure(ts: view Vec<LinkToken>, lo: u64, hi: u64) -> bool {
     let i = lo + 2
@@ -263,18 +287,69 @@ fn LinkGraph.scan(mut g: LinkGraph, m: u64, ts: view Vec<LinkToken>) fails { Not
             i = ts[i].mate + 1
         } else {
             let is_list = head == "let" || head == "const" || head == "var"
+            let from = start
+            if is_list { g.define(m, link_word(ts, start + 1))? }
             while i < ts.len() && !(ts[i].depth == 0 && ts[i].word == ";") {
                 if ts[i].word == "import" { fail g.unlinkable(m) }
-                if is_list && ts[i].depth == 0 && (i == start || ts[i].word == ",") { g.define(m, link_word(ts, i + 1))? }
+                if is_list && ts[i].depth == 0 && ts[i].word == "," {
+                    g.mods[m].parts.push(link_declaration(ts, head, from, i, m == 0))
+                    from = i
+                    g.define(m, link_word(ts, i + 1))?
+                }
                 i = i + 1
+            }
+            if is_list {
+                g.mods[m].parts.push(link_declaration(ts, head, from, i, m == 0))
+                continue
             }
         }
         // Class bodies and prototype writes can have effects.
-        let is_unused = is_function || ((head == "let" || head == "const") && link_is_pure(ts, start, i))
         g.mods[m].parts.push(LinkPart {
-            lo: start, hi: i, live: m == 0 || !is_unused, refs: Vec.new(), code: std.bytes.Bytes.new(),
+            lo: start, hi: i, live: m == 0 || !is_function, head: "", merge: if is_function { .Function } else { .Never },
+            refs: Vec.new(), gaps: Vec.new(), code: std.bytes.Bytes.new(),
         })
     }
+}
+
+fn link_is_builtin(name: view str) -> bool {
+    match name { "Object" | "Array" | "Number" | "String" | "Math" | "JSON" | "Reflect" => true, _ => false }
+}
+
+/// The declaration after the keyword or comma at `lo`, up to `hi`.
+@inline(never)
+fn link_declaration(ts: view Vec<LinkToken>, head: view str, lo: u64, hi: u64, live: bool) -> LinkPart {
+    let value = lo + 3
+    let first = link_word(ts, value)
+    let merge = if link_word(ts, lo + 2) != "=" || head == "var" {
+        LinkMerge.Never
+    } else if (hi == value + 1 && first.starts_with("\"")) || (hi == value + 3 && link_word(ts, value + 1) == "." && link_is_builtin(first)) {
+        LinkMerge.Constant
+    } else if first == "(" && link_word(ts, ts[value].mate + 1) == "=" && link_word(ts, ts[value].mate + 2) == ">" {
+        LinkMerge.Function
+    } else {
+        LinkMerge.Never
+    }
+    LinkPart {
+        lo: lo + 1, hi, live: live || head == "var" || !link_is_pure(ts, lo, hi), head: head.to_owned(), merge,
+        refs: Vec.new(), gaps: Vec.new(), code: std.bytes.Bytes.new(),
+    }
+}
+
+/// Whether the operator that starts at token `i` assigns to the name before it.
+@inline(never)
+fn link_assigns(ts: view Vec<LinkToken>, i: u64) -> bool {
+    let op = ""
+    let at = i
+    while op.len() < 5 && link_word(ts, at).len() == 1 && js_one_of(ts[at].word.byte(0), "+-*/%&|^?<>=") {
+        op.push(ts[at].word)
+        at = at + 1
+    }
+    if op.starts_with("++") || op.starts_with("--") { return true }
+    for plain in ["==", "=>", "<=", ">="] { if op.starts_with(plain) { return false } }
+    for assign in ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**=", "&&=", "||=", "??=", "<<=", ">>=", ">>>="] {
+        if op.starts_with(assign) { return true }
+    }
+    false
 }
 
 /// Binds the names of the import statement `lo..hi` to what the other module declares.
@@ -356,11 +431,18 @@ fn LinkGraph.local_names(g: LinkGraph, m: u64, ts: view Vec<LinkToken>, lo: u64,
 @inline(never)
 fn LinkGraph.write(mut g: LinkGraph, m: u64, ts: view Vec<LinkToken>, mut part: LinkPart) fails { NotLinkable } {
     let locals = g.local_names(m, ts, part.lo, part.hi)
+    // The end of the last pattern that assigns: `[a, b] = …` or `for ({ a } of …)`.
+    let pattern_end: u64 = 0
     let i = part.lo
     while i < part.hi {
         let word: view str = ts[i].word
         let prev: view str = if i > part.lo { ts[i - 1].word } else { "" }
         let next: view str = if i + 1 < part.hi { ts[i + 1].word } else { "" }
+        if word == "[" || word == "{" {
+            let end = ts[i].mate
+            let is_target = prev != "." && !link_is_operand(prev) && prev != ")" && prev != "]" && !link_declares(prev)
+            if is_target && (link_assigns(ts, end + 1) || link_word(ts, end + 1) is "of" | "in") { pattern_end = std.num.max(pattern_end, end) }
+        }
         // `BigInt(5n)` is `5n`.
         if word == "BigInt" && prev != "." && next == "(" && ts[i + 1].mate == i + 3
             && ts[i + 2].word.ends_with("n") && !link_is_name(ts[i + 2].word)
@@ -403,25 +485,108 @@ fn LinkGraph.write(mut g: LinkGraph, m: u64, ts: view Vec<LinkToken>, mut part: 
             part.code.push_str(word)
             continue
         }
-        let name: view str = word
+        let is_short_field = is_field && (next == "," || next == "}" || next == "=")
         if locals.get_view_str(word) is .Some(short) {
-            name = short
-        } else {
-            let symbol = g.mods[m].bindings.lookup_str(word)
-            if g.mods[m].namespaces.lookup_str(word) is .Some(dep) {
-                if next != "." || i + 1 >= part.hi { fail g.unlinkable(m) }
-                symbol = .Some(g.binding(dep, ts[i + 1].word)?)
-                i = i + 2
-            }
-            if symbol is .Some(id) {
-                part.refs.push(id)
-                name = g.names[id]
+            if is_short_field { part.code.push_str("${word}:") }
+            part.code.push_str(short)
+            continue
+        }
+        let symbol = g.mods[m].bindings.lookup_str(word)
+        if g.mods[m].namespaces.lookup_str(word) is .Some(dep) {
+            if next != "." || i + 1 >= part.hi { fail g.unlinkable(m) }
+            symbol = .Some(g.binding(dep, ts[i + 1].word)?)
+            i = i + 2
+        }
+        if is_short_field && symbol is .Some(_) { part.code.push_str("${word}:") }
+        let .Some(id) = symbol else {
+            part.code.push_str(word)
+            continue
+        }
+        part.refs.push(id)
+        part.gaps.push(part.code.len())
+        let declared = if part.head.is_empty() { prev == "function" && ts[i - 1].depth == 0 } else { i == part.lo + 1 }
+        if declared { continue }
+        // A part ends before a separator, so the token at `i` always says how the name is used.
+        if (link_word(ts, i) != "(" && !word.starts_with(SPA_DECODER)) || prev == "new" { let _ = g.values.insert(id) }
+        if prev == "+" || prev == "-" || i <= pattern_end || link_assigns(ts, i)
+            || (prev == "(" && link_word(ts, i) is "of" | "in")
+        {
+            let _ = g.assigned.insert(id) }
+    }
+}
+
+/// Lets equal functions and constants share one definition. Two parts are equal when their code is, and when what they use is
+/// equal in turn, so functions that call each other are merged as well.
+@inline(never)
+fn LinkGraph.merge_equal(mut g: LinkGraph, order: view Vec<u64>) {
+    // Per symbol, the first symbol in evaluation order that may be equal to it.
+    let same: Vec<u64> = [i for i in 0..g.names.len()]
+    let found: Vec<(u64, u64, u64)> = Vec.new()
+    let codes: std.Map<str, u64> = std.Map.new()
+    for m in order {
+        for p in 0..g.mods[m].parts.len() {
+            let part = g.mods[m].parts[p]
+            if !part.live || part.merge == .Never || part.refs.is_empty() { continue }
+            let id = part.refs[0]
+            if g.owners[id].0 != m || g.owners[id].1 != p || g.assigned.contains(id) || (part.merge == .Function && g.values.contains(id)) { continue }
+            let key = "${std.bytes.Bytes.into_str_lossy(part.code.clone())}\n${part.head}"
+            for gap in part.gaps { key.push(",${gap}") }
+            same[id] = codes.lookup_str(key) ?? id
+            if same[id] == id { codes.insert(key, id) }
+            found.push((id, m, p))
+        }
+    }
+    let count = codes.len()
+    while true {
+        let next = same.clone()
+        let groups: std.Map<str, u64> = std.Map.new()
+        for (id, m, p) in found {
+            let key = "${same[id]}"
+            for used in g.mods[m].parts[p].refs { key.push(",${same[used]}") }
+            next[id] = groups.lookup_str(key) ?? id
+            if next[id] == id { groups.insert(key, id) }
+        }
+        same = move next
+        if groups.len() == count { break }
+        count = groups.len()
+    }
+    for (id, m, p) in found { if same[id] != id { g.mods[m].parts[p].live = false } }
+    for m in order {
+        for p in 0..g.mods[m].parts.len() {
+            for r in 0..g.mods[m].parts[p].refs.len() { g.mods[m].parts[p].refs[r] = same[g.mods[m].parts[p].refs[r]] }
+        }
+    }
+}
+
+/// Names what is left. What is used most gets the shortest names.
+@inline(never)
+fn LinkGraph.choose_names(mut g: LinkGraph, order: view Vec<u64>) {
+    let uses: Vec<u64> = [0u64 for _ in 0..g.names.len()]
+    let used: Vec<(u64, u64)> = Vec.new()
+    for m in order {
+        for part in g.mods[m].parts {
+            if !part.live { continue }
+            for id in part.refs {
+                if uses[id] == 0 { used.push((id, used.len())) }
+                uses[id] = uses[id] + 1
             }
         }
-        if is_field && name != word && (next == "," || next == "}" || next == "=") { part.code.push_str("${word}:") }
-        part.code.push_str(name)
     }
-    part.code.push_byte(';')
+    used.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => uses[b.0].cmp(uses[a.0]).then(a.1.cmp(b.1)) }
+    for (id, _) in used { if g.names[id].is_empty() { g.names[id] = link_name(mut g.next, true, g.reserved) } }
+}
+
+/// The code of a part with its names filled in.
+@inline(never)
+fn LinkGraph.print(g: LinkGraph, part: view LinkPart, mut out: std.bytes.Bytes) {
+    let code: [u8] = part.code.view_of()
+    let from: u64 = 0
+    for r in 0..part.refs.len() {
+        out.push_bytes(code[from..part.gaps[r]])
+        out.push_str(g.names[part.refs[r]])
+        from = part.gaps[r]
+    }
+    out.push_bytes(code[from..code.len()])
 }
 
 @derive(Copy, Eq)
@@ -452,7 +617,8 @@ fn link_stands_alone(src: view str) -> bool {
 @inline(never)
 fn spa_link(files: view Vec<SpaFile>) -> str fails { NotLinkable } {
     let g = LinkGraph {
-        mods: Vec.new(), paths: std.Map.new(), reserved: std.Set.new(), names: Vec.new(), owners: Vec.new(), next: 0,
+        mods: Vec.new(), paths: std.Map.new(), reserved: std.Set.new(), names: Vec.new(), owners: Vec.new(),
+        values: std.Set.new(), assigned: std.Set.new(), next: 0,
     }
     let tokens: Vec<Vec<LinkToken>> = Vec.new()
     for m in 0..files.len() {
@@ -506,13 +672,25 @@ fn spa_link(files: view Vec<SpaFile>) -> str fails { NotLinkable } {
             queue.push((used_m, used_p))
         }
     }
+    g.merge_equal(order)
+    g.choose_names(order)
     let out = std.bytes.Bytes.new()
     for m in order {
         let name: view str = g.mods[m].import_name
         if !name.is_empty() { out.push_str("import*as ${name} from\"./${g.mods[m].path}\";") }
     }
     for m in order {
-        for part in g.mods[m].parts { if part.live { out.push_bytes(part.code.view_of()) } }
+        // Declarations that follow each other become one list again.
+        let list = ""
+        for part in g.mods[m].parts {
+            if !part.live { continue }
+            if !list.is_empty() { out.push_byte(if part.head == list { ',' } else { ';' }) }
+            if part.head != list && !part.head.is_empty() { out.push_str("${part.head} ") }
+            list = part.head.clone()
+            g.print(part, mut out)
+            if list.is_empty() { out.push_byte(';') }
+        }
+        if !list.is_empty() { out.push_byte(';') }
     }
     std.bytes.Bytes.into_str_lossy(move out)
 }
