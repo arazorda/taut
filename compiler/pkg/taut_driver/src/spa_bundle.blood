@@ -110,6 +110,10 @@ fn spa_direct_app_symbol(internal: str, app: view str) -> Option<str> {
     .None
 }
 
+// An app starts in a microtask, after the script has run. An error that is thrown while the script itself is still on the
+// stack makes V8 read the whole script again for the positions of its stack trace, also when the error is caught: 80 ms for
+// 1 MB on a slow phone.
+
 const DIRECT_APP: str = r#"let _C=f=>{let S=_A(f),st=S.initState,sb=new Set,q=[],dp=0,dd=0,go=m=>{let n=S.onUi(st,m)[0];if(n!==st){st=n;for(let x of[...sb])if(sb.has(x))try{x()}catch{}}},en=m=>{if(dd)return;if(dp)return q.push(m);dp=1;try{go(m);while(q.length&&!dd)go(q.shift())}finally{dp=q.length=0}},sub=f=>dd?()=>{}:(sb.add(f),()=>sb.delete(f)),des=()=>{dd=1;sb.clear();q.length=0};return{c:{getState:()=>st,getSnapshot:()=>({state:st}),dispatch:en,subscribe:sub,start:()=>{},destroy:des},S}};
 export let mountSpa=(el,f)=>{let b=_C(f),d=el?.appendChild?_M(el,b.c,()=>b.S.domView()):0;return{controller:b.c,unmount(){(d?.unmount||d?.destroy)?.();b.c.destroy()}}},appSpec={mount:mountSpa,createController:f=>_C(f).c};
 "#
@@ -134,12 +138,12 @@ fn spa_direct_app(module: view str, symbol: view str, has_commands: bool, has_ro
     } else {
         DIRECT_APP
     }
-    "import { mountDirect as _M } from \"./_taut_dom.mjs\";\n${run}import { ${symbol} as _A } from \"./_internal/${module}.mjs\";\n${body}let _e=globalThis.document?.getElementById(\"app\");_e&&mountSpa(_e);\n"
+    "import { mountDirect as _M } from \"./_taut_dom.mjs\";\n${run}import { ${symbol} as _A } from \"./_internal/${module}.mjs\";\n${body}let _e=globalThis.document?.getElementById(\"app\");_e&&queueMicrotask(()=>mountSpa(_e));\n"
 }
 
 /// Takes over a page that the server rendered, with the start values that the server left in it. What the user
 /// typed or chose before the script ran is entered again, so that the app hears of it.
-const HYDRATED_APP: str = r#"export function mountSpa(root, flags) {
+const HYDRATED_APP: str = r#"export function mountSpa(root, flagsSENT) {
   if (!root.firstElementChild) return APP.mount(rootCOMMAFLAGS);
   const fieldOf = (el) => ({ checkbox: "checked", radio: "checked", file: "files" })[el.type] ?? "value";
   const defaults = { checked: "defaultChecked", value: "defaultValue" };
@@ -151,7 +155,7 @@ const HYDRATED_APP: str = r#"export function mountSpa(root, flags) {
     if (!el.multiple && !preset.includes(true)) preset[Array.from(el.options).findIndex((o) => !o.disabled)] = true;
     return is.includes(true) && is.some((on, i) => on !== preset[i]);
   });
-  const app = APP.hydrate(rootCOMMAFLAGS);
+  const app = APP.hydrate(rootCOMMAFLAGSSENT);
   for (const [el, is] of [...typed, ...chosen]) {
     if (!el.isConnected) continue;
     if (el.options) is.forEach((on, i) => { if (el.options[i]) el.options[i].selected = on; });
@@ -164,18 +168,23 @@ const el = globalThis.document?.getElementById("app");
 const start = globalThis.document?.getElementById("taut-flags");
 // The values can be private. They must not outlive a sign-out in the app.
 start?.remove();
-if (el) mountSpa(el, JSON.parse(start?.textContent ?? "null") ?? undefined);
+if (el) queueMicrotask(() => mountSpa(el, JSON.parse(start?.textContent ?? "null") ?? undefinedOF_START));
 "#
 
 /// The `APP` of a page that the server rendered, without the public facade: nobody asks it for public copies of its state,
 /// so it makes none.
-const HYDRATED_DIRECT_APP: str = r#"const begin = (raw) => {
+///
+/// While a page is taken over, its commands wait in `held`: an answer that is at hand would change the state before the
+/// page is compared with it. They run in a task of their own, so that the page can answer a tap in between. `_S.k` tells
+/// the views that the server rendered this very state, so that they do not work out its texts and attributes again.
+const HYDRATED_DIRECT_APP: str = r#"const begin = (raw, held) => {
   const spec = _A(START), heard = [], waiting = [];
-  let state = spec.initState, dirty = -1, busy = false, over = false, runs = false, roles = [];
+  let state = spec.initState, dirty = -1, busy = false, over = false, runs = false, roles = [], served;
   const server = (m) => { if (spec.onServer) enter(true, m); };
   const failed = (e, c, n) => { if (!over && spec.onDefect) try { server(spec.onDefect(String(e?.message || e), c, n)); } catch {} };
   const perform = (c) => {
     if (over || !spec.perform) return;
+    if (held) { held.push(c); return; }
     try {
       const r = spec.performHasCtx ? _R((x) => spec.perform(x, c)) : spec.perform(c);
       if (r && typeof r.then === "function") r.then((m) => server(_U(m)), (e) => failed(e, c)); else server(_U(r));
@@ -222,6 +231,8 @@ const HYDRATED_DIRECT_APP: str = r#"const begin = (raw) => {
         const run = async (f, signal) => _U(await _R(f, { signal }));
         roles = spec.attach({ state: () => state, ui: dispatch, server, defect: failed, run });
       }
+      // The server has followed the address too, and nothing else.
+      served = state;
       sync();
     },
     destroy() {
@@ -234,7 +245,8 @@ const HYDRATED_DIRECT_APP: str = r#"const begin = (raw) => {
   };
   const view = spec.domView();
   const patch = () => { const changed = dirty; dirty = 0; view.patch(state, changed); };
-  return { controller, view, patch };
+  const release = () => { const first = held; held = null; for (const c of first) perform(c); };
+  return { controller, view, patch, release, isServed: () => state === served };
 };
 export const appSpec = {
   mount(root, flags) {
@@ -242,12 +254,17 @@ export const appSpec = {
     const mounted = _M(root, controller, () => ({ create: (r, dp) => view.create(r, dp), patch, destroy: () => view.destroy() }));
     return { controller, unmount() { mounted.destroy(); controller.destroy(); } };
   },
-  hydrate(root, flags) {
-    const { controller, view, patch } = begin(flags);
+  hydrate(root, flags, address) {
+    const { controller, view, patch, release, isServed } = begin(flags, []);
     controller.start();
-    const adoptedInPlace = !!root.firstChild && view.hydrate(root, controller.dispatch, controller.getState()) !== false;
-    if (!adoptedInPlace) { root.textContent = ""; view.create(root, controller.dispatch); }
-    patch();
+    let adoptedInPlace = false;
+    try {
+      _S.k = isServed() && address === location.pathname + location.search + location.hash;
+      adoptedInPlace = !!root.firstChild && view.hydrate(root, controller.dispatch, controller.getState()) !== false;
+      if (!adoptedInPlace) { _S.k = false; root.textContent = ""; view.create(root, controller.dispatch); }
+      patch();
+    } finally { _S.k = false; }
+    setTimeout(release);
     const off = controller.subscribe(patch), unmount = () => { off(); view.destroy(); controller.destroy(); };
     return { controller, adoptedInPlace, patch, unmount, destroy: unmount };
   },
@@ -269,17 +286,20 @@ fn spa_hydrated_direct_app(module: view str, facade: view str, symbol: view str,
     } else {
         ("", "")
     }
-    let app = "${HYDRATED_DIRECT_APP.replace("START", start)}${spa_hydrated_js(has_flags)}".replace("APP", "appSpec")
+    let app = "${HYDRATED_DIRECT_APP.replace("START", start)}${spa_hydrated_js(has_flags, has_flags)}".replace("APP", "appSpec")
     """
-        import { mountDirect as _M } from "./_taut_dom.mjs";
+        import { mountDirect as _M, patchSame as _S } from "./_taut_dom.mjs";
         import { runAsync as _R, _tautUnbox as _U } from "./_taut_async.mjs";
         import { ${symbol} as _A } from "./_internal/${module}.mjs";
         ${decoder}${app}
         """
 }
 
-fn spa_hydrated_js(has_flags: bool) -> str {
-    HYDRATED_APP.replace("FLAGS", if has_flags { "flags" } else { "" }).replace("COMMA", if has_flags { ", " } else { "" })
+/// With `knows_address`, the app gets the address that the server rendered the page for.
+fn spa_hydrated_js(has_flags: bool, knows_address: bool) -> str {
+    let js = HYDRATED_APP.replace("SENT", if knows_address { ", address" } else { "" })
+        .replace("OF_START", if knows_address { ", start?.dataset.address" } else { "" })
+    js.replace("FLAGS", if has_flags { "flags" } else { "" }).replace("COMMA", if has_flags { ", " } else { "" })
 }
 
 /// An `app.mjs` that goes through the public facade.
@@ -290,9 +310,9 @@ fn spa_facade_app(facade: view str, entry: view SpaEntry, hydrates: bool, has_fl
         return "import * as _Mod from \"./${facade}.mjs\";\nexport const entry = _Mod.${name};\nexport function mountSpa(root) { return { entry, root }; }\n"
     }
     if hydrates {
-        return "import { ${name} } from \"./${facade}.mjs\";\nexport const appSpec = ${name};\n${spa_hydrated_js(has_flags).replace("APP", name)}"
+        return "import { ${name} } from \"./${facade}.mjs\";\nexport const appSpec = ${name};\n${spa_hydrated_js(has_flags, false).replace("APP", name)}"
     }
-    "import { ${name} } from \"./${facade}.mjs\";\nexport const appSpec = ${name};\nexport function mountSpa(root, flags) { return ${name}.mount(root, flags); }\nif (typeof document !== \"undefined\") {\n  const _el = document.getElementById(\"app\");\n  if (_el) mountSpa(_el);\n}\n"
+    "import { ${name} } from \"./${facade}.mjs\";\nexport const appSpec = ${name};\nexport function mountSpa(root, flags) { return ${name}.mount(root, flags); }\nif (typeof document !== \"undefined\") {\n  const _el = document.getElementById(\"app\");\n  if (_el) queueMicrotask(() => mountSpa(_el));\n}\n"
 }
 
 // ---- Files ----
@@ -604,6 +624,7 @@ fn spa_write_bundle(
         files.push(SpaFile { source: "${options.root}/public/${path}", path: path.clone(), kind: "asset", text: "" })
     }
     files.sort_by { (a: SpaFile, b: SpaFile) -> std.Ordering => a.path.cmp(b.path) }
+    spa_refuse_secrets(files, options.root)?
     spa_write_files(files, entry, options, title, included, unused)?
 }
 

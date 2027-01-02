@@ -10,8 +10,10 @@ import { build, project, withPage } from "./helpers/ui_project.ts";
 const SOURCE = `module App.Main
 realm client
 
+import Core.Array
 import Core.Decimal
 import Core.Int
+import Core.Option
 
 pub struct Row { id: Int, label: Text, active: Bool }
 pub struct Key { group: Int, name: Text }
@@ -207,6 +209,36 @@ view slot(s: State) -> View(UiMsg) content { Flow, Phrasing } = {
   }
 }
 
+-- Child views that get values made on the spot: the app keeps those until what they are made from changes.
+pub struct Look { on: Bool, at: Int }
+pub struct Bar { id: Int, name: Text, is_on: Bool }
+pub struct Board { title: Text, bars: Array(Bar), mode: Mode }
+
+fn bar_of(row: Row, at: Int) -> Bar = Bar { id: row.id, name: row.label, is_on: row.id == at }
+fn board(s: State, at: Int) -> Board = Board { title: s.title, bars: Array.map(s.rows, fn(row) => bar_of(row: row, at: at)), mode: s.mode }
+fn ends(title: Text, step: Int) -> (Text, Look) = (title ++ "s.step (look.at)", Look { on: step % 2 == 0, at: step })
+fn note_of(one: Bar, look: Look) -> Option(Text) = if look.on { Some(one.name ++ Int.to_text(look.at)) } else { None }
+
+view bar_view(b: Bar, note: Option(Text), on_pick: fn(Int) -> UiMsg) -> View(UiMsg) content { Flow, Phrasing, Interactive } = {
+  button(kind: Button, class: if b.is_on { "on" } else { "off" }, on_click: on_pick(b.id)) { text(b.name) }
+  match note { Some(words) => strong() { text(words) }, None => em() { "none" } }
+}
+
+view board_view(b: Board, look: Look) -> View(UiMsg) content { Flow, Phrasing, Interactive } = {
+  let size = Int.to_text(Array.len(b.bars) + look.at)
+  let first = match b.mode { Mode.Active(word) => word ++ size, Mode.Idle => size, Mode.Alert { code, .. } => Int.to_text(code) }
+  span(title: size) { text(b.title) text(first) }
+  for one in b.bars key one.id { bar_view(b: one, note: note_of(one: one, look: look), on_pick: fn(id) => UiMsg.Select(id + look.at)) }
+}
+
+view derived(s: State, suffix: Text) -> View(UiMsg) content { Flow, Interactive } = {
+  let (title, look) = ends(title: s.title ++ suffix, step: s.step)
+  div(title: title) {
+    board_view(b: board(s: s, at: s.selected), look: look)
+    board_view(b: Board { title: suffix, bars: [Bar { id: 1, name: s.query, is_on: s.flag }], mode: s.mode }, look: Look { ..look, on: s.flag })
+  }
+}
+
 pub view app_view(s: State) -> View(UiMsg) content { Flow, Sectioning, Heading, Phrasing, Interactive, Form, Label, Embedded } = {
   main(class: if s.flag { "shell on" } else { "shell" }, data_step: Int.to_text(s.step)) {
     texts(s: s)
@@ -217,6 +249,7 @@ pub view app_view(s: State) -> View(UiMsg) content { Flow, Sectioning, Heading, 
     media(s: s)
   }
   slot(s: s)
+  derived(s: s, suffix: if s.locked { "!" } else { "?" })
 }
 
 machine AppMachine { state: State, ui_msg: UiMsg, server_msg: Never, cmd: Never, init: init_state, on_ui: on_ui, on_server: on_server }

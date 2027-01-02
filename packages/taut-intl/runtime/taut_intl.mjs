@@ -471,6 +471,13 @@ export function show_time(locale, zone, at) {
 }
 
 export function day_in_zone(zone, at) {
+  // `Date` knows the zone of this computer, and does not need a `DateTimeFormat` for it.
+  if (zone === (globalThis.Temporal?.Now?.timeZoneId?.() ?? "")) {
+    const day = new Date(at);
+    const year = day.getFullYear();
+    const two = (n) => String(n).padStart(2, "0");
+    if (year > 1900 && year < 10000) return `${year}-${two(day.getMonth() + 1)}-${two(day.getDate())}`;
+  }
   const f = once(`z ${zone}`, () =>
     inZone(zone, (timeZone) =>
       new Intl.DateTimeFormat("en-US", { year: "numeric", month: "2-digit", day: "2-digit", timeZone })));

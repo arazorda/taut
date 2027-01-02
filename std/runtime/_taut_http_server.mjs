@@ -1584,12 +1584,13 @@ async function appGetRoute(mods, root, staticDir, mod, { path, handler, app }) {
       if (tag === "Redirect") return new Response(null, { status: 303, headers: { location: value.replace(/[^\x21-\x7e]/gu, encodeURIComponent) } });
       if (tag !== "Show" && tag !== "Missing") throw new Error("An app page handler returns Std.HttpServer.AppPage");
       if (value !== undefined) assertJson(value, "flags");
-      const { html, title, language } = render(value, request.url.pathname + request.url.search);
+      const address = request.url.pathname + request.url.search;
+      const { html, title, language } = render(value, address);
       const { before, after, rest } = await readShell();
       let head = title === null ? before : before.replace(/<title>[^<]*<\/title>/i, () => `<title>${escapeHtml(title)}</title>`);
       if (language) head = head.replace(/<html\b([^>]*)>/i, (_tag, rest) => inLanguage(rest, language));
       const flags = value === undefined ? "" : escapeScriptText(JSON.stringify(value));
-      const script = flags && `\n<script type="application/json" id="taut-flags">${flags}</script>`;
+      const script = flags && `\n<script type="application/json" id="taut-flags" data-address="${escapeHtml(address).replaceAll('"', "&quot;")}">${flags}</script>`;
       return new Response(head + html + after + script + rest, {
         status: tag === "Show" ? 200 : 404,
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },

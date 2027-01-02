@@ -22,7 +22,7 @@ PORT=3000 ORIGIN=https://example.com node dist/start.mjs   # or bun; both variab
 | `Server.tt` | `server` | `remote fn` bodies and `taut_get_routes()` |
 | `Main.tt` | `server` | `main()`, which starts the server |
 
-`shared` imports only `shared`. `client` cannot import `server`, so secrets and SQL never reach a browser.
+`shared` imports only `shared`. `client` cannot import `server`, so secrets and SQL never reach a browser. `build --spa` also looks through the finished files, and refuses keys and the values of secret variables in your `.env`.
 
 ## How the parts connect
 

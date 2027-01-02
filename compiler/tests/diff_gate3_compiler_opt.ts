@@ -391,6 +391,7 @@ export const __metrics = {
   },
 };
 export const tpl = _raw.tpl;
+export const patchSame = _raw.patchSame;
 export const elNS = _raw.elNS;
 export const patchProp = _raw.patchProp;
 export const patchStyleVars = _raw.patchStyleVars;

@@ -172,3 +172,23 @@ writeFiles(dir, { "src/Shop/Near.tt": NEAR.replace("near.mjs", "gone.mjs") });
 const gone = run(bin, ["build", "--spa", "--no-cache", "--out", join(mkTmp(), "d"), dir]);
 assert(gone.status !== 0 && `${gone.stdout}${gone.stderr}`.includes("MissingForeignShim"), `a missing file: ${gone.stdout}${gone.stderr}`);
 console.log("ok: diff_app_helpers");
+
+// ---- The day in the zone of this computer, which needs no formatter, is the day that the formatter gives ----
+const days = `
+import { day_in_zone } from ${JSON.stringify(join(TESTS_DIR, "../../packages/taut-intl/runtime/taut_intl.mjs"))};
+const zone = process.env.TZ, wrong = [];
+const format = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "2-digit", day: "2-digit", timeZone: zone });
+// A step that is no whole number of hours, from 1901 to 2100.
+for (let at = Date.UTC(1901, 1, 1); at < Date.UTC(2100, 0, 1); at += 313_370_123) {
+  const part = Object.fromEntries(format.formatToParts(at).map(({ type, value }) => [type, value]));
+  if (day_in_zone(zone, at) !== part.year + "-" + part.month + "-" + part.day) wrong.push(at);
+}
+if (day_in_zone(zone, NaN) + day_in_zone(zone, 9e15) !== "") wrong.push("no moment");
+console.log(wrong.length, wrong.slice(0, 3).join());
+`;
+writeFiles(dir, { "days.mjs": days });
+// Zones that change the clock at midnight, by half an hour, or that once left out a day.
+for (const zone of ["UTC", "America/Sao_Paulo", "Asia/Beirut", "Australia/Lord_Howe", "Pacific/Apia", "Asia/Tbilisi"]) {
+  const found = run(process.execPath, [join(dir, "days.mjs")], { env: { ...process.env, TZ: zone } });
+  check(found.stdout.trim() === "0", `the day in ${zone}: ${found.stdout} ${found.stderr}`);
+}

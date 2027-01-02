@@ -113,6 +113,23 @@ pub export fn start(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(Mo
     });
   });
 
+  // A secret in shared code, a script or a public file stops the build, which does not repeat it.
+  const withText = (text: string) => readFileSync(join(dir, "src/App.tt"), "utf8").replace("text(Int.to_text(s.n))", `text("${text}" ++ Int.to_text(s.n))`);
+  const plain = readFileSync(join(dir, "src/App.tt"), "utf8");
+  writeFiles(dir, { ".env": "CRON_TOKEN='hunter2-hunter2'\nPUBLIC_TOKEN=shown-to-everyone\n" });
+  for (const [files, found] of [
+    [{ "src/App.tt": withText("hunter2-hunter2") }, "the value of `CRON_TOKEN`"],
+    [{ "src/App.tt": withText("shown-to-everyone") }, ""],
+    [{ "src/App.tt": plain, "public/notes.txt": "sk_live_0123456789abcdef" }, "'public/notes.txt' has a Stripe key"],
+    [{ "public/notes.txt": "nothing" }, ""],
+  ] as const) {
+    writeFiles(dir, files);
+    const built = run(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", out, dir]);
+    const said = `${built.stdout}${built.stderr}`;
+    const isRight = found === "" ? built.status === 0 : built.status !== 0 && said.includes("SecretInBrowserFile") && said.includes(found);
+    check(isRight && !/hunter2|0123456789/.test(said), `a secret for browsers, ${found || "none"}: ${said}`);
+  }
+
   // JavaScript can start an app with a map.
   writeFiles(dir, {
     "src/Mapped.tt": `module Mapped
@@ -176,7 +193,7 @@ pub export widget ExtraBadge { tag: "extra-badge", app: BadgeApp }
   tautc("lock", dir);
   tautc("verify", "--ci", dir);
   const index = readFileSync(join(dir, "index.html"), "utf8");
-  writeFiles(dir, { "index.html": early(index, 'globalThis.served = document.querySelector("main")') });
+  writeFiles(dir, { "index.html": early(index, 'globalThis.served = document.querySelector("main"); if (sessionStorage.mark) document.querySelector("h1").firstChild.data += "*"') });
   tautc("build", "--js", "--no-cache", dir);
 
   for (const [name, flags, files] of [["linked", ["--opt", "--no-sourcemap"], "app.mjs"], ["separate files", ["--no-opt"], ""], ["with its own script", ["--opt", "--no-sourcemap"], "app.mjs,runtime/own.mjs"]] as const) {
@@ -197,7 +214,7 @@ pub export widget ExtraBadge { tag: "extra-badge", app: BadgeApp }
       const home = await fetch(url);
       const html = await home.text();
       check(home.status === 200 && html.includes("<h1>Count: 3</h1>") && html.includes("<title>Counter</title>"), `${name}: first page: ${html}`);
-      check(html.includes('<script type="application/json" id="taut-flags">{"count":3}</script>'), `${name}: start values: ${html}`);
+      check(html.includes('<script type="application/json" id="taut-flags" data-address="/">{"count":3}</script>'), `${name}: start values: ${html}`);
       const about = await (await fetch(`${url}/about`)).text();
       check(about.includes("<h1>About</h1>") && about.includes("<title>About</title>") && !about.includes("Count:"), `${name}: second page: ${about}`);
       const tags = [html, about].map((page) => /<html[^>]*>/.exec(page)![0]);
@@ -269,6 +286,17 @@ pub export widget ExtraBadge { tag: "extra-badge", app: BadgeApp }
         check((await text(page, "h1")) === "About" && (await isSame()), `${name}: a deep link is taken over too`);
         await page.run(() => document.querySelector<HTMLElement>('nav a[href="/"]')?.click());
         check((await text(page, "h1")) === "Count: 3", `${name}: and goes on: ${await text(page, "h1")}`);
+        // The server rendered these very values, so the app does not work the text out again. With a fragment, which the
+        // server does not get to see, it does.
+        const heading = async (path: string) => {
+          await page.open("/about");
+          await page.run(() => sessionStorage.setItem("mark", "1"));
+          await page.open(path);
+          await page.run(() => sessionStorage.removeItem("mark"));
+          return text(page, "h1");
+        };
+        const headings = `${await heading("/")}, ${await heading("/#x")}`;
+        check(headings === (files === "" ? "Count: 3, Count: 3" : "Count: 3*, Count: 3"), `${name}: texts at the takeover: ${headings}`);
       });
       check(!log().includes("Defect"), `${name}: server log: ${log()}`);
     });

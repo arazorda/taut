@@ -22,6 +22,8 @@ pub const DOM_USE_MOUNT_DIRECT: u32 = 65536u32
 pub const DOM_USE_DEFINE_WIDGET: u32 = 131072u32
 pub const DOM_USE_PATCH_KEYED_SELECT: u32 = 262144u32
 const DOM_USE_PATCH_SAME: u32 = 524288u32
+/// The patches of what the server renders whole.
+const DOM_USE_SERVED: u32 = DOM_USE_PATCH_ATTR | DOM_USE_PATCH_CLASS | DOM_USE_PATCH_STYLE_VARS
 
 pub struct DomEmitState {
     pub tpl_decls: std.bytes.Bytes,
@@ -32,6 +34,7 @@ pub struct DomEmitState {
     pub hydrate: bool,
     pub hyd_helpers_emitted: bool,
     pub hpush_helper_emitted: bool,
+    pub memo_helper_emitted: bool,
     layout_active: bool,
     layout_param: str,
     layout_fields: Vec<str>,
@@ -148,7 +151,7 @@ fn dom_emit_ev_dispatch_cases(mut out: std.bytes.Bytes, events: [DomEventBinding
 pub fn DomEmitState.new() -> DomEmitState {
     DomEmitState {
         tpl_decls: std.bytes.Bytes.new(), tpl_counter: 0u32, node_counter: 0u32, used_mask: 0u32,
-        is_never_msg: false, hydrate: true, hyd_helpers_emitted: false, hpush_helper_emitted: false,
+        is_never_msg: false, hydrate: true, hyd_helpers_emitted: false, hpush_helper_emitted: false, memo_helper_emitted: false,
         layout_active: false, layout_param: "", layout_fields: Vec.new(), layout_fields_js: Vec.new(),
         layout_fields_float: Vec.new(), layout_fields_ty: Vec.new(), layout_all_mask: 0u32, layout_used_mask: 0u32,
         dm_var: "", used_dm: false, used_sdm: false, local_masks: std.Map.new(),
@@ -160,6 +163,13 @@ fn dom_ensure_hyd_helpers(mut st: DomEmitState) {
     if st.hyd_helpers_emitted { return }
     st.hyd_helpers_emitted = true
     jw(mut st.tpl_decls, "function _hSp(n,k){let r;if(typeof n.splitText===\"function\")r=n.splitText(k);else{r=document.createTextNode(n.data.slice(k));n.data=n.data.slice(0,k);n.parentNode?.insertBefore(r,n.nextSibling);}r.__tautSplitFrom=n;return r;}\nfunction _hE(c,t){let n=c.n;while(n&&(n.nodeType===8||(n.nodeType===3&&!n.data.trim())))n=n.nextSibling;if(!n||n.nodeType!==1||n.tagName.toLowerCase()!==t)return null;c.n=n.nextSibling;return n;}\nfunction _hS(c,t){const n=_hE(c,t);if(!n||(n.namespaceURI&&n.namespaceURI!==\"http://www.w3.org/2000/svg\"))return null;return n;}\nfunction _hT(p,c){const n=c.n;if(n&&n.nodeType===3){c.n=n.nextSibling;return n;}const t=document.createTextNode(\"\");p?.insertBefore(t,n||null);return t;}\nfunction _hDT(p,c,v){const s=v==null?\"\":String(v),n=c.n;if(!s){const t=document.createTextNode(\"\");p?.insertBefore(t,n||null);return t;}if(!n||n.nodeType!==3)return null;if(n.data===s){c.n=n.nextSibling;return n;}if(n.data.startsWith(s)){c.n=_hSp(n,s.length);return n;}return null;}\nfunction _hST(c,s){if(!s)return true;const n=c.n;if(!n||n.nodeType!==3)return false;if(n.data===s){c.n=n.nextSibling;return true;}if(n.data.startsWith(s)){c.n=_hSp(n,s.length);return true;}return false;}\nfunction _hSTN(c,s){const n=c.n;if(!n||n.nodeType!==3)return null;if(n.data===s){c.n=n.nextSibling;return n;}if(n.data.startsWith(s)){c.n=_hSp(n,s.length);return n;}return null;}\nfunction _hC(c){if(c.n&&c.n.nodeType===8)c.n=c.n.nextSibling;}\nfunction _hA(p,c,a){if(a&&c.n&&c.n.nodeType===8){const x=c.n;c.n=x.nextSibling;return x;}const x=document.createComment(\"\");p?.insertBefore(x,c.n||null);return x;}\nfunction _hAttrs(e,a){return !e.getAttributeNames||e.getAttributeNames().every(k=>a.includes(k));}\nfunction _hAttr(e,k,v){return e.getAttribute(k)===v;}\nfunction _hBool(e,k){return e.hasAttribute(k);}\nfunction _hDone(c,w){let n=c.n;while(n){if(n.nodeType===8&&(!n.data||n.data.startsWith(\"taut-hole:\")||n.data.startsWith(\"/taut-hole:\")))n=n.nextSibling;else if(w&&n.nodeType===3&&!n.data.trim())n=n.nextSibling;else return false;}c.n=null;return true;}\nfunction _hEmpty(e){return _hDone({n:e.firstChild},0);}\n")
+}
+
+@inline(never)
+fn dom_ensure_memo_helper(mut st: DomEmitState) {
+    if st.memo_helper_emitted { return }
+    st.memo_helper_emitted = true
+    jw(mut st.tpl_decls, "function _dom_memo(){let p,v;return(f,...d)=>{if(!p||d.some((x,i)=>!Object.is(x,p[i]))){v=f();p=d;}return v;};}\n")
 }
 
 @inline(never)
@@ -840,7 +850,17 @@ fn dom_emit_let_stmts_into(
         let stmt_js_b = std.mem.replace(mut ctx.out, std.bytes.Bytes.new())
         let assigns_b = std.bytes.Bytes.new()
         dom_hoist_new_locals(mut ctx, mut st, prev_loc_len, mut decls_out, mut assigns_b, rmask, runk)
-        if !dom_begin_guard(mut patch_out, mut st, rmask, runk) { dom_pc(mut patch_out, 123u8) }
+        let is_guarded = dom_begin_guard(mut patch_out, mut st, rmask, runk)
+        let stmt_js = bytes_to_str_lossy(stmt_js_b)
+        if !is_guarded && dom_js_has_call(stmt_js) && dom_js_inputs(ctx, stmt_js, prev_loc_len) is .Some(deps) {
+            let memo = dom_memo_var(mut st, mut decls_out)
+            for side in 0..2 {
+                let code = "${memo}(()=>{${stmt_js}${bytes_to_str_lossy(assigns_b)}}${deps});\n"
+                if side == 0 { jw(mut patch_out, code) } else { jw(mut hyd_out, code) }
+            }
+            continue
+        }
+        if !is_guarded { dom_pc(mut patch_out, 123u8) }
         dom_pb(mut patch_out, stmt_js_b); dom_pb(mut patch_out, assigns_b); jw(mut patch_out, "}\n")
         dom_pc(mut hyd_out, 123u8); dom_pb(mut hyd_out, stmt_js_b); dom_pb(mut hyd_out, assigns_b); jw(mut hyd_out, "}\n")
     }
@@ -948,7 +968,16 @@ fn dom_emit_dyn_attr_patch(
     let (am, au) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, expr_id, 0u32)
     let vjs = dom_capture_expr_clean(mut ctx, expr_id)
     dom_emit_guard_prefix(mut blk.patch, mut st, am, au)
+    if (use_bit & DOM_USE_SERVED) != 0u32 { dom_emit_served(mut blk.patch, mut st, vjs) }
     jw3(mut blk.patch, call_open, vjs, call_close)
+}
+
+/// Skips a patch while a page is taken over that the server rendered from the same state (`_S.k` in the `app.mjs`): the
+/// page already has that text or attribute. Values that are at hand are compared, which is as fast as asking.
+fn dom_emit_served(mut out: std.bytes.Bytes, mut st: DomEmitState, value: view str) {
+    if !st.hydrate || !value.contains("(") { return }
+    st.used_mask = st.used_mask | DOM_USE_PATCH_SAME
+    jw(mut out, "_dom_patchSame.k||")
 }
 
 /// A form that the app handles itself. Until its script runs, the server's page gives it
@@ -1179,6 +1208,7 @@ fn dom_emit_svg_subtree(
                 } else { jw5(mut blk.hydrate, tv, "=_hT(", sv, ",", shc); jw(mut blk.hydrate, ");\n") }
                 s_prev_was_txt = true
                 dom_emit_guard_prefix(mut blk.patch, mut st, tm, tu)
+                dom_emit_served(mut blk.patch, mut st, tjs)
                 jw5(mut blk.patch, "_dom_patchText(", tv, ",", tjs, ");\n")
             } else if dom_is_svg_elem_call(ctx, cid) is .Some((ctag, cargs, ctb)) {
                 let _ = dom_emit_svg_subtree(mut ctx, mut st, mut blk, ctag, cargs, ctb, sv, "", sv, shc)
@@ -1645,10 +1675,91 @@ fn dom_view_value_js(mut ctx: JsEmitCtx, mut st: DomEmitState, mut decls: std.by
 fn dom_view_args_js(mut ctx: JsEmitCtx, mut st: DomEmitState, mut decls: std.bytes.Bytes, ids: [u32], tys: [taut_typecheck.TypeId]) -> str {
     let out: Vec<str> = Vec.new()
     for i in 0..ids.len() {
-        out.push(if i < tys.len() && dom_ty_is_view(ctx, tys[i]) { dom_view_value_js(mut ctx, mut st, mut decls, ids[i]) }
-            else { dom_capture_expr_clean(mut ctx, ids[i]) })
+        if i < tys.len() && dom_ty_is_view(ctx, tys[i]) {
+            out.push(dom_view_value_js(mut ctx, mut st, mut decls, ids[i]))
+            continue
+        }
+        let js = dom_capture_expr_clean(mut ctx, ids[i])
+        let makes_value = js.contains("(") || js.contains("{") || js.contains("[")
+        let inputs: Option<str> = if makes_value && !dom_ty_is_plain(ctx.type_env, ctx.expr_ty(ids[i])) {
+            dom_js_inputs(ctx, js, ctx.locals.len())
+        } else { .None }
+        out.push(if inputs is .Some(deps) { "${dom_memo_var(mut st, mut decls)}(()=>(${js})${deps})" } else { js })
     }
     std.text.join(out, ",")
+}
+
+// A view function is pure, so what it works out changes only with what it reads. A child view that gets the same value
+// again has nothing to do, and neither has anything in it. `_dom_memo` keeps one value with what it was made from.
+
+fn dom_memo_var(mut st: DomEmitState, mut decls: std.bytes.Bytes) -> str {
+    dom_ensure_memo_helper(mut st)
+    let memo = dom_fresh_var(mut st, "_mo")
+    jw3(mut decls, "const ", memo, "=_dom_memo();\n")
+    memo
+}
+
+/// Values that `Object.is` compares by what they are.
+fn dom_ty_is_plain(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    let rep = unwrap_rep_ty(env, ty)
+    rep.raw == taut_typecheck.TY_INT.raw || rep.raw == taut_typecheck.TY_TEXT.raw || rep.raw == taut_typecheck.TY_BOOL.raw
+        || rep.raw == taut_typecheck.TY_UNIT.raw || dom_ty_is_float(env, ty)
+}
+
+/// Whether the code calls a function of a program or package. Other names that start with `_` are the runtime's.
+fn dom_js_has_call(js: view str) -> bool {
+    let b: [u8] = js
+    let lo: u64 = 0
+    for i in 0..b.len() {
+        if dom_js_is_word(b[i]) { continue }
+        if b[i] == '(' && i > lo && (b[lo] != '_' || js[lo..i].starts_with("_fn$$")) && !(js[lo..i] is "if" | "for" | "while" | "switch" | "return" | "catch") { return true }
+        lo = i + 1u64
+    }
+    false
+}
+
+fn dom_js_is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 128u8
+}
+
+/// The fields of the first `locals` locals that `js` reads, each after a comma, or none when they are many. It looks at the
+/// emitted code, where nothing can be missed. A word in a string can look like a local, which only adds an input.
+@inline(never)
+fn dom_js_inputs(ctx: JsEmitCtx, js: view str, locals: u64) -> Option<str> {
+    let b: [u8] = js
+    let names: std.Set<str> = std.Set.new()
+    for i in 0..locals {
+        let name: [u8] = ctx.locals[i].js_name
+        // A view that a local stands for can be more than a name.
+        if !name.all(|c| dom_js_is_word(c)) { return .None }
+        names.insert(ctx.locals[i].js_name.clone())
+    }
+    let paths: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if !dom_js_is_word(b[i]) { i = i + 1u64; continue }
+        let lo = i
+        while i < b.len() && dom_js_is_word(b[i]) { i = i + 1u64 }
+        let is_member = lo > 0u64 && b[lo - 1u64] == '.' && !(lo > 2u64 && b[lo - 2u64] == '.')
+        if is_member || !names.contains(js[lo..i]) { continue }
+        let path = js[lo..i].clone()
+        while i + 1u64 < b.len() && b[i] == '.' && dom_js_is_word(b[i + 1u64]) {
+            let from = i + 1u64
+            let to = from
+            while to < b.len() && dom_js_is_word(b[to]) { to = to + 1u64 }
+            if to < b.len() && b[to] == '(' { break }
+            path = "${path}?.${js[from..to]}"
+            i = to
+        }
+        if !paths.any(|p| p == path) { paths.push(path) }
+    }
+    if paths.len() > 12u64 { return .None }
+    let out = ""
+    for path in paths {
+        let in_other = paths.any(|p| path.len() > p.len() && path.starts_with(p) && path[p.len()..path.len()].starts_with("?."))
+        if !in_other { out = "${out},${path}" }
+    }
+    .Some(out)
 }
 
 @inline(never)
@@ -1883,6 +1994,7 @@ fn dom_emit_dyn_text_hyd_and_patch(
         jw5(mut blk.hydrate, "if(!(", tv, "=_hDT(", parent_el, ","); jw4(mut blk.hydrate, hc_var, ",", tjs, ")))return false;\n")
     } else { jw5(mut blk.hydrate, tv, "=_hT(", parent_el, ",", hc_var); jw(mut blk.hydrate, ");\n") }
     dom_emit_guard_prefix(mut blk.patch, mut st, tm, tu)
+    dom_emit_served(mut blk.patch, mut st, tjs)
     jw5(mut blk.patch, "_dom_patchText(", tv, ",", tjs, ");\n")
 }
 
