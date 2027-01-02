@@ -1,6 +1,6 @@
 // Browser side of the optional app roles. Each of their functions connects one role to a controller and
 // returns `sync`, which the controller calls after a state change, and `stop`. Helpers of elements are at the end.
-// `host` is { state(), ui(msg), server(msg), defect(error), run(fn, signal) }. Only `appRoute` may call
+// `host` is { state(), ui(msg), server(msg), defect(error, cmd, need), run(fn, signal) }. Only `appRoute` may call
 // it before it returns; everything else answers later, so a running `sync` is never interrupted.
 
 /** Equal Taut values have equal identities. */
@@ -39,7 +39,7 @@ export function appNeeds(host, needs, load, hasCtx) {
         const msg = await (hasCtx ? host.run((ctx) => load(ctx, need), abort.signal) : load(need));
         if (isLive()) host.server(msg);
       } catch (error) {
-        if (isLive()) host.defect(error);
+        if (isLive()) host.defect(error, undefined, need);
       }
     });
     return () => abort.abort();

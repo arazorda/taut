@@ -46,6 +46,10 @@ pub struct JsEmitCtx {
     pub loop_vars: Vec<str>,
     pub loop_param_tys: Vec<taut_typecheck.TypeId>,
     pub loop_tail_used: bool = false,
+    /// For each loop parameter the JS that checks its next value in `_lpN`, if it need not check the whole list.
+    pub loop_grown_checks: Vec<str>,
+    /// The lists that the emitted loops update in place, by the expression updated, with the JS variable for the own copy.
+    pub owned_lists: std.Map<u32, str>,
     pub self_param_name: str = "",
     pub self_ty: taut_typecheck.TypeId,
     pub self_struct_def: u32 = taut_typecheck.NO_DEF,
@@ -247,6 +251,8 @@ pub fn JsEmitCtx.new(
         loop_params: Vec.new(),
         loop_vars: Vec.new(),
         loop_param_tys: Vec.new(),
+        loop_grown_checks: Vec.new(),
+        owned_lists: std.Map.new(),
         self_ty: js_no_type(),
         cur_fn_ret_ty: js_no_type(),
         op_mut_locals: Vec.new(),
@@ -2521,10 +2527,9 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
     }
 }
 
-@inline(never)
-fn emit_self_tail_call_ex(mut ctx: JsEmitCtx, pipe_left: u32, args: taut_syntax.SliceRange) {
-    let n_params = ctx.loop_params.len()
-    let spilled: Vec<str> = ["" for _ in 0..n_params]
+/// The arguments of a self tail call, in the order they run: the parameter, the value, and whether passing it on unchanged
+/// needs no check.
+fn self_tail_call_args(ctx: JsEmitCtx, pipe_left: u32, args: taut_syntax.SliceRange) -> Vec<(u64, u32, bool)> {
     let pairs: Vec<(u64, u32, bool)> = Vec.with_capacity(args.len.to_u64() + 1u64)
     if pipe_left != taut_syntax.NO_ID { pairs.push((0u64, pipe_left, false)) }
     for i in 0..args.len {
@@ -2538,7 +2543,14 @@ fn emit_self_tail_call_ex(mut ctx: JsEmitCtx, pipe_left: u32, args: taut_syntax.
         } else { at }
         pairs.push((target_idx, a.value, true))
     }
-    for (target_idx, val_id, allow_skip_self) in pairs {
+    pairs
+}
+
+@inline(never)
+fn emit_self_tail_call_ex(mut ctx: JsEmitCtx, pipe_left: u32, args: taut_syntax.SliceRange) {
+    let n_params = ctx.loop_params.len()
+    let spilled: Vec<str> = ["" for _ in 0..n_params]
+    for (target_idx, val_id, allow_skip_self) in self_tail_call_args(ctx, pipe_left, args) {
         let tmp = ctx.fresh_tmp()
         let saved_ea = ctx.cur_expected_ty
         ctx.cur_expected_ty = if target_idx < ctx.loop_param_tys.len() { ctx.loop_param_tys[target_idx] } else { js_no_type() }
@@ -2553,7 +2565,9 @@ fn emit_self_tail_call_ex(mut ctx: JsEmitCtx, pipe_left: u32, args: taut_syntax.
         }
         ctx.writeln("const ${tmp} = ${vjs};")
         if target_idx < ctx.loop_param_tys.len() && ty_needs_cbv_narrow(ctx.type_env, ctx.loop_param_tys[target_idx]) {
-            emit_narrow_val_for_ty(mut ctx, tmp, ctx.loop_param_tys[target_idx])
+            if !ctx.contract_mode && target_idx < ctx.loop_grown_checks.len() && !ctx.loop_grown_checks[target_idx].is_empty() {
+                ctx.writeln(ctx.loop_grown_checks[target_idx].replace("@", tmp))
+            } else { emit_narrow_val_for_ty(mut ctx, tmp, ctx.loop_param_tys[target_idx]) }
         }
         if target_idx < n_params { spilled[target_idx] = move tmp }
     }
@@ -5705,8 +5719,11 @@ fn emit_array_mut_hoisted(
     let njs = if narrow_val { capture_narrow_js(mut ctx, vt, tgt_ty) } else { "" }
     jw(mut ctx.pending_stmts, "const ${vt} = ${vjs};\n${njs}")
     if fn_name == "slice" { jw(mut ctx.out, "${if ctx.contract_mode { "_cArrSlice" } else { "_arrSlice" }}(${at}, ${mid_t}, ${vt})") }
-    else if fn_name == "set" { jw(mut ctx.out, "${if ctx.contract_mode { "_cArrSet" } else { "_arrSet" }}(${at}, ${mid_t}, ${vt})") }
-    else { jw(mut ctx.out, "${if fn_name == "concat" { "_arrConcat" } else { "_arrPush" }}(${at}, ${vt})") }
+    else {
+        let (open, close) = list_update_js(mut ctx, fn_name, arg_ids[0])
+        let mid = if is_3arg { "${mid_t}, " } else { "" }
+        jw(mut ctx.out, "${open}${at}, ${mid}${vt}${close}")
+    }
 }
 
 @inline(never)
@@ -6738,9 +6755,13 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                     emit_array_mut_hoisted(mut ctx, fn_name, arg_ids, aty, need_arr_nar, tgt_ty, true, false)
                 } else if fn_name == "set" {
                     let set_ptys: Vec<taut_typecheck.TypeId> = [js_no_type(), js_no_type(), ety]
-                    emit_call_cbv_inplace(mut ctx, if ctx.contract_mode { "_cArrSet(" } else { "_arrSet(" }, arg_ids, set_ptys.view_of(), ")")
+                    let (open, close) = list_update_js(mut ctx, fn_name, arg_ids[0])
+                    emit_call_cbv_inplace(mut ctx, open, arg_ids, set_ptys.view_of(), close)
                 } else {
-                    emit_builtin_direct(mut ctx, if fn_name == "concat" { "_arrConcat" } else { "_arrPush" }, arg_ids)
+                    let (open, close) = list_update_js(mut ctx, fn_name, arg_ids[0])
+                    jw(mut ctx.out, open)
+                    emit_args_list(mut ctx, arg_ids)
+                    jw(mut ctx.out, close)
                 }
                 return true
             }
@@ -6785,6 +6806,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                         arr_id = fa.arr; init_id = fa.init; step_id = fa.step
                     }
                 }
+                let fold = FoldArgs { arr: arr_id, init: init_id, step: unwrap_paren_expr(ctx.ast, step_id), inv: taut_syntax.NO_ID, inv_i: "", inv_acc: "" }
                 let fat = resolve_fold_acc_tys(mut ctx, call_expr_id, init_id, step_id, true)
                 let need_dom = is_checked_narrowed_ty(ctx.type_env, fat.acc_ty) || is_checked_narrowed_ty(ctx.type_env, fat.ret_acc_ty)
                     || (fat.acc_ty.raw != taut_typecheck.NO_TYPE && (ctx.type_env.pool.kind(fat.acc_ty) is .Opaque { .. }))
@@ -6804,7 +6826,10 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                     let ijs = capture_expr_js(mut ctx, init_id)
                     ctx.restore_expected(saved)
                     let p1 = take_pending_str(mut ctx)
+                    let owned = begin_owned_fold(mut ctx, fold)
                     let fjs = capture_expr_js(mut ctx, step_id); let p2 = take_pending_str(mut ctx)
+                    end_owned_lists(mut ctx, owned)
+                    let loop_lets = owned_lists_js(owned)
                     ctx.pending_stmts = move saved_p
                     let njs_p0 = capture_narrow_js(mut ctx, ac, fat.acc_ty)
                     let njs_rec = capture_narrow_js(mut ctx, ac, fat.pre_acc_ty)
@@ -6818,17 +6843,26 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                         let njs_pre = capture_narrow_js(mut ctx, pre_var, fat.pre_acc_ty)
                         let njs_post: view str = if njs_pre.is_empty() { njs } else if fat.pre_acc_ty.raw != fat.acc_ty.raw { njs_p0 } else { "" }
                         if hoist {
-                            jw(mut ctx.pending_stmts, "${p0}const ${at} = ${ajs};\n${p1}const _fi_${ac} = ${ijs};\n${njs_pre}${p2}const ${ft} = ${fjs};\n")
+                            jw(mut ctx.pending_stmts, "${p0}const ${at} = ${ajs};\n${p1}const _fi_${ac} = ${ijs};\n${njs_pre}${p2}${loop_lets}const ${ft} = ${fjs};\n")
                             jw(mut ctx.out, "(() => { let ${ac} = _fi_${ac}; ${njs_post}")
                         } else {
-                            jw(mut ctx.out, "(() => { const ${at} = ${ajs}; let ${ac} = ${ijs}; ${njs_pre}const ${ft} = ${fjs}; ${njs_post}")
+                            jw(mut ctx.out, "(() => { const ${at} = ${ajs}; let ${ac} = ${ijs}; ${njs_pre}${loop_lets}const ${ft} = ${fjs}; ${njs_post}")
                         }
                         jw(mut ctx.out, "for (let ${it} = 0; ${it} < ${at}.length; ${it}++) { ${ac} = ${ft}(${ac}, ${at}[${it}]); ${njs_step}} return ${ac}; })()")
                         return true
                     }
                 }
                 if try_emit_inline_array_hof(mut ctx, 3u8, arr_id, init_id, step_id, call_expr_id) { return true }
-                emit_hof_3arg_call(mut ctx, "_arrFold(", arr_id, init_id, step_id, true); return true
+                let owned = begin_owned_fold(mut ctx, fold)
+                if owned.is_empty() { emit_hof_3arg_call(mut ctx, "_arrFold(", arr_id, init_id, step_id, true); return true }
+                // The same code may run again, so each run forgets the list of the last one.
+                jw2(mut ctx.pending_stmts, owned_lists_js(owned), "\n")
+                jw(mut ctx.out, "(")
+                for p in owned { jw2(mut ctx.out, p.js, " = null, ") }
+                emit_hof_3arg_call(mut ctx, "_arrFold(", arr_id, init_id, step_id, true)
+                jw(mut ctx.out, ")")
+                end_owned_lists(mut ctx, owned)
+                return true
             }
             ("contains", 2u64) => {
                 let (handled, op_mis_c) = try_emit_array_contains_opaque(mut ctx, arg_ids[0], arg_ids[1])
@@ -7386,8 +7420,10 @@ fn emit_array_fold_with_inv_core(
     let init_js = capture_expr_js(mut ctx, fa.init)
     ctx.restore_expected(saved_exp)
     let init_p = take_pending_str(mut ctx)
+    let owned = begin_owned_fold(mut ctx, fa)
     let step_js = capture_expr_js(mut ctx, fa.step)
     let step_p = take_pending_str(mut ctx)
+    let loop_lets = owned_lists_js(owned)
     let prev_c = std.mem.replace(mut ctx.in_contract, true)
     let prev_cm = std.mem.replace(mut ctx.contract_mode, true)
     ctx.push_scope()
@@ -7423,7 +7459,7 @@ fn emit_array_fold_with_inv_core(
                 jw(mut ctx.out, arr_p); ctx.writeln("const ${arr_t} = ${arr_js};")
                 jw(mut ctx.out, init_p); ctx.writeln("const ${init_t} = ${init_js};")
                 if !narrow_pre_js.is_empty() { ctx.write_indent(); jw(mut ctx.out, narrow_pre_js) }
-                jw(mut ctx.out, step_p); ctx.writeln("const ${fn_t} = ${step_js};")
+                jw(mut ctx.out, step_p); ctx.writeln("${loop_lets}const ${fn_t} = ${step_js};")
                 ctx.writeln("const ${tgt} = (() => {"); ctx.indent = ctx.indent + 1u32
                 ctx.writeln("let ${acc_js} = ${init_t};")
             } else {
@@ -7431,7 +7467,7 @@ fn emit_array_fold_with_inv_core(
                 ctx.writeln("const ${arr_t} = ${arr_js};")
                 ctx.writeln("let ${acc_js} = ${init_js};")
                 if !narrow_pre_js.is_empty() { ctx.write_indent(); jw(mut ctx.out, narrow_pre_js) }
-                ctx.write_indent(); jw3(mut ctx.out, "const ", fn_t, " = "); emit_expr_js(mut ctx, fa.step); jw(mut ctx.out, ";\n")
+                ctx.write_indent(); jw4(mut ctx.out, loop_lets, "const ", fn_t, " = "); emit_expr_js(mut ctx, fa.step); jw(mut ctx.out, ";\n")
             }
             if !narrow_post_js.is_empty() { ctx.write_indent(); jw(mut ctx.out, narrow_post_js) }
             ctx.writeln("for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) {")
@@ -7452,16 +7488,17 @@ fn emit_array_fold_with_inv_core(
         .None => {
             let step_body_id = match ctx.ast.exprs[fa.step.to_u64()].kind { .Lambda { body, .. } => body, _ => fa.step }
             if hoist {
-                jw(mut ctx.pending_stmts, "${arr_p}const ${arr_t} = ${arr_js};\n${init_p}const ${init_t} = ${init_js};\n${narrow_pre_js}${step_p}const ${fn_t} = ${step_js};\n")
+                jw(mut ctx.pending_stmts, "${arr_p}const ${arr_t} = ${arr_js};\n${init_p}const ${init_t} = ${init_js};\n${narrow_pre_js}${step_p}${loop_lets}const ${fn_t} = ${step_js};\n")
                 jw(mut ctx.out, "(() => { let ${acc_js} = ${init_t}; ${narrow_post_js}")
             } else {
-                jw(mut ctx.out, "(() => { const ${arr_t} = ${arr_js}; let ${acc_js} = ${init_js}; ${narrow_pre_js}const ${fn_t} = ${step_js}; ${narrow_post_js}")
+                jw(mut ctx.out, "(() => { const ${arr_t} = ${arr_js}; let ${acc_js} = ${init_js}; ${narrow_pre_js}${loop_lets}const ${fn_t} = ${step_js}; ${narrow_post_js}")
             }
             jw(mut ctx.out, "for (let ${i_js} = 0; ${i_js} < ${arr_t}.length; ${i_js}++) { ${inv_chk_s} ")
             ctx.record_expr_span(step_body_id, "")
             jw(mut ctx.out, "const _fr = ${fn_t}(${acc_js}, ${arr_t}[${i_js}]); if (_fr && _fr._fail) return _fr; ${narrow_fr_js}${acc_js} = _fr; } const ${i_js} = ${arr_t}.length; ${inv_chk_s} return ${acc_js}; })()")
         }
     }
+    end_owned_lists(mut ctx, owned)
     true
 }
 
@@ -7933,7 +7970,9 @@ fn emit_array_fold_inline(
         else if !body_ho && eff_init_ty.raw != taut_typecheck.NO_TYPE { eff_init_ty }
         else { js_no_type() }
     ctx.defer_compound_narrow = body_ho; ctx.in_hint_only = body_ho
+    let owned = begin_owned_fold(mut ctx, fa)
     let body_js = capture_expr_js(mut ctx, body_expr)
+    end_owned_lists(mut ctx, owned)
     ctx.restore_expected(saved_eb)
     let body_p = take_pending_str(mut ctx)
     ctx.pending_stmts = move saved_p
@@ -7944,6 +7983,11 @@ fn emit_array_fold_inline(
     let dom_chk_rec = if rec_acc.raw != eff_init_ty.raw { capture_narrow_js(mut ctx, acc_js, rec_acc) } else { "" }
     let dom_chk_s = concat_checks_dedup(dom_chk_p0, dom_chk_rec)
     let step_dom_chk = concat_checks3_dedup(ret_chk, dom_chk_p0, dom_chk_rec)
+    let loop_lets = owned_lists_js(owned)
+    if ret_chk.is_empty() && dom_chk_rec.is_empty() && grown_check_js(mut ctx, owned, acc_js, eff_init_ty) is .Some((lets, check)) {
+        loop_lets = "${loop_lets}${lets}"
+        step_dom_chk = check
+    }
     let acc_snap = if body_has_lam { "const ${acc_bind} = ${acc_js}; " } else { "" }
     ctx.pop_scope()
     if expr_has_control_effect(ctx, fa.arr, 0u32) || expr_has_control_effect(ctx, fa.init, 0u32) || !arr_p.is_empty() || !init_p.is_empty() {
@@ -7953,7 +7997,7 @@ fn emit_array_fold_inline(
     } else {
         jw(mut ctx.out, "(() => { const ${arr_t} = ${arr_js}; let ${acc_js} = ${init_js}; ${dom_chk_s}")
     }
-    jw(mut ctx.out, "for (let ${i_t} = 0, ${n_t} = ${arr_t}.length; ${i_t} < ${n_t}; ${i_t}++) { const ${el_js} = ${arr_t}[${i_t}]; ${acc_snap}${el_chk}${body_p}${acc_js} = ${body_js}; ${step_dom_chk}} return ${acc_js}; })()")
+    jw(mut ctx.out, "${loop_lets}for (let ${i_t} = 0, ${n_t} = ${arr_t}.length; ${i_t} < ${n_t}; ${i_t}++) { const ${el_js} = ${arr_t}[${i_t}]; ${acc_snap}${el_chk}${body_p}${acc_js} = ${body_js}; ${step_dom_chk}} return ${acc_js}; })()")
     true
 }
 
@@ -8065,10 +8109,19 @@ fn emit_array_fold_stmt(mut ctx: JsEmitCtx, expr_id: u32, target_js: view str, i
             else if !body_ho && acc_ty.raw != taut_typecheck.NO_TYPE { acc_ty }
             else { ctx.cur_expected_ty }
         ctx.defer_compound_narrow = body_ho; ctx.in_hint_only = body_ho
+        let owned = begin_owned_fold(mut ctx, fa)
         let body_js = capture_expr_js(mut ctx, body_expr)
+        end_owned_lists(mut ctx, owned)
         ctx.restore_expected(saved_eb)
         let body_p = take_pending_str(mut ctx)
         ctx.pop_scope()
+        let grown_chk = ""
+        let loop_lets = owned_lists_js(owned)
+        if ret_chk.is_empty() && rec_chk.is_empty() && grown_check_js(mut ctx, owned, acc_tmp, acc_ty) is .Some((lets, check)) {
+            loop_lets = "${loop_lets}${lets}"
+            grown_chk = check
+        }
+        write_lets(mut ctx, loop_lets)
         ctx.writeln("for (let ${i_t} = 0, ${n_t} = ${arr_t}.length; ${i_t} < ${n_t}; ${i_t}++) {")
         ctx.indent = ctx.indent + 1u32
         ctx.writeln("const ${el_js} = ${arr_t}[${i_t}];")
@@ -8082,7 +8135,7 @@ fn emit_array_fold_stmt(mut ctx: JsEmitCtx, expr_id: u32, target_js: view str, i
             match acc_dom_idx {
                 .Some(di) => emit_inline_domain_check(mut ctx, ctx.type_env.domains[di.to_u64()], acc_tmp),
                 .None => {
-                    let acc_chk = capture_narrow_js(mut ctx, acc_tmp, acc_ty)
+                    let acc_chk = if grown_chk.is_empty() { capture_narrow_js(mut ctx, acc_tmp, acc_ty) } else { move grown_chk }
                     if !acc_chk.is_empty() && !ctx.contract_mode { ctx.write_indent(); jw(mut ctx.out, acc_chk) }
                 }
             }

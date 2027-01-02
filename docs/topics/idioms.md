@@ -28,7 +28,7 @@ let active_ids = users
   |> Array.map(fn(u) => u.id)
 ```
 
-`Array.push` in a fold copies the list each time, which is slow for thousands of entries. Build a long list in place:
+`Array.push(acc, ..)` and `{ ..acc, xs: Array.push(acc.xs, ..) }` do not copy the list in a fold or self tail call, unless another function pushes or the step keeps `acc`. Else:
 ```taut
 fn positive(_ ns: Array(Int)) -> Array(Int) = Array.build(fn(out) => {
   for n in ns { if n > 0 { ArrayBuilder.push(out, n) } else { () } }

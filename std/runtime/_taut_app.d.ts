@@ -4,7 +4,8 @@ export interface AppHost<State, UiMsg, ServerMsg> {
   state(): State;
   ui(msg: UiMsg): void;
   server(msg: ServerMsg): void;
-  defect(error: unknown): void;
+  /** `need` is what `load` was asked for when it failed. */
+  defect(error: unknown, cmd?: undefined, need?: unknown): void;
   run<T>(fn: (ctx: unknown) => Promise<T>, signal: AbortSignal): Promise<T>;
 }
 

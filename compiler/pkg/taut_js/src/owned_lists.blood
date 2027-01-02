@@ -1,0 +1,342 @@
+namespace taut_js
+
+// Lists that a loop builds: `Array.push`, `concat` and `set` change the loop's own copy instead of copying each time.
+//
+// A loop is an `Array.fold` or a function that calls itself last. The first update copies the list and remembers the copy
+// in a JS variable. Later updates change the list in place, but only if it is still that copy. `plan_owned_list` makes
+// sure that no other value can hold the copy, so the program cannot see the difference.
+
+/// The updates of one list that a loop may do in place.
+struct OwnedPlan {
+    /// The JS variable with the loop's own copy; empty without a plan.
+    js: str,
+    /// Where the loop variable holds the list, as in `OwnedList`.
+    path: str,
+    /// The first arguments of the updates.
+    lists: Vec<u32>,
+    /// The list only grows at its end.
+    only_grows: bool,
+}
+
+/// Where a loop keeps the list: in the variable itself (`path` is empty) or in its field or tuple element `path`.
+struct OwnedList { var: str, path: str }
+
+/// An update: the list, the other arguments and the function.
+struct ListUpdate { list: u32, rest: Vec<u32>, name: str }
+
+fn list_update(ctx: JsEmitCtx, expr_id: u32) -> Option<ListUpdate> {
+    let (piped, call) = match ctx.ast.exprs[expr_id.to_u64()].kind {
+        .Pipe { left, right } => (left, right),
+        _ => (taut_syntax.NO_ID, expr_id),
+    }
+    let .Call { callee, args, trailing_block } = ctx.ast.exprs[call.to_u64()].kind else { return .None }
+    if trailing_block != taut_syntax.NO_ID { return .None }
+    let (pre, name) = field_chain_parts(ctx.ast, callee)?
+    if pre != "Array" && pre != "Core.Array" || is_user_mod_sym_js(ctx, pre, name) { return .None }
+    let n_rest = match name { "push" | "concat" => 1u64, "set" => 2u64, _ => return .None }
+    let list = piped
+    let rest: Vec<u32> = []
+    for i in 0..args.len {
+        let a = ctx.ast.call_args[(args.start + i).to_u64()]
+        if a.kind == 2u8 { return .None }
+        if list == taut_syntax.NO_ID {
+            if a.kind != 0u8 { return .None }
+            list = a.value
+        } else { rest.push(a.value) }
+    }
+    if rest.len() != n_rest { return .None }
+    .Some(ListUpdate { list, rest, name })
+}
+
+/// The path of `expr_id` inside the variable `var`, as in `a.b`: empty for the variable itself.
+fn path_in_var(ast: taut_syntax.Ast, expr_id: u32, var: view str) -> Option<str> {
+    let (outer, last) = match ast.exprs[expr_id.to_u64()].kind {
+        .Paren { inner } => return path_in_var(ast, inner, var),
+        .TupleIndex { target, index } => (path_in_var(ast, target, var)?, "${index}"),
+        .Field { target, field } => (path_in_var(ast, target, var)?, ast.idents[field.to_u64()].name.clone()),
+        .Var { .. } | .PathExpr { .. } => {
+            let name = dotted_name(ast, expr_id)?
+            if name == var { return .Some("") }
+            return if name.starts_with("${var}.") { .Some(name[(var.len() + 1u64)..].clone()) } else { .None }
+        }
+        _ => return .None,
+    }
+    .Some(if outer.is_empty() { last } else { "${outer}.${last}" })
+}
+
+/// Whether the value at `path` holds the value at `inner`, or is it.
+fn path_holds(path: view str, inner: view str) -> bool { path.is_empty() || path == inner || inner.starts_with("${path}.") }
+
+/// Whether `expr_id` reads the list, or a value that holds it.
+fn mentions_list(ast: taut_syntax.Ast, expr_id: u32, l: OwnedList) -> bool {
+    match path_in_var(ast, expr_id, l.var) {
+        .Some(path) => path_holds(path, l.path) || path_holds(l.path, path),
+        .None => child_exprs(ast, expr_id).any { c => mentions_list(ast, c, l) },
+    }
+}
+
+/// Whether `expr_id` is the list, or a value of the loop that holds it.
+fn is_list_itself(ast: taut_syntax.Ast, expr_id: u32, l: OwnedList) -> bool {
+    path_in_var(ast, expr_id, l.var) is .Some(path) && path_holds(path, l.path)
+}
+
+/// Whether a value of this type is a plain number, text or truth value, which cannot hold a list.
+fn is_plain_result(ctx: JsEmitCtx, expr_id: u32) -> bool {
+    match rep_kind(ctx, ctx.expr_ty(expr_id)) {
+        .Int | .Int32 | .WrapInt32 | .BigInt | .Decimal53 { .. } | .DecimalBig { .. } | .Float64 | .FiniteFloat | .Bool | .Text => true,
+        _ => false,
+    }
+}
+
+/// Whether the call only looks at its first argument and returns at most one of its elements.
+fn is_element_reader(ctx: JsEmitCtx, callee: u32) -> bool {
+    field_chain_parts(ctx.ast, callee) is .Some((pre, name)) && (pre == "Array" || pre == "Core.Array")
+        && (name == "get" || name == "first" || name == "last" || name == "find" || name == "find_index" || name == "index_of")
+        && !is_user_mod_sym_js(ctx, pre, name)
+}
+
+/// Whether the function can keep its arguments nowhere but in its result, because it has no effects.
+fn is_pure_callee(ctx: JsEmitCtx, callee: u32) -> bool {
+    if lookup_callee_fn_info(ctx, callee) is .Some(fi) { return ctx.type_env.fns[fi.to_u64()].uses_names.is_empty() }
+    field_chain_parts(ctx.ast, callee) is .Some((pre, _)) && (pre == "Array" || pre == "Core.Array" || pre == "Text" || pre == "Core.Text")
+}
+
+/// Whether the result of `expr_id` cannot hold the list, so that a later change of it stays unseen.
+fn only_reads_list(ctx: JsEmitCtx, expr_id: u32, l: OwnedList) -> bool {
+    if expr_id == taut_syntax.NO_ID || !mentions_list(ctx.ast, expr_id, l) { return true }
+    if is_list_itself(ctx.ast, expr_id, l) { return false }
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        .Lambda { .. } | .Await { .. } | .TryCatch { .. } => false,
+        .Index { target, index } => (is_list_itself(ctx.ast, target, l) || only_reads_list(ctx, target, l)) && only_reads_list(ctx, index, l),
+        .Binary { left, right, .. } => [left, right].all { c => is_list_itself(ctx.ast, c, l) || only_reads_list(ctx, c, l) },
+        .Pipe { left, right } if is_list_itself(ctx.ast, left, l) => {
+            let callee = match ctx.ast.exprs[right.to_u64()].kind { .Call { callee, .. } => callee, _ => right }
+            (is_plain_result(ctx, expr_id) && is_pure_callee(ctx, callee) || is_element_reader(ctx, callee)) && only_reads_list(ctx, right, l)
+        }
+        .Call { callee, args, trailing_block } if trailing_block == taut_syntax.NO_ID => {
+            let plain = is_plain_result(ctx, expr_id) && is_pure_callee(ctx, callee)
+            let reader = is_element_reader(ctx, callee)
+            if !only_reads_list(ctx, callee, l) { return false }
+            for i in 0..args.len {
+                let a = ctx.ast.call_args[(args.start + i).to_u64()].value
+                let ok = if is_list_itself(ctx.ast, a, l) { plain || reader && i == 0u32 }
+                    else if plain && (ctx.ast.exprs[a.to_u64()].kind is .Lambda { .. }) { child_exprs(ctx.ast, a).all { b => only_reads_list(ctx, b, l) } }
+                    else { only_reads_list(ctx, a, l) }
+                if !ok { return false }
+            }
+            true
+        }
+        _ => child_exprs(ctx.ast, expr_id).all { c => only_reads_list(ctx, c, l) },
+    }
+}
+
+/// Collects the paths of the lists that the loop over `var` updates.
+fn updated_paths(ctx: JsEmitCtx, expr_id: u32, var: view str, mut out: Vec<str>) {
+    let found: Option<str> = match list_update(ctx, expr_id) {
+        .Some(u) => path_in_var(ctx.ast, u.list, var),
+        .None => match match_array_fold_call(ctx, expr_id) {
+            .Some((_, args, piped)) => match parse_fold_args(ctx, args, piped) {
+                .Some(fa) => path_in_var(ctx.ast, fa.init, var),
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    if found is .Some(path) && !out.contains(path) { out.push(path) }
+    for c in child_exprs(ctx.ast, expr_id) { updated_paths(ctx, c, var, mut out) }
+}
+
+/// Whether `expr_id` is the list after any number of updates. Adds them to `plan`.
+fn plan_list_value(ctx: JsEmitCtx, expr_id: u32, l: OwnedList, mut plan: OwnedPlan) -> bool {
+    if expr_id == taut_syntax.NO_ID { return false }
+    if path_in_var(ctx.ast, expr_id, l.var) is .Some(path) { return path == l.path }
+    if list_update(ctx, expr_id) is .Some(u) && mentions_list(ctx.ast, u.list, l) {
+        let is_first = is_list_itself(ctx.ast, u.list, l)
+        if !plan_list_value(ctx, u.list, l, mut plan) { return false }
+        // Another update inside the first argument has changed the list before the others run.
+        if !(u.rest.all { r => if is_first { only_reads_list(ctx, r, l) } else { !mentions_list(ctx.ast, r, l) } }) { return false }
+        plan.lists.push(u.list)
+        if u.name == "set" { plan.only_grows = false }
+        return true
+    }
+    if match_array_fold_call(ctx, expr_id) is .Some((_, args, piped)) && parse_fold_args(ctx, args, piped) is .Some(fa)
+        && mentions_list(ctx.ast, fa.init, l) {
+        // An inner loop that goes on with the same list.
+        if fa.inv != taut_syntax.NO_ID || mentions_list(ctx.ast, fa.arr, l) || mentions_list(ctx.ast, fa.step, l) { return false }
+        if !plan_list_value(ctx, fa.init, l, mut plan) { return false }
+        let .Some(lam) = parse_fold_lam(ctx, fa.step) else { return false }
+        return plan_list_value(ctx, lam.body, OwnedList { var: lam.acc_nm, path: "" }, mut plan)
+    }
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        .Paren { inner } => plan_list_value(ctx, inner, l, mut plan),
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len { if !only_reads_list(ctx, stmt_expr(ctx.ast, stmts.start + i), l) { return false } }
+            plan_list_value(ctx, tail, l, mut plan)
+        }
+        .If { cond, then_blk, else_expr } => only_reads_list(ctx, cond, l)
+            && plan_list_value(ctx, then_blk, l, mut plan) && plan_list_value(ctx, else_expr, l, mut plan),
+        .Match { scrutinee, arms } => {
+            if !only_reads_list(ctx, scrutinee, l) { return false }
+            for i in 0..arms.len {
+                if !plan_list_value(ctx, ctx.ast.match_arms[(arms.start + i).to_u64()].body, l, mut plan) { return false }
+            }
+            true
+        }
+        // Another list, which the loop then copies before it changes it.
+        _ => !mentions_list(ctx.ast, expr_id, l),
+    }
+}
+
+/// Like `plan_list_value` for the next value of a variable that holds the list in a field or a tuple element.
+fn plan_holder_value(ctx: JsEmitCtx, expr_id: u32, l: OwnedList, mut plan: OwnedPlan) -> bool {
+    if expr_id == taut_syntax.NO_ID { return false }
+    if path_in_var(ctx.ast, expr_id, l.var) is .Some(path) { return path.is_empty() }
+    let members: Vec<(str, u32)> = []
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        .Paren { inner } => return plan_holder_value(ctx, inner, l, mut plan),
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len { if !only_reads_list(ctx, stmt_expr(ctx.ast, stmts.start + i), l) { return false } }
+            return plan_holder_value(ctx, tail, l, mut plan)
+        }
+        .If { cond, then_blk, else_expr } => return only_reads_list(ctx, cond, l)
+            && plan_holder_value(ctx, then_blk, l, mut plan) && plan_holder_value(ctx, else_expr, l, mut plan),
+        .Match { scrutinee, arms } => {
+            if !only_reads_list(ctx, scrutinee, l) { return false }
+            for i in 0..arms.len {
+                if !plan_holder_value(ctx, ctx.ast.match_arms[(arms.start + i).to_u64()].body, l, mut plan) { return false }
+            }
+            return true
+        }
+        .RecordLit { spread, fields } | .StructLit { spread, fields, .. } => {
+            if spread != taut_syntax.NO_ID && !is_var_named(ctx.ast, spread, l.var) && mentions_list(ctx.ast, spread, l) { return false }
+            for i in 0..fields.len {
+                let f = ctx.ast.field_inits[(fields.start + i).to_u64()]
+                members.push((ctx.ast.idents[f.name.to_u64()].name.clone(), f.value))
+            }
+        }
+        .Tuple { elems } => for i in 0..elems.len { members.push(("${i}", ctx.ast.id_pool[(elems.start + i).to_u64()])) },
+        _ => return !mentions_list(ctx.ast, expr_id, l),
+    }
+    let n_before = plan.lists.len()
+    for (name, value) in members { if name == l.path && !plan_list_value(ctx, value, l, mut plan) { return false } }
+    // If this value changes the list, the other members might see it before or after the change.
+    let changes = plan.lists.len() > n_before
+    for (name, value) in members {
+        if name != l.path && !(if changes { !mentions_list(ctx.ast, value, l) } else { only_reads_list(ctx, value, l) }) { return false }
+    }
+    true
+}
+
+/// Plans the update of every list in `var`, whose next value is `value`.
+fn plan_next_value(ctx: JsEmitCtx, value: u32, l: OwnedList, mut plan: OwnedPlan) -> bool {
+    if l.path.is_empty() { plan_list_value(ctx, value, l, mut plan) } else { plan_holder_value(ctx, value, l, mut plan) }
+}
+
+/// Like `plan_next_value` for the parameter `slot` of a function with the body `expr_id` that calls itself last.
+fn plan_tail_calls(ctx: JsEmitCtx, expr_id: u32, slot: u64, l: OwnedList, mut plan: OwnedPlan) -> bool {
+    if !expr_has_self_tail_call(ctx, expr_id, ctx.loop_fn_name) { return true }
+    match ctx.ast.exprs[expr_id.to_u64()].kind {
+        .Paren { inner: e } | .TryProp { target: e } => plan_tail_calls(ctx, e, slot, l, mut plan),
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len { if !only_reads_list(ctx, stmt_expr(ctx.ast, stmts.start + i), l) { return false } }
+            plan_tail_calls(ctx, tail, slot, l, mut plan)
+        }
+        .If { cond, then_blk, else_expr } => only_reads_list(ctx, cond, l)
+            && plan_tail_calls(ctx, then_blk, slot, l, mut plan)
+            && (else_expr == taut_syntax.NO_ID || plan_tail_calls(ctx, else_expr, slot, l, mut plan)),
+        .Match { scrutinee, arms } => {
+            if !only_reads_list(ctx, scrutinee, l) { return false }
+            for i in 0..arms.len {
+                if !plan_tail_calls(ctx, ctx.ast.match_arms[(arms.start + i).to_u64()].body, slot, l, mut plan) { return false }
+            }
+            true
+        }
+        .Call { args, .. } => {
+            let changed = false
+            for (target, value, _) in self_tail_call_args(ctx, taut_syntax.NO_ID, args) {
+                let ok = if target == slot { changed = true; plan_next_value(ctx, value, l, mut plan) }
+                    else if changed { !mentions_list(ctx.ast, value, l) }
+                    else { only_reads_list(ctx, value, l) }
+                if !ok { return false }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Starts in-place updates of the lists that the step of a fold builds. End them with `end_owned_lists`.
+@inline(never)
+fn begin_owned_fold(mut ctx: JsEmitCtx, fa: FoldArgs) -> Vec<OwnedPlan> {
+    if ctx.contract_mode || ctx.in_contract { return [] }
+    let .Lambda { params, body, .. } = ctx.ast.exprs[fa.step.to_u64()].kind else { return [] }
+    if params.len != 2u32 { return [] }
+    let var = ctx.ast.idents[ctx.ast.lambda_params[params.start.to_u64()].name.to_u64()].name.clone()
+    begin_owned_lists(mut ctx, body, var, .None)
+}
+
+/// Starts in-place updates of the lists in `var`: in the value of `body`, or in the self tail calls that set the parameter `slot`.
+@inline(never)
+fn begin_owned_lists(mut ctx: JsEmitCtx, body: u32, var: view str, slot: Option<u64>) -> Vec<OwnedPlan> {
+    let plans: Vec<OwnedPlan> = []
+    let paths: Vec<str> = []
+    updated_paths(ctx, body, var, mut paths)
+    for path in paths {
+        let l = OwnedList { var: var.to_owned(), path: path.clone() }
+        let plan = OwnedPlan { js: "", path: path.clone(), lists: [], only_grows: true }
+        let ok = match slot {
+            .Some(i) => plan_tail_calls(ctx, body, i, l, mut plan),
+            .None => plan_next_value(ctx, body, l, mut plan),
+        }
+        // An enclosing loop may have planned these updates already.
+        if !ok || plan.lists.is_empty() || plan.lists.any({ id => ctx.owned_lists.contains(id) }) { continue }
+        plan.js = ctx.fresh_tmp()
+        for id in plan.lists { ctx.owned_lists.insert(id, plan.js.clone()) }
+        plans.push(move plan)
+    }
+    plans
+}
+
+fn end_owned_lists(mut ctx: JsEmitCtx, plans: view Vec<OwnedPlan>) {
+    for p in plans { for id in p.lists { let _ = ctx.owned_lists.remove(id) } }
+}
+
+/// The declarations of the variables of `plans`.
+fn owned_lists_js(plans: view Vec<OwnedPlan>) -> str {
+    if plans.is_empty() { return "" }
+    "let ${std.text.join([ "${p.js} = null" for p in plans ], ", ")}; "
+}
+
+fn write_lets(mut ctx: JsEmitCtx, lets: view str) { if !lets.is_empty() { ctx.writeln(lets.trim_end()) } }
+
+/// The JS that checks the elements of the list `js`, of type `ty`, after a step of the loop: only the new ones if the loop
+/// has just added to the list. Gives the declarations it needs as well, or nothing if the whole list must be checked.
+@inline(never)
+fn grown_check_js(mut ctx: JsEmitCtx, plans: view Vec<OwnedPlan>, js: view str, ty: taut_typecheck.TypeId) -> Option<(str, str)> {
+    if !(plans.any { p => p.path.is_empty() && p.only_grows }) { return .None }
+    let elem_ty = match ctx.type_env.pool.kind(ty) { .Array { elem } => elem, _ => return .None }
+    if !ty_contains_domain(ctx.type_env, elem_ty) { return .None }
+    let seen = ctx.fresh_tmp(); let n = ctx.fresh_tmp(); let el = ctx.fresh_tmp()
+    let check = capture_narrow_js(mut ctx, el, elem_ty)
+    .Some((
+        "let ${seen} = null, ${n} = 0; ",
+        "if (${js} !== ${seen}) { ${seen} = ${js}; ${n} = 0; } for (; ${n} < ${js}.length; ${n}++) { const ${el} = ${js}[${n}]; ${check}}\n",
+    ))
+}
+
+/// The JS before and after the arguments of the update `name` (`push`, `concat` or `set`) of the list `list`.
+fn list_update_js(mut ctx: JsEmitCtx, name: view str, list: u32) -> (str, str) {
+    if !ctx.contract_mode && ctx.owned_lists.get_view(list) is .Some(v) {
+        let own = v.clone()
+        let (js, src) = match name {
+            "push" => ("_ownPush", "function _ownPush(a, v, own) { if (a.length >= 4294967295) _trapArrayMaxLen(\"Array MAX_LEN exceeded\"); if (a !== own) a = a.slice(); a.push(v); return a; }\n"),
+            "concat" => ("_ownConcat", "function _ownConcat(a, b, own) { const n = b.length; if (a.length + n > 4294967295) _trapArrayMaxLen(\"Array MAX_LEN exceeded\"); if (a !== own) return a.concat(b); for (let i = 0; i < n; i++) a.push(b[i]); return a; }\n"),
+            _ => ("_ownSet", "function _ownSet(a, i, v, own) { if (i < 0 || i >= a.length) _trapIndex(\"Array index out of bounds\"); if (a !== own) a = a.slice(); a[i] = v; return a; }\n"),
+        }
+        emit_helper_once(mut ctx, js, src)
+        return ("(${own} = ${js}(", ", ${own}))")
+    }
+    let set: view str = if ctx.contract_mode { "_cArrSet(" } else { "_arrSet(" }
+    let open: view str = match name { "push" => "_arrPush(", "concat" => "_arrConcat(", _ => set }
+    (open.to_owned(), ")")
+}

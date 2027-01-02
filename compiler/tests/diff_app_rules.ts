@@ -108,6 +108,9 @@ const rules: RuleCase[] = [
   { id: "on_defect takes the failed command", app: [["import Shop.Mach\n", "import Shop.Mach\nimport Core.Option\n"], ["on_defect(d: Text)", "on_defect(d: Text, _cmd: Option(Shop.Mach.Cmd))"]] },
   { id: "on_defect takes a command that may be missing", code: "InvalidAppDecl", app: [["on_defect(d: Text)", "on_defect(d: Text, _cmd: Shop.Mach.Cmd)"]] },
   { id: "on_defect takes another type", code: "InvalidAppDecl", app: [["import Shop.Mach\n", "import Shop.Mach\nimport Core.Option\n"], ["on_defect(d: Text)", "on_defect(d: Text, _cmd: Option(Int))"]] },
+  { id: "on_defect takes the failed need", app: [["import Shop.Mach\n", "import Shop.Mach\nimport Core.Option\n"], ["on_defect(d: Text)", "on_defect(d: Text, _cmd: Option(Shop.Mach.Cmd), _need: Option(Int))"]] },
+  { id: "on_defect takes a need of another type", code: "InvalidAppDecl", app: [["import Shop.Mach\n", "import Shop.Mach\nimport Core.Option\n"], ["on_defect(d: Text)", "on_defect(d: Text, _cmd: Option(Shop.Mach.Cmd), _need: Option(Text))"]] },
+  { id: "on_defect takes a need without needs", code: "InvalidAppDecl", app: [["import Shop.Mach\n", "import Shop.Mach\nimport Core.Option\n"], ["  needs: no_needs,\n  load: read_shop,\n", ""], ["on_defect(d: Text)", "on_defect(d: Text, _cmd: Option(Shop.Mach.Cmd), _need: Option(Int))"]] },
   { id: "app in a shared module", code: "AppRealmViolation", app: [["realm client", "realm shared"]] },
   {
     id: "a charge without an operation key",

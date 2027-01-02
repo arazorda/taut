@@ -84,7 +84,7 @@ pub fn init() -> (State, Array(Cmd))
 = (State { route: Shop.Routes.Route.Home, item: "", ticks: 0, ticking: false, online: false, wide: false, keys: "", palette: 0, note: "" }, [])
 
 pub fn on_ui(s: State, m: UiMsg) -> (State, Array(Cmd)) = match m {
-  UiMsg.Go(route) => (State { ..s, route: route, item: "" }, []),
+  UiMsg.Go(route) => (State { ..s, route: route, item: "" }, if route == Shop.Routes.Route.Item(4) { [Cmd.Ping(4)] } else { [] }),
   UiMsg.ToggleClock => (State { ..s, ticking: !s.ticking }, []),
 }
 
@@ -114,6 +114,8 @@ pub view page(s: State) -> View(UiMsg) content { Flow, Phrasing, Interactive } =
     a(id: "home", href: Shop.Routes.link(Shop.Routes.Route.Home)) { "Home" }
     a(id: "one", href: Shop.Routes.link(Shop.Routes.Route.Item(1))) { "One" }
     a(id: "two", href: Shop.Routes.link(Shop.Routes.Route.Item(2))) { "Two" }
+    a(id: "four", href: Shop.Routes.link(Shop.Routes.Route.Item(4))) { "Four" }
+    a(id: "five", href: Shop.Routes.link(Shop.Routes.Route.Item(5))) { "Five" }
     a(id: "search", href: Shop.Routes.link(Shop.Routes.Route.Search("a b&c"))) { "Search" }
     a(id: "file", href: Url.parse_literal("/files/report.txt")) { "File" }
     button(id: "go", kind: Button, on_click: UiMsg.Go(Shop.Routes.Route.Item(3))) { "Three" }
@@ -142,6 +144,7 @@ realm client
 
 import Core.Array
 import Core.Int
+import Core.Option
 import Shop.Mach
 import Shop.Routes
 import Std.Ui.Route
@@ -149,7 +152,7 @@ import Std.Ui.Router
 import Std.Ui.Sub
 
 pub fn needs(s: Shop.Mach.State) -> Array(Int) = match s.route {
-  Shop.Routes.Route.Item(id) => [id],
+  Shop.Routes.Route.Item(id) => if id == 4 { [] } else { [id] },
   Shop.Routes.Route.Home | Shop.Routes.Route.Search(_) | Shop.Routes.Route.Missing => [],
 }
 
@@ -174,11 +177,22 @@ pub fn title(s: Shop.Mach.State) -> Text = match s.route {
   Shop.Routes.Route.Missing => "Not found",
 }
 
-pub fn on_defect(d: Text) -> Shop.Mach.ServerMsg = Shop.Mach.ServerMsg.Failed(d)
+-- Divides by zero if id is broken.
+fn unless(broken: Int, id: Int) -> Int = if id == broken { 1 / (id - broken) } else { id }
+
+pub fn perform(c: Shop.Mach.Cmd) -> Shop.Mach.ServerMsg = match c { Ping(n) => Shop.Mach.ServerMsg.Loaded(unless(broken: 4, id: n), "ping") }
+
+pub fn on_defect(_info: Text, cmd: Option(Shop.Mach.Cmd), need: Option(Int)) -> Shop.Mach.ServerMsg = match (cmd, need) {
+  (Some(Ping(n)), None) => Shop.Mach.ServerMsg.Failed("ping " ++ Int.to_text(n)),
+  (None, Some(id)) => Shop.Mach.ServerMsg.Failed("load " ++ Int.to_text(id)),
+  (None, None) => Shop.Mach.ServerMsg.Failed("unknown"),
+  (Some(Ping(_n)), Some(_id)) => Shop.Mach.ServerMsg.Failed("both"),
+}
 
 pub export app Main {
   machine: Shop.Mach.Shop,
   view: Shop.Mach.page,
+  perform: perform,
   needs: needs,
   load: load,
   subscriptions: subs,
@@ -195,9 +209,9 @@ const withLoad = (load: string) => app.replace("LOAD", load);
 
 const asyncLoad = withLoad(`pub fn load(id: Int) -> Shop.Mach.ServerMsg uses { Async } = {
   Scope.sleep(if id == 1 { 60 } else { 5 }).await
-  Shop.Mach.ServerMsg.Loaded(id, "ware")
+  Shop.Mach.ServerMsg.Loaded(unless(broken: 5, id: id), "ware")
 }`);
-const syncLoad = withLoad(`pub fn load(id: Int) -> Shop.Mach.ServerMsg = Shop.Mach.ServerMsg.Loaded(id, "ware")`);
+const syncLoad = withLoad(`pub fn load(id: Int) -> Shop.Mach.ServerMsg = Shop.Mach.ServerMsg.Loaded(unless(broken: 5, id: id), "ware")`);
 
 const shell = (body: string) => `<!doctype html><html><head><title>x</title><style>.tall{height:4000px}</style></head><body><div id="app"></div>${body}</body></html>`;
 
@@ -233,6 +247,13 @@ async function exercise(page: Page, name: string): Promise<void> {
   await click("search");
   await expect("query", `/search?q=a%20b%26c Search ${entries + 3}`, at());
   await expect("query page", "search a b&c", text("route"));
+  // `on_defect` learns which command or which `load` failed.
+  await click("four");
+  await page.until(`document.getElementById("item").textContent === "defect ping 4"`);
+  await click("five");
+  await page.until(`document.getElementById("item").textContent === "defect load 5"`);
+  await page.run(() => history.go(-2));
+  await page.until(`location.pathname === "/search"`);
   await click("go");
   await expect("message navigation", `/items/3 Item 3 ${entries + 4}`, at());
   await page.run(() => history.back());
@@ -314,7 +335,7 @@ await withPage({ "/dist/": modules }, async (page) => {
 });
 
 // An app without roles carries nothing of them.
-const bare = syncLoad.replace(/\n  needs: needs,\n  load: load,\n  subscriptions: subs,\n  route: [\s\S]*?\n  \),\n/, "\n");
+const bare = syncLoad.replace(", need: Option(Int)", "").replace("(cmd, need)", "(cmd, no_need())").replace("pub fn on_defect", "fn no_need() -> Option(Int) = None\n\npub fn on_defect").replace(/\n  needs: needs,\n  load: load,\n  subscriptions: subs,\n  route: [\s\S]*?\n  \),\n/, "\n");
 const bareOut = build(project(sources(bare)), "--spa", "--opt", "--no-sourcemap");
 check(!/popstate|keydown|attach/.test(readFileSync(join(bareOut, "app.mjs"), "utf8")), "roles cost nothing when unused");
 

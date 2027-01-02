@@ -131,6 +131,7 @@ fn perform_cmd(cmd: App.Machine.Cmd) -> App.Machine.ServerMsg
 }
 
 -- A call without an answer. `cmd` is the command that failed, `None` for `load` or a subscription.
+-- An app with `load` can take a third parameter, `need: Option(Need)`: what `load` was asked for when it failed.
 -- `fn(info: Text)` alone is enough when the command does not matter.
 fn on_defect(info: Text, cmd: Option(App.Machine.Cmd)) -> App.Machine.ServerMsg
 = match cmd {
