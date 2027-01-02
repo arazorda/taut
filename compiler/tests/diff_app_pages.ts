@@ -289,17 +289,17 @@ pub export fn figures(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(
 
   const served = '<div id="figures"><strong>Figures</strong>';
   const grown = `document.getElementById("figures")?.textContent === "Figures" + [6, 10, 16].map((n) => "only the figures need this " + n).join("") + "shown 2only the notes need this shown 2"`;
-  // The app starts as soon as the code of its views is there.
-  const firstClick = `(document.getElementById("more").textContent === "shown 1" && document.getElementById("more").click(), ${grown})`;
   await serving(dir, async (url) => {
     const html = await (await fetch(`${url}/figures`)).text();
     check(html.includes(served) && html.includes('data-views="Figures.figures Notes.notes"'), `the page names its lazy views: ${html}`);
-    for (const { path } of views) check(new RegExp(`<link rel="modulepreload" href="/_taut/build/[0-9a-f]{16}/${path}">`).test(html), `the page names ${path}: ${html}`);
+    for (const { path } of views) check(new RegExp(`<script type="module" src="/_taut/build/[0-9a-f]{16}/${path}"></script>[^]*/app\\.mjs`).test(html), `the page runs ${path} before the app: ${html}`);
     check(!/view-|data-views/.test(await (await fetch(`${url}/`)).text()), "a page without a lazy view names none");
 
     await inChrome(url, async (page) => {
       await page.open("/figures");
-      await page.until(firstClick);
+      // The app runs by the time that the page is loaded.
+      await page.run(() => document.getElementById("more")!.click());
+      check(await page.run<[string], boolean>((is) => (0, eval)(is), grown), `a click right after the page: ${await text(page, "#app")}`);
       check(await page.run(() => (globalThis as unknown as { served: Element }).served === document.getElementById("figures")), "the browser takes over what the server rendered");
 
       // The rest is loaded ahead of time, so the view is there at once.
@@ -350,7 +350,9 @@ pub export fn figures(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(
   await serving(dir, async (url) => {
     await inChrome(url, async (page) => {
       await page.open("/figures");
-      await page.until(firstClick);
+      // The app runs by the time that the page is loaded.
+      await page.run(() => document.getElementById("more")!.click());
+      check(await page.run<[string], boolean>((is) => (0, eval)(is), grown), `a click right after the page: ${await text(page, "#app")}`);
     });
   });
 }

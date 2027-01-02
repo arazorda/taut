@@ -533,7 +533,7 @@ CatchArm ::= Pattern "=>" (Expr | "?")
 `@lazy` before a `view` declaration permits a browser build to keep the code that only this view needs in a file of its own. It has no effect on types, effects, proofs or what the view renders.
 
 - A call of the view renders it as soon as its code is there, with the arguments of that moment. Until then the call renders nothing. Every other part of the page keeps working, and a view that has left the page in the meantime is never rendered.
-- A page that the server rendered has the view in it. The browser takes the page over when the code of all its lazy views is there.
+- A page that the server rendered has the view in it. The page runs the code of its lazy views before the app, so the browser takes it over as early as any other page.
 - `build --spa --opt` writes `view-<n>-<build>.mjs` and names the view in `spa_manifest.json`. What the app or another view also uses stays in `app.mjs`, and so does every variable that changes and the code that reads it, so each of them exists once. Without linking, the code stays in its module.
 - The file of another build never fits. If it cannot be loaded, the page is loaded again, at most once in ten seconds; without a network connection, as soon as there is one. The files of earlier builds stay in the output directory for a week.
 

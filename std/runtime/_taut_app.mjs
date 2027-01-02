@@ -376,7 +376,8 @@ export const lazyView = (name, get) => {
  */
 export const startWithViews = (names, start) => {
   const shown = (names ?? "").split(" ").map((name) => lazyViews.has(name) && loadView(lazyViews.get(name))).filter(Boolean);
-  const loadRest = () => { for (const lazy of lazyViews.values()) loadView(lazy)?.catch(() => {}); };
+  // One after another, so that a view which is needed meanwhile does not have to share the connection with all of them.
+  const loadRest = async () => { for (const lazy of lazyViews.values()) await loadView(lazy)?.catch(() => {}); };
   const run = () => {
     start();
     if (!navigator.connection?.saveData) (globalThis.requestIdleCallback ?? setTimeout)(loadRest);

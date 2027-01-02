@@ -1251,11 +1251,20 @@ async function modulesOf(dir, build, entry) {
   return build.modules.get(entry);
 }
 
-/** Names the code of the views in `names`, so that a browser loads it together with the app. `head` can name some of it. */
-async function viewLinks(names, dir, build, head) {
+/**
+ * Adds the code of the views in `names` to `head`, the start of a page up to the tag that the app is rendered into.
+ * It runs before the app, which then starts without a wait.
+ */
+async function withViewScripts(head, names, dir, build) {
   const files = Array.from(names, (name) => build?.views.get(name)).filter(Boolean);
-  const all = new Set((await Promise.all(files.map(async (file) => [file, ...(await modulesOf(dir, build, file))]))).flat());
-  return Array.from(all, (file) => preloadLink(build, file)).filter((link) => !head.includes(link)).join("");
+  if (!files.length) return head;
+  const needed = new Set((await Promise.all(files.map((file) => modulesOf(dir, build, file)))).flat());
+  const links = Array.from(needed, (file) => preloadLink(build, file)).filter((link) => !head.includes(link));
+  const scripts = files.map((file) => `<script type="module" src="${build.prefix}${file}"></script>\n`);
+  const code = [...links, ...scripts].join("");
+  const places = [head.search(/<script\b[^>]*\stype="module"/i), head.search(/<\/head>/i), head.lastIndexOf("<")];
+  const at = places.find((place) => place >= 0);
+  return head.slice(0, at) + code + head.slice(at);
 }
 
 const preloadLink = (build, name) => `<link rel="modulepreload" href="${build.prefix}${name}">\n`;
@@ -1613,8 +1622,7 @@ async function appGetRoute(mods, root, staticDir, mod, { path, handler, app }) {
       const { before, after, rest } = await readShell();
       let head = title === null ? before : before.replace(/<title>[^<]*<\/title>/i, () => `<title>${escapeHtml(title)}</title>`);
       if (language) head = head.replace(/<html\b([^>]*)>/i, (_tag, rest) => inLanguage(rest, language));
-      const links = views.size ? await viewLinks(views, buildDir, await readBuild(), head) : "";
-      if (links) head = head.replace(/<\/head>/i, (end) => links + end);
+      if (views.size) head = await withViewScripts(head, views, buildDir, await readBuild());
       const flags = value === undefined ? "" : escapeScriptText(JSON.stringify(value));
       const names = views.size ? ` data-views="${escapeAttribute([...views].join(" "))}"` : "";
       const script = (flags || names) &&
