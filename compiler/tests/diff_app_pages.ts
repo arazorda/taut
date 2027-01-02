@@ -190,7 +190,8 @@ pub export widget ExtraBadge { tag: "extra-badge", app: BadgeApp }
   // `?save` keeps the browser from loading the other views ahead of time.
   const before = `sessionStorage.opened = Number(sessionStorage.opened ?? 0) + 1;
     if (location.search === "?save") Object.defineProperty(navigator, "connection", { value: { saveData: true } });
-    globalThis.served = document.getElementById("figures");`;
+    globalThis.served = document.getElementById("figures");
+    if (location.search === "?tap") for (const at of ["more", "more"]) document.getElementById(at).click();`;
   writeFiles(dir, {
     "taut.toml": '[package]\nname = "lazy"\nversion = "0.1.0"\n\n[build]\nmain = "Main"\n',
     "index.html": early('<!doctype html><head><title>lazy</title></head><body><main id="app"></main><script type="module" src="./dist/app.mjs"></script></body>', before),
@@ -203,18 +204,24 @@ pub struct Start { at: At, n: Int }
 pub type Msg = | Go(At) | Inc
 pub fn shown(_ n: Int) -> Text = "shown " ++ Int.to_text(n)
 `,
+    // Both views need it and the app does not: it has a file of its own.
+    "src/Story.tt": `module Story
+realm shared
+pub fn story(_ n: Int) -> Text = if n > 1_000 { "${"only views tell this ".repeat(250)}" } else { "" }
+`,
     "src/Figures.tt": `module Figures
 realm shared
 import Core.Array
 import Core.Int
 import Model
 import Notes
+import Story
 let widths: Array(Int) = [3, 5, 8]
 fn only_here(_ n: Int) -> Text = "only the figures need this " ++ Int.to_text(n)
 @lazy
 pub view figures(n: Int, title: Text) -> View(Model.Msg) content { Flow, Phrasing, Interactive } = {
   div(id: "figures") {
-    strong() { text(title) }
+    strong() { text(title ++ Story.story(n)) }
     if n > 0 { i_list(n: n) }
     button(kind: Button, id: "more", on_click: Model.Msg.Inc) { text(Model.shown(n)) }
     Notes.notes(n: n)
@@ -228,9 +235,10 @@ view i_list(n: Int) -> View(Model.Msg) content { Flow, Phrasing } = {
 realm shared
 import Core.Int
 import Model
+import Story
 @lazy
 pub view notes(n: Int) -> View(Model.Msg) content { Flow, Phrasing } = {
-  em(id: "notes") { text("only the notes need this " ++ Model.shown(n)) }
+  em(id: "notes") { text("only the notes need this " ++ Model.shown(n) ++ Story.story(n)) }
 }
 `,
     "src/Client.tt": `module Client
@@ -277,11 +285,11 @@ pub export fn figures(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(
   const out = join(dir, "dist/web");
   tautc("build", "--js", "--no-cache", dir);
   tautc("build", "--spa", "--opt", "--no-sourcemap", "--out", out, dir);
-  const views = JSON.parse(readFileSync(join(out, "spa_manifest.json"), "utf8")).files.filter((f: { view?: string }) => f.view) as { path: string; view: string }[];
-  const fileOf = (view: string) => views.find((f) => f.view === view)!.path;
-  check(views.map((f) => f.view).sort().join() === "Figures.figures,Notes.notes", `a file for each lazy view: ${JSON.stringify(views)}`);
+  const views = JSON.parse(readFileSync(join(out, "spa_manifest.json"), "utf8")).files.filter((f: { views?: string[] }) => f.views) as { path: string; views: string[] }[];
+  const fileOf = (view: string) => views.find((f) => f.views.join("+") === view)!.path;
+  check(views.map((f) => f.views.join("+")).sort().join() === "Figures.figures,Notes.notes,Notes.notes+Figures.figures", `a file for each lazy view and one for both: ${JSON.stringify(views)}`);
   const code = (path: string) => readFileSync(join(out, path), "utf8");
-  for (const [only, view] of [["only the figures need this", "Figures.figures"], ["only the notes need this", "Notes.notes"]] as const) {
+  for (const [only, view] of [["only the figures need this", "Figures.figures"], ["only the notes need this", "Notes.notes"], ["only views tell this", "Notes.notes+Figures.figures"]] as const) {
     const having = ["app.mjs", ...views.map((f) => f.path)].filter((path) => code(path).includes(only));
     check(having.join() === fileOf(view), `the code of ${view} is in ${having}`);
   }
@@ -296,6 +304,12 @@ pub export fn figures(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(
     check(!/view-|data-views/.test(await (await fetch(`${url}/`)).text()), "a page without a lazy view names none");
 
     await inChrome(url, async (page) => {
+      // Two taps on one button before the app runs count as one.
+      await page.open("/figures?tap");
+      check(await page.run<[string], boolean>((is) => (0, eval)(is), grown), `an early tap: ${await text(page, "#app")}`);
+      await page.run(() => document.getElementById("more")!.click());
+      check((await text(page, "#more")) === "shown 3", "a later tap counts once");
+
       await page.open("/figures");
       // The app runs by the time that the page is loaded.
       await page.run(() => document.getElementById("more")!.click());
@@ -577,7 +591,7 @@ const notes = (extra: Record<string, string> = {}, path = "/notes/{id}") => {
   return dir;
 };
 {
-  const typed = `const typed = document.getElementById("text"); typed.value = "typed early"; document.getElementById("mark").checked = false; document.getElementById("size").value = "l"; document.getElementById("send").click()`;
+  const typed = `const typed = document.getElementById("text"); typed.value = "typed early"; document.getElementById("mark").click(); document.getElementById("size").value = "l"; document.getElementById("send").click()`;
   const dir = notes({
     "index.html": early('<!doctype html><title>notes</title><body><main class="wide" id="app"></main><script type="module" src="./dist/app.mjs"></script></body>',
       `if (location.search) { ${typed} }`),
@@ -629,7 +643,8 @@ const notes = (extra: Record<string, string> = {}, path = "/notes/{id}") => {
       await page.open("/notes/7?typed");
       await page.until(`document.getElementById("out").textContent.startsWith("typed early|Calm|")`);
       check((await page.run(() => document.querySelector<HTMLInputElement>("#text")!.value)) === "typed early", "typed text stays");
-      check((await text(page, "#form-out")) === "l|0", `a choice made early stays: ${await text(page, "#form-out")}`);
+      check((await text(page, "#form-out")) === "l|1", `a choice made early stays, and the form is sent: ${await text(page, "#form-out")}`);
+      check(await page.run(() => !document.querySelector<HTMLInputElement>("#mark")!.checked), "a box ticked early is not ticked twice");
       check((await page.run(() => location.search)) === "?typed", "an early submit does not load the page again");
     });
   });

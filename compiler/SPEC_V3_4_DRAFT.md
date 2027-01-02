@@ -534,7 +534,8 @@ CatchArm ::= Pattern "=>" (Expr | "?")
 
 - A call of the view renders it as soon as its code is there, with the arguments of that moment. Until then the call renders nothing. Every other part of the page keeps working, and a view that has left the page in the meantime is never rendered.
 - A page that the server rendered has the view in it. The page runs the code of its lazy views before the app, so the browser takes it over as early as any other page.
-- `build --spa --opt` writes `view-<n>-<build>.mjs` and names the view in `spa_manifest.json`. What the app or another view also uses stays in `app.mjs`, and so does every variable that changes and the code that reads it, so each of them exists once. Without linking, the code stays in its module.
+- A tap on a page that the server rendered is kept until the app runs, and then handled as if it came at that moment: the first one on each element that the browser does not handle by itself.
+- `build --spa --opt` writes `view-<n>-<build>.mjs` and names the view in the `views` of `spa_manifest.json`. What several views use but the app does not goes to a further file of that kind, which names all of them, or to `app.mjs` if it is less than 4 KB. What the app also uses stays in `app.mjs`. A variable that changes is in the same file as all the code that reads it. So each of them exists once. Without linking, the code stays in its module.
 - The file of another build never fits. If it cannot be loaded, the page is loaded again, at most once in ten seconds; without a network connection, as soon as there is one. The files of earlier builds stay in the output directory for a week.
 
 ---

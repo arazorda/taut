@@ -43,17 +43,27 @@ struct LinkPart {
     /// The place in `refs` of a view that the part only names for `lazyView`, and the name of that view.
     lazy_ref: Option<u64> = .None,
     lazy_name: str = "",
-    /// The script that gets the part: `LINK_MAIN`, or the number of a lazy view.
+    /// The lazy views that need the part, in ascending order. The main script does not count.
+    users: Vec<u64> = Vec.new(),
+    /// The script that gets the part: `LINK_MAIN`, the number of a lazy view, or a higher one for what several views share.
     home: u64 = LINK_NOWHERE,
 }
 
 const LINK_MAIN: u64 = 0
 const LINK_NOWHERE: u64 = 1_000_000
+/// Code that several views share gets a file of its own from this many bytes on.
+const LINK_SHARED_MIN: u64 = 4096
 
 /// The code that only the view `name`, which is marked `@lazy`, needs. `symbol` is the function that makes its block.
 struct LinkedView { name: str, symbol: u64 }
 
-/// The script of an app, and a further one with its path for each view that is loaded later.
+/// Parts that exactly the lazy views `users` need.
+struct LinkGroup { users: Vec<u64>, size: u64, parts: Vec<(u64, u64)> }
+
+/// The scripts beside the main one: first those of `views`, then one for each group of views in `shared`.
+struct LinkDivision { views: Vec<LinkedView>, shared: Vec<Vec<u64>> }
+
+/// The script of an app, and a further one with its path for each view that is loaded later and for what several of them share.
 struct LinkedApp { app: str, views: Vec<SpaFile> }
 
 struct LinkModule {
@@ -217,10 +227,11 @@ fn LinkGraph.binding(mut g: LinkGraph, m: u64, name: view str) -> u64 fails { No
 }
 
 /// Whether the declarations at `lo..hi` only make values: outside of function bodies they call and assign nothing. They
-/// may make the collections of the language, and a template, which is read at its first use. Reading a field counts as
-/// making a value: the code that is linked comes from the compiler and its runtime, whose getters change nothing.
+/// may make the collections of the language, and a template with the function `template`, which reads it at its first use.
+/// Reading a field counts as making a value: the code that is linked comes from the compiler and its runtime, whose getters
+/// change nothing.
 @inline(never)
-fn link_is_pure(ts: view Vec<LinkToken>, lo: u64, hi: u64) -> bool {
+fn link_is_pure(ts: view Vec<LinkToken>, lo: u64, hi: u64, template: view str) -> bool {
     let i = lo + 2
     while i < hi {
         let prev: view str = ts[i - 1].word
@@ -239,7 +250,7 @@ fn link_is_pure(ts: view Vec<LinkToken>, lo: u64, hi: u64) -> bool {
             "(" => {
                 if link_word(ts, ts[i].mate + 1) == "=" && link_word(ts, ts[i].mate + 2) == ">" {
                     i = ts[i].mate
-                } else if !made && prev != "_dom_tpl" && (link_is_operand(prev) || prev == ")" || prev == "]") {
+                } else if !made && prev != template && (link_is_operand(prev) || prev == ")" || prev == "]") {
                     return false
                 }
             },
@@ -270,9 +281,21 @@ fn link_is_pure(ts: view Vec<LinkToken>, lo: u64, hi: u64) -> bool {
     true
 }
 
+/// The name that a module gives the `tpl` of `_taut_dom.mjs`. Names are short by now, so only its import tells. Empty without one.
+fn link_template_name(ts: view Vec<LinkToken>) -> str {
+    for i in 0..ts.len() {
+        if ts[i].word != "tpl" || link_word(ts, i + 1) != "as" || ts[i].depth != 1 { continue }
+        let end = i
+        while end < ts.len() && ts[end].word != "}" { end = end + 1 }
+        if link_word(ts, end + 1) == "from" && link_word(ts, end + 2).contains("_taut_dom.mjs") { return ts[i + 2].word.clone() }
+    }
+    ""
+}
+
 /// Splits a module into its imports and its top-level statements, and names what it declares.
 @inline(never)
 fn LinkGraph.scan(mut g: LinkGraph, m: u64, ts: view Vec<LinkToken>) fails { NotLinkable } {
+    let template = link_template_name(ts)
     let i: u64 = 0
     while i < ts.len() {
         if ts[i].word == ";" {
@@ -306,14 +329,14 @@ fn LinkGraph.scan(mut g: LinkGraph, m: u64, ts: view Vec<LinkToken>) fails { Not
             while i < ts.len() && !(ts[i].depth == 0 && ts[i].word == ";") {
                 if ts[i].word == "import" { fail g.unlinkable(m) }
                 if is_list && ts[i].depth == 0 && ts[i].word == "," {
-                    g.mods[m].parts.push(link_declaration(ts, head, from, i, m == 0))
+                    g.mods[m].parts.push(link_declaration(ts, head, from, i, m == 0, template))
                     from = i
                     g.define(m, link_word(ts, i + 1))?
                 }
                 i = i + 1
             }
             if is_list {
-                g.mods[m].parts.push(link_declaration(ts, head, from, i, m == 0))
+                g.mods[m].parts.push(link_declaration(ts, head, from, i, m == 0, template))
                 continue
             }
         }
@@ -331,7 +354,7 @@ fn link_is_builtin(name: view str) -> bool {
 
 /// The declaration after the keyword or comma at `lo`, up to `hi`.
 @inline(never)
-fn link_declaration(ts: view Vec<LinkToken>, head: view str, lo: u64, hi: u64, live: bool) -> LinkPart {
+fn link_declaration(ts: view Vec<LinkToken>, head: view str, lo: u64, hi: u64, live: bool, template: view str) -> LinkPart {
     let value = lo + 3
     let first = link_word(ts, value)
     let merge = if link_word(ts, lo + 2) != "=" || head == "var" {
@@ -344,7 +367,7 @@ fn link_declaration(ts: view Vec<LinkToken>, head: view str, lo: u64, hi: u64, l
         LinkMerge.Never
     }
     LinkPart {
-        lo: lo + 1, hi, live: live || head == "var" || !link_is_pure(ts, lo, hi), head: head.to_owned(), merge,
+        lo: lo + 1, hi, live: live || head == "var" || !link_is_pure(ts, lo, hi, template), head: head.to_owned(), merge,
         refs: Vec.new(), gaps: Vec.new(), code: std.bytes.Bytes.new(),
     }
 }
@@ -598,34 +621,100 @@ fn LinkGraph.choose_names(mut g: LinkGraph, order: view Vec<u64>) {
     for (id, _) in used { if g.names[id].is_empty() { g.names[id] = link_name(mut g.next, true, g.reserved) } }
 }
 
-/// Puts the parts in `waiting` and all that they use into the script `home`. What two scripts need goes to the main one.
+/// Puts the parts in `waiting` and all that they use into the main script.
 @inline(never)
-fn LinkGraph.settle(mut g: LinkGraph, move waiting: Vec<(u64, u64)>, home: u64) {
-    let shared: Vec<(u64, u64)> = Vec.new()
+fn LinkGraph.keep_in_main(mut g: LinkGraph, move waiting: Vec<(u64, u64)>) {
     let next: u64 = 0
     while next < waiting.len() {
         let (m, p) = waiting[next]
         next = next + 1
-        if !g.mods[m].import_name.is_empty() { continue }
-        let now = g.mods[m].parts[p].home
-        if now == home || now == LINK_MAIN { continue }
-        if now != LINK_NOWHERE && home != LINK_MAIN {
-            shared.push((m, p))
-            continue
-        }
-        g.mods[m].parts[p].home = home
-        for r in 0..g.mods[m].parts[p].refs.len() {
-            if g.mods[m].parts[p].lazy_ref is .Some(lazy) && lazy == r { continue }
-            waiting.push(g.owners[g.mods[m].parts[p].refs[r]])
-        }
+        if !g.mods[m].import_name.is_empty() || g.mods[m].parts[p].home == LINK_MAIN { continue }
+        g.mods[m].parts[p].home = LINK_MAIN
+        g.push_used(m, p, mut waiting)
     }
-    if !shared.is_empty() { g.settle(move shared, LINK_MAIN) }
 }
 
-/// Divides the live parts among the main script and one for each lazy view. `roots` run when the app starts.
+/// Adds the parts that a part uses to `waiting`, but not a view that it only names for `lazyView`.
+fn LinkGraph.push_used(g: LinkGraph, m: u64, p: u64, mut waiting: Vec<(u64, u64)>) {
+    for r in 0..g.mods[m].parts[p].refs.len() {
+        if g.mods[m].parts[p].lazy_ref is .Some(lazy) && lazy == r { continue }
+        waiting.push(g.owners[g.mods[m].parts[p].refs[r]])
+    }
+}
+
+/// Notes that `views` need the parts in `waiting` and all that those use, as far as the main script does not have it.
 @inline(never)
-fn LinkGraph.divide(mut g: LinkGraph, order: view Vec<u64>, move roots: Vec<(u64, u64)>) -> Vec<LinkedView> {
-    g.settle(move roots, LINK_MAIN)
+fn LinkGraph.add_users(mut g: LinkGraph, move waiting: Vec<(u64, u64)>, views: view Vec<u64>) {
+    let next: u64 = 0
+    while next < waiting.len() {
+        let (m, p) = waiting[next]
+        next = next + 1
+        if !g.mods[m].import_name.is_empty() || g.mods[m].parts[p].home == LINK_MAIN { continue }
+        let users = g.mods[m].parts[p].users.clone()
+        for v in views { if !users.contains(v) { users.push(v) } }
+        if users.len() == g.mods[m].parts[p].users.len() { continue }
+        users.sort()
+        g.mods[m].parts[p].users = users
+        g.push_used(m, p, mut waiting)
+    }
+}
+
+/// The parts outside the main script, grouped by the views that need them.
+@inline(never)
+fn LinkGraph.groups(g: LinkGraph, order: view Vec<u64>) -> Vec<LinkGroup> {
+    let groups: Vec<LinkGroup> = Vec.new()
+    let known: std.Map<str, u64> = std.Map.new()
+    for m in order {
+        for p in 0..g.mods[m].parts.len() {
+            let part: view LinkPart = g.mods[m].parts[p]
+            if !part.live || part.home == LINK_MAIN || part.users.is_empty() { continue }
+            let key = ""
+            for v in part.users { key.push("${v},") }
+            let at = known.lookup_str(key) ?? groups.len()
+            if at == groups.len() {
+                known.insert(key, at)
+                groups.push(LinkGroup { users: part.users.clone(), size: 0, parts: Vec.new() })
+            }
+            groups[at].size = groups[at].size + part.code.len() + part.refs.len() * 2
+            groups[at].parts.push((m, p))
+        }
+    }
+    groups
+}
+
+/// Code that several views share, but too little of it for a file. It joins what the same views and a few more share, so those
+/// load it without need. If there is no such group, it goes to the main script. What a part uses is always needed by at least
+/// the views that need the part, so this never takes a larger group along.
+@inline(never)
+fn LinkGraph.join_small_groups(mut g: LinkGraph, order: view Vec<u64>) {
+    while true {
+        let groups = g.groups(order)
+        let small: Option<u64> = .None
+        for i in 0..groups.len() {
+            if groups[i].users.len() < 2 || groups[i].size >= LINK_SHARED_MIN { continue }
+            if small is .Some(best) && groups[best].size <= groups[i].size { continue }
+            small = .Some(i)
+        }
+        let .Some(s) = small else { return }
+        let wider: Option<u64> = .None
+        for i in 0..groups.len() {
+            if groups[i].users.len() <= groups[s].users.len() || !groups[s].users.all({ v => groups[i].users.contains(v) }) { continue }
+            if wider is .Some(best) && groups[best].users.len() <= groups[i].users.len() { continue }
+            wider = .Some(i)
+        }
+        let parts = groups[s].parts.clone()
+        match wider {
+            .Some(i) => g.add_users(move parts, groups[i].users),
+            .None => g.keep_in_main(move parts),
+        }
+    }
+}
+
+/// Divides the live parts among the main script, one for each lazy view and one for what several views share.
+/// `roots` run when the app starts.
+@inline(never)
+fn LinkGraph.divide(mut g: LinkGraph, order: view Vec<u64>, move roots: Vec<(u64, u64)>) -> LinkDivision {
+    g.keep_in_main(move roots)
     let views: Vec<LinkedView> = Vec.new()
     for m in order {
         for p in 0..g.mods[m].parts.len() {
@@ -634,10 +723,28 @@ fn LinkGraph.divide(mut g: LinkGraph, order: view Vec<u64>, move roots: Vec<(u64
             let symbol = g.mods[m].parts[p].refs[r]
             if views.any({ known => known.symbol == symbol }) { continue }
             views.push(LinkedView { name: g.mods[m].parts[p].lazy_name.clone(), symbol })
-            g.settle([g.owners[symbol]].to_vec(), views.len())
+            g.add_users([g.owners[symbol]].to_vec(), [views.len()].to_vec())
         }
     }
-    // A view gets the values of the main script when it is loaded, so what reads a variable has to stay beside it.
+    // A view that other views show without `lazyView` cannot have a file of its own.
+    for linked in views {
+        let (m, p) = g.owners[linked.symbol]
+        if g.mods[m].parts[p].users.len() > 1 { g.keep_in_main([(m, p)].to_vec()) }
+    }
+    g.join_small_groups(order)
+    let shared: Vec<Vec<u64>> = Vec.new()
+    let groups = g.groups(order)
+    // A script of shared code only uses those that more views need, so they come first.
+    groups.sort_by { (a: LinkGroup, b: LinkGroup) -> std.Ordering => b.users.len().cmp(a.users.len()) }
+    for group in groups {
+        let home = group.users[0]
+        if group.users.len() > 1 {
+            shared.push(group.users.clone())
+            home = views.len() + shared.len()
+        }
+        for (m, p) in group.parts { g.mods[m].parts[p].home = home }
+    }
+    // A script gets the values of others when it is loaded, so what reads a variable has to stay beside it.
     let again = true
     while again {
         again = false
@@ -648,12 +755,12 @@ fn LinkGraph.divide(mut g: LinkGraph, order: view Vec<u64>, move roots: Vec<(u64
                 let reads = false
                 for id in g.mods[m].parts[p].refs { reads = reads || (g.assigned.contains(id) && g.home_of(id) != home) }
                 if !reads { continue }
-                g.settle([(m, p)].to_vec(), LINK_MAIN)
+                g.keep_in_main([(m, p)].to_vec())
                 again = true
             }
         }
     }
-    views
+    LinkDivision { views, shared }
 }
 
 /// The script with the code of a symbol. A package's own JS is in none of them.
@@ -662,15 +769,15 @@ fn LinkGraph.home_of(g: LinkGraph, id: u64) -> u64 {
     if g.mods[m].import_name.is_empty() { g.mods[m].parts[p].home } else { LINK_NOWHERE }
 }
 
-/// The names from the main script that the code of a view uses, in the order of their first use.
+/// The names from the script `from` that the script `home` uses, in the order of their first use.
 @inline(never)
-fn LinkGraph.borrowed(g: LinkGraph, order: view Vec<u64>, home: u64) -> str {
+fn LinkGraph.borrowed(g: LinkGraph, order: view Vec<u64>, from: u64, home: u64) -> str {
     let seen: std.Set<u64> = std.Set.new()
     let names: Vec<str> = Vec.new()
     for m in order {
         for part in g.mods[m].parts {
             if !part.live || part.home != home { continue }
-            for id in part.refs { if g.home_of(id) == LINK_MAIN && seen.insert(id) { names.push(g.names[id].clone()) } }
+            for id in part.refs { if g.home_of(id) == from && seen.insert(id) { names.push(g.names[id].clone()) } }
         }
     }
     std.text.join(names, ",")
@@ -724,36 +831,92 @@ fn LinkGraph.script(g: LinkGraph, order: view Vec<u64>, home: u64, loads: view V
     (imports, std.bytes.Bytes.into_str_lossy(move out))
 }
 
-/// The scripts of `views`, and the main one. Their names say which build they are from, since they fit no other. A page that
-/// shows a view runs its script before the app, which then finds it in `_tautViews` and need not wait for it.
+/// The scripts beside the main one, and that one. Their names say which build they are from, since they fit no other. A page
+/// that shows a view runs its scripts before the app, which then finds them in `_tautViews` and need not wait for them.
+///
+/// Each script is a function. It takes the names that it uses from the main script, and then for each script of shared code
+/// that it uses an object with names. A script of shared code runs once.
 @inline(never)
-fn LinkGraph.scripts(mut g: LinkGraph, order: view Vec<u64>, views: view Vec<LinkedView>) -> LinkedApp {
+fn LinkGraph.scripts(mut g: LinkGraph, order: view Vec<u64>, division: view LinkDivision) -> LinkedApp {
+    let views: view Vec<LinkedView> = division.views
     let arg = link_name(mut g.next, true, g.reserved)
+    // The names for the two functions below, and for each script of shared code that of the function which gets it.
+    let tools = ["", ""]
+    let getters: Vec<str> = Vec.new()
+    for _ in division.shared { getters.push(link_name(mut g.next, true, g.reserved)) }
+    if !getters.is_empty() { tools = [link_name(mut g.next, true, g.reserved), link_name(mut g.next, true, g.reserved)] }
     let build = ""
     while true {
         let linked = LinkedApp { app: "", views: Vec.new() }
         let loads: Vec<str> = Vec.new()
-        for k in 0..views.len() {
+        let params: Vec<str> = Vec.new()
+        let shared = ""
+        for k in 0..views.len() + getters.len() {
             let path = link_view_path(k, build)
-            let args = g.borrowed(order, k + 1)
-            loads.push("globalThis._tautViews?.[\"${path}\"]?.(${args})??import(\"./${path}\").then(${arg}=>${arg}.default(${args}))")
+            let args = g.borrowed(order, LINK_MAIN, k + 1)
+            let param = args.clone()
+            let needs = ""
+            for s in 0..getters.len() {
+                let names = if views.len() + s == k { "" } else { g.borrowed(order, views.len() + s + 1, k + 1) }
+                if names.is_empty() { continue }
+                param.push(if param.is_empty() { "{${names}}" } else { ",{${names}}" })
+                needs.push(",${getters[s]}")
+            }
+            params.push(param)
+            if k >= views.len() {
+                shared.push("${getters[k - views.len()]}=${tools[1]}(\"${path}\",()=>[${args}]${needs}),")
+            } else if needs.is_empty() {
+                loads.push("globalThis._tautViews?.[\"${path}\"]?.(${args})??import(\"./${path}\").then(${arg}=>${arg}.default(${args}))")
+            } else {
+                loads.push("${tools[0]}(\"${path}\",()=>[${args}]${needs})")
+            }
         }
         let (imports, code) = g.script(order, LINK_MAIN, loads)
+        if !getters.is_empty() {
+            let made = LINK_SHARED_CODE.replace("LOAD", tools[0]).replace("SHARE", tools[1])
+            code = "${made}${shared[..shared.len() - 1]};${code}"
+        }
         linked.app = "${imports}${code}"
         let all = linked.app.clone()
-        for k in 0..views.len() {
-            if g.home_of(views[k].symbol) == LINK_MAIN { continue }
-            let (view_imports, view_code) = g.script(order, k + 1, loads)
+        for k in 0..params.len() {
+            let is_view = k < views.len()
+            if is_view && g.home_of(views[k].symbol) == LINK_MAIN { continue }
+            let result = if is_view { g.names[views[k].symbol].clone() } else { g.exported(order, k + 1) }
+            if result.is_empty() { continue }
+            let (own_imports, own_code) = g.script(order, k + 1, loads)
             let path = link_view_path(k, build)
-            let make = "let ${arg}=(${g.borrowed(order, k + 1)})=>{${view_code}return ${g.names[views[k].symbol]}};"
-            let text = "${view_imports}${make}(globalThis._tautViews??={})[\"${path}\"]=${arg};export default ${arg};"
+            let make = "let ${arg}=(${params[k]})=>{${own_code}return ${if is_view { result } else { "{${result}}" }}};"
+            let text = "${own_imports}${make}(globalThis._tautViews??={})[\"${path}\"]=${arg};export default ${arg};"
             all.push("\n${text}")
-            linked.views.push(SpaFile { path, kind: "view_js", text, view_name: views[k].name.clone() })
+            let used_by: Vec<str> = if is_view {
+                [views[k].name.clone()].to_vec()
+            } else {
+                [views[v - 1].name.clone() for v in division.shared[k - views.len()]]
+            }
+            linked.views.push(SpaFile { path, kind: "view_js", text, views: used_by })
         }
         if linked.views.is_empty() || !build.is_empty() { return linked }
         build = try { taut_base.sha256_hex(all)?[0..16].clone() } catch { _ => "0" }
     }
     LinkedApp { app: "", views: Vec.new() }
+}
+
+/// `LOAD` runs the script at `path` with the names from `args` and what the functions in `needs` return, and returns its result,
+/// or a promise if a script still has to be loaded. `SHARE` returns a function that does so once.
+const LINK_SHARED_CODE: str = "const LOAD=(path,args,...needs)=>{const own=globalThis._tautViews?.[path],from=needs.map(need=>need());return own&&!from.some(is=>is instanceof Promise)?own(...args(),...from):Promise.all([own??import(\"./\"+path).then(file=>file.default),...from]).then(([own,...from])=>own(...args(),...from))},SHARE=(...of)=>{let got;return()=>{if(!got){got=LOAD(...of);if(got instanceof Promise)got=got.then(is=>got=is,error=>{got=null;throw error})}return got}},"
+
+/// The names from the script `home` that other scripts use.
+@inline(never)
+fn LinkGraph.exported(g: LinkGraph, order: view Vec<u64>, home: u64) -> str {
+    let seen: std.Set<u64> = std.Set.new()
+    let names: Vec<str> = Vec.new()
+    for m in order {
+        for part in g.mods[m].parts {
+            if !part.live || part.home == home || part.home == LINK_NOWHERE { continue }
+            for id in part.refs { if g.home_of(id) == home && seen.insert(id) { names.push(g.names[id].clone()) } }
+        }
+    }
+    std.text.join(names, ",")
 }
 
 fn link_view_path(k: u64, build: view str) -> str { "view-${k}-${build}.mjs" }
@@ -843,7 +1006,7 @@ fn spa_link(files: view Vec<SpaFile>) -> LinkedApp fails { NotLinkable } {
         }
     }
     g.merge_equal(order)
-    let views = g.divide(order, move roots)
+    let division = g.divide(order, move roots)
     g.choose_names(order)
-    g.scripts(order, views)
+    g.scripts(order, division)
 }

@@ -1213,8 +1213,9 @@ function buildReader(dir) {
         const text = await fs.readFile(at("spa_manifest.json"), "utf8");
         const made = JSON.parse(text).files.filter((file) => file.sha256);
         const files = new Map(made.map((file) => [file.path, file.sha256]));
-        // The views marked `@lazy`, each with the file of its code.
-        const views = new Map(made.filter((file) => file.view).map((file) => [file.view, file.path]));
+        // The views marked `@lazy`, each with the files that have its code.
+        const views = new Map();
+        for (const file of made) for (const view of file.views ?? []) views.set(view, [...(views.get(view) ?? []), file.path]);
         const { createHash } = await import("node:crypto");
         build = { files, views, prefix: `${BUILD_PATH}${createHash("sha256").update(text).digest("hex").slice(0, 16)}/`, modules: new Map() };
       } catch {
@@ -1256,7 +1257,7 @@ async function modulesOf(dir, build, entry) {
  * It runs before the app, which then starts without a wait.
  */
 async function withViewScripts(head, names, dir, build) {
-  const files = Array.from(names, (name) => build?.views.get(name)).filter(Boolean);
+  const files = [...new Set(Array.from(names, (name) => build?.views.get(name) ?? []).flat())];
   if (!files.length) return head;
   const needed = new Set((await Promise.all(files.map((file) => modulesOf(dir, build, file)))).flat());
   const links = Array.from(needed, (file) => preloadLink(build, file)).filter((link) => !head.includes(link));
@@ -1579,6 +1580,27 @@ function withLazyViews(render) {
   }
 }
 
+/**
+ * Keeps what the visitor taps before the app runs. `_tautTaps`, which the app calls once it has taken over the page, gives it
+ * these taps. What the browser does by itself is left out: it follows a link and ticks a box without the app, and sends a form
+ * that has an address. An impatient visitor taps twice, so each element gets one tap.
+ */
+const KEEP_TAPS = `<script>(() => {
+  const taps = new Map(), own = "a[href],area[href],label,summary,select,textarea,input:not([type=button],[type=submit]),[popovertarget],[commandfor]";
+  const keep = (tap) => {
+    const on = tap.target.closest(own + ",button,input,[role]") ?? tap.target;
+    const sends = on.form && on.type === "submit" && on.form.getAttribute("method") !== "dialog";
+    if (on.closest("#app") && !on.matches(own) && !sends && !taps.has(on)) taps.set(on, [tap.target, new MouseEvent("click", tap)]);
+  };
+  addEventListener("click", keep, true);
+  globalThis._tautTaps = () => {
+    removeEventListener("click", keep, true);
+    for (const [at, tap] of taps.values()) if (at.isConnected) at.dispatchEvent(tap);
+    taps.clear();
+  };
+})()</script>
+`;
+
 const escapeAttribute = (text) => escapeHtml(text).replaceAll('"', "&quot;");
 
 /** Renders `<Module>.<App>` into the `index.html` of its browser build, which adopts the page and starts from `flags`. */
@@ -1603,7 +1625,7 @@ async function appGetRoute(mods, root, staticDir, mod, { path, handler, app }) {
     const html = await withBuildPaths(text, buildDir, await readBuild());
     const at = /(<([a-z]+)\b[^>]*\sid="app"[^>]*>)\s*(<\/\2>)/i.exec(html);
     if (!at) throw new Error(`'${shellFile}' has no empty element with id="app"`);
-    const before = html.slice(0, at.index) + at[1];
+    const before = html.slice(0, at.index) + KEEP_TAPS + at[1];
     return { before, after: at[3], rest: html.slice(at.index + at[0].length) };
   };
   await readShell();
