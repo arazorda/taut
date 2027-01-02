@@ -248,11 +248,16 @@
 [taut-intl] TautIntl.Locale.select_en_ordinal_plural :: pub fn select_en_ordinal_plural(n: Int) -> PluralCategory
 [taut-intl] TautIntl.Show.DayStyle :: pub type DayStyle = | Full | Long | Medium | Short
 [taut-intl] TautIntl.Show.Digits :: pub domain Digits = Int in 0..=4
+[taut-intl] TautIntl.Show.MonthStyle :: pub type MonthStyle = | LongMonth | ShortMonth
 [taut-intl] TautIntl.Show.day :: pub fn day(locale: Text, style: DayStyle, iso: Text) -> Text
 [taut-intl] TautIntl.Show.day_at :: pub fn day_at(zone: Text, at: Int) -> Text
 [taut-intl] TautIntl.Show.money :: pub fn money(locale: Text, currency: Text, digits: Digits, minor: Int) -> Text
 [taut-intl] TautIntl.Show.money_with :: pub fn money_with(locale: Text, symbol: Text, digits: Digits, minor: Int) -> Text
+[taut-intl] TautIntl.Show.month :: pub fn month(locale: Text, style: MonthStyle, has_year: Bool, iso: Text) -> Text
+[taut-intl] TautIntl.Show.percent :: pub fn percent(locale: Text, part: Int, whole: Int) -> Text
+[taut-intl] TautIntl.Show.plural :: pub fn plural(locale: Text, n: Int) -> Text
 [taut-intl] TautIntl.Show.time :: pub fn time(locale: Text, zone: Text, at: Int) -> Text
+[taut-intl] TautIntl.Show.whole_money :: pub fn whole_money(locale: Text, currency: Text, symbol: Text, digits: Digits, minor: Int) -> Text
 [taut-local] Local.Outbox.OutboxEntry :: pub struct OutboxEntry { install_id: Text, payload_json: Text, }
 [taut-local] Local.Outbox.OutboxOutcome :: pub type OutboxOutcome = | Applied | Conflict | Evicted
 [taut-local] Local.Outbox.OutboxState :: pub struct OutboxState { install_id: Text, ack_seq: Int, next_seq: Int, max_retries: Int, head_attempts: Int, status: OutboxStatus, last_outcome: OutboxOutcome, entries: Array(OutboxEntry), }

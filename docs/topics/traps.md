@@ -11,7 +11,7 @@
 5. **HTML5 content-model in `view`:**
    - `<table>` forbids direct `<tr>` — wrap in `tbody() { tr() { ... } }`.
    - `<button>`/`<a>` forbid nested interactive children; `<img>` requires `alt: ImgAlt.Description(...)` or `ImgAlt.Decorative`.
-   - Raw `style`, `innerHTML`, `<script>`, `<iframe>` are banned — use `ClassList.of(...)` & `style_vars`.
+   - Raw `style`, `innerHTML`, `<script>`, `<iframe>` are banned — use `ClassList.of(...)` & `style_vars`. `style_vars: { width: w }` sets the variable `--width`: use it in a class, `w-[var(--width)]`.
    - For `Decimal53` inputs use `kind: "text"`, `input_mode: "decimal"` (`Std.Ui.Form.InputMode.DecimalInput`) — never `type="number"`.
 6. **`Secret(a)` is non-loggable:** Never pass `Secret` to `Debug.show` or logs; unwrap only via `Secret.expose(s)`.
 7. **Verifier traps:** Recursive proofs need `decreases`; 53-bit overflow traps (add `requires`/`domain`); `Array.fold` needs `invariant`.

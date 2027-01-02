@@ -180,7 +180,8 @@ export function httpDecodeJsonCheck(schema, rawText) {
   if (!dec) return { errCode: 2, message: schema && typeof schema === "object" ? "Schema missing _decode" : "Invalid schema" };
   let res;
   try {
-    res = dec.call(schema, parsed);
+    // Another server may add fields to its answers at any time, so those that the schema does not name are skipped.
+    res = dec.call(schema, parsed, { nodes: 0, bytes: 0, isOpen: true });
   } catch (err) {
     return { errCode: 2, message: String(err?.message || "Schema decode failed") };
   }

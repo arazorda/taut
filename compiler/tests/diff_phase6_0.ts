@@ -741,7 +741,7 @@ for (const sf of ["with_scope", "with_layer", "text", "use_lemma"]) {
       if (f.endsWith(".tmi")) {
         const p = join(cacheDir, f);
         const buf = readFileSync(p);
-        const curVer = "tautc-phase6a-c200";
+        const curVer = "tautc-phase6a-c204";
         const oldIdx = buf.indexOf(Buffer.from(curVer));
         if (oldIdx >= 0) {
           const patched = Buffer.concat([
@@ -755,7 +755,7 @@ for (const sf of ["with_scope", "with_layer", "text", "use_lemma"]) {
       }
     }
   }
-  check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c200 in ${cacheDir}`);
+  check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c204 in ${cacheDir}`);
   writeFileSync(join(cOut, "_internal/App.CacheTest.mjs"), "// STALE_PHASE5B_HOLLOW\n", "utf8");
   const b2 = run(bin, ["build", "--js", cProj, "--out", cOut]);
   check(b2.status === 0, `§5 warm cache rebuild failed: ${b2.stderr}`);
@@ -885,6 +885,7 @@ pub export fn exercise_all() -> Int fails E = {
   let _w7 = WrapInt32.shr(_w0, 1)
   let _w8 = WrapInt32.ushr(_w0, 1)
   let _f0 = Float64.total_cmp(lhs: 1.0, rhs: 2.0)
+  let _f1 = Float64.to_text(1.5)
   let _d0 = Decimal.mul_int(1.25d, 4)
   let _d1 = Decimal.mul(1.50d, 2.00d, to: 2, round: HalfEven)
   let _d2 = Decimal.div(10.00d, divisor: 4.00d, to: 2, round: HalfEven)

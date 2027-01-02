@@ -65,6 +65,8 @@ pub remote fn create_item(user: Api.UserPrincipal, input: Api.CreateItem) -> Api
 - **Signing in:** `Std.Host.Password` (scrypt) and `Std.Host.Session` (cookie, key in your table) work in a `remote fn`, a page handler and an `@auth_verifier`. See `tautc docs recipe.auth`.
 - **JS Host:** `serveModules`, `createTautHttpServer`, `createHttpHandler`, `createSseResponse`, `serveHttp`, `parseMultipartStream`.
 
+In the browser: `Std.Http.get(…, decode: Row.schema, …)` in `with_layer(Std.Host.ClientHttp.LiveHttp, …)`. Fields that `Row` lacks are ignored.
+
 ## Outbound HTTP (`Std.HttpClient`, `realm server`)
 - SSRF-protected by default (blocks private/loopback/metadata IPs, non-HTTP(S), bad redirects); bounded `Core.Bytes` bodies, per-attempt/total deadlines, `Retry-After`, `OpKey` idempotency, `TracePropagation`.
 - OpenAPI 3.1: `tautc openapi <proj>` (export) | `tautc tool path taut-import-openapi` (import).

@@ -817,12 +817,14 @@ says("a hexadecimal number", { "App/M.tt": M + "pub fn f() -> Int = 0xff\n" }, [
 const FLOATS = `module App.F
 realm shared
 import Core.Decimal
+import Core.Float64
 import Core.Option
 pub export fn tenth(_ x: Float64) -> Option(Decimal53(1)) = Decimal.from_float(x, 1)
 pub export fn small(_ x: Float64) -> Option(Decimal53(6)) = x |> Decimal.from_float(6)
 pub export fn show(_ x: Float64) -> Text = Debug.show(x)
+pub export fn plain(_ x: Float64) -> Text = Float64.to_text(x)
 summary rule "same input, same result" for small { result == Decimal.from_float(x, 6) }
-test "values" = tenth(7.5) == Some(7.5d) && tenth(7.0) == Some(7.0d) && tenth(7.55) == None && tenth(-0.0) == Some(0.0d) && small(0.000001) == Some(0.000001d)
+test "values" = tenth(7.5) == Some(7.5d) && tenth(7.0) == Some(7.0d) && tenth(7.55) == None && tenth(-0.0) == Some(0.0d) && small(0.000001) == Some(0.000001d) && plain(0.000016892) == "0.000016892" && (-0.00000015 |> Float64.to_text) == "-0.00000015"
 `;
 const floats = project({ "App/F.tt": FLOATS });
 const floatRun = taut(["test"], floats);
@@ -832,15 +834,41 @@ const floatJs = join(floats, "dist");
 check(run(bin, ["build", "--js", floats, "--out", floatJs]).status === 0, "a build with Decimal.from_float");
 const floatMod = (await import(join(floatJs, "App.F.mjs"))) as Record<string, (x: number) => { value: { tag: string; value?: string } & string }>;
 for (const x of [7.5, -12.3, 0.1 + 0.2, 1e-6, 1.5e-6, 1e-7, 1e20, 1e21, 1.25e22, 900719925474099.1, 9007199254740991, 123456.789012, 5e-324, 1.7976931348623157e308, 100, 1234.5]) {
-  for (const fn of ["tenth", "small", "show"]) {
+  for (const fn of ["tenth", "small", "show", "plain"]) {
     const js = floatMod[fn](x).value;
     const interpreted = JSON.parse(run(bin, ["run", floats, "--fn", `App.F.${fn}`, "--args", `[${x}]`, "--json"]).stdout).value;
-    const same = fn === "show"
+    const same = fn === "plain"
+      ? Number(js) === x && !/e/.test(String(js)) && JSON.stringify(interpreted).includes(JSON.stringify(js))
+      : fn === "show"
       ? js === String(x) && JSON.stringify(interpreted).includes(JSON.stringify(js))
       : js.tag === interpreted.tag && (js.tag === "None" || js.value!.replace(".", "").replace(/^(-?)0+(?=\d)/, "$1") === interpreted.payload.c);
     check(same, `${fn}(${x}): ${JSON.stringify(js)} in JavaScript, ${JSON.stringify(interpreted)} in the interpreter`);
   }
 }
+// The answer of another server may have more fields than the type names. `Json.parse` stays strict.
+const MORE = `module App.R
+realm shared
+import Core.Array
+import Core.Option
+import Std.Http
+@derive(Schema)
+struct Inner { rate: Float64 }
+@derive(Schema)
+struct Row { day: Text, inner: Inner }
+fn reads(raw: Text) -> Bool
+= match Std.Http.decode_json(schema: Array.schema(Row.schema), raw: raw) {
+  Ok(rows) => Array.len(rows) == 1,
+  Fail(_why) => false,
+}
+test "more fields" = reads(raw: "[{\\"day\\":\\"a\\",\\"x\\":[1],\\"inner\\":{\\"rate\\":1.5,\\"y\\":null}}]")
+test "a missing field" = !reads(raw: "[{\\"day\\":\\"a\\",\\"inner\\":{}}]")
+test "strict" = match Json.parse(Inner.schema, "{\\"rate\\":1.5,\\"y\\":null}") {
+  Some(_found) => false,
+  None => true,
+}
+`;
+const more = taut(["test"], project({ "App/R.tt": MORE }));
+check(more.ok, `fields that the type does not name: ${more.out}`);
 // `fmt` takes several files and directories.
 const ugly = project({ "App/A.tt": "module App.A\nrealm shared\npub fn  a() -> Int = 1\n", "App/B.tt": "module App.B\nrealm shared\npub fn  b() -> Int = 1\n" });
 const [fileA, fileB] = ["A", "B"].map((n) => join(ugly, "src/App", `${n}.tt`));
@@ -880,3 +908,5 @@ check(deep.includes("PASS App.X.1,500 calls inside each other"), `deep recursion
 const endless = run(bin, ["run", textDir, "--fn", "App.X.forever", "--args", "[0]", "--json"]);
 check(endless.stdout.includes('"kind":"StackOverflow"') && endless.status !== null, `endless recursion: ${endless.stdout}${endless.stderr.slice(0, 300)}`);
 check(taut(["check"], project({ "App/Y.tt": "module App.Y\nrealm shared\npub error Bad = | A\npub remote fn load(id: Int) -> Int\n  fails { Bad }\n  uses { Async }\n" })).ok, "a remote fn named load");
+const named = taut(["check"], project({ "App/Z.tt": `module App.Z\nrealm shared\nview card(body: View(Never)) -> View(Never) content { Flow, Phrasing } = {\n  div() {\n    {\n      body\n    }\n  }\n}\nview summary(n: Text) -> View(Never) content { Flow, Phrasing } = {\n  p() {\n    text(n)\n  }\n}\npub view page() -> View(Never) content { Flow, Phrasing } = {\n  card(body: summary(n: "x"))\n}\n` }));
+check(!named.ok && named.out.includes("View 'summary' has the name of an HTML element"), `a view named like an element, as a value: ${named.out}`);

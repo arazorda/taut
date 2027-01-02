@@ -18,7 +18,11 @@ import Core.Text
 import Shop.Near
 import Std.Ui.Sub
 import TautIntl.Show
+import Std.Http
+import Core.Float64
 pub struct State { is_open: Bool, word: Text, count: Int, rows: Int }
+@derive(Schema)
+struct Rate { rate: Float64 }
 pub type Seen = | Seen(Bool)
 pub type Msg = | Open | Typed(Text)
 fn upto(n: Int, _ done: Array(Int)) -> Array(Int) requires 0 <= Array.len(done) && Array.len(done) <= n decreases n - Array.len(done) = if Array.len(done) == n { done } else { upto(n: n, Array.push(done, value: Array.len(done))) }
@@ -37,6 +41,7 @@ view screen(s: State) -> View(Msg) content { Flow, Phrasing, Interactive, Label 
   div() {
     p(id: "price") { text(TautIntl.Show.money(locale: "en-US", currency: "USD", digits: 2, minor: 123456)) }
     p(id: "words") { text(match Json.parse(words, "[\\"a\\",\\"b\\"]") { Some(xs) => Text.join(xs, "+"), None => "none" }) }
+    p(id: "rate") { text(match Std.Http.decode_json(schema: Rate.schema, raw: "{\\"base\\":\\"EUR\\",\\"rate\\":0.0000001}") { Ok(r) => Float64.to_text(r.rate), Fail(_why) => "none" }) }
     p(id: "near") { text(Int.to_text(Shop.Near.twice(21))) }
     button(kind: Button, id: "open", on_click: Msg.Open) { text("Open") }
     if s.is_open {
@@ -84,6 +89,7 @@ for (const flags of [["--opt", "--no-sourcemap"], ["--no-opt"]]) {
     await page.open("/index.html");
     await page.until(`document.querySelector("#price")?.textContent === "$1,234.56"`);
     check((await page.run(() => document.querySelector("#words")?.textContent)) === "a+b", `${flags}: a module-level let made of schemas`);
+    check((await page.run(() => document.querySelector("#rate")?.textContent)) === "0.0000001", `${flags}: an answer with a field that the type does not name`);
     check((await page.run(() => document.querySelector("#near")?.textContent)) === "42", `${flags}: a helper that imports another`);
     const rows = () => page.run(() => document.querySelectorAll(".row").length);
     await page.run(() => new Promise((done) => setTimeout(done, 200)));

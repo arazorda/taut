@@ -424,6 +424,37 @@ export function show_day(locale, style, day) {
   return Number.isNaN(at) ? day : f.format(at);
 }
 
+export function show_whole_money(locale, currency, digits, minor) {
+  const known = /^[A-Za-z]{3}$/.test(currency);
+  const f = once(`w ${locale} ${currency}`, () =>
+    orEnglish(locale, (tag) =>
+      new Intl.NumberFormat(tag, {
+        style: known ? "currency" : "decimal",
+        currency: known ? currency : undefined,
+        minimumFractionDigits: 0,
+        maximumFractionDigits: 0,
+      })));
+  return f.format(minor / 10 ** digits);
+}
+
+export function show_month(locale, style, hasYear, month) {
+  const f = once(`o ${locale} ${style} ${hasYear}`, () =>
+    orEnglish(locale, (tag) =>
+      new Intl.DateTimeFormat(tag, { month: style, year: hasYear ? "numeric" : undefined, timeZone: "UTC" })));
+  const at = Date.parse(`${month}-01T00:00:00Z`);
+  return Number.isNaN(at) ? month : f.format(at);
+}
+
+export function show_percent(locale, part, whole) {
+  const f = once(`p ${locale}`, () =>
+    orEnglish(locale, (tag) => new Intl.NumberFormat(tag, { style: "percent", maximumFractionDigits: 0 })));
+  return f.format(whole === 0 ? 0 : part / whole);
+}
+
+export function plural_of(locale, n) {
+  return once(`n ${locale}`, () => orEnglish(locale, (tag) => new Intl.PluralRules(tag))).select(n);
+}
+
 function inZone(zone, make) {
   try {
     return make(zone);

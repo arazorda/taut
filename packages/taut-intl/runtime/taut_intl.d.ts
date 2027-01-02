@@ -24,3 +24,7 @@ export declare function show_time(locale: string, zone: string, at: number): str
 export declare function day_in_zone(zone: string, at: number): string;
 export declare function local_zone_name(): string;
 export declare function show_day(locale: string, style: string, day: string): string;
+export declare function show_whole_money(locale: string, currency: string, digits: number, minor: number): string;
+export declare function show_month(locale: string, style: string, hasYear: boolean, month: string): string;
+export declare function show_percent(locale: string, part: number, whole: number): string;
+export declare function plural_of(locale: string, n: number): string;

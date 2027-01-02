@@ -9,7 +9,7 @@ tautc tool path <tool>        # print path to standalone JS CLI tool
 ## 1. UI, Browser & Local-First (3)
 - **`taut-ui-kit`** provides a native, stateless Popover view and state machines for Dialog, Menu, Tabs and Toast. It uses `<dialog closedby="any">`, `popover` and `commandfor` with no React dependency.
 - **`taut-local`** (`Local.{Outbox,Sync,Tabs}`): Offline outbox, merge/reconcile surviving ITP eviction, bfcache-safe multi-tab dedup.
-- **`taut-intl`** (`TautIntl.{Show,Browser,Locale,Intl}`): `Show.money`/`day`/`time` are plain functions for a `view`; `Browser.time_zone()`; locale and zone validation; `LiveIntl`, ICU-free `SimIntl`.
+- **`taut-intl`** (`TautIntl.{Show,Browser,Locale,Intl}`): `Show.money`/`day`/`month`/`time`/`percent`/`plural`, for a `view` too; `Browser.time_zone()`; locale and zone validation; `LiveIntl`, ICU-free `SimIntl`.
 
 ## 2. Data, SQL & Money (3)
 - **`taut-money`** (`Money.{Allocate,Kernel,Ledger}`): Penny-conserving splits (Hamilton largest-remainder), double-entry ledger, Wasm/C99/JS kernel.

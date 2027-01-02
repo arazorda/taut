@@ -228,6 +228,7 @@ const INTRINSIC_SIGNATURES: Record<string, string> = {
   "Core.WrapInt32.shr": "fn(WrapInt32, Int) -> WrapInt32",
   "Core.WrapInt32.ushr": "fn(WrapInt32, Int) -> WrapInt32",
   "Core.Float64.total_cmp": "fn(lhs: Float64, rhs: Float64) -> Int",
+  "Core.Float64.to_text": "fn(Float64) -> Text",
   "Core.Decimal.mul_int": "fn(Decimal53(s), Int) -> Decimal53(s)",
   "Core.Decimal.mul": "fn(Decimal53(s1), Decimal53(s2), to: Scale, round: RoundingMode) -> Decimal53(Scale)",
   "Core.Decimal.div": "fn(Decimal53(s1), divisor: Decimal53(s2), to: Scale, round: RoundingMode) -> Decimal53(Scale)",
