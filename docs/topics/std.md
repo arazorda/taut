@@ -22,7 +22,7 @@ Import modules explicitly (`import Core.Array`). Core ops use module-qualified c
 
 ## Core.Int, Core.Decimal, Core.WrapInt32
 - `Int`: `MIN`/`MAX`, `abs(x)`, `min(a,b)`, `max(a,b)`, `clamp(x,lo,hi)`, `pow(b,e)`, `div_euclid`/`rem_euclid`, `parse(s)->Option(Int)`, `to_text(n)->Text`
-- `Decimal`: `mul_int(d,n)`, `mul(a, b, to: s, round: HalfEven)`, `div(a, divisor: b, to: s, round: HalfEven)`, `parse(s, scale)`, `to_text(d)`, `to_units(d)` (`12.34d` is 1234), `abs`/`min`/`max`/`compare`
+- `Decimal`: `mul_int(d,n)`, `mul(a, b, to: s, round: HalfEven)`, `div(a, divisor: b, to: s, round: HalfEven)`, `parse(s, scale)`, `from_float(x, scale)->Option`, `to_text(d)`, `to_units(d)` (`12.34d` is 1234), `abs`/`min`/`max`/`compare`
 - `WrapInt32`: `MIN`/`MAX`, `from_int`, `to_int`, `not`, `and`, `or`, `xor`, `shl`, `shr`, `ushr`
 
 ## Core.Option, Core.Outcome, Core.Map, Core.Set, Core.Bytes, Core.Time
@@ -30,7 +30,7 @@ Import modules explicitly (`import Core.Array`). Core ops use module-qualified c
 - `Outcome`: `Ok(a) | Fail(e)`, `Outcome.attempt(fn() => ...)`, `is_ok`, `is_fail`, `map`, `map_fail`
 - `Map(k,v)` (ordered WBT): `empty`, `singleton`, `get`, `insert`, `remove`, `contains_key`, `keys`, `values`, `entries`, `size`
 - `Set(k)`: `empty`, `singleton`, `insert`, `remove`, `contains`, `union`, `intersect`, `diff`, `to_array`, `size`
-- `Bytes`: `from_utf8`, `to_utf8`, `to_hex`, `from_hex`, `to_base64url`, `from_base64url`, `equal_constant_time`
+- `Bytes`: `from_utf8(s: text)`, `to_utf8`, `to_hex`, `from_hex`, `to_base64url`, `from_base64url`, `equal_constant_time`
 - `Time`: `Instant`, `MonoTime`, `Duration`, `format_iso_utc`, `parse_iso_utc`
 
 ## Std.* Modules (`tautc docs "Std.<name>"`)

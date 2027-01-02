@@ -55,15 +55,18 @@ fn run_fmt(raw: view Vec<str>) -> u8 needs { std.sys.Host } fails { CliExit, std
         std.sys.Stdio.write_out(format_text(src, "")?)?
         return 0
     }
-    let args = CliArgs.parse("fmt", raw, 1)?
-    let target = args.operand(0)
-    if target.is_empty() { fail usage_error("tautc fmt: specify <file-or-dir> with --check/--write") }
+    let args = CliArgs.parse("fmt", raw, raw.len())?
+    if args.operands.is_empty() { fail usage_error("tautc fmt: specify <file-or-dir> with --check/--write") }
     let (check, write) = (args.has("--check"), args.has("--write"))
     if check && write { fail usage_error("tautc fmt: cannot pass both --check and --write") }
-    let single = target.ends_with(".tt")
-    if !std.sys.Fs.exists(target)? { fail failure("tautc fmt: ${if single { "file" } else { "directory" }} not found '${target}'") }
-    if !single && !check && !write { fail usage_error("tautc fmt: '${target}' is a directory. Pass --write to format its files, or --check to list those that are not formatted") }
-    let files: Vec<str> = if single { [target] } else { taut_core.collect_tt_files_direct(target)? }
+    let files: Vec<str> = Vec.new()
+    for target in args.operands {
+        let single = target.ends_with(".tt")
+        if !std.sys.Fs.exists(target)? { fail failure("tautc fmt: ${if single { "file" } else { "directory" }} not found '${target}'") }
+        if !single && !check && !write { fail usage_error("tautc fmt: '${target}' is a directory. Pass --write to format its files, or --check to list those that are not formatted") }
+        if single { files.push(target.clone()) } else { let found = taut_core.collect_tt_files_direct(target)?; files.append_move(move found) }
+    }
+    if files.len() > 1 && !check && !write { fail usage_error("tautc fmt: pass --write to format several files, or --check to list those that are not formatted") }
     let code: u8 = 0
     for file in files {
         let src = read_utf8(file)? ?? fail failure("tautc fmt: invalid UTF-8 in '${file}'")
@@ -109,7 +112,7 @@ fn run_run(raw: view Vec<str>, std_args: view StdArgs) -> u8 needs { std.sys.Hos
         // A project on its own runs with its rules, so an error in a rule is reported.
         files = if root.ends_with(".tt") { TtFiles.empty() } else { project.files }
     }
-    let (ok, result) = taut_interp.eval_files_json(files.paths, files.contents, args.text("--fn"), call, !args.has("--no-contracts"))
+    let (ok, result) = taut_interp.eval_files_json(files.paths, files.contents, args.text("--fn"), call, !args.has("--no-contracts"), true)
     std.sys.Stdio.write_out("${result}\n")?
     if ok { 0 } else { 1 }
 }
@@ -129,7 +132,7 @@ fn run_diff_eval(raw: view Vec<str>) -> u8 needs { std.sys.Host } fails { CliExi
         let root = args.operand(0)
         for path in taut_core.collect_tt_files(root)? { files.push(path, read_utf8("${root}/${path}")? ?? fail diff_eval_not_utf8(path)) }
     }
-    let (ok, result) = taut_interp.eval_files_json(files.paths, files.contents, args.text("--fn"), call, !args.has("--no-contracts"))
+    let (ok, result) = taut_interp.eval_files_json(files.paths, files.contents, args.text("--fn"), call, !args.has("--no-contracts"), true)
     std.sys.Stdio.write_out("${result}\n")?
     if ok { 0 } else { 1 }
 }
@@ -142,14 +145,28 @@ fn check_input(root: view str, bad_input_code: u8) -> taut_typecheck.TypecheckRe
     taut_typecheck.check_files(files.paths, files.contents)
 }
 
-fn run_openapi(raw: view Vec<str>) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
+fn run_openapi(raw: view Vec<str>, std_args: view StdArgs) -> u8 needs { std.sys.Host } fails { CliExit, std.sys.IoError } {
     let args = CliArgs.parse("openapi", raw, 1)?
     let root = args.operand(0)
-    if !args.has("--stdin") {
+    let std_lib = require_std(std_args, false, true)?
+    let (files, title, version) = if args.has("--stdin") {
+        if !root.is_empty() { fail usage_error("tautc openapi: cannot combine '--stdin' with <project-root>") }
+        (load_stdin_module("src/Main.tt")? ?? fail failure("tautc openapi: invalid UTF-8 on stdin"), "taut-api", "0.1.0")
+    } else {
         root = root_or_cwd("openapi", root, "requires '--stdin' or <project-root>")?
         require_path("openapi", root, true)?
-    } else if !root.is_empty() { fail usage_error("tautc openapi: cannot combine '--stdin' with <project-root>") }
-    std.sys.Stdio.write_out("${taut_typecheck.dump_openapi_json(check_input(root, 1)?)}\n")?
+        let manifest = project_manifest("openapi", root)?
+        let project = try { load_project(root, manifest, std_lib)? } catch {
+            LoadError { message } => fail failure("tautc openapi: ${message}"),
+            _ => ?,
+        }
+        (project.linked, manifest.name.clone(), manifest.version.clone())
+    }
+    require_std_imports(files, std_lib, false)?
+    let all = with_std(files, std_lib)
+    let result = taut_typecheck.check_files(all.paths, all.contents)
+    if !result.env.diagnostics.is_empty() { fail diagnostics_exit(false, "", result.env.diagnostics) }
+    std.sys.Stdio.write_out("${taut_typecheck.dump_routes_openapi_json(result, title, version)}\n")?
     0
 }
 
@@ -272,7 +289,7 @@ fn run_command(raw: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fail
         "add" => run_add(args, resolve_taut_share_dir())?,
         "lock" => run_lock(args, std_args)?,
         "spec" => run_spec(args, std_args)?,
-        "openapi" => run_openapi(args)?,
+        "openapi" => run_openapi(args, std_args)?,
         "mutate-spec" => run_mutate_spec(args, std_args)?,
         "import-jsx" => run_import_jsx(args)?,
         "cache" => run_cache(args)?,
@@ -299,7 +316,28 @@ pub fn run_cli(raw: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fail
     }
 }
 
+@repr(C)
+struct StackLimit {
+    now: u64,
+    max: u64,
+}
+
+extern service ProcessLimits {
+    fn get_limit(resource: i32, mut limit: StackLimit) -> i32 = "getrlimit"
+    fn set_limit(resource: i32, limit: StackLimit) -> i32 = "setrlimit"
+}
+
+/// The interpreter recurses with the program it runs. The stack of the main thread grows up to this limit.
+fn raise_stack_limit() needs { ProcessLimits } {
+    let rlimit_stack: i32 = 3
+    let limit = StackLimit { now: 0, max: 0 }
+    if ProcessLimits.get_limit(rlimit_stack, mut limit) != 0 || limit.now >= taut_interp.DEEP_STACK_BYTES { return }
+    limit.now = if limit.max < taut_interp.DEEP_STACK_BYTES { limit.max } else { taut_interp.DEEP_STACK_BYTES }
+    let _ = ProcessLimits.set_limit(rlimit_stack, limit)
+}
+
 pub fn main() -> () {
+    provide { ProcessLimits } { raise_stack_limit() }
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let code = try { run_cli(std.os.args())? } catch {
             std.sys.IoError { kind, path } => {

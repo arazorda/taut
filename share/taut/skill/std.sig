@@ -66,6 +66,7 @@ Core.Decimal.abs :: fn(Decimal53(s)) -> Decimal53(s)
 Core.Decimal.compare :: fn(Decimal53(s), Decimal53(s)) -> Int
 Core.Decimal.decimal_string_schema :: fn(Int) -> Schema(Decimal53(scale))
 Core.Decimal.div :: fn(Decimal53(s1), divisor: Decimal53(s2), to: Scale, round: RoundingMode) -> Decimal53(Scale)
+Core.Decimal.from_float :: fn(Float64, Int) -> Option(Decimal53(s))
 Core.Decimal.max :: fn(Decimal53(s), Decimal53(s)) -> Decimal53(s)
 Core.Decimal.min :: fn(Decimal53(s), Decimal53(s)) -> Decimal53(s)
 Core.Decimal.mul :: fn(Decimal53(s1), Decimal53(s2), to: Scale, round: RoundingMode) -> Decimal53(Scale)

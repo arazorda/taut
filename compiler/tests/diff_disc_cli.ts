@@ -355,11 +355,8 @@ pub remote fn get_user(id: Int) -> User
       check(r.status === 2 && r.stderr.includes("unknown option"), `§4c '${cmd} --totally-unknown-flag' must exit 2 (rc=${r.status}, err=${r.stderr})`);
     }
 
-    // `tautc openapi` matches `tautc __openapi`
     const oaPub = run(bin, ["openapi", apiProj], { cwd: outsideCwd });
-    const oaInt = run(bin, ["__openapi", apiProj], { cwd: outsideCwd });
-    check(oaPub.status === 0 && oaInt.status === 0, `§4d openapi & __openapi exit 0`);
-    check(oaPub.stdout === oaInt.stdout && oaPub.stdout.includes("/api/users/{id}"), `§4d openapi output identical to __openapi`);
+    check(oaPub.status === 0 && Object.keys(JSON.parse(oaPub.stdout).paths).includes("/api/users/{id}"), `§4d openapi describes the routes`);
 
     // `tautc openapi` defaults to CWD when taut.toml is present
     const oaCwd = run(bin, ["openapi"], { cwd: apiProj });

@@ -28,7 +28,21 @@ pub remote fn watch_items(scope: Scope(r), id: Int) -> Stream(r, ItemEvent)
   status { ItemErr: 404 }
 ```
 - **RFC 9110 Effects:** `GET`/`HEAD` forbid `Write`/`NonIdempotent`; cookie-auth `POST`/`PUT`/`PATCH`/`DELETE` enforce fail-closed CSRF (`Origin` / `Sec-Fetch-Site: same-origin`).
+- **`auth`** is required on every `remote fn` with `http`, and on all of a module that has or imports an `auth` policy.
 - **Emitted Client (`Api.mjs`):** `<fn>_http` descriptors, typed `fetch` callers, and SSE subscribers via `_taut_sse_client.mjs` (`subscribeSse`).
+
+## JSON of a route
+
+| Taut | JSON |
+|---|---|
+| parameters, `struct` | object with the field names. One `struct` parameter is the body itself |
+| `Int`, `Float64` | number. `Decimal.from_float(x, 1)` makes `7.5` exact, or `None` |
+| `Decimal53(2)` | text with all its decimals: `"7.50"` |
+| a type whose variants have no values | text: `"Paid"` |
+| other variants | `{"tag":"Paid","value":3}`, `{"tag":"Move","values":[1,2]}` or `{"tag":"Sent","by":"Ann"}` |
+| `Option` | `{"tag":"None"}` or `{"tag":"Some","value":3}`, never `null` |
+
+An error is `{"error":{"kind":"App.Api.ItemErr.Missing","message":…,"details":…}}`. A body that does not fit gets 422 and `{"error":"DecodeError","issues":[{"kind":…,"message":…,"path":["temperature"]}]}`. `tautc openapi <proj>` describes all routes.
 
 ## Server Implementation (`realm server`, `Server.tt`)
 ```taut

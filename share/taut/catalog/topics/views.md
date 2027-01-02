@@ -51,6 +51,16 @@ pub view page(state: State) -> View(Msg) content { Flow, Phrasing, Sectioning, H
 ## Names that differ from HTML
 `input(kind: "text")` is `type`, `label(html_for: …)` is `for`, `button(kind: Button | Submit | Reset)` is required. Use `_` for `-`: `aria_label`, `aria_live`, `data_id`. `a(href: …)` and `img(src: …)` take a `Url`: `Url.parse("/x")` for a literal, `Std.Ui.Route.href(address)` for an address of the app.
 
+## SVG
+SVG elements work the same way, with `_` for `-` and in `viewBox`. The view needs `Phrasing` and `Embedded` in its `content`:
+```taut
+svg(view_box: "0 0 100 40", role: "img", aria_label: "Sales") {
+  polyline(points: "0,40 50,10 100,20", fill: "none", stroke: "currentColor", stroke_width: "2")
+  text(x: 50, y: 38, text_anchor: "middle") { "May" }
+}
+```
+In SVG, `text(x: …)` is the element and `text(value)` still shows a value. Build `points` from whole numbers with `Text.join`.
+
 ## Events
 | Attribute | Message | On |
 |---|---|---|

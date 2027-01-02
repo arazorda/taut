@@ -798,3 +798,71 @@ const parts = taut(["verify"], project({ "App/I.tt": PARTS })).out;
 check(parts.includes(" ProvedSafe App.I.sum\n"), `a helper with one match: ${parts}`);
 check(/App\.I\.open\n.*struct invariant of Sum, part 3 of 3 at line 11/.test(parts), `the open part of an invariant: ${parts}`);
 says("a hexadecimal number", { "App/M.tt": M + "pub fn f() -> Int = 0xff\n" }, ["decimal digits"]);
+
+// Numbers from JSON become exact decimals, and the interpreter writes a number as JavaScript does.
+const FLOATS = `module App.F
+realm shared
+import Core.Decimal
+import Core.Option
+pub export fn tenth(_ x: Float64) -> Option(Decimal53(1)) = Decimal.from_float(x, 1)
+pub export fn small(_ x: Float64) -> Option(Decimal53(6)) = x |> Decimal.from_float(6)
+pub export fn show(_ x: Float64) -> Text = Debug.show(x)
+summary rule "same input, same result" for small { result == Decimal.from_float(x, 6) }
+test "values" = tenth(7.5) == Some(7.5d) && tenth(7.0) == Some(7.0d) && tenth(7.55) == None && tenth(-0.0) == Some(0.0d) && small(0.000001) == Some(0.000001d)
+`;
+const floats = project({ "App/F.tt": FLOATS });
+const floatRun = taut(["test"], floats);
+check(floatRun.ok, `Decimal.from_float: ${floatRun.out}`);
+check(taut(["verify", "--ci"], floats).ok || taut(["verify"], floats).out.includes(" ProvedSafe App.F.small\n"), "a proof over Decimal.from_float");
+const floatJs = join(floats, "dist");
+check(run(bin, ["build", "--js", floats, "--out", floatJs]).status === 0, "a build with Decimal.from_float");
+const floatMod = (await import(join(floatJs, "App.F.mjs"))) as Record<string, (x: number) => { value: { tag: string; value?: string } & string }>;
+for (const x of [7.5, -12.3, 0.1 + 0.2, 1e-6, 1.5e-6, 1e-7, 1e20, 1e21, 1.25e22, 900719925474099.1, 9007199254740991, 123456.789012, 5e-324, 1.7976931348623157e308, 100, 1234.5]) {
+  for (const fn of ["tenth", "small", "show"]) {
+    const js = floatMod[fn](x).value;
+    const interpreted = JSON.parse(run(bin, ["run", floats, "--fn", `App.F.${fn}`, "--args", `[${x}]`, "--json"]).stdout).value;
+    const same = fn === "show"
+      ? js === String(x) && JSON.stringify(interpreted).includes(JSON.stringify(js))
+      : js.tag === interpreted.tag && (js.tag === "None" || js.value!.replace(".", "").replace(/^(-?)0+(?=\d)/, "$1") === interpreted.payload.c);
+    check(same, `${fn}(${x}): ${JSON.stringify(js)} in JavaScript, ${JSON.stringify(interpreted)} in the interpreter`);
+  }
+}
+// `fmt` takes several files and directories.
+const ugly = project({ "App/A.tt": "module App.A\nrealm shared\npub fn  a() -> Int = 1\n", "App/B.tt": "module App.B\nrealm shared\npub fn  b() -> Int = 1\n" });
+const [fileA, fileB] = ["A", "B"].map((n) => join(ugly, "src/App", `${n}.tt`));
+const listed = run(bin, ["fmt", "--check", fileA, fileB]);
+check(listed.status === 1 && listed.stdout.includes(fileA) && listed.stdout.includes(fileB), `fmt --check with two files: ${listed.stdout}${listed.stderr}`);
+check(run(bin, ["fmt", fileA, fileB]).status !== 0, "fmt with two files prints neither");
+check(run(bin, ["fmt", "--write", fileA, fileB]).status === 0 && run(bin, ["fmt", "--check", fileA, ugly]).status === 0, "fmt --write with two files");
+says("a test named like a function", { "App/M.tt": M + 'pub fn one() -> Int = 1\ntest "one" = one() == 1\n' }, ["Test 'one'", "Rename the test"]);
+
+// A claim about a step that also builds text, and what the solver says at its step limit.
+const TEXTS = `module App.X
+realm shared
+import Core.Decimal
+import Core.Int
+import Core.Text
+pub struct St { said: Text, n: Int }
+pub fn step(s: St) -> St = St { said: "n " ++ Int.to_text(s.n), n: s.n }
+rule "the number stays" for s: St { step(s: s).n == s.n }
+rule "the text follows" for s: St, t: St when s.n == t.n { step(s: s).said == step(s: t).said }
+rule "needs the length law" for a: Text, b: Text { Text.utf16_len(a ++ b) >= Text.utf16_len(a) }
+rule "wrong order" for a: Text, b: Text { a ++ b == b ++ a }
+rule "wrong scales" for a: Decimal53(1), b: Decimal53(2) when Decimal.to_units(a) == Decimal.to_units(b) { Decimal.to_text(a) == Decimal.to_text(b) }
+rule "hard" for a: Int, b: Int, c: Int when a > 1 && b > 1 && c > 1 && a < 9000 && b < 9000 && c < 9000 { a * a * a + b * b * b != c * c * c }
+fn sum(n: Int) -> Int = if n == 0 { 0 } else { sum(n: n - 1) + 1 }
+fn forever(n: Int) -> Int = forever(n: n + 1) + 1
+test "1,500 calls inside each other" = sum(n: 1500) == 1500
+`;
+const textDir = project({ "App/X.tt": TEXTS });
+const texts = taut(["verify"], textDir).out;
+for (const [status, rule] of [["Proved", "the number stays"], ["Proved", "the text follows"], ["ProvedModulo", "needs the length law"], ["Refuted", "wrong order"], ["Refuted", "wrong scales"], ["Unknown", "hard"]]) {
+  check(new RegExp(` ${status} App\\.X:\\d+ rule: ${rule} `).test(texts), `${rule} is ${status}: ${texts}`);
+}
+check(/rule: hard [^\n]*\n[^\n]*used all its steps[^\n]*rlimit/.test(texts), `the step limit: ${texts}`);
+check(texts.includes(" ProvedSafe App.X.step\n"), `a function that joins text: ${texts}`);
+const deep = taut(["test"], textDir).out;
+check(deep.includes("PASS App.X.1,500 calls inside each other"), `deep recursion: ${deep}`);
+const endless = run(bin, ["run", textDir, "--fn", "App.X.forever", "--args", "[0]", "--json"]);
+check(endless.stdout.includes('"kind":"StackOverflow"') && endless.status !== null, `endless recursion: ${endless.stdout}${endless.stderr.slice(0, 300)}`);
+check(taut(["check"], project({ "App/Y.tt": "module App.Y\nrealm shared\npub error Bad = | A\npub remote fn load(id: Int) -> Int\n  fails { Bad }\n  uses { Async }\n" })).ok, "a remote fn named load");

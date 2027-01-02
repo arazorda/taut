@@ -143,7 +143,7 @@ fn invariants_keyword(invariants: Vec<str>) -> str {
 }
 
 fn decimal_pattern(scale: u32) -> str {
-    quoted(if scale == 0u32 { "^-?\\d+$" } else { "^-?\\d+(\\.\\d{1,${scale}})?$" })
+    quoted(if scale == 0u32 { "^-?\\d+$" } else { "^-?\\d+\\.\\d{${scale}}$" })
 }
 
 fn domain_schema(d: view DomainInfo) -> str {
@@ -173,34 +173,42 @@ fn field_schemas(env: TypeEnv, names: Vec<str>, types: Vec<TypeId>) -> Vec<(str,
     [(names[i].clone(), type_schema(env, types[i], 0u32)) for i in 0..names.len()]
 }
 
-/// The schema of a tagged value, or `None` when the variant has no payload.
-fn payload_schema(env: TypeEnv, v: view VariantInfo) -> Option<str> {
+fn tagged_schema(env: TypeEnv, v: view VariantInfo) -> str {
     let props: Vec<(str, str)> = [("tag", "{\"const\":${quoted(v.name)}}")]
-    if v.is_tuple && !v.tuple_types.is_empty() {
-        props.push(("value", if v.tuple_types.len() == 1u64 {
-            type_schema(env, v.tuple_types[0u64], 0u32)
-        } else {
-            tuple_schema(env, v.tuple_types, 0u32)
-        }))
-    } else if v.is_record && !v.field_names.is_empty() {
+    if v.is_record {
         for field in field_schemas(env, v.field_names, v.field_types) { props.push(field.clone()) }
-    } else {
-        return Option.None
+    } else if v.tuple_types.len() == 1u64 {
+        props.push(("value", type_schema(env, v.tuple_types[0u64], 0u32)))
+    } else if v.is_tuple {
+        props.push(("values", tuple_schema(env, v.tuple_types, 0u32)))
     }
-    Option.Some(object_schema(props, ""))
+    object_schema(props, "")
 }
 
+/// A type without payloads is sent as the name of its variant.
 fn adt_schema(env: TypeEnv, a: view AdtInfo) -> str {
-    one_of_schema([payload_schema(env, v) ?? "{\"const\":${quoted(v.name)}}" for v in a.variants])
+    if a.variants.any({ v => v.is_tuple || v.is_record }) {
+        one_of_schema([tagged_schema(env, v) for v in a.variants])
+    } else {
+        "{\"type\":\"string\",\"enum\":${json_list([quoted(v.name) for v in a.variants])}}"
+    }
 }
 
-fn error_variant_schema(env: TypeEnv, v: view VariantInfo) -> str {
-    payload_schema(env, v) ?? object_schema([("tag", "{\"const\":${quoted(v.name)}}")], "")
+fn error_variant_schema(env: TypeEnv, e: view ErrorInfo, v: view VariantInfo) -> str {
+    let details: str = if v.is_record {
+        object_schema(field_schemas(env, v.field_names, v.field_types), "")
+    } else if v.is_tuple {
+        tuple_schema(env, v.tuple_types, 0u32)
+    } else {
+        "{\"type\":\"object\"}"
+    }
+    let kind: str = quoted("${env.modules[e.mod_idx.to_u64()].name}.${e.name}.${v.name}")
+    object_schema([("kind", "{\"const\":${kind}}"), ("message", "{\"type\":\"string\"}"), ("details", details)], "")
 }
 
 fn error_schema(env: TypeEnv, e: view ErrorInfo) -> str {
-    if e.variants.len() == 1u64 { return error_variant_schema(env, e.variants[0u64]) }
-    one_of_schema([error_variant_schema(env, v) for v in e.variants])
+    if e.variants.len() == 1u64 { return error_variant_schema(env, e, e.variants[0u64]) }
+    one_of_schema([error_variant_schema(env, e, v) for v in e.variants])
 }
 
 fn tuple_schema(env: TypeEnv, elems: Vec<TypeId>, depth: u32) -> str {
@@ -214,7 +222,7 @@ fn type_schema(env: TypeEnv, ty: TypeId, depth: u32) -> str {
         TypeKind.Int => "{\"type\":\"integer\"}",
         TypeKind.Int32 | TypeKind.WrapInt32 => "{\"type\":\"integer\",\"minimum\":-2147483648,\"maximum\":2147483647}",
         TypeKind.BigInt => "{\"type\":\"string\",\"pattern\":${decimal_pattern(0u32)}}",
-        TypeKind.Decimal53 { scale } => "{\"type\":\"string\",\"pattern\":${decimal_pattern(scale.to_u32())}}",
+        TypeKind.Decimal53 { scale } => "{\"type\":\"string\",\"pattern\":${decimal_pattern(scale.to_u32())},\"x-taut-decimal-scale\":${scale}}",
         TypeKind.DecimalBig { scale } => "{\"type\":\"string\",\"pattern\":${decimal_pattern(scale)}}",
         TypeKind.Float64 | TypeKind.FiniteFloat => "{\"type\":\"number\"}",
         TypeKind.Bool => "{\"type\":\"boolean\"}",
@@ -231,7 +239,7 @@ fn type_schema(env: TypeEnv, ty: TypeId, depth: u32) -> str {
                 let field: FieldEntry = env.pool.field_at(fields, i)
                 props.push((env.interner.resolve(field.name).to_owned(), type_schema(env, field.ty, depth + 1u32)))
             }
-            "{\"type\":\"object\",\"properties\":${json_object(props)},\"additionalProperties\":false}"
+            object_schema(props, "")
         },
         TypeKind.Schema { inner, .. } => type_schema(env, inner, depth + 1u32),
         TypeKind.Domain { def, .. } => {
@@ -252,7 +260,11 @@ fn type_schema(env: TypeEnv, ty: TypeId, depth: u32) -> str {
         TypeKind.Adt { def, .. } => {
             let Option.Some(idx) = env.adt_by_def.get_view(def.raw) else { return "{}" }
             let a: view AdtInfo = env.adts[idx.to_u64()]
-            if a.is_pub { component_ref(env, a.mod_idx, a.name) } else { adt_schema(env, a) }
+            if option_inner_type(env, ty) is Option.Some(inner) {
+                // The component of `Option` knows nothing of its payload.
+                let value: str = type_schema(env, inner, depth + 1u32)
+                one_of_schema([object_schema([("tag", "{\"const\":\"None\"}")], ""), object_schema([("tag", "{\"const\":\"Some\"}"), ("value", value)], "")])
+            } else if a.is_pub { component_ref(env, a.mod_idx, a.name) } else { adt_schema(env, a) }
         },
         _ => "{}",
     }
@@ -319,7 +331,7 @@ fn status_schema(env: TypeEnv, status: view RemoteStatusInfo) -> str {
     let e: view ErrorInfo = env.errors[idx.to_u64()]
     if status.variant_name.is_empty() && e.is_pub { return component_ref(env, e.mod_idx, e.name) }
     for v in e.variants {
-        if v.name == status.variant_name { return error_variant_schema(env, v) }
+        if v.name == status.variant_name { return error_variant_schema(env, e, v) }
     }
     error_schema(env, e)
 }
@@ -340,7 +352,8 @@ fn http_responses(env: TypeEnv, f: view FnInfo) -> str {
         let paths: Vec<str> = [e.error_path.clone() for e in f.remote_status_entries if !e.is_ok && e.code == code]
         let schemas: Vec<str> = [status_schema(env, e) for e in f.remote_status_entries if !e.is_ok && e.code == code]
         let schema: str = if schemas.len() == 1u64 { schemas[0u64].clone() } else { one_of_schema(schemas) }
-        out.push("\"${code}\":{\"description\":${quoted(std.text.join(paths, " | "))},${json_content("application/json", schema)}}")
+        let body: str = object_schema([("error", schema)], "")
+        out.push("\"${code}\":{\"description\":${quoted(std.text.join(paths, " | "))},${json_content("application/json", body)}}")
     }
     "{${std.text.join(out, ",")}}"
 }
@@ -376,7 +389,7 @@ fn rpc_operation(env: TypeEnv, m: view ModuleEnv, f: view FnInfo) -> str {
     "{\"post\":{\"operationId\":${id},\"requestBody\":${request},\"responses\":{\"200\":${ok},\"400\":${failed}}}}"
 }
 
-fn api_paths(env: TypeEnv) -> Vec<(str, str)> {
+fn api_paths(env: TypeEnv, only_routes: bool) -> Vec<(str, str)> {
     let routes: std.Map<str, Vec<(str, str)>> = std.Map.new()
     let seen: std.Set<str> = std.Set.new()
     let rpcs: Vec<(str, str)> = []
@@ -385,7 +398,7 @@ fn api_paths(env: TypeEnv) -> Vec<(str, str)> {
             let f: view FnInfo = env.fns[idx.to_u64()]
             if !f.is_pub && !f.is_export { continue }
             if !f.is_remote || !f.has_remote_http {
-                rpcs.push(("/${m.name}/${f.name}", rpc_operation(env, m, f)))
+                if !only_routes { rpcs.push(("/${m.name}/${f.name}", rpc_operation(env, m, f))) }
                 continue
             }
             // The shared contract already describes this server implementation.
@@ -434,15 +447,41 @@ fn auth_scheme(env: TypeEnv, a: view AuthInfo) -> str {
     "{\"type\":\"http\",\"scheme\":\"bearer\",\"x-taut-auth-policy\":${policy},\"x-taut-auth-errors\":${errors}}"
 }
 
+/// The members of `schemas` that `paths` refer to, directly or through another schema.
+fn used_schemas(paths: view str, schemas: Vec<(str, str)>) -> Vec<(str, str)> {
+    let used: std.Set<str> = std.Set.new()
+    let pending: Vec<str> = [paths.to_owned()]
+    while !pending.is_empty() {
+        let text: str = pending.pop() ?? ""
+        let parts = text.split("\"#/components/schemas/")
+        for i in 1u64..parts.len() {
+            let name: view str = try { parts[i].split_once("\"")?.before } catch { _ => continue }
+            if !used.insert(name.to_owned()) { continue }
+            for schema in schemas { if schema.0 == name { pending.push(schema.1.clone()) } }
+        }
+    }
+    [s.clone() for s in schemas if used.contains(s.0)]
+}
+
+fn openapi_json(env: TypeEnv, title: view str, version: view str, paths: view str, schemas: Vec<(str, str)>) -> str {
+    let sizes: str = "\"maxDepth\":${SCHEMA_MAX_DEPTH},\"maxNodes\":${SCHEMA_MAX_NODES},\"maxBytes\":${SCHEMA_MAX_BYTES}"
+    let lengths: str = "\"maxArrayLen\":${SCHEMA_MAX_ARRAY_LEN},\"maxStrUtf16\":${SCHEMA_MAX_STR_UTF16}"
+    let head: str = "\"openapi\":\"3.1.0\",\"info\":{\"title\":${quoted(title)},\"version\":${quoted(version)}},\"x-taut-caps\":{${sizes},${lengths}}"
+    let schemes: Vec<(str, str)> = [(a.name.clone(), auth_scheme(env, a)) for a in env.auths]
+    let security: str = if schemes.is_empty() { "" } else { "\"securitySchemes\":${json_object(schemes)}," }
+    "{${head},\"paths\":${paths},\"components\":{${security}\"schemas\":${json_object(schemas)}}}"
+}
+
 /// Returns the OpenAPI document of every public function and type in the program.
 pub fn dump_openapi_json(res: TypecheckResult) -> str {
     let env: view TypeEnv = res.env
-    let title: str = quoted(if env.modules.is_empty() { "taut-api" } else { env.modules[0u64].name })
-    let sizes: str = "\"maxDepth\":${SCHEMA_MAX_DEPTH},\"maxNodes\":${SCHEMA_MAX_NODES},\"maxBytes\":${SCHEMA_MAX_BYTES}"
-    let lengths: str = "\"maxArrayLen\":${SCHEMA_MAX_ARRAY_LEN},\"maxStrUtf16\":${SCHEMA_MAX_STR_UTF16}"
-    let head: str = "\"openapi\":\"3.1.0\",\"info\":{\"title\":${title},\"version\":\"0.1.0\"},\"x-taut-caps\":{${sizes},${lengths}}"
-    let schemes: Vec<(str, str)> = [(a.name.clone(), auth_scheme(env, a)) for a in env.auths]
-    let security: str = if schemes.is_empty() { "" } else { "\"securitySchemes\":${json_object(schemes)}," }
-    let schemas: str = json_object(api_components(env))
-    "{${head},\"paths\":${json_object(api_paths(env))},\"components\":{${security}\"schemas\":${schemas}}}"
+    let title: view str = if env.modules.is_empty() { "taut-api" } else { env.modules[0u64].name }
+    openapi_json(env, title, "0.1.0", json_object(api_paths(env, false)), api_components(env))
+}
+
+/// Returns the OpenAPI document of the HTTP routes in the program, with the types that they use.
+pub fn dump_routes_openapi_json(res: TypecheckResult, title: view str, version: view str) -> str {
+    let env: view TypeEnv = res.env
+    let paths: str = json_object(api_paths(env, true))
+    openapi_json(env, title, version, paths, used_schemas(paths, api_components(env)))
 }

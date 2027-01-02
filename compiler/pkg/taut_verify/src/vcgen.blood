@@ -124,6 +124,8 @@ struct VcCtx {
     checked_sums: std.Set<u32> = std.Set.new(),
     // Results of inlined calls. The checks of the function cover them, and the caller rests on those.
     call_results: std.Map<u32, taut_typecheck.TypeId> = std.Map.new(),
+    /// The functions whose claims are being read.
+    open_contracts: Vec<u32> = Vec.new(),
     call_sums: std.Set<u32> = std.Set.new(),
     // The body of a function that a rule calls is checked with all that it calls, which finds more counterexamples.
     checks_calls: bool = false,
@@ -1248,31 +1250,37 @@ fn bigint_to_wrap32_i64(bv: taut_base.BigInt) -> i64 {
     }
 }
 
-// Trimming or slicing never lengthens a text. The solver takes this law on
-// trust, so it is named and a proof that holds without it stays unconditional.
-const TEXT_SHRINK_LAW: str = "taut_law_text_shrink"
+// Trimming or slicing never lengthens a text, and joining two adds their lengths. The solver takes
+// these laws on trust, so they have a name, and a proof that holds without them stays unconditional.
+const TEXT_LENGTH_LAW: str = "taut_law_text_length"
 
 /// The queries of one function may take this much text. Further ones count as unknown.
 const MAX_PENDING_BYTES: u64 = 268435456u64
 const LARGE_QUERY_BYTES: u64 = 65536u64
 
-fn assume_text_shrinks(mut ctx: VcCtx, claim: SmtExpr) {
-    let name = TEXT_SHRINK_LAW.clone()
+/// `claim`, under the laws about the length of texts.
+fn by_text_law(mut ctx: VcCtx, claim: SmtExpr) -> SmtExpr {
+    let name = TEXT_LENGTH_LAW.clone()
     if !ctx.uf_decls.contains(name.clone()) {
         ctx.uf_decls.insert(name.clone())
         ctx.base_decls.push(smt_declare_const(name, ctx.enc.pool.bool_sort))
     }
     let law = smt_sym(mut ctx.enc.pool, name)
-    ctx.extra_axioms.push(smt_implies(mut ctx.enc.pool, law, claim))
+    smt_implies(mut ctx.enc.pool, law, claim)
+}
+
+fn assume_text_shrinks(mut ctx: VcCtx, claim: SmtExpr) {
+    let axiom = by_text_law(mut ctx, claim)
+    ctx.extra_axioms.push(axiom)
     record_collection_lemma(mut ctx, "tcb:text-shrink-len")
 }
 
 fn holds_without_text_law(mut sess: Z3Session, pending: [PendingVc]) -> bool needs { std.sys.Clock } {
-    let law = "\n(assert ${TEXT_SHRINK_LAW})"
+    let law = "\n(assert ${TEXT_LENGTH_LAW})"
     for p in pending {
         if p.smt_body.len() == 0u64 { continue }
         let body: view str = p.smt_body.strip_suffix(law) ?? p.smt_body
-        if body.contains("(assert ${TEXT_SHRINK_LAW}") { return false }
+        if body.contains("(assert ${TEXT_LENGTH_LAW}") { return false }
         if !(sess.check("${p.vc.id}:unconditional", body, false).status is .Unsat) { return false }
     }
     true
@@ -1533,7 +1541,7 @@ fn build_smt_body(mut ctx: VcCtx, neg_claim: SmtExpr, brief: bool) -> str {
     }
     let text = serialize_script(ctx.enc.pool, sc)
     // Kept last and apart, so that it can be left out.
-    if !brief && ctx.uf_decls.contains(TEXT_SHRINK_LAW.clone()) { "${text}\n(assert ${TEXT_SHRINK_LAW})" } else { text }
+    if !brief && ctx.uf_decls.contains(TEXT_LENGTH_LAW.clone()) { "${text}\n(assert ${TEXT_LENGTH_LAW})" } else { text }
 }
 
 fn clone_smt_decl(d: SmtDecl) -> SmtDecl {
@@ -1690,6 +1698,12 @@ fn emit_ty_check_vcs(
 ) {
     start_typed_walk(mut ctx)
     emit_ty_check_vcs_d(mut ctx, ty, val, span, label, 0u32)
+}
+
+/// Whether `checked` is `ty` with every sum in it checked against its domain.
+fn is_checked_form(tenv: taut_typecheck.TypeEnv, checked: taut_typecheck.TypeId, ty: taut_typecheck.TypeId) -> bool {
+    let (to, from) = (format_type_untruncated(tenv, checked), format_type_untruncated(tenv, ty))
+    !to.contains("?") && from.contains("?") && from.replace("?", "") == to
 }
 
 fn same_canonical_ty(ctx: VcCtx, a: taut_typecheck.TypeId, b: taut_typecheck.TypeId) -> bool {
@@ -4564,6 +4578,8 @@ fn sym_exec_call_builtin(
             let arr_r = exec_checked_arg(mut ctx, a0, suppress_vcs)
             let elem_ty = ctx.enc.infos[ctx.enc.info_idx(ctx.tenv, arr_r.ty).to_u64()].arr_elem_ty
             let out = expr_ty_subst(mut ctx, expr_id)
+            // Where a list of `Pct` is expected, each sum is checked as it is made: later, only the list is known.
+            if expr_expected_ty_opt(mut ctx, expr_id) is .Some(wanted) && is_checked_form(ctx.tenv, wanted, out) { out = wanted }
             let result_ty = match ctx.tenv.pool.kind(out) {
                 taut_typecheck.TypeKind.Array { elem } => if cname == "Array.filter_map" { taut_typecheck.mk_core_option_ty(mut ctx.tenv, elem) } else { elem },
                 _ => taut_typecheck.TY_ERROR,
@@ -5078,7 +5094,7 @@ fn sym_exec_call_builtin(
     }
     if norm is "Text.split_once" | "Text.contains" | "Text.starts_with" | "Text.ends_with" | "Text.has_whitespace"
         | "Text.to_lower_ascii" | "Text.to_upper_ascii" | "Text.index_of_utf16" | "Text.utf8_byte_len"
-        | "Array.contains" | "Array.index_of" | "Int.parse" | "Decimal.parse" | "Url.parse_literal" | "Url.parse"
+        | "Array.contains" | "Array.index_of" | "Int.parse" | "Int.to_text" | "Decimal.to_text" | "Decimal.parse" | "Decimal.from_float" | "Url.parse_literal" | "Url.parse"
     {
         return .Some(sym_total_op(mut ctx, norm, args, has_lhs, lhs_id, expr_ty_subst(mut ctx, expr_id), span, suppress_vcs))
     }
@@ -5099,6 +5115,11 @@ fn sym_total_op(mut ctx: VcCtx, norm: view str, args: taut_syntax.SliceRange, ha
         let r = exec_checked_arg(mut ctx, id, suppress_vcs)
         let sort = ctx.enc.sort_of(ctx.tenv, r.ty)
         values.push(r.expr); sorts.push(sort)
+        if norm == "Decimal.to_text" {
+            // 7.5 and 0.75 are both 75 smallest units, so the text depends on the scale too.
+            let scale = taut_typecheck.decimal_scale_of(ctx.tenv.pool, r.ty) ?? return sym_unknown(mut ctx, ty, "uninterpreted_Decimal.to_text")
+            values.push(smt_int(mut ctx.enc.pool, scale.to_i64())); sorts.push(ctx.enc.sort_of(ctx.tenv, taut_typecheck.TY_INT))
+        }
     }
     if norm == "Url.parse" && !suppress_vcs {
         // An address that starts with '/' has no scheme. Of other texts the solver knows nothing.
@@ -5400,6 +5421,9 @@ fn call_contract(
     mut ctx: VcCtx, fd: taut_syntax.FnDecl, fn_idx: u32, args: [SmtExpr],
     out: SmtExpr, out_ty: taut_typecheck.TypeId, mut post: Vec<SmtExpr>,
 ) -> SmtExpr {
+    // A claim about `f(n)` may name `f(n - 1)`. That call brings no claim of its own, or there would be no end.
+    if ctx.open_contracts.contains(fn_idx) { return smt_bool(ctx.enc.pool, true) }
+    ctx.open_contracts.push(fn_idx)
     let fi = ctx.tenv.fns[fn_idx.to_u64()]
     let saved = std.mem.replace(mut ctx.locals, Vec.new())
     let saved_pos = ctx.pos
@@ -5410,6 +5434,7 @@ fn call_contract(
     push_local(mut ctx, "outcome", out, out_ty)
     for j in 0..fd.ens_clauses.len { post.push(sym_exec_expr(mut ctx, ctx.asts[ctx.mi].id_pool[(fd.ens_clauses.start + j).to_u64()], true).expr) }
     ctx.locals = saved; ctx.pos = saved_pos
+    let _ = ctx.open_contracts.pop() ?? fn_idx
     let conj = smt_and(mut ctx.enc.pool, post.view_of())
     if guards.len() == 0u64 { conj } else { smt_implies(mut ctx.enc.pool, smt_and(mut ctx.enc.pool, guards.view_of()), conj) }
 }
@@ -5606,7 +5631,8 @@ fn sym_apply_user_fn(
     let fi_in_rec = ctx.tenv.fns[fn_idx.to_u64()].in_recursive_scc
     let fi_no_eff = !fallible && ctx.tenv.fns[fn_idx.to_u64()].uses_names.len() == 0u64
     let captured = ctx.asts[ctx.mi].is_captured(expr_id)
-    let proof_call = ctx.fn_name.starts_with("rule: ") && ctx.pos.contract && !suppress_vcs
+    let in_proof = ctx.fn_name.starts_with("rule: ") || ctx.fn_info_idx.to_u64() < ctx.tenv.fns.len() && ctx.tenv.fns[ctx.fn_info_idx.to_u64()].is_proof
+    let proof_call = in_proof && ctx.pos.contract && !suppress_vcs
     let from_rule = proof_call && !fi_is_spec
     if from_rule || (proof_call && tail_name.starts_with("rule: ")) {
         for i in 0..fi_param_types.len() {
@@ -5717,6 +5743,16 @@ fn sym_apply_user_fn(
 
         if fi_is_proof || fi_is_proof_law {
             ctx.fold_or_lemma_count = ctx.fold_or_lemma_count + 1u32
+            if self_dec_ok_opt is .Some(dec_ok) && !fi_has_assume {
+                // Induction: the lemma holds for arguments with a smaller measure.
+                let out_ty = make_outcome_ty(mut ctx.tenv, fi_ret_type, taut_typecheck.TY_NEVER)
+                let unit = ctx.enc.default_val_for_sort(ctx.enc.sort_of(ctx.tenv, fi_ret_type))
+                let claims: Vec<SmtExpr> = Vec.new()
+                let claim = call_contract(mut ctx, fd, fn_idx, arg_exprs.view_of(), make_outcome_ok_ty(mut ctx, out_ty, unit), out_ty, mut claims)
+                ctx.path_conds.push(smt_implies(mut ctx.enc.pool, dec_ok, claim))
+                if is_cross_mod { ctx.mi = saved_mi }; ctx.inline_ty_subst = saved_subst
+                return Option.Some(sym_ok(smt_bool(ctx.enc.pool, true), fi_ret_type))
+            }
             let evidence = ctx.evidence(fn_idx)
             if evidence is .Missing && is_cross_mod && !fi_has_assume && ctx.tenv.modules[target_midx.to_u64()].is_std { evidence = .Proved }
             if evidence is .Proved || (evidence is .Conditional && !tail_name.starts_with("rule: ")) {
@@ -5750,6 +5786,7 @@ fn sym_apply_user_fn(
             let contract_ax = call_contract(mut ctx, fd, fn_idx, arg_exprs.view_of(), callee_out_e, callee_out_ty, mut ret_invs)
             if is_cross_mod { ctx.mi = saved_mi }; ctx.inline_ty_subst = saved_subst
             ctx.extra_axioms.push(smt_implies(mut ctx.enc.pool, smt_and(mut ctx.enc.pool, guards.view_of()), contract_ax))
+            if !from_rule { ctx.call_results.insert(call_e.raw, fi_ret_type) }
             return Option.Some(sym_ok(call_e, fi_ret_type))
         }
 
@@ -5773,6 +5810,7 @@ fn sym_apply_user_fn(
                 let summary_ax = call_contract(mut ctx, fd, fn_idx, arg_exprs.view_of(), callee_out_e, callee_out_ty, mut post)
                 if is_cross_mod { ctx.mi = saved_mi }; ctx.inline_ty_subst = saved_subst
                 if is_same_mod_rec { emit_path_scoped_axiom(mut ctx, summary_ax) } else { ctx.extra_axioms.push(summary_ax) }
+                if !from_rule { ctx.call_results.insert(call_e.raw, fi_ret_type) }
                 return Option.Some(sym_ok(call_e, fi_ret_type))
             }
         }
@@ -5837,6 +5875,8 @@ fn sym_apply_user_fn(
     let ret_invs: Vec<SmtExpr> = Vec.new()
     emit_type_invariants(mut ctx, res_ty, call_e, 0u32, mut ret_invs)
     if ret_invs.len() > 0u64 { emit_path_scoped_axiom(mut ctx, smt_and(mut ctx.enc.pool, ret_invs.view_of())) }
+    // The axiom above stops a few types deep. The whole value has its type.
+    if !from_rule && !ctx.pos.contract { ctx.call_results.insert(call_e.raw, res_ty) }
     Option.Some(sym_ok(call_e, res_ty))
 }
 
@@ -6376,7 +6416,8 @@ fn sym_exec_node(mut ctx: VcCtx, expr_id: u32, suppress_vcs: bool) -> SymResult 
                             let cat_eqs = smt_and2(mut ctx.enc.pool,
                                 smt_eq(mut ctx.enc.pool, smt_app1(mut ctx.enc.pool, "taut_text_len", res), smt_add(mut ctx.enc.pool, smt_app1(mut ctx.enc.pool, "taut_text_len", lv), smt_app1(mut ctx.enc.pool, "taut_text_len", rv))),
                                 smt_eq(mut ctx.enc.pool, smt_app1(mut ctx.enc.pool, "taut_text_utf16_len", res), smt_add(mut ctx.enc.pool, smt_app1(mut ctx.enc.pool, "taut_text_utf16_len", lv), smt_app1(mut ctx.enc.pool, "taut_text_utf16_len", rv))))
-                            emit_path_scoped_axiom(mut ctx, cat_eqs)
+                            let axiom = by_text_law(mut ctx, cat_eqs)
+                            emit_path_scoped_axiom(mut ctx, axiom)
                             record_collection_lemma(mut ctx, "tcb:text-concat-len")
                             sym_ok(res, ty)
                         } else { sym_unknown(mut ctx, ty, "unmodelled_concat") }

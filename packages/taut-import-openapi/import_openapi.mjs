@@ -117,9 +117,33 @@ function unwrapNullableSchema(sch) {
 }
 
 const isEmptySchema = (sch) => !sch || typeof sch !== "object" || Object.keys(sch).every((k) => k === "description" || k === "title" || k === "example");
-const isTaggedOneOf = (sch) => Array.isArray(sch?.oneOf) && sch.oneOf.length > 0 && sch.oneOf.every((arm) =>
-  arm && typeof arm === "object" && (typeof arm.const === "string" || (arm.type === "object" && typeof arm.properties?.tag?.const === "string")),
-);
+// The arms of a type or error as `tautc openapi` describes them: `{ name, fields }`, `{ name, items }` or `{ name }`.
+// A Taut error is sent as `{ kind: "Mod.Err.Variant", message, details }`, and any other variant as `{ tag, ... }`.
+function taggedArm(arm) {
+  if (typeof arm?.const === "string") return { name: arm.const };
+  const props = arm?.type === "object" && arm.properties ? arm.properties : {};
+  const { tag, kind, value, values, details } = props;
+  if (typeof kind?.const === "string" && details) {
+    return { name: kind.const.slice(kind.const.lastIndexOf(".") + 1), fields: details.properties, items: details.prefixItems };
+  }
+  if (typeof tag?.const !== "string") return null;
+  const count = Object.keys(props).length;
+  if (count === 1) return { name: tag.const };
+  if (count === 2 && value) return { name: tag.const, items: [value] };
+  if (count === 2 && Array.isArray(values?.prefixItems)) return { name: tag.const, items: values.prefixItems };
+  const { tag: _, ...fields } = props;
+  return { name: tag.const, fields };
+}
+function taggedArms(sch) {
+  const arms = (Array.isArray(sch?.oneOf) && sch.oneOf.length > 0 ? sch.oneOf : [sch]).map(taggedArm);
+  return arms.every(Boolean) ? arms : null;
+}
+const isTautError = (sch) => typeof (sch?.oneOf?.[0] ?? sch)?.properties?.kind?.const === "string";
+// The payload of an `Option`.
+function optionPayload(sch) {
+  const arms = Array.isArray(sch?.oneOf) && sch.oneOf.length === 2 ? sch.oneOf.map(taggedArm) : [];
+  return arms[0]?.name === "None" && arms[1]?.name === "Some" && arms[1].items?.length === 1 ? arms[1].items[0] : null;
+}
 
 export function generateOpenApiClient(specInput, options = {}) {
   const spec = typeof specInput === "string" ? JSON.parse(specInput) : specInput;
@@ -154,7 +178,8 @@ export function generateOpenApiClient(specInput, options = {}) {
         const code = Number.parseInt(codeStr, 10);
         if (!Number.isFinite(code) || (code >= 200 && code < 300)) continue;
         if (!statusVariants.has(code)) statusVariants.set(code, statusVariantName(code, resp?.description));
-        const ref = resp?.content?.["application/json"]?.schema?.$ref;
+        const body = resp?.content?.["application/json"]?.schema;
+        const ref = body?.$ref ?? body?.properties?.error?.$ref;
         if (typeof ref === "string" && ref.startsWith("#/components/schemas/")) {
           errorRefs.add(ref.slice("#/components/schemas/".length));
         }
@@ -183,7 +208,8 @@ export function generateOpenApiClient(specInput, options = {}) {
         return { type: tname, isEmpty: false };
       }
     }
-    const { nullable, inner } = unwrapNullableSchema(sch);
+    const payload = optionPayload(sch);
+    const { nullable, inner } = payload ? { nullable: true, inner: payload } : unwrapNullableSchema(sch);
     if (nullable) {
       flags.option = true;
       return { type: `Core.Option.Option(${resolveSchemaType(inner, hintName, deps).type})`, isEmpty: false };
@@ -192,6 +218,9 @@ export function generateOpenApiClient(specInput, options = {}) {
     if (typeof inner["x-taut-decimal-scale"] === "number") {
       flags.decimal = true;
       return { type: `Decimal53(${inner["x-taut-decimal-scale"]})`, isEmpty: false };
+    }
+    if (Array.isArray(inner.prefixItems) && inner.prefixItems.length > 1) {
+      return { type: `(${inner.prefixItems.map((item, i) => resolveSchemaType(item, `${hintName}${i + 1}`, deps).type).join(", ")})`, isEmpty: false };
     }
     if (inner.type === "array" || inner.items) {
       return { type: `Array(${resolveSchemaType(inner.items, `${hintName}Item`, deps).type})`, isEmpty: false };
@@ -269,24 +298,20 @@ export function generateOpenApiClient(specInput, options = {}) {
       const lines = [`@derive(Schema)`, `pub opaque type ${typeName} = ${baseType}`, ...(inv.length ? [`  invariant ${inv.join(" && ")}`] : [])];
       return typeDecls.set(typeName, { name: typeName, deps, lines });
     }
-    if (isTaggedOneOf(sch)) {
+    const arms = sch.oneOf || isTautError(sch) ? taggedArms(sch) : null;
+    if (arms) {
       const leaf = rawKey.includes(".") ? rawKey.slice(rawKey.lastIndexOf(".") + 1) : rawKey;
-      const lines = [`${errorRefs.has(rawKey) || /(?:Err|Error)$/.test(leaf) ? "pub error" : "pub type"} ${typeName} =`];
+      const isError = isTautError(sch) || errorRefs.has(rawKey) || /(?:Err|Error)$/.test(leaf);
+      const lines = [`${isError ? "pub error" : "pub type"} ${typeName} =`];
       const seenV = new Set();
-      for (const arm of sch.oneOf) {
-        let vname = toPascalCase(typeof arm.const === "string" ? arm.const : arm.properties.tag.const, "Variant");
+      for (const { name, fields, items } of arms) {
+        let vname = toPascalCase(name, "Variant");
         if (seenV.has(vname)) vname = `${vname}_${seenV.size}`;
         seenV.add(vname);
-        if (typeof arm.const === "string") { lines.push(`  | ${vname}`); continue; }
-        const props = arm.properties || {};
-        const otherKeys = Object.keys(props).filter((k) => k !== "tag");
-        if (otherKeys.length === 0) lines.push(`  | ${vname}`);
-        else if (otherKeys.length === 1 && otherKeys[0] === "value") {
-          lines.push(`  | ${vname}(${resolveSchemaType(props.value, `${typeName}${vname}`, deps).type})`);
-        } else {
-          const flds = otherKeys.map((k) => `${toWireIdent(k)}: ${resolveSchemaType(props[k], `${typeName}${vname}${toPascalCase(k)}`, deps).type}`);
-          lines.push(`  | ${vname} { ${flds.join(", ")} }`);
-        }
+        const typeOf = (part, hint) => resolveSchemaType(part, `${typeName}${vname}${hint}`, deps).type;
+        if (items?.length) lines.push(`  | ${vname}(${items.map((item, i) => typeOf(item, items.length > 1 ? String(i + 1) : "")).join(", ")})`);
+        else if (fields && Object.keys(fields).length) lines.push(`  | ${vname} { ${Object.entries(fields).map(([k, f]) => `${toWireIdent(k)}: ${typeOf(f, toPascalCase(k))}`).join(", ")} }`);
+        else lines.push(`  | ${vname}`);
       }
       return typeDecls.set(typeName, { name: typeName, deps, lines });
     }

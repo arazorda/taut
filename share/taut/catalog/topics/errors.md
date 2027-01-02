@@ -21,7 +21,7 @@ Most messages say what to write. These need more than one line.
 - **`Unknown`**: the solver could not decide. Say more with `requires`, split the function, or use a `check rule` with fixed values (`tautc docs verification`).
 - **`Unchecked`**: the function has effects, so there is no static proof. That is not a failure.
 - **`Conditional proof needs f`**: the rule holds if `f` is safe, and `f` still has a check at run time, often an overflow. Bound its input with `requires` or a `domain`, or let the rule call a smaller function.
-- **`StackOverflow` in `tautc test` for a proved rule**: the samples hold very large numbers. Recurse over a list, or bound the number with a `domain`.
+- **`StackOverflow` in `tautc test`**: over 2,000 calls inside each other. For a rule, the samples hold very large numbers. Recurse over a list, or bound the number with a `domain`.
 - **Narrowing**: `from_int`, or a value given where a domain is expected, needs a proof that it fits. Test it first: `if n >= 0 && n <= 100 { Qty.from_int(n) } else { … }`.
 
 ## Catching every error at once

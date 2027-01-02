@@ -63,6 +63,8 @@ pub struct VcResult {
     pub model: std.Map<str, str> = std.Map.new(),
     pub has_model: bool = false,
     pub error_message: str = "",
+    /// The solver stopped at its step limit.
+    pub out_of_steps: bool = false,
 }
 
 pub struct CheckReport {
@@ -225,6 +227,10 @@ pub struct SmtTypeEncoder {
     pub outcome_cache: std.Map<str, u32> = std.Map.new(),
     pub tuple_cache: std.Map<str, u32> = std.Map.new(),
     pub record_cache: std.Map<str, u32> = std.Map.new(),
+    /// The first type with each text key, without the `?` marks of the key. `Pct?` is a sum of `Pct` values
+    /// that was not checked yet. A list of them goes where a list of `Pct` is expected, so both need one sort.
+    /// Each keeps its own entry in `infos`: only the types of the elements tell which values were checked.
+    shape_cache: std.Map<str, u32> = std.Map.new(),
     pub array_cache: std.Map<str, u32> = std.Map.new(),
     pub map_cache: std.Map<str, u32> = std.Map.new(),
     pub set_cache: std.Map<str, u32> = std.Map.new(),
@@ -425,6 +431,19 @@ fn push_info_opt(mut enc: SmtTypeEncoder, ty_raw: u32, move info: EncodedTypeInf
     idx
 }
 
+/// A copy of the entry for an earlier type that differs from `key` only in `?` marks.
+/// The caller puts the types of its own parts into the copy.
+fn SmtTypeEncoder.same_shape(enc: SmtTypeEncoder, key: view str) -> Option<EncodedTypeInfo> {
+    let base = enc.shape_cache.get_cloned_str(key.to_owned().replace("?", ""))?
+    if enc.open_types.any({ open => open.info == base }) { return .None }
+    .Some(enc.infos[base.to_u64()].clone())
+}
+
+fn SmtTypeEncoder.note_shape(mut enc: SmtTypeEncoder, key: view str, info: u32) {
+    let shape: str = key.to_owned().replace("?", "")
+    if !enc.shape_cache.contains(shape) { enc.shape_cache.insert(shape, info) }
+}
+
 fn resolve_direct_subst_ty(tenv: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, subst: [(str, taut_typecheck.TypeId)]) -> taut_typecheck.TypeId {
     if subst.len() > 0u64 && tenv.pool.kind(ty) is taut_typecheck.TypeKind.TypeVar { id, .. } {
         let vn = tenv.pool.var_name(id)
@@ -594,6 +613,13 @@ fn SmtTypeEncoder.info_idx_s(
                 let _ = enc.encoding_active.remove(ty.raw)
                 return c_idx
             }
+            if enc.same_shape("array ${arr_key}") is .Some(shared) {
+                shared.arr_elem_ty = eff_elem
+                let _ = enc.encoding_active.remove(ty.raw)
+                let pidx = push_info_opt(mut enc, ty.raw, move shared, cache_ty_map)
+                enc.array_cache.insert(arr_key, pidx)
+                return pidx
+            }
             let sid = enc.next_sort_id; enc.next_sort_id = sid + 1u32
             let (s_name, ctor_name, len_acc, data_acc) = ("Taut_Arr_${sid}", "mk_arr_${sid}", "arr_len_${sid}", "arr_data_${sid}")
             let arr_map_sort = smt_array_sort(mut enc.pool, enc.pool.int_sort, e_sort)
@@ -603,6 +629,7 @@ fn SmtTypeEncoder.info_idx_s(
             info.is_array = true; info.arr_ctor = ctor_name; info.arr_len_acc = len_acc; info.arr_data_acc = data_acc
             info.arr_elem_ty = eff_elem; info.arr_elem_sort = e_sort
             let pidx = push_info_opt(mut enc, ty.raw, move info, cache_ty_map)
+            enc.note_shape("array ${arr_key}", pidx)
             enc.array_cache.insert(arr_key, pidx)
             pidx
         },
@@ -624,10 +651,21 @@ fn SmtTypeEncoder.info_idx_s(
                 if tenv.struct_by_def.get_view(def.raw) is Option.Some(si) {
                     let st = tenv.structs[si.to_u64()]
                     let inner_subst = build_inner_subst(tenv, st.type_params.view_of(), args, subst)
+                    if enc.same_shape("struct ${st_key}") is .Some(shared) {
+                        for fi in 0..st.field_names.len() {
+                            let _ = enc.info_idx_s(tenv, st.field_types[fi], inner_subst.view_of(), depth + 1u32)
+                            shared.ctors[0u64].fields[fi].ty = resolve_direct_subst_ty(tenv, st.field_types[fi], inner_subst.view_of())
+                        }
+                        let _ = enc.encoding_active.remove(ty.raw)
+                        let pidx = push_info_opt(mut enc, ty.raw, move shared, cache_ty_map)
+                        enc.struct_cache.insert(st_key, pidx)
+                        return pidx
+                    }
                     let sid = enc.next_sort_id; enc.next_sort_id = sid + 1u32
                     let safe_n = smt_safe_id(st.name)
                     let (s_name, c_name) = ("S_${safe_n}_${sid}", "mk_S_${safe_n}_${sid}")
                     let pidx = open_nominal_type(mut enc, ty.raw, s_name, cache_ty_map)
+                    enc.note_shape("struct ${st_key}", pidx)
                     enc.struct_cache.insert(st_key, pidx)
                     let (dt_fields, enc_fields): (Vec<SmtDatatypeField>, Vec<EncodedField>) = (Vec.new(), Vec.new())
                     for fi in 0..st.field_names.len() {
@@ -661,6 +699,14 @@ fn SmtTypeEncoder.info_idx_s(
                     let _ = enc.encoding_active.remove(ty.raw)
                     return c_idx
                 }
+                if enc.same_shape("outcome ${ok_key}") is .Some(shared) {
+                    shared.outcome_ok_ty = ok_ty; shared.outcome_err_ty = err_ty
+                    shared.ctors[0u64].fields[0u64].ty = ok_ty; shared.ctors[1u64].fields[0u64].ty = err_ty
+                    let _ = enc.encoding_active.remove(ty.raw)
+                    let pidx = push_info_opt(mut enc, ty.raw, move shared, cache_ty_map)
+                    enc.outcome_cache.insert(ok_key, pidx)
+                    return pidx
+                }
                 let sid = enc.next_sort_id; enc.next_sort_id = sid + 1u32
                 let (s_name, ok_c, fail_c, ok_acc, fail_acc) = ("Taut_Outcome_${sid}", "Ok_${sid}", "Fail_${sid}", "ok_val_${sid}", "fail_err_${sid}")
                 enc.decls.push(smt_datatype(s_name, [
@@ -672,6 +718,7 @@ fn SmtTypeEncoder.info_idx_s(
                 info.ctors.push(EncodedCtor { taut_name: "Ok", smt_name: ok_c, is_record: false, is_tuple: true, fields: [EncodedField { name: "0", accessor: ok_acc, ty: ok_ty, sort: ok_s }] })
                 info.ctors.push(EncodedCtor { taut_name: "Fail", smt_name: fail_c, is_record: false, is_tuple: true, fields: [EncodedField { name: "0", accessor: fail_acc, ty: err_ty, sort: err_s }] })
                 let pidx = push_info_opt(mut enc, ty.raw, move info, cache_ty_map)
+                enc.note_shape("outcome ${ok_key}", pidx)
                 enc.outcome_cache.insert(ok_key, pidx)
                 pidx
             } else {
@@ -735,6 +782,13 @@ fn SmtTypeEncoder.info_idx_s(
                 if cache_ty_map { enc.ty_map.insert(ty.raw, c_idx) }
                 let _ = enc.encoding_active.remove(ty.raw); return c_idx
             }
+            if enc.same_shape("tuple ${tup_key}") is .Some(shared) {
+                for ti in 0..elems.len { shared.ctors[0u64].fields[ti.to_u64()].ty = resolve_direct_subst_ty(tenv, tenv.pool.id_at(elems, ti), subst) }
+                let _ = enc.encoding_active.remove(ty.raw)
+                let pidx = push_info_opt(mut enc, ty.raw, move shared, cache_ty_map)
+                enc.tuple_cache.insert(tup_key, pidx)
+                return pidx
+            }
             let sid = enc.next_sort_id; enc.next_sort_id = sid + 1u32
             let (s_name, c_name) = ("Taut_Tup_${sid}", "mk_tup_${sid}")
             let (dt_fields, enc_fields): (Vec<SmtDatatypeField>, Vec<EncodedField>) = (Vec.new(), Vec.new())
@@ -750,6 +804,7 @@ fn SmtTypeEncoder.info_idx_s(
             info.is_tuple = true
             info.ctors.push(EncodedCtor { taut_name: s_name, smt_name: c_name, is_record: false, is_tuple: true, fields: enc_fields })
             let pidx = push_info_opt(mut enc, ty.raw, move info, cache_ty_map)
+            enc.note_shape("tuple ${tup_key}", pidx)
             enc.tuple_cache.insert(tup_key, pidx)
             pidx
         },
@@ -758,6 +813,20 @@ fn SmtTypeEncoder.info_idx_s(
             if enc.record_cache.get_view_str(rec_key) is Option.Some(c_idx) {
                 if cache_ty_map { enc.ty_map.insert(ty.raw, c_idx) }
                 let _ = enc.encoding_active.remove(ty.raw); return c_idx
+            }
+            if enc.same_shape("record ${rec_key}") is .Some(shared) {
+                for fi in 0..fields.len {
+                    let fe = tenv.pool.field_at(fields, fi)
+                    let _ = enc.info_idx_s(tenv, fe.ty, subst, depth + 1u32)
+                    let name = tenv.interner.resolve(fe.name).to_owned()
+                    for i in 0..shared.ctors[0u64].fields.len() {
+                        if shared.ctors[0u64].fields[i].name == name { shared.ctors[0u64].fields[i].ty = resolve_direct_subst_ty(tenv, fe.ty, subst) }
+                    }
+                }
+                let _ = enc.encoding_active.remove(ty.raw)
+                let pidx = push_info_opt(mut enc, ty.raw, move shared, cache_ty_map)
+                enc.record_cache.insert(rec_key, pidx)
+                return pidx
             }
             let sid = enc.next_sort_id; enc.next_sort_id = sid + 1u32
             let (s_name, c_name) = ("Taut_Rec_${sid}", "mk_rec_${sid}")
@@ -775,6 +844,7 @@ fn SmtTypeEncoder.info_idx_s(
             info.is_record = true
             info.ctors.push(EncodedCtor { taut_name: s_name, smt_name: c_name, is_record: true, is_tuple: false, fields: enc_fields })
             let pidx = push_info_opt(mut enc, ty.raw, move info, cache_ty_map)
+            enc.note_shape("record ${rec_key}", pidx)
             enc.record_cache.insert(rec_key, pidx)
             pidx
         },
@@ -963,8 +1033,22 @@ fn encode_adt_info(
     if tenv.adt_by_def.get_view(def.raw) is Option.Some(ai) {
         let ainfo = tenv.adts[ai.to_u64()]
         let inner_subst = build_inner_subst(tenv, ainfo.type_params.view_of(), args, outer_subst)
+        if enc.same_shape("adt ${adt_key}") is .Some(shared) {
+            for ci in 0..ainfo.variants.len() {
+                let v = ainfo.variants[ci]
+                let types = if v.is_record { v.field_types.view_of() } else if v.is_tuple { v.tuple_types.view_of() } else { [] }
+                for fi in 0..types.len() {
+                    let _ = enc.info_idx_s(tenv, types[fi], inner_subst.view_of(), depth)
+                    shared.ctors[ci].fields[fi].ty = resolve_direct_subst_ty(tenv, types[fi], inner_subst.view_of())
+                }
+            }
+            let idx = push_info_opt(mut enc, ty_raw, move shared, cache_ty_map)
+            enc.adt_cache.insert(adt_key.to_owned(), idx)
+            return idx
+        }
         let sn = "A_${smt_safe_id(ainfo.name)}_${sid}"
         let idx = open_nominal_type(mut enc, ty_raw, sn, cache_ty_map)
+        enc.note_shape("adt ${adt_key}", idx)
         enc.adt_cache.insert(adt_key.to_owned(), idx)
         encode_nominal_variants(mut enc, tenv, idx, sn, ainfo.variants.view_of(), inner_subst.view_of(), depth)
         return idx

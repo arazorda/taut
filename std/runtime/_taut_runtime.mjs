@@ -650,8 +650,10 @@ export function _inBigInt(raw, min, max, label, b, secret) {
   if ((min !== null && v < min) || (max !== null && v > max)) return _bfRange(label, secret);
   return v;
 }
+// A number with a fraction from `parseBoundedJson`.
 export function _inFloat(raw, finiteOnly, secret) {
   if (raw instanceof _JNum) raw = raw.v;
+  else if (typeof raw === "object" && raw !== null) raw = raw[Symbol.for("taut.float")];
   if (typeof raw !== "number") return _bfType(finiteOnly ? "FiniteFloat" : "Float64", secret);
   if (finiteOnly && !Number.isFinite(raw)) return _bfNum("FiniteFloat", secret);
   return finiteOnly && raw === 0 ? 0 : raw;
