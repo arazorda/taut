@@ -646,7 +646,6 @@ import GapApi
 pub remote fn post_pair(a: Int, b: Text) -> GapApi.BodyArgs =
   GapApi.BodyArgs { a: a, b: b }
 
-@public
 pub remote fn rpc_echo(a: Int, b: Text) -> GapApi.BodyArgs =
   GapApi.BodyArgs { a: a, b: b }
 `,

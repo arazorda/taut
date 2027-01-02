@@ -369,6 +369,13 @@ pub export fn figures(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(
       check(await page.run<[string], boolean>((is) => (0, eval)(is), grown), `a click right after the page: ${await text(page, "#app")}`);
     });
   });
+  // Other JS can import this app's module, so its modules stay files. The build says so, because the views then load with the app.
+  const built = (...args: string[]) => run(bin, ["build", "--spa", "--out", out, ...args, dir]);
+  check(!built("--opt", "--no-sourcemap").stderr.includes("note:"), "a linked build has nothing to say");
+  writeFiles(dir, { "src/Client.tt": readFileSync(join(dir, "src/Client.tt"), "utf8") + "pub export fn twice(n: Int) -> Int = n * 2\n" });
+  const apart = built("--opt", "--no-sourcemap");
+  check(apart.status === 0 && /note: this build is not one script.*`@lazy` has no effect/.test(apart.stderr), `a build in several files: ${apart.stderr}`);
+  check(!built("--no-opt").stderr.includes("note:"), "a build for development is never one script");
 }
 
 // ---- The template ----
@@ -488,6 +495,11 @@ pub export fn figures(_r: Std.HttpServer.PageRequest) -> Std.HttpServer.AppPage(
       check(!log().includes("Defect"), `${name}: server log: ${log()}`);
     });
   }
+
+  // A script of the project that imports another one cannot be joined with the app.
+  writeFiles(dir, { "src/runtime/own.mjs": `import { limit } from "./limit.mjs";\n${own}export const most = limit;\n`, "src/runtime/limit.mjs": "export const limit = 9;\n" });
+  const apart = run(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", join(dir, "dist/apart"), dir]);
+  check(apart.status === 0 && apart.stderr.includes("note: this build is not one script, so the app starts later: 'runtime/own.mjs' imports other scripts."), `a build in several files: ${apart.stdout}${apart.stderr}`);
 
   const noPort = run(process.execPath, [join(dir, "dist/start.mjs")], { env: { ...process.env, PORT: "high" } });
   check(noPort.status === 1 && noPort.stderr.includes("PORT is not a number"), `a bad PORT: ${noPort.status} ${noPort.stderr}`);

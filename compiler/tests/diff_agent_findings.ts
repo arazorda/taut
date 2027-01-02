@@ -1,5 +1,5 @@
 /** What agents tripped over when they built apps with Taut: each case was a false error, a wrong hint or a silent failure. */
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { check, mkTmp, parseBin, run, writeFiles } from "./helpers/harness.ts";
@@ -904,6 +904,49 @@ for (const [status, rule] of [["Proved", "the number stays"], ["Proved", "the te
 }
 check(/rule: hard [^\n]*\n[^\n]*used all its steps[^\n]*rlimit/.test(texts), `the step limit: ${texts}`);
 check(texts.includes(" ProvedSafe App.X.step\n"), `a function that joins text: ${texts}`);
+
+// The pairs for `from_entries` are expected to be pairs of anything, and were written down as pairs of integers.
+const pairDir = project({ "App/P.tt": `module App.P
+realm shared
+import Core.Array
+import Core.Map
+import Core.Option
+struct Row { key: Text, n: Int }
+fn shares_in(_ text: Text) -> Array(Text) = [text]
+pub fn shares(rows: Array(Row)) -> Array(Array(Text)) = {
+  let split = Map.from_entries(Array.map(rows, fn(r) => (r.key, shares_in(r.key))))
+  Array.map(rows, fn(r) => Option.with_default(Map.get(split, key: r.key), default: []))
+}
+` });
+const pairs = taut(["verify"], pairDir);
+check(pairs.ok && pairs.out.includes(" App.P.shares\n"), `pairs of text and lists: ${pairs.out}`);
+
+// A project that allows more steps: everything is tried with the usual number first, and only what
+// ran out of them gets more. What ran out is not asked again while nothing changed.
+const stepDir = project({ "App/S.tt": `module App.S
+realm shared
+rule "easy" for a: Int when a > 1 { a + a > a }
+rule "needs more steps" for a: Int, b: Int when a > 1 && b > 1 && a < 1999 && b < 1999 { a * b != 1999 }
+` });
+const sent = join(stepDir, "sent.smt2");
+const recorder = join(stepDir, "z3-recorder");
+// Z3 has two ways to say that it ran out of steps. This always says the other one.
+writeFileSync(recorder, `#!/bin/sh
+if [ "$1" != "-in" ]; then exec z3 "$@"; fi
+tee "$SENT" | z3 "$@" | sed -u 's/"canceled"/"max. resource limit exceeded"/'
+`, { mode: 0o755 });
+const asked = (...args: string[]) => {
+  const r = run(bin, ["verify", ...args, stepDir], { env: { ...process.env, Z3_PATH: recorder, SENT: sent } });
+  return { out: r.stdout + r.stderr, limits: [...readFileSync(sent, "utf8").matchAll(/:rlimit (\d+)/g)].map((m) => m[1]) };
+};
+const usual = asked("--no-cache");
+check(/ Unknown App\.S:\d+ rule: needs more steps [^\n]*\n[^\n]*used all its steps/.test(usual.out) && usual.limits.every((n) => n === "1000000"), `the usual steps: ${usual.out}`);
+const first = asked("--rlimit", "4000000");
+check(/ Proved App\.S:\d+ rule: needs more steps /.test(first.out) && / Proved App\.S:\d+ rule: easy /.test(first.out), `more steps prove it: ${first.out}`);
+const extra = first.limits.filter((n) => n === "4000000").length;
+check(extra > 0 && first.limits.indexOf("4000000") > first.limits.indexOf("1000000") && extra < first.limits.length / 2, `only what ran out gets more steps: ${first.limits}`);
+const second = asked("--rlimit", "4000000");
+check(second.out === first.out && second.limits.length < first.limits.length && !second.limits.includes("4000000"), `a second run asks less: ${second.limits} ${second.out}`);
 const deep = taut(["test"], textDir).out;
 check(deep.includes("PASS App.X.1,500 calls inside each other"), `deep recursion: ${deep}`);
 const endless = run(bin, ["run", textDir, "--fn", "App.X.forever", "--args", "[0]", "--json"]);

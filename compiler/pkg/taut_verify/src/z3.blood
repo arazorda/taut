@@ -23,6 +23,10 @@ struct Z3QueryResult {
     out_of_steps: bool = false,
 }
 
+/// The steps a query gets if the project asks for no other number. A project that allows more still
+/// tries everything with this many first: a proof often fails one way and succeeds quickly another.
+const USUAL_STEPS: u64 = 1000000
+
 struct Z3Session {
     // A failed query invalidates the run even if an optional check or a
     // successful retry would otherwise hide it from the final VC list.
@@ -31,6 +35,8 @@ struct Z3Session {
     child: std.sys.IoChild,
     rlimit: u64,
     random_seed: u64,
+    /// Whether a query has run out of steps since the caller last cleared this.
+    ran_out: bool = false,
 }
 
 /// The oldest Z3 that decides every proof in this repository within the default resource limit.
@@ -131,7 +137,7 @@ fn Z3Session.open(opts: VerifyOptions) -> Z3Session needs { std.sys.Process, std
         own_group: !opts.editor,
         reset_sigpipe: true,
     })?
-    Z3Session { child, rlimit: if opts.rlimit == 0u64 { 1000000u64 } else { opts.rlimit }, random_seed: opts.random_seed }
+    Z3Session { child, rlimit: if opts.rlimit == 0u64 { USUAL_STEPS } else { opts.rlimit }, random_seed: opts.random_seed }
 }
 
 /// Sends `commands` and returns the non-empty lines Z3 prints for them, on either stream.
@@ -156,15 +162,17 @@ fn Z3Session.check(mut sess: Z3Session, id: view str, smt_body: view str, want_m
     if smt_body.len() > SMT_QUERY_BYTES || smt_body.contains(SMT_LIMIT_MARK) {
         return Z3QueryResult { id: id.to_owned(), status: .Unknown, error_message: "SMT construction limit exceeded" }
     }
-    let key = obligation_key(sess, smt_body, want_model)
-    if key.len() > 0u64 {
+    let keys = obligation_keys(sess, smt_body, want_model)
+    for (status, key) in keys {
         if sess.local.prior.contains(key) || sess.local.current.contains(key) {
             sess.local.keep(key)
             sess.local.hits = sess.local.hits + 1u64
-            return Z3QueryResult { id: id.to_owned(), status: .Unsat }
+            let out_of_steps = status is .Unknown
+            if out_of_steps { sess.ran_out = true }
+            return Z3QueryResult { id: id.to_owned(), status, out_of_steps }
         }
-        sess.local.misses = sess.local.misses + 1u64
     }
+    if keys.len() > 0u64 { sess.local.misses = sess.local.misses + 1u64 }
     let started = std.sys.Clock.now()
     let result = Z3QueryResult { id: id.to_owned(), status: .Error }
     try {
@@ -181,7 +189,9 @@ fn Z3Session.check(mut sess: Z3Session, id: view str, smt_body: view str, want_m
             result.error_message = std.text.join(answer, "\n")
         }
         if result.status is .Unknown {
-            result.out_of_steps = std.text.join(ask(mut sess, "(get-info :reason-unknown)")?, "").contains("canceled")
+            // Which of the two Z3 says depends on the part of it that was at work.
+            let reason = std.text.join(ask(mut sess, "(get-info :reason-unknown)")?, "")
+            result.out_of_steps = reason.contains("canceled") || reason.contains("resource limit")
         }
         if want_model && result.status is .Sat {
             let model = std.text.join(ask(mut sess, "(get-model)")?, "\n")
@@ -199,9 +209,26 @@ fn Z3Session.check(mut sess: Z3Session, id: view str, smt_body: view str, want_m
             result.error_message = "Z3 I/O error: ${e}"
         },
     }
-    if result.status is .Unsat { sess.local.keep(key) }
+    if result.out_of_steps { sess.ran_out = true }
+    for (status, key) in keys {
+        let same = match status {
+            .Unsat => result.status is .Unsat,
+            .Sat => result.status is .Sat,
+            _ => result.out_of_steps,
+        }
+        if same { sess.local.keep(key) }
+    }
     if result.status is .Error && sess.first_error.len() == 0u64 { sess.first_error = "${id}: ${result.error_message}" }
     result.duration_ms = (std.sys.Clock.now() - started) / 1000000u64
+    result
+}
+
+/// Like `check`, with no more than the usual steps however many the project allows.
+fn Z3Session.check_briefly(mut sess: Z3Session, id: view str, smt_body: view str, want_model: bool) -> Z3QueryResult needs { std.sys.Clock } {
+    let allowed = sess.rlimit
+    if allowed > USUAL_STEPS { sess.rlimit = USUAL_STEPS }
+    let result = sess.check(id, smt_body, want_model)
+    sess.rlimit = allowed
     result
 }
 

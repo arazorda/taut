@@ -530,13 +530,15 @@ CatchArm ::= Pattern "=>" (Expr | "?")
 
 ## §G. Views That Load Later
 
-`@lazy` before a `view` declaration permits a browser build to keep the code that only this view needs in a file of its own. It has no effect on types, effects, proofs or what the view renders.
+`@lazy` before a `view` declaration permits a browser build to keep the code that only this view needs in a file of its own. It has no effect on types, effects, proofs or what the view renders. A build that is not one script ignores it, and says so.
 
 - A call of the view renders it as soon as its code is there, with the arguments of that moment. Until then the call renders nothing. Every other part of the page keeps working, and a view that has left the page in the meantime is never rendered.
 - A page that the server rendered has the view in it. The page runs the code of its lazy views before the app, so the browser takes it over as early as any other page.
 - A tap on a page that the server rendered is kept until the app runs, and then handled as if it came at that moment: the first one on each element that the browser does not handle by itself.
 - `build --spa --opt` writes `view-<n>-<build>.mjs` and names the view in the `views` of `spa_manifest.json`. What several views use but the app does not goes to a further file of that kind, which names all of them, or to `app.mjs` if it is less than 4 KB. What the app also uses stays in `app.mjs`. A variable that changes is in the same file as all the code that reads it. So each of them exists once. Without linking, the code stays in its module.
 - The file of another build never fits. If it cannot be loaded, the page is loaded again, at most once in ten seconds; without a network connection, as soon as there is one. The files of earlier builds stay in the output directory for a week.
+
+An attribute that the compiler does not know, that its declaration cannot have, or whose arguments have the wrong form is `InvalidAttribute`.
 
 ---
 
@@ -549,6 +551,7 @@ CatchArm ::= Pattern "=>" (Expr | "?")
 | Compile Error | `CapOpEffectMismatch` | Layer op implementation using undeclared `Write`/`NonIdempotent`/`Async`, undeclared `fails`, or ambient caps missing from `layer`'s `uses`. |
 | Compile Error | `DuplicateLayerProvider` / `LayerDependencyCycle` | Duplicate capability provider or cyclic `layer` graph. |
 | Compile Error | `RegionEscape` | Scoped capability `C` (bound to `Scope(r)`), `Tx(r)`, or `Scope(r)` escaping via return, `Ref`, `after_commit`, or outer `Scope.spawn`. |
+| Compile Error | `InvalidAttribute` | Unknown attribute, attribute on a declaration that cannot have it, or wrong arguments. |
 | Compile Error | `DroppedEffectRow` / `InvalidRowVarPosition` | Callback row variable missing from header, header row variable missing from callbacks, or row var outside top-level callback param. |
 | Compile Error | `AsyncCallbackForbiddenInSyncRow` | Passing `Async` callback to a `uses sync e` parameter (e.g., `Option.map`, `Sql.transaction`, `Sql.after_commit`). |
 | Compile Error | `OverlappingErrorRow` | Callback failure set intersecting a HOF's fixed `E_fixed` set (`F_cb ∩ E_fixed ≠ ∅`). |

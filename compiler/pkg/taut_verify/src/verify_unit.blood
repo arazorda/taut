@@ -136,7 +136,8 @@ fn check_vacuity(mut ctx: VcCtx, mut sess: Z3Session, f: taut_typecheck.FnInfo, 
     -> (CheckReport, CheckReport) needs { std.sys.Clock } {
     let has_rules = ctx.asts[ctx.mi].rules.len() > 0u64
     let anything = smt_bool(ctx.enc.pool, true)
-    let answer = sess.check("${f.name}:vacuity", build_current_smt_body(mut ctx, anything), has_rules)
+    let full_context = build_current_smt_body(mut ctx, anything)
+    let answer = sess.check_briefly("${f.name}:vacuity", full_context, has_rules)
     // Nonlinear arithmetic in an implementation can make model search expensive. A model of the full
     // context with additional equalities witnesses the original existential query. Failure of this
     // narrower query says nothing about the original, so only consume SAT.
@@ -149,6 +150,9 @@ fn check_vacuity(mut ctx: VcCtx, mut sess: Z3Session, f: taut_typecheck.FnInfo, 
                 witness.duration_ms = witness.duration_ms + answer.duration_ms
                 answer = witness
             }
+        }
+        if answer.status is .Unknown && sess.rlimit > USUAL_STEPS {
+            answer = sess.check("${f.name}:vacuity", full_context, has_rules)
         }
     }
     if answer.has_model && has_rules { bind_model_text(ctx.enc, mut answer.model) }
@@ -165,7 +169,8 @@ fn check_vacuity(mut ctx: VcCtx, mut sess: Z3Session, f: taut_typecheck.FnInfo, 
     (vacuity, inhabitation)
 }
 
-/// How much the contract says about the outcome. A partial contract can still be proved.
+/// How much the contract says about the outcome. A partial contract can still be proved, so this is
+/// information only and never gets more than the usual steps.
 fn check_determinacy(mut ctx: VcCtx, mut sess: Z3Session, fd: taut_syntax.FnDecl) -> DeterminacyStatus needs { std.sys.Clock } {
     let ty = ctx.outcome_ty
     let outs: Vec<SmtExpr> = [ctx.declare(name, ty) for name in ["__det_out_a", "__det_out_b"]]
@@ -182,15 +187,33 @@ fn check_determinacy(mut ctx: VcCtx, mut sess: Z3Session, fd: taut_syntax.FnDecl
         restore_locals(mut ctx, mark)
     }
     let differ = smt_not(mut ctx.enc.pool, smt_eq(mut ctx.enc.pool, outs[0u64], outs[1u64]))
-    match sess.check("${ctx.fn_name}:determinacy", build_current_smt_body(mut ctx, differ), false).status {
+    let ran_out = sess.ran_out
+    let answer = sess.check_briefly("${ctx.fn_name}:determinacy", build_current_smt_body(mut ctx, differ), false)
+    sess.ran_out = ran_out
+    match answer.status {
         .Unsat => .Complete,
         .Sat => .Underdetermined,
         _ => .Unknown,
     }
 }
 
-/// Proves a function, first from the rules of the functions it calls and then from their bodies.
+/// Proves a function with the usual steps, and with all that the project allows if those ran out.
 fn verify_fn(mut ctx: VcCtx, mut sess: Z3Session, mut audit: BodyAudit, fn_idx: u32, fd: taut_syntax.FnDecl)
+    -> FnVerifyReport needs { std.sys.Clock } {
+    let allowed = sess.rlimit
+    // The audit collects every body it sees, so it must see each one once.
+    if allowed > USUAL_STEPS && !audit.enabled {
+        sess.rlimit = USUAL_STEPS
+        sess.ran_out = false
+        let report = verify_either_way(mut ctx, mut sess, mut audit, fn_idx, fd)
+        sess.rlimit = allowed
+        if report.status is .Proved || !sess.ran_out { return report }
+    }
+    verify_either_way(mut ctx, mut sess, mut audit, fn_idx, fd)
+}
+
+/// Proves a function, first from the rules of the functions it calls and then from their bodies.
+fn verify_either_way(mut ctx: VcCtx, mut sess: Z3Session, mut audit: BodyAudit, fn_idx: u32, fd: taut_syntax.FnDecl)
     -> FnVerifyReport needs { std.sys.Clock } {
     let report = attempt_fn(mut ctx, mut sess, mut audit, fn_idx, fd, !audit.enabled)
     if ctx.try_summaries && ctx.used_summary && !(report.status is .Proved) {

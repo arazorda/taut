@@ -8,7 +8,7 @@ Run `tautc verify --json` to inspect each claim and the safety of its dependenci
 
 Run `tautc lock` and review the changes to the protected claims before using `tautc verify --ci`. Keep tests for observable behavior outside the property, such as host integration or rendering.
 
-Use `[verification]` with `require_safe = ["Money.Allocate.allocate_weighted"]` to require a static safety proof for a specific function. An effectful body can have an unreplayed solver candidate. Inspect its failed conditions and exercise the host boundary before treating the candidate as a defect. A solver diagnostic fails the run with `SolverError`, including when the query belongs to an optional check. At its step limit the solver leaves a claim undecided, and the message says so. `rlimit = 10000000` under `[verification]` in `taut.toml` allows ten times the default.
+Use `[verification]` with `require_safe = ["Money.Allocate.allocate_weighted"]` to require a static safety proof for a specific function. An effectful body can have an unreplayed solver candidate. Inspect its failed conditions and exercise the host boundary before treating the candidate as a defect. A solver diagnostic fails the run with `SolverError`, including when the query belongs to an optional check. At its step limit the solver leaves a claim undecided, and the message says so. `rlimit = 10000000` under `[verification]` in `taut.toml` allows ten times the default. Each claim still gets the default first, so the rest stays fast.
 
 ## Ordered array properties
 

@@ -149,6 +149,13 @@ for (const flags of [["--opt", "--no-sourcemap"], ["--no-opt"]]) {
     is(await post("pairs", '{"y":1,"x":-1.25E+2}'), { status: 200, body: -250 }, "an exponent");
     is(await post("pairs", '{"x":7,"y":0}'), { status: 200, body: 7 }, "a whole number");
 
+    // JSON writes a large Float64 as a whole number that no Int can hold.
+    for (const x of [2 ** 53, -(2 ** 55), 12345678901234567890]) is(await post("pairs", `{"x":${x},"y":0}`), { status: 200, body: x }, "a large number");
+    is(await post("points", change("past", [2 ** 60])), { status: 200, body: { ...point, past: [2 ** 60] } }, "a large number in a list");
+    is(await post("points", change("wind", 2 ** 60)), { status: 200, body: { ...point, wind: 2 ** 60 } }, "a large FiniteFloat");
+    await refused("points", change("count", 2 ** 60), ["count"], "Expected Int");
+    await refused("pairs", `{"x":1${"0".repeat(400)},"y":0}`, ["x"], "Expected Float64");
+
     await refused("pairs", '{"x":1e999,"y":0}', ["x"], "Expected Float64");
     await refused("pairs", '{"x":"1.5","y":0}', ["x"], "Expected Float64");
     await refused("pairs", '{"x":1.5,"y":0.5}', ["y"], "Expected Int");

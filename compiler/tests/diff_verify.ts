@@ -466,10 +466,13 @@ try {
     const fBWarm = findFn(jWarm, "use_inc")!;
     assert(
       !jWarm.allProved && fAWarm.status === "ProvedModulo" && fBWarm.status === "ProvedModulo"
-        && jCold.cache_misses > 0 && jWarm.cache_misses === jCold.cache_misses
-        && jWarm.cache_hits === jCold.cache_hits && !existsSync(join(cacheDir, "rule-obligations-v1")),
+        && JSON.stringify(fAWarm.assumedDeps) === JSON.stringify(fA.assumedDeps) && JSON.stringify(fBWarm.assumedDeps) === JSON.stringify(fB.assumedDeps)
+        && jCold.cache_misses > 0 && jWarm.cache_misses < jCold.cache_misses,
       `Assumed evidence must never be cached as a proof: ${vWarm.stdout}`,
     );
+    // Only the answers to single queries are kept. No rule counts as proved for a later test run.
+    const sampled = runBin(binPath, ["test", "--cache-dir", cacheDir, "--json", dir]);
+    assert(sampled.stdout.includes('"cached":false') && !sampled.stdout.includes('"cached":true'), `a rule that rests on an assumption is sampled again: ${sampled.stdout}${sampled.stderr}`);
 
     // build --js --verified must refuse on BOTH cold and warm
     for (const phase of ["cold", "warm"]) {

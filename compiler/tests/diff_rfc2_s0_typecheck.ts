@@ -414,7 +414,7 @@ simulate "local_ref_sim" uses { Async } = {
 
 // §4. R0-4 `foreign fn` `Host` Auto-Injection, `@pure_foreign`, & Layer Guard
 {
-  const ffiNegs: Array<[string, string, string]> = [
+  const ffiNegs: Array<[name: string, src: string, code: string, message?: string]> = [
     [
       "empty_uses_foreign_fn_requires_host_at_caller",
       `module R04.FfiNoHost
@@ -491,6 +491,16 @@ pub fn f(x: Int) -> Int = x
 `,
       "InvalidAttribute",
     ],
+    // An attribute that means nothing where it stands is not lost without a word.
+    ...([
+      ["a_mistyped_name", "@lasy\npub view v(n: Int) -> View(Never) content { Flow } = { p() { text(\"x\") } }", "Unknown attribute `@lasy`. `view` can have `@lazy`"],
+      ["a_name_without_meaning", "@public\npub fn f(x: Int) -> Int = x", "Unknown attribute `@public`. `fn` can have `@auth_verifier`,"],
+      ["the_wrong_declaration", "@lazy\npub fn f(x: Int) -> Int = x", "`@lazy` is only valid on `view` declarations."],
+      ["a_declaration_without_any", "@lazy\npub cap Store {\n  pub fn get() -> Int\n}", "`cap` takes no attributes"],
+      ["an_argument_too_many", "@transparent(1)\npub fn f(x: Int) -> Int = x", "`@transparent` takes no arguments"],
+      ["an_unknown_derive", "@derive(Shema)\npub struct S { x: Int }", "Write `@derive(Schema)` or `@derive(ConfigSchema)`"],
+      ["a_verifier_without_policy", "@auth_verifier\npub fn f(x: Int) -> Int = x", "Write `@auth_verifier(Policy)`"],
+    ].map(([name, src, message]) => [`attribute_${name}`, `module R04.Attr\nrealm shared\n${src}\n`, "InvalidAttribute", message] as [string, string, string, string])),
     [
       "layer_calling_impure_foreign_fn_without_host_rejected",
       `module R04.LayerFfiNoHost
@@ -549,13 +559,14 @@ pub fn bad_pure() -> Int = with_layer(LiveStore, fn() => Store.get())
     ],
   ];
 
-  for (const [name, src, wantCode] of ffiNegs) {
+  for (const [name, src, wantCode, message = ""] of ffiNegs) {
     const res = typecheckStdin(bin, src);
     const codes = res.diagnostics.map((d) => d.code);
     check(
       !res.ok && codes.includes(wantCode),
       `§4 neg '${name}' expected ${wantCode}, got ${JSON.stringify(res.diagnostics)}`,
     );
+    check(res.diagnostics.some((d) => d.message.includes(message)), `§4 neg '${name}' says '${message}': ${JSON.stringify(res.diagnostics)}`);
   }
 
   // Positive cases: Host caller, @pure_foreign in shared/server + pure layer, Host-declaring layer

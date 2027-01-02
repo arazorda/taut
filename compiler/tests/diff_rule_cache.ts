@@ -334,6 +334,8 @@ try {
     const changed = compare(proj);
     check(changed.cache_hits > 0 && changed.cache_misses > 0, `reuse only unaffected evidence: ${JSON.stringify(edit)}`);
     if (edit.m04Assume) check(!changed.ok && findFn(changed, "P.M04", "calc")?.status === "ProvedModulo", "assumption retained");
+    const again = compare(proj);
+    check(again.ok === changed.ok && again.cache_misses < changed.cache_misses, `a run that fails keeps its answers too: ${changed.cache_misses} then ${again.cache_misses}`);
     writeProj(proj, makeTwelveModuleProject());
     check(verify(proj).ok, "restored baseline");
   }
